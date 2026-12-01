@@ -69,18 +69,44 @@ final class SystemManagedReaderFontTests: XCTestCase {
             systemFontNames: ["YuKyokasho": "Helvetica", "YuKyokasho Yoko": missing],
             horizontalFamilyName: "YuKyokasho", verticalFamilyName: "YuKyokasho Yoko",
             enablesRuntimeResourceDelivery: true)
-        let url = URL(string: "internal://local/manabi-fonts.css?family=YuKyokasho")!
+        let url = URL(string: "internal://local/manabi-fonts.css?family=YuKyokasho&revision=7")!
         let stylesheet = try XCTUnwrap(sharedReaderFontResponse(for: url, asset: asset))
         XCTAssertEqual(stylesheet.response.statusCode, 200)
         let routes = try fontRoutes(in: String(decoding: stylesheet.data, as: UTF8.self))
+        XCTAssertEqual(routes.count, 1, "An unavailable vertical face must not block horizontal delivery")
         let available = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
-        let unavailable = try XCTUnwrap(routes.first { $0.fragment == missing })
+        XCTAssertNil(routes.first { $0.fragment == missing })
         let availableResponse = try XCTUnwrap(sharedReaderFontResponse(for: available, asset: asset))
         XCTAssertEqual(availableResponse.response.statusCode, 200)
         XCTAssertFalse(availableResponse.data.isEmpty)
+
+        let verticalStylesheetURL = URL(
+            string: "internal://local/manabi-fonts.css?family=YuKyokasho%20Yoko&revision=7"
+        )!
+        let verticalStylesheet = try XCTUnwrap(
+            sharedReaderFontResponse(for: verticalStylesheetURL, asset: asset)
+        )
+        XCTAssertEqual(verticalStylesheet.response.statusCode, 200)
+        let verticalCSS = String(decoding: verticalStylesheet.data, as: UTF8.self)
+        let verticalRoutes = try fontRoutes(in: verticalCSS)
+        XCTAssertEqual(verticalRoutes.map(\.fragment), ["Helvetica"])
+        XCTAssertTrue(verticalCSS.contains("'YuKyokasho Yoko'"), "Keep the native vertical fallback")
+        let encodedMissing = Data(missing.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let unavailable = URL(
+            string: "internal://local/manabi-fonts/system-\(encodedMissing)?revision=7#\(missing)"
+        )!
         let unavailableResponse = try XCTUnwrap(sharedReaderFontResponse(for: unavailable, asset: asset))
         XCTAssertEqual(unavailableResponse.response.statusCode, 404)
         XCTAssertTrue(unavailableResponse.data.isEmpty, "CoreText fallback is not the requested font")
+
+        let embedded = sharedReaderFontDocumentResources(asset: asset, sourceURL: url)
+        XCTAssertEqual(embedded.count, 1)
+        let face = try XCTUnwrap(embedded.first)
+        XCTAssertEqual(Data(base64Encoded: face.base64), availableResponse.data)
+        XCTAssertEqual(face.sourceURLs, [available.absoluteString])
     }
 
     @MainActor
@@ -96,6 +122,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
         let stylesheet = try XCTUnwrap(sharedReaderFontStylesheetURL(for: origin, familyName: horizontal))
         let response = try XCTUnwrap(sharedReaderFontResponse(for: stylesheet, asset: asset))
         let routes = try fontRoutes(in: String(decoding: response.data, as: UTF8.self))
+        XCTAssertEqual(routes.map(\.fragment), ["Helvetica"])
         let verticalURL = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
         let handler = InternalURLSchemeHandler()
         handler.sharedReaderFontAsset = asset
@@ -135,9 +162,9 @@ final class SystemManagedReaderFontTests: XCTestCase {
             const horizontalStack = getComputedStyle(text).fontFamily
             const nativePixels = raster(JSON.stringify(nativeFamily) + ', system-ui')
             const genericPixels = raster('system-ui')
-            try { await document.fonts.load(select(horizontalAlias), text.textContent) } catch (_) {}
-            const horizontalFailed = Array.from(document.fonts).some(face =>
-                names(face.family)[0] === horizontalAlias && face.status === 'error')
+            await document.fonts.load(select(horizontalAlias), text.textContent)
+            const horizontalRouteOmitted = !Array.from(document.fonts).some(face =>
+                names(face.family)[0] === horizontalAlias)
             const horizontalPixels = raster(horizontalStack)
 
             document.body.classList.add('reader-vertical-writing')
@@ -157,7 +184,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
 
             return {
                 nativeDiffersFromGeneric: nativePixels !== genericPixels,
-                horizontalRouteFailed: horizontalFailed,
+                horizontalRouteOmitted,
                 horizontalAliasIsFirst: names(horizontalStack)[0] === horizontalAlias,
                 horizontalNativeIsSecond: names(horizontalStack)[1] === nativeFamily,
                 failedRouteUsesNativeFace: horizontalPixels === nativePixels,
@@ -174,7 +201,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
             ], in: nil, contentWorld: .page)
         let checks = try XCTUnwrap(result as? [String: Bool])
         for key in [
-            "nativeDiffersFromGeneric", "horizontalRouteFailed", "horizontalAliasIsFirst", "horizontalNativeIsSecond",
+            "nativeDiffersFromGeneric", "horizontalRouteOmitted", "horizontalAliasIsFirst", "horizontalNativeIsSecond",
             "failedRouteUsesNativeFace", "verticalAliasIsFirst", "verticalRouteLoaded", "verticalUsesRoutedGlyphs",
             "explicitSettingsFallbackWins",
         ] {

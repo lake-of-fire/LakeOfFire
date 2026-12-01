@@ -1,5 +1,6 @@
 import XCTest
 import SwiftSoup
+import JavaScriptCore
 @preconcurrency import WebKit
 #if os(iOS)
 import UIKit
@@ -1268,6 +1269,29 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             pageURL: URL(string: "ebook:///missing-document-identity.epub")!
         )
         XCTAssertEqual(evaluations, 0)
+    }
+
+    func testManagedFontInstallOrderRejectsLateEqualRevisionRequest() throws {
+        let context = try XCTUnwrap(JSContext())
+        let function = try XCTUnwrap(context.evaluateScript("""
+            (priorSequence, requestSequence, sameDocument) => {
+                const root = {};
+                const prior = {
+                    root: sameDocument ? root : {},
+                    revision: '7',
+                    requestSequence: String(priorSequence)
+                };
+                const fontRequestSequence = String(requestSequence);
+                \(ReaderModeViewModel.managedFontInstallOrderGuard)
+                return true;
+            }
+            """))
+
+        XCTAssertTrue(function.call(withArguments: ["8", "9", true]).toBool())
+        XCTAssertFalse(function.call(withArguments: ["9", "8", true]).toBool(),
+            "A late request must not replace a newer asset when availability revisions match")
+        XCTAssertTrue(function.call(withArguments: ["9", "8", false]).toBool(),
+            "A replacement document owns a distinct installation sequence")
     }
 
     func testSharedFontInjectionCannotAdoptReplacementBinding() async throws {
