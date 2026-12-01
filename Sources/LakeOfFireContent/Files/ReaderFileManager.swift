@@ -2266,7 +2266,7 @@ public extension ReaderFileManager {
         guard let drive = ((selection.cloudDrive?.isConnected ?? false)
             ? selection.cloudDrive : nil) ?? selection.localDrive else { return nil }
 
-        let originalFilename = try ReaderFileStoragePaths.downloadFilename(for: url)
+        let originalFilename = try? ReaderFileStoragePaths.downloadFilename(for: url)
         let filename = try ReaderFileStoragePaths.downloadFilename(for: url, mediaType: mediaType)
         // Route by the declared format while preserving the original URL and
         // its exact query for both the network request and download identity.

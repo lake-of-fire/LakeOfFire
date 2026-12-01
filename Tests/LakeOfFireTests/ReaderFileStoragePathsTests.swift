@@ -44,8 +44,23 @@ final class ReaderFileStoragePathsTests: XCTestCase {
         XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: locator, mediaType: "application/zip"), "42")
     }
 
+    func testRootLinkedDeclaredEPUBUsesAStableLocalFilename() throws {
+        for raw in [
+            "https://catalog.example/?id=42&sig=a%2Fb+%2523",
+            "https://catalog.example/books/?id=42&sig=a%2Fb+%2523",
+        ] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertEqual(
+                try ReaderFileStoragePaths.downloadFilename(for: url, mediaType: "application/epub+zip"),
+                "download.epub",
+                raw
+            )
+            XCTAssertThrowsError(try ReaderFileStoragePaths.downloadFilename(for: url), raw)
+        }
+    }
+
     func testDeclaredFormatCannotBypassFilenameValidation() throws {
-        for component in ["a%2Fb", "a%5Cb", "a%00b", "%2e%2e", ""] {
+        for component in ["a%2Fb", "a%5Cb", "a%00b", "%2e%2e"] {
             let url = try XCTUnwrap(URL(string: "https://example.com/books/" + component))
             XCTAssertThrowsError(try ReaderFileStoragePaths.downloadFilename(
                 for: url, mediaType: "application/epub+zip"

@@ -146,6 +146,56 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         }
     }
 
+    func testRootLinkedDeclaredEPUBImportsFromItsSlotAndLeavesLaterAcquisitionsUsable() async throws {
+        try await withFixture { f in
+            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
+                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
+            }]
+            let rootLinkedURL = try XCTUnwrap(URL(
+                string: "https://catalog.example/?id=42&sig=a%2Fb+%2523"
+            ))
+            let rootLinkedResult = try await f.manager.downloadable(
+                url: rootLinkedURL, name: "Root linked book", mediaType: "application/epub+zip"
+            )
+            let rootLinked = try XCTUnwrap(rootLinkedResult)
+            XCTAssertEqual(rootLinked.url.absoluteString, rootLinkedURL.absoluteString)
+            XCTAssertEqual(rootLinked.localDestination.lastPathComponent, "download.epub")
+            XCTAssertEqual(
+                rootLinked.localDestination.deletingLastPathComponent()
+                    .deletingLastPathComponent().deletingLastPathComponent(),
+                f.library.appendingPathComponent("books", isDirectory: true)
+            )
+
+            let laterURL = try XCTUnwrap(URL(
+                string: "https://catalog.example/books/later.epub?id=43&sig=c%2Fd+%2524"
+            ))
+            let laterResult = try await f.manager.downloadable(
+                url: laterURL, name: "Later book", mediaType: "application/epub+zip"
+            )
+            let later = try XCTUnwrap(laterResult)
+            XCTAssertEqual(later.url.absoluteString, laterURL.absoluteString)
+            XCTAssertEqual(later.localDestination.lastPathComponent, "later.epub")
+
+            try self.write("root linked EPUB payload", to: rootLinked.localDestination)
+            try self.write("later EPUB payload", to: later.localDestination)
+            let rootImport = try await f.manager.ensureImported(
+                downloadable: rootLinked,
+                existsLocally: { _ in true }
+            )
+            let laterImport = try await f.manager.ensureImported(
+                downloadable: later,
+                existsLocally: { _ in true }
+            )
+            let rootReaderURL = try XCTUnwrap(rootImport)
+            let laterReaderURL = try XCTUnwrap(laterImport)
+            let rootBytes = try await f.manager.read(fileURL: rootReaderURL)
+            let laterBytes = try await f.manager.read(fileURL: laterReaderURL)
+            XCTAssertEqual(rootBytes, Data("root linked EPUB payload".utf8))
+            XCTAssertEqual(laterBytes, Data("later EPUB payload".utf8))
+            XCTAssertNotEqual(rootReaderURL, laterReaderURL)
+        }
+    }
+
     func testImportedStagedEPUBUsesItsFormatInsteadOfTheExtensionlessRemoteURL() async throws {
         try await withFixture { f in
             ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
