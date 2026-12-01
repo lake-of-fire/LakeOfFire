@@ -375,6 +375,29 @@ const resolveOptionalReference = (href, resolve) => {
     }
 }
 
+const embeddedNavigationContent = new Set([
+    'audio', 'canvas', 'embed', 'iframe', 'img', 'math', 'object',
+    'picture', 'svg', 'video',
+])
+
+const getNavigationLabel = element => {
+    if (!element) return ''
+
+    const collectText = node => {
+        if (node.nodeType === 3 || node.nodeType === 4) return node.textContent
+        if (node.nodeType !== 1) return ''
+        const text = node.children.length
+            ? Array.from(node.childNodes, collectText).join('')
+            : node.textContent
+        if (!embeddedNavigationContent.has(node.localName) || normalizeWhitespace(text)) return text
+        // An explicit empty alt is intentional and takes precedence over title.
+        return node.getAttribute('alt') ?? node.getAttribute('title') ?? text
+    }
+
+    return normalizeWhitespace(collectText(element))
+        || normalizeWhitespace(element.getAttribute('title'))
+}
+
 const parseNav = (doc, resolve = f => f) => {
     const {
         $,
@@ -386,8 +409,7 @@ const parseNav = (doc, resolve = f => f) => {
         const $a = $($li, 'a') ?? $($li, 'span')
         const $ol = $($li, 'ol')
         const href = resolveHref($a?.getAttribute('href'))
-        const label = getElementText($a) || $a?.getAttribute('title')
-        // TODO: get and concat alt/title texts in content
+        const label = getNavigationLabel($a)
         const result = {
             label,
             href,
