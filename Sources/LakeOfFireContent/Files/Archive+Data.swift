@@ -8,7 +8,7 @@ import ZIPFoundation
 public extension Archive {
     func data(for subpath: String) -> Data? {
         guard let subpath = try? ReaderPackageEntrySource.sanitizeSubpath(subpath),
-              let entry = self[subpath] else { return nil }
+              let entry = first(where: { $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8) }) else { return nil }
 
         // This convenience API predates ReaderPackageEntrySource. Keep it
         // bounded as it is also used by callers handling untrusted archives.
@@ -19,7 +19,7 @@ public extension Archive {
         var data = Data()
         var actualSize: Int64 = 0
         do {
-            _ = try self.extract(entry) { chunk in
+            let checksum = try self.extract(entry) { chunk in
                 try Task.checkCancellation()
                 let chunkSize = Int64(chunk.count)
                 let (newSize, overflow) = actualSize.addingReportingOverflow(chunkSize)
@@ -33,6 +33,7 @@ public extension Archive {
                 actualSize = newSize
                 data.append(chunk)
             }
+            guard checksum == entry.checksum, actualSize == Int64(entry.uncompressedSize) else { return nil }
             return data
         } catch {
             return nil
@@ -106,6 +107,7 @@ public enum ReaderPackageEntrySourceError: Swift.Error, Sendable {
     case entrySizeExceeded(path: String, size: Int64, limit: Int64)
     case aggregateSizeExceeded(size: Int64, limit: Int64)
     case actualEntrySizeExceeded(path: String, size: Int64, limit: Int64)
+    case entrySizeMismatch(path: String, expected: Int64, actual: Int64)
 }
 
 public struct ReaderPackageEntrySource: Sendable {
@@ -190,8 +192,13 @@ public struct ReaderPackageEntrySource: Sendable {
             } catch {
                 throw ReaderPackageEntrySourceError.packageCorrupt
             }
-            guard let entry = archive[subpath],
-                  entry.type == .file else {
+            // ZIPFoundation's String-keyed subscript uses Swift String
+            // equality, which treats canonically equivalent Unicode spellings
+            // as equal. Archive paths are byte identities; resolve only the
+            // exact UTF-8 spelling exposed by the central directory.
+            guard let entry = archive.first(where: {
+                $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8)
+            }) else {
                 throw ReaderPackageEntrySourceError.entryNotFound
             }
             let advertisedSize = try Self.checkedSize(of: entry)
@@ -205,7 +212,7 @@ public struct ReaderPackageEntrySource: Sendable {
             var data = Data()
             var actualSize: Int64 = 0
             do {
-                try archive.extract(entry) { chunk in
+                let checksum = try archive.extract(entry, bufferSize: 65_536, skipCRC32: false) { chunk in
                     try Task.checkCancellation()
                     let chunkSize = Int64(chunk.count)
                     let (newSize, overflow) = actualSize.addingReportingOverflow(chunkSize)
@@ -218,6 +225,16 @@ public struct ReaderPackageEntrySource: Sendable {
                     }
                     actualSize = newSize
                     data.append(chunk)
+                }
+                guard actualSize == advertisedSize else {
+                    throw ReaderPackageEntrySourceError.entrySizeMismatch(
+                        path: subpath,
+                        expected: advertisedSize,
+                        actual: actualSize
+                    )
+                }
+                guard checksum == entry.checksum else {
+                    throw ReaderPackageEntrySourceError.packageCorrupt
                 }
             } catch is CancellationError {
                 throw CancellationError()
