@@ -1541,6 +1541,36 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         }
     }
 
+    func testPackageArchiveReadsRejectActualSizeMismatch() throws {
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let archiveURL = temporaryRoot.appendingPathComponent("size.epub")
+        let path = "OPS/chapter.xhtml"
+        let bytes = Data("payload whose size is verified".utf8)
+        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
+        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count)) { position, size in
+            bytes.subdata(in: Int(position)..<Int(position) + size)
+        }
+
+        var archiveBytes = try Data(contentsOf: archiveURL)
+        let centralHeader = try XCTUnwrap(archiveBytes.range(of: Data([0x50, 0x4b, 0x01, 0x02])))
+        let uncompressedSizeRange = (centralHeader.lowerBound + 24)..<(centralHeader.lowerBound + 28)
+        var advertisedSize = UInt32(bytes.count + 1).littleEndian
+        archiveBytes.replaceSubrange(uncompressedSizeRange, with: withUnsafeBytes(of: &advertisedSize) { Data($0) })
+        try archiveBytes.write(to: archiveURL)
+
+        let source = try ReaderPackageEntrySource(localURL: archiveURL)
+        XCTAssertThrowsError(try source.readEntry(subpath: path)) { error in
+            guard case ReaderPackageEntrySourceError.entrySizeMismatch(
+                path: path, expected: Int64(bytes.count + 1), actual: Int64(bytes.count)
+            ) = error else {
+                return XCTFail("Expected actual-size mismatch, got \(error)")
+            }
+        }
+    }
+
     func testReaderPackageArchiveSourceEnumeratesAndReadsEntriesWithoutExpansion() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
