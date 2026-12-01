@@ -73,6 +73,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @Published public private(set) var ttsUtteranceCount: Int = 0
     @Published public private(set) var hasPreparedAITTS = false
     @Published public private(set) var ttsQueueGeneration: Int = 0
+    /// Changes for explicit TTS play, pause, and seek intents within one queue.
+    /// Async viewport alignment must not overwrite a newer transport action.
+    public private(set) var ttsPlaybackInteractionRevision: UInt64 = 0
     @Published public private(set) var ttsPlaybackCompletionGeneration: Int = 0
     /// Queue identity paired with the latest completion event. A later queue
     /// must not inherit an earlier event delivered by a deferred UI observer.
@@ -572,6 +575,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func playAITTS() {
+        recordAITTSPlaybackInteraction()
         shouldResumeAITTSAfterAudioInterruption = false
         guard hasPreparedAITTS else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
@@ -620,6 +624,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseAITTS() {
+        recordAITTSPlaybackInteraction()
         shouldResumeAITTSAfterAudioInterruption = false
         pauseAITTSPlayback()
     }
@@ -641,6 +646,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func stopAITTSIfNeeded() {
+        recordAITTSPlaybackInteraction()
         stopAITTSPlayback(clearQueue: false)
     }
 
@@ -678,6 +684,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     private func seekAITTS(toUtteranceIndex index: Int, shouldPlay: Bool) {
         guard !ttsUtterances.isEmpty else { return }
+        recordAITTSPlaybackInteraction()
         let boundedIndex = min(max(index, 0), ttsUtterances.count - 1)
         retireReadAloudContinuationForSeek()
         ttsCurrentUtteranceIndex = boundedIndex
@@ -698,6 +705,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     private func seekAITTSToEnd() {
         guard !ttsUtterances.isEmpty else { return }
+        recordAITTSPlaybackInteraction()
         let lastIndex = ttsUtterances.count - 1
         retireReadAloudContinuationForSeek()
         ttsCurrentUtteranceIndex = lastIndex
@@ -708,6 +716,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         isPlaying = false
         updateAITTSProgress(forceEndOfUtterance: true)
         clearPersistedReadAloudPosition()
+    }
+
+    private func recordAITTSPlaybackInteraction() {
+        ttsPlaybackInteractionRevision &+= 1
     }
 
     private func retireReadAloudContinuationForSeek() {
