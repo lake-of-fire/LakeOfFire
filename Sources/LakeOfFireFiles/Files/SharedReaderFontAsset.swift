@@ -298,7 +298,7 @@ private func sharedReaderFontHTTPResponse(
 /// Builds the same face definitions for the local scheme and generated pages.
 /// The source URL carries the current font availability revision.
 private func sharedReaderFontFaceCSS(
-    for sourceURL: URL, asset: SharedReaderFontAsset, requiringFamily requestedFamily: String
+    for sourceURL: URL, asset: SharedReaderFontAsset
 ) -> String? {
     guard let fontURL = sharedReaderFontFontURL(for: sourceURL, asset: asset) else { return nil }
     var fontFaceRules: [String] = []
@@ -310,9 +310,9 @@ private func sharedReaderFontFaceCSS(
                       for: sourceURL, asset: asset, postScriptName: postScriptName
                   ),
                   sharedReaderFontRuntimeResource(postScriptName: postScriptName) != nil else {
-                // A missing vertical face must not hide an installed horizontal
-                // face, but a request for the missing face itself must fail.
-                if supportedFamilyName == requestedFamily { return nil }
+                // The stylesheet serves both reading directions. Skip an
+                // unavailable face while retaining any installed sibling face;
+                // the missing font byte route remains a strict 404.
                 continue
             }
             // Publish only exact installed faces. An unavailable vertical face
@@ -378,7 +378,7 @@ public func sharedReaderFontResponse(
     case .stylesheet(let familyName):
         guard asset.supportsFamily(familyName),
               let fontFaces = sharedReaderFontFaceCSS(
-                  for: requestURL, asset: asset, requiringFamily: familyName
+                  for: requestURL, asset: asset
               ) else {
             let response = sharedReaderFontHTTPResponse(
                 url: requestURL,

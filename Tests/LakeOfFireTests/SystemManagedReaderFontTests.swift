@@ -86,7 +86,11 @@ final class SystemManagedReaderFontTests: XCTestCase {
         let verticalStylesheet = try XCTUnwrap(
             sharedReaderFontResponse(for: verticalStylesheetURL, asset: asset)
         )
-        XCTAssertEqual(verticalStylesheet.response.statusCode, 404)
+        XCTAssertEqual(verticalStylesheet.response.statusCode, 200)
+        let verticalCSS = String(decoding: verticalStylesheet.data, as: UTF8.self)
+        let verticalRoutes = try fontRoutes(in: verticalCSS)
+        XCTAssertEqual(verticalRoutes.map(\.fragment), ["Helvetica"])
+        XCTAssertTrue(verticalCSS.contains("'YuKyokasho Yoko'"), "Keep the native vertical fallback")
         let encodedMissing = Data(missing.utf8).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
