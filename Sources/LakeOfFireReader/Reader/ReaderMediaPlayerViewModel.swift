@@ -646,6 +646,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func stopAITTSIfNeeded() {
+        recordAITTSPlaybackInteraction()
         stopAITTSPlayback(clearQueue: false)
     }
 
