@@ -8,6 +8,7 @@ import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resou
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { ebookProgressFractionForRelocate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-reading-progress.js'
+import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
 
 // Evaluate the complete shipping Reader class. Only the module/startup adapter
 // and DOM/native collaborators are replaced; no command or render method is
@@ -47,6 +48,7 @@ function fixture({ realCoordinator = false, onControl, deferProgressPosts = fals
         $: () => null,
         normalizeArticleReadingProgress: value => ({ readSegmentIdentifiers: [], sentenceIdentifiersRead: [], ...value }),
         applyBookReadingProjection,
+        committedNativeEbookSection,
         refreshCommittedVisibleMarkReadState,
         committedVisibleMarkReadStateIsPresented,
         captureVisibleMarkReadNavigation,
@@ -177,6 +179,7 @@ function progressFixture() {
         scheduleAfterNextFrame: () => {},
         safeRound: value => Number.isFinite(value) ? value : null,
         ebookProgressFractionForRelocate,
+        committedNativeEbookSection,
         getAuthoritativeReaderFractionDiagnostics: () => ({ fraction: 0.9, source: 'retained-HUD' }),
         roundedDisplayPercent: value => Math.round(value * 100),
         makeSyntheticRestoreLocator: () => 'fixture-synthetic-locator',
