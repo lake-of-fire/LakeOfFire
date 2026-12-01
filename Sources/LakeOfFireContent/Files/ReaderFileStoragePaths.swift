@@ -14,32 +14,35 @@ enum ReaderFileStoragePaths {
         return String(absolute[..<fragment])
     }
 
+    static func isDeclaredEPUB(_ mediaType: String?) -> Bool {
+        let baseMediaType = mediaType?.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return baseMediaType == "application/epub+zip"
+    }
+
     static func downloadFilename(for url: URL, mediaType: String? = nil) throws -> String {
         // Split the encoded path first instead of relying on lastPathComponent's
         // platform-specific handling of escaped separators during validation.
         // Decode only this component, once, so literal "%2F" (encoded "%252F")
         // remains a safe filename rather than becoming a path separator.
-        guard let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath,
-              let encodedName = encodedPath.split(separator: "/", omittingEmptySubsequences: false).last,
-              let name = String(encodedName).removingPercentEncoding else {
+        guard let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        let baseMediaType = mediaType?.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
-            .first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        let isDeclaredEPUB = baseMediaType == "application/epub+zip"
-        let filenameStem = name.isEmpty && isDeclaredEPUB ? "download" : name
-        guard !filenameStem.isEmpty, filenameStem != ".", filenameStem != "..",
-              !filenameStem.contains("/"), !filenameStem.contains("\\"),
-              !filenameStem.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+        let declaredEPUB = isDeclaredEPUB(mediaType)
+        let encodedName = encodedPath.split(separator: "/", omittingEmptySubsequences: false).last
+        guard let name = encodedName.flatMap({ String($0).removingPercentEncoding }),
+              !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\\"),
+              !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+            // An opaque EPUB endpoint can select the book even when its path
+            // has no usable basename. The exact URL still owns the slot.
+            if declaredEPUB { return "download.epub" }
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        // Catalog endpoints can be extensionless or named download.php. The
-        // declared EPUB type supplies the local format without changing the request.
-        // Root-linked EPUBs have no last path component, so give their slot a
-        // stable local name while keeping the signed source URL as its identity.
-        let filename = isDeclaredEPUB
-            && (filenameStem as NSString).pathExtension.lowercased() != "epub"
-            ? filenameStem + ".epub" : filenameStem
+        // The declared format supplies the local extension for endpoints such
+        // as download.php while preserving the original request.
+        let filename = declaredEPUB && (name as NSString).pathExtension.lowercased() != "epub"
+            ? name + ".epub" : name
         guard filename.utf8.count <= 255 else {
             throw CocoaError(.fileWriteInvalidFileName)
         }

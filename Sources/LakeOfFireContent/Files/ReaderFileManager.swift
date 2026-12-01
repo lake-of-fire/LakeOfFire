@@ -2294,7 +2294,8 @@ public extension ReaderFileManager {
         return Downloadable(
             url: url,
             name: name,
-            localDestination: targetURL
+            localDestination: targetURL,
+            transferPolicy: ReaderFileStoragePaths.isDeclaredEPUB(mediaType) ? .verbatim : .inferFromSourceURL
         )
     }
 }

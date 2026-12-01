@@ -62,9 +62,10 @@ final class ReaderFileStoragePathsTests: XCTestCase {
     func testDeclaredFormatCannotBypassFilenameValidation() throws {
         for component in ["a%2Fb", "a%5Cb", "a%00b", "%2e%2e"] {
             let url = try XCTUnwrap(URL(string: "https://example.com/books/" + component))
-            XCTAssertThrowsError(try ReaderFileStoragePaths.downloadFilename(
+            XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(
                 for: url, mediaType: "application/epub+zip"
-            ), component)
+            ), "download.epub", component)
+            XCTAssertThrowsError(try ReaderFileStoragePaths.downloadFilename(for: url), component)
         }
         // Reserve the suffix within the same decoded UTF-8 component limit.
         for stem in [String(repeating: "a", count: 250), String(repeating: "猫", count: 83) + "a"] {

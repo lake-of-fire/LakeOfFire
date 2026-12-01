@@ -121,19 +121,23 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
                 url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
             }]
             let sources = [
-                "https://example.com/download/42?signature=a%2Fb+%2523",
-                "https://example.com/download/42?signature=a%2fb+%2523",
-                "https://example.com/download.php?signature=a%2Fb+%2523",
+                ("https://example.com/download/42?signature=a%2Fb+%2523", "42.epub"),
+                ("https://example.com/download/42?signature=a%2fb+%2523", "42.epub"),
+                ("https://example.com/download.php?signature=a%2Fb+%2523", "download.php.epub"),
+                ("https://example.com/download/Book%2F42?signature=a%2Fb+%2523", "download.epub"),
+                ("https://example.com/download/Book%2f42?signature=a%2Fb+%2523", "download.epub"),
+                ("https://example.com/download/opaque.br?signature=a%2Fb+%2523", "opaque.br.epub"),
             ]
             var destinations = Set<URL>()
-            for raw in sources {
+            for (raw, filename) in sources {
                 let url = try XCTUnwrap(URL(string: raw))
                 let result = try await f.manager.downloadable(
                     url: url, name: "Book", mediaType: "APPLICATION/EPUB+ZIP; charset=binary"
                 )
                 let download = try XCTUnwrap(result)
                 XCTAssertEqual(download.url.absoluteString, raw)
-                XCTAssertEqual(download.localDestination.lastPathComponent, url.lastPathComponent + ".epub")
+                XCTAssertEqual(download.localDestination.lastPathComponent, filename)
+                XCTAssertFalse(download.executionConfigurationSignature.decompressesBrotli)
                 XCTAssertEqual(download.localDestination.deletingLastPathComponent()
                     .deletingLastPathComponent().deletingLastPathComponent(),
                     f.library.appendingPathComponent("books", isDirectory: true))
