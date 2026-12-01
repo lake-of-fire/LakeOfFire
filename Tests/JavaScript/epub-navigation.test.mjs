@@ -111,3 +111,46 @@ test('EPUB page lists use image labels and plain text stays normalized', async (
         ])
     })
 })
+
+for (const [description, embedded, title, expected] of [
+    ['missing alternative under inline markup', html('em', {}, [html('canvas', { title: '  ' })]),
+        '\tChapter   Map ', 'Chapter Map'],
+    ['missing alternative and blank link title', html('canvas'), ' \t ', 'Chapter'],
+    ['embedded alternative', html('canvas', { title: 'Map' }), 'Link tooltip', 'Chapter Map'],
+    ['embedded text fallback', html('object', { title: 'Description' }, [text('Map')]),
+        'Link tooltip', 'Chapter Map'],
+    ['embedded title that resolves an unlabeled fallback image',
+        html('object', { title: 'Map' }, [html('img')]), 'Link tooltip', 'Chapter Map'],
+    ['embedded title that replaces partial fallback text',
+        html('object', { title: 'Map' }, [text('Placeholder'), html('img')]),
+        'Link tooltip', 'Chapter Map'],
+    ['decorative responsive image', html('picture', {}, [
+        html('source'), html('img', { alt: '', title: 'Decoration' }),
+    ]), 'Link tooltip', 'Chapter'],
+]) {
+    test(`EPUB mixed label handles ${description}`, async () => {
+        await readBook([nav('toc', [
+            item(link('start', [text('Chapter '), embedded], { title })),
+        ])], book => {
+            assert.deepEqual(book.toc, [
+                { label: expected, href: 'OPS/chapter.xhtml#start', subitems: null },
+            ])
+        })
+    })
+}
+
+test('EPUB mixed headings and page labels can use their enclosing title', async () => {
+    const heading = html('span', { title: '  Maps and plans ' }, [text('Maps'), html('canvas')])
+    await readBook([
+        nav('toc', [item(heading, [item(link('start', [text('Chapter')]))])]),
+        nav('page-list', [item(link('p12', [text('Page'), html('canvas')], { title: '12' }))]),
+    ], book => {
+        assert.deepEqual(book.toc, [{
+            label: 'Maps and plans', href: null,
+            subitems: [{ label: 'Chapter', href: 'OPS/chapter.xhtml#start', subitems: null }],
+        }])
+        assert.deepEqual(book.pageList, [
+            { label: '12', href: 'OPS/chapter.xhtml#p12', subitems: null },
+        ])
+    })
+})

@@ -376,26 +376,46 @@ const resolveOptionalReference = (href, resolve) => {
 }
 
 const embeddedNavigationContent = new Set([
-    'audio', 'canvas', 'embed', 'iframe', 'img', 'math', 'object',
-    'picture', 'svg', 'video',
+    'audio', 'canvas', 'embed', 'iframe', 'img', 'math', 'object', 'svg', 'video',
 ])
 
 const getNavigationLabel = element => {
     if (!element) return ''
 
     const collectText = node => {
-        if (node.nodeType === 3 || node.nodeType === 4) return node.textContent
-        if (node.nodeType !== 1) return ''
-        const text = node.children.length
-            ? Array.from(node.childNodes, collectText).join('')
-            : node.textContent
-        if (!embeddedNavigationContent.has(node.localName) || normalizeWhitespace(text)) return text
+        if (node.nodeType === 3 || node.nodeType === 4) {
+            return { text: node.textContent, missingAlternative: false }
+        }
+        if (node.nodeType !== 1) return { text: '', missingAlternative: false }
+
+        let text = node.textContent
+        let missingAlternative = false
+        if (node.children.length) {
+            text = ''
+            for (const child of node.childNodes) {
+                const result = collectText(child)
+                text += result.text
+                missingAlternative ||= result.missingAlternative
+            }
+        }
+        if (!embeddedNavigationContent.has(node.localName)
+            || (!missingAlternative && normalizeWhitespace(text))) {
+            return { text, missingAlternative }
+        }
+
         // An explicit empty alt is intentional and takes precedence over title.
-        return node.getAttribute('alt') ?? node.getAttribute('title') ?? text
+        const alt = node.getAttribute('alt')
+        if (alt !== null) return { text: alt, missingAlternative: false }
+        const title = node.getAttribute('title')
+        if (normalizeWhitespace(title)) return { text: title, missingAlternative: false }
+        return { text, missingAlternative: true }
     }
 
-    return normalizeWhitespace(collectText(element))
-        || normalizeWhitespace(element.getAttribute('title'))
+    const { text, missingAlternative } = collectText(element)
+    const label = normalizeWhitespace(text)
+    return missingAlternative || !label
+        ? normalizeWhitespace(element.getAttribute('title')) || label
+        : label
 }
 
 const parseNav = (doc, resolve = f => f) => {
