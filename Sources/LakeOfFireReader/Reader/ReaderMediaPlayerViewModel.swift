@@ -102,6 +102,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var nextAITTSUtteranceIndexToEnqueue = 0
     private let aittsQueueWindowSize = 8
     private var shouldResumeAITTSAfterAudioInterruption = false
+    private var isReadAloudAudioInterruptionActive = false
     private var didPublishCompletionForCurrentQueue = false
     private static let readAloudPositionsKey = "readerReadAloudPlaybackPositions"
 
@@ -282,7 +283,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     public func recordLookupAITTSSuspension(wasPlaying: Bool) {
         guard !isAITTSSuspendedForLookup else { return }
         isAITTSSuspendedForLookup = true
+        // Opening a lookup after an interruption sees paused speech. Preserve
+        // the earlier intent before the lookup's normal seek retires it.
         shouldResumeAITTSAfterLookupDismissal = wasPlaying
+            || (isReadAloudAudioInterruptionActive && shouldResumeAITTSAfterAudioInterruption)
     }
 
     @MainActor
@@ -290,7 +294,11 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let shouldResume = isAITTSSuspendedForLookup && shouldResumeAITTSAfterLookupDismissal
         isAITTSSuspendedForLookup = false
         shouldResumeAITTSAfterLookupDismissal = false
-        return shouldResume
+        guard isReadAloudAudioInterruptionActive else { return shouldResume }
+        // Dismissal consumes the lookup's one-shot permission, but the audio
+        // session still belongs to the interruption until an allowed end.
+        if shouldResume { shouldResumeAITTSAfterAudioInterruption = true }
+        return false
     }
 
     @MainActor
@@ -440,7 +448,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseReadAloudForBackgroundIfNeeded() {
-        shouldResumeAITTSAfterAudioInterruption = false
+        revokeReadAloudResumeIntent()
         guard playbackSource == .aiTextToSpeech else { return }
         if isPlaying || readAloudController.isSpeaking {
             pauseAITTS()
@@ -572,6 +580,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func playAITTS() {
+        guard !isReadAloudAudioInterruptionActive else {
+            mediaDebugPrint("# READALOUD ai.play.skip", "reason=audioInterruptionActive")
+            return
+        }
         shouldResumeAITTSAfterAudioInterruption = false
         guard hasPreparedAITTS else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
@@ -620,8 +632,16 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseAITTS() {
-        shouldResumeAITTSAfterAudioInterruption = false
+        revokeReadAloudResumeIntent()
+        // Explicit Pause also retires text collection/section continuation;
+        // a finished preparation error remains available for the existing UI.
+        if isPreparingReadAloud { cancelReadAloudPreparation() }
         pauseAITTSPlayback()
+    }
+
+    private func revokeReadAloudResumeIntent() {
+        shouldResumeAITTSAfterAudioInterruption = false
+        cancelLookupAITTSSuspension()
     }
 
     private func pauseAITTSPlayback() {
@@ -769,7 +789,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     private func stopAITTSPlayback(clearQueue: Bool, resetCurrentSentenceProgress: Bool = true) {
-        shouldResumeAITTSAfterAudioInterruption = false
+        revokeReadAloudResumeIntent()
         stopAITTSSynthesizerForQueueSwap()
         deactivateReadAloudAudioSession()
         isPlaying = false
@@ -938,6 +958,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func activateReadAloudAudioSession() -> Bool {
+        // Playing seeks reach this path without going through playAITTS().
+        guard !isReadAloudAudioInterruptionActive else { return false }
         guard readAloudAudioSessionLease == nil else { return true }
         do {
             readAloudAudioSessionLease = try readAloudAudioSessionLeaseFactory()
@@ -959,8 +981,13 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func beginReadAloudAudioInterruption() {
+        let wasAlreadyInterrupted = isReadAloudAudioInterruptionActive
+        // Close playback admission before observable preparation cancellation
+        // can call back into Play, including before the source switches to TTS.
+        isReadAloudAudioInterruptionActive = true
         // Retire pending preparation before it can install and autoplay a queue.
         if isPreparingReadAloud { cancelReadAloudPreparation() }
+        guard !wasAlreadyInterrupted else { return }
         guard playbackSource == .aiTextToSpeech else { return }
         shouldResumeAITTSAfterAudioInterruption = isPlaying
         pauseAITTSPlayback()
@@ -968,12 +995,23 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func endReadAloudAudioInterruption(permitsResume: Bool) {
-        let shouldResume = permitsResume && shouldResumeAITTSAfterAudioInterruption
+        guard isReadAloudAudioInterruptionActive else { return }
+        isReadAloudAudioInterruptionActive = false
+        guard permitsResume else {
+            shouldResumeAITTSAfterAudioInterruption = false
+            // A later lookup dismissal cannot revive denied resume permission.
+            cancelLookupAITTSSuspension()
+            return
+        }
+        let shouldResume = shouldResumeAITTSAfterAudioInterruption
             && playbackSource == .aiTextToSpeech && isMediaPlayerPresented && hasPreparedAITTS
         shouldResumeAITTSAfterAudioInterruption = false
-        if shouldResume {
-            playAITTS()
+        guard shouldResume else { return }
+        if isAITTSSuspendedForLookup {
+            shouldResumeAITTSAfterLookupDismissal = true
+            return
         }
+        playAITTS()
     }
 
 #if os(iOS)
