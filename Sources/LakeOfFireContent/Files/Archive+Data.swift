@@ -8,7 +8,8 @@ import ZIPFoundation
 public extension Archive {
     func data(for subpath: String) -> Data? {
         guard let subpath = try? ReaderPackageEntrySource.sanitizeSubpath(subpath),
-              let entry = self[subpath] else { return nil }
+              let entry = self[subpath],
+              entry.path.utf8.elementsEqual(subpath.utf8) else { return nil }
 
         // This convenience API predates ReaderPackageEntrySource. Keep it
         // bounded as it is also used by callers handling untrusted archives.
@@ -19,7 +20,7 @@ public extension Archive {
         var data = Data()
         var actualSize: Int64 = 0
         do {
-            _ = try self.extract(entry) { chunk in
+            let checksum = try self.extract(entry) { chunk in
                 try Task.checkCancellation()
                 let chunkSize = Int64(chunk.count)
                 let (newSize, overflow) = actualSize.addingReportingOverflow(chunkSize)
@@ -33,6 +34,7 @@ public extension Archive {
                 actualSize = newSize
                 data.append(chunk)
             }
+            guard checksum == entry.checksum, actualSize == Int64(entry.uncompressedSize) else { return nil }
             return data
         } catch {
             return nil
@@ -248,8 +250,12 @@ public struct ReaderPackageEntrySource: Sendable {
     ) throws -> ReaderPackageEntryResponseMetadata {
         let metadata = try mimeType(subpath: rawSubpath)
         guard metadata.textEncodingName != nil else { return metadata }
+        return Self.textResponseMetadata(mimeType: metadata.mimeType, data: data)
+    }
+
+    static func textResponseMetadata(mimeType: String, data: Data) -> ReaderPackageEntryResponseMetadata {
         return ReaderPackageEntryResponseMetadata(
-            mimeType: metadata.mimeType,
+            mimeType: mimeType,
             textEncodingName: Self.detectedTextEncoding(in: data).ianaName
         )
     }

@@ -1486,6 +1486,61 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(cachedCount, 0)
     }
 
+    func testPackageArchiveReadsRequireExactUnicodeEntrySpelling() throws {
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let archiveURL = temporaryRoot.appendingPathComponent("unicode.epub")
+        let decomposedPath = "OPS/cafe\u{0301}.xhtml"
+        let composedPath = "OPS/caf\u{00e9}.xhtml"
+        let bytes = Data("the exact archived entry".utf8)
+        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
+        try archive.addEntry(with: decomposedPath, type: .file, uncompressedSize: Int64(bytes.count)) { position, size in
+            bytes.subdata(in: Int(position)..<Int(position) + size)
+        }
+
+        let source = try ReaderPackageEntrySource(localURL: archiveURL)
+        XCTAssertEqual(try source.readEntry(subpath: decomposedPath), bytes)
+        XCTAssertThrowsError(try source.readEntry(subpath: composedPath)) { error in
+            guard case ReaderPackageEntrySourceError.entryNotFound = error else {
+                return XCTFail("Expected an exact-spelling miss, got \(error)")
+            }
+        }
+        let readableArchive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .read))
+        XCTAssertEqual(readableArchive.data(for: decomposedPath), bytes)
+        XCTAssertNil(readableArchive.data(for: composedPath))
+    }
+
+    func testPackageArchiveReadsRejectChecksumMismatch() throws {
+        let temporaryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let archiveURL = temporaryRoot.appendingPathComponent("checksum.epub")
+        let path = "OPS/chapter.xhtml"
+        let bytes = Data("valid compressed payload".utf8)
+        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
+        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
+        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count)) { position, size in
+            bytes.subdata(in: Int(position)..<Int(position) + size)
+        }
+
+        var archiveBytes = try Data(contentsOf: archiveURL)
+        let centralHeader = try XCTUnwrap(archiveBytes.range(of: Data([0x50, 0x4b, 0x01, 0x02])))
+        let checksumRange = (centralHeader.lowerBound + 16)..<(centralHeader.lowerBound + 20)
+        archiveBytes.replaceSubrange(checksumRange, with: Data(repeating: 0, count: 4))
+        try archiveBytes.write(to: archiveURL)
+
+        let readableArchive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .read))
+        XCTAssertNil(readableArchive.data(for: path))
+        let source = try ReaderPackageEntrySource(localURL: archiveURL)
+        XCTAssertThrowsError(try source.readEntry(subpath: path)) { error in
+            guard case ReaderPackageEntrySourceError.packageCorrupt = error else {
+                return XCTFail("Expected a checksum failure, got \(error)")
+            }
+        }
+    }
+
     func testReaderPackageArchiveSourceEnumeratesAndReadsEntriesWithoutExpansion() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
