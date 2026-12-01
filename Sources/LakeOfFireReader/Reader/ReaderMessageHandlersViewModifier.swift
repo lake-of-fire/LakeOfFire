@@ -682,6 +682,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 ), ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
                     claimedURL: result.windowURL,
                     frameMainDocumentURL: message.frameInfo.request.mainDocumentURL,
+                    frameRequestURL: message.frameInfo.request.url,
                     currentPageURL: readerViewModel.state.pageURL,
                     requiresMainFrame: false,
                     isMainFrame: message.frameInfo.isMainFrame
@@ -785,6 +786,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 ), ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
                     claimedURL: result.windowURL,
                     frameMainDocumentURL: message.frameInfo.request.mainDocumentURL,
+                    frameRequestURL: message.frameInfo.request.url,
                     currentPageURL: readerViewModel.state.pageURL,
                     requiresMainFrame: false,
                     isMainFrame: message.frameInfo.isMainFrame
