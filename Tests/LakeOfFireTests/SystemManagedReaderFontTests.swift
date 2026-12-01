@@ -122,6 +122,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
         let stylesheet = try XCTUnwrap(sharedReaderFontStylesheetURL(for: origin, familyName: horizontal))
         let response = try XCTUnwrap(sharedReaderFontResponse(for: stylesheet, asset: asset))
         let routes = try fontRoutes(in: String(decoding: response.data, as: UTF8.self))
+        XCTAssertEqual(routes.map(\.fragment), ["Helvetica"])
         let verticalURL = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
         let handler = InternalURLSchemeHandler()
         handler.sharedReaderFontAsset = asset
@@ -161,9 +162,9 @@ final class SystemManagedReaderFontTests: XCTestCase {
             const horizontalStack = getComputedStyle(text).fontFamily
             const nativePixels = raster(JSON.stringify(nativeFamily) + ', system-ui')
             const genericPixels = raster('system-ui')
-            try { await document.fonts.load(select(horizontalAlias), text.textContent) } catch (_) {}
-            const horizontalFailed = Array.from(document.fonts).some(face =>
-                names(face.family)[0] === horizontalAlias && face.status === 'error')
+            await document.fonts.load(select(horizontalAlias), text.textContent)
+            const horizontalRouteOmitted = !Array.from(document.fonts).some(face =>
+                names(face.family)[0] === horizontalAlias)
             const horizontalPixels = raster(horizontalStack)
 
             document.body.classList.add('reader-vertical-writing')
@@ -183,7 +184,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
 
             return {
                 nativeDiffersFromGeneric: nativePixels !== genericPixels,
-                horizontalRouteFailed: horizontalFailed,
+                horizontalRouteOmitted,
                 horizontalAliasIsFirst: names(horizontalStack)[0] === horizontalAlias,
                 horizontalNativeIsSecond: names(horizontalStack)[1] === nativeFamily,
                 failedRouteUsesNativeFace: horizontalPixels === nativePixels,
@@ -200,7 +201,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
             ], in: nil, contentWorld: .page)
         let checks = try XCTUnwrap(result as? [String: Bool])
         for key in [
-            "nativeDiffersFromGeneric", "horizontalRouteFailed", "horizontalAliasIsFirst", "horizontalNativeIsSecond",
+            "nativeDiffersFromGeneric", "horizontalRouteOmitted", "horizontalAliasIsFirst", "horizontalNativeIsSecond",
             "failedRouteUsesNativeFace", "verticalAliasIsFirst", "verticalRouteLoaded", "verticalUsesRoutedGlyphs",
             "explicitSettingsFallbackWins",
         ] {
