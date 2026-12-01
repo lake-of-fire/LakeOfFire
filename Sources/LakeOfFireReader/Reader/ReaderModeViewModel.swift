@@ -1989,10 +1989,18 @@ public class ReaderModeViewModel: ObservableObject {
         let binding: WebViewScriptCaller.JavaScriptBindingToken
         let revision: UInt64
         let asset: SharedReaderFontAsset
+        var sequence: UInt64 = 0
     }
 
     private var managedFontDocumentBinding: WebViewScriptCaller.JavaScriptBindingToken?
     private var managedFontRequest: ManagedFontRequest?
+    private static var managedFontRequestSequence: UInt64 = 0
+
+    /// The request sequence fences JavaScript evaluations that finish after a
+    /// newer asset request with the same font-availability revision.
+    static let managedFontInstallOrderGuard = """
+        if (prior?.root === root && BigInt(prior.requestSequence ?? '0') >= BigInt(fontRequestSequence)) return false;
+        """
 
     func bindManagedFontsToPreparedReaderDocument(
         pageURL: URL, scriptCaller: WebViewScriptCaller, navigator: WebViewNavigator
@@ -2022,11 +2030,19 @@ public class ReaderModeViewModel: ObservableObject {
     }
 
     private func refreshEmbeddedManagedFonts(
-        _ request: ManagedFontRequest,
+        _ requested: ManagedFontRequest,
         scriptCaller: WebViewScriptCaller,
         accountIsCurrent: @MainActor () -> Bool
     ) async {
-        guard managedFontRequest != request else { return }
+        if let current = managedFontRequest,
+           current.binding == requested.binding,
+           current.revision == requested.revision,
+           current.asset == requested.asset {
+            return
+        }
+        Self.managedFontRequestSequence &+= 1
+        var request = requested
+        request.sequence = Self.managedFontRequestSequence
         managedFontRequest = request
         var installed = false
         defer {
@@ -2068,7 +2084,7 @@ public class ReaderModeViewModel: ObservableObject {
             const root = document.documentElement;
             if (!root) return false;
             const prior = globalThis.manabiReaderEmbeddedFontResources;
-            if (prior?.root === root && BigInt(prior.revision) > BigInt(fontRevision)) return false;
+            \(Self.managedFontInstallOrderGuard)
             const urls = [];
             let css = stylesheet;
             try {
@@ -2091,7 +2107,7 @@ public class ReaderModeViewModel: ObservableObject {
                 style.href = href;
                 style.dataset.mnbFontSource = 'managed-blob';
                 style.dataset.mnbFontRevision = fontRevision;
-                const installation = { root, revision: fontRevision, urls };
+                const installation = { root, revision: fontRevision, requestSequence: fontRequestSequence, urls };
                 const ownsStyle = () => globalThis.manabiReaderEmbeddedFontResources === installation
                     && document.documentElement === root && style.isConnected;
                 style.addEventListener('load', async () => {
@@ -2141,6 +2157,7 @@ public class ReaderModeViewModel: ObservableObject {
             """,
             arguments: [
                 "stylesheet": css, "fonts": fonts, "fontRevision": revision,
+                "fontRequestSequence": String(request.sequence),
                 "horizontalFamily": fontValues.horizontalFamily, "verticalFamily": fontValues.verticalFamily,
                 "routedFamilies": routedFamilies,
                 "horizontalCSS": asset.cssFontFamilyList(for: fontValues.horizontalFamily),
