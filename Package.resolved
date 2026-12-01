@@ -1,5 +1,5 @@
 {
-  "originHash" : "1d69a2825aee20b7dc7f1f75d2e8582e82e46cc7b883fa95caff28274725d334",
+  "originHash" : "262ef647222cdce13844cffbc68ee46f0d93b3947f06b8c859d16762de22e7fc",
   "pins" : [
     {
       "identity" : "asyncview",
@@ -176,7 +176,6 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/EmergeTools/Pow.git",
       "state" : {
-        "branch" : "main",
         "revision" : "1b4b1dda28c50b95f0872927ee2226fe8b58950e"
       }
     },
@@ -192,19 +191,17 @@
     {
       "identity" : "realm-core",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/realm/realm-core.git",
+      "location" : "https://github.com/aehlke/realm-core.git",
       "state" : {
-        "revision" : "b4192c46305570577c4d08df790fddec5ab3aa04",
-        "version" : "20.1.5"
+        "revision" : "33d180057a8047da465fea0ab1c122514cbaf599"
       }
     },
     {
       "identity" : "realm-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/realm/realm-swift.git",
+      "location" : "https://github.com/aehlke/realm-swift.git",
       "state" : {
-        "revision" : "ca03df491ec5e4bb8af0bca1e9957d08c10ec2da",
-        "version" : "20.0.5"
+        "revision" : "ea971ea2975f9e3cb2cce5ae9339db51e65f2191"
       }
     },
     {
@@ -221,17 +218,17 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/pointfreeco/sqlite-data.git",
       "state" : {
-        "revision" : "93e0540441a6bfdba51df27ca6d01eb6508c82a5",
-        "version" : "1.7.0"
+        "revision" : "26471412f457f2c640bf5759a63870353a19f9e1",
+        "version" : "1.8.2"
       }
     },
     {
       "identity" : "storehelper",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/lake-of-fire/StoreHelper.git",
+      "location" : "https://github.com/russell-archer/StoreHelper.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "60b410573cc36d7da51c0548fdcae49619c30f03"
+        "revision" : "1c55f49473d847fd5a2f495aabe45f6e5ea3e2ef",
+        "version" : "2.7.1"
       }
     },
     {
@@ -410,8 +407,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/lake-of-fire/SwiftCloudDrive.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "0a84ea27d394fe0ed92e9b7809d84cfaa1942442"
+        "revision" : "5f0d30e0e39fe9fd09e71b6ff1c01b444d8bdb9a"
       }
     },
     {
