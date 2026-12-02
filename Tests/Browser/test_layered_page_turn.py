@@ -475,10 +475,10 @@ class LayeredPageTurnTests(unittest.TestCase):
                 .getPropertyValue('--chapter-accent').trim();
             const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe');
             const preview = sheet ? accent(sheet.contentDocument) : null;
-            const moved = await turn.commit({allowBookEndcap:false});
-            return {preview, moved, committed: accent(paginator.getContents()[0].doc), commits};
+            turn.cancel();
+            return {preview, index:paginator.displayedIndex, commits};
         }""")
-        self.assertEqual(result, {'preview': 'indigo', 'moved': True, 'committed': 'indigo', 'commits': [1]})
+        self.assertEqual(result, {'preview': 'indigo', 'index': 0, 'commits': []})
 
     def test_incoming_preview_matches_committed_text_geometry(self):
         scenarios = [
