@@ -47,12 +47,20 @@ function fixture({ reduced = false, deferred = false } = {}) {
         await Promise.all(work.map(callback => callback(now)))
         await flush()
     }
-    function pointer(type, x, y = 0, extra = {}) {
+    function pointer(type, x, y = 0, extra = {}, surface = renderer) {
         const event = new Event(type, { cancelable: true })
         Object.assign(event, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true,
             clientX: x, clientY: y, ...extra })
         env.document.dispatchEvent(event) // Model the document's capture phase.
-        renderer.dispatchEvent(event)
+        surface.dispatchEvent(event)
+        return event
+    }
+    function touch(type, points) {
+        const event = new Event(type, { cancelable: true })
+        event.touches = points.map(([identifier, clientX, clientY]) => ({
+            identifier, clientX, clientY,
+        }))
+        doc.dispatchEvent(event)
         return event
     }
     function click(extra = {}, target = env.document) {
@@ -70,7 +78,7 @@ function fixture({ reduced = false, deferred = false } = {}) {
         } else renderer.dispatchEvent(event)
         return event
     }
-    return { controller, renderer, doc, env, turns, captures, frame, flush, pointer, click, wheel,
+    return { controller, renderer, doc, env, turns, captures, frame, flush, pointer, touch, click, wheel,
         release: () => release?.() }
 }
 
@@ -157,6 +165,47 @@ test('other pointer cancellation cannot cancel the current drag', async () => {
     f.pointer('lostpointercapture', 100)
     await f.frame()
     assert.equal(f.turns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('an unrelated right-click cannot cancel an owned touch drag', async () => {
+    const f = fixture()
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    f.pointer('pointerdown', 200, 0, {
+        pointerId: 2, pointerType: 'mouse', isPrimary: true, button: 2,
+    })
+    assert.equal(f.controller.active, true)
+    assert.equal(f.turns[0].cancelled, false)
+    f.pointer('pointerup', 100)
+    await f.flush()
+    await f.frame()
+    assert.equal(f.turns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('a second touch cancels only the owned drag and a fresh touch can turn', async () => {
+    const f = fixture()
+    f.touch('touchstart', [[4, 700, 0]])
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    assert.equal(f.controller.active, true)
+    f.touch('touchstart', [[4, 100, 0], [5, 120, 10]])
+    assert.equal(f.controller.active, false)
+    assert.equal(f.turns[0].cancelled, true)
+    assert.equal(f.turns[0].commits.length, 0)
+
+    f.touch('touchstart', [[6, 700, 0]])
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    assert.equal(f.controller.active, true)
+    f.pointer('pointerup', 100)
+    await f.flush()
+    await f.frame()
+    assert.equal(f.turns[1].commits.length, 1)
     f.controller.destroy()
 })
 
@@ -353,6 +402,88 @@ test('an explicit turn can navigate with selected text without clearing it durin
     await f.frame()
     assert.equal(await result, true)
     assert.deepEqual(f.turns[0].commits, [{ allowBookEndcap: false }])
+    f.controller.destroy()
+})
+
+test('multitouch does not cancel explicit turn preparation or lose its receipt', async () => {
+    const f = fixture({ deferred: true })
+    const options = { allowBookEndcap: false }
+    const result = f.controller.turn(1, options)
+    await f.flush()
+    assert.equal(f.turns.length, 1)
+    f.touch('touchstart', [[4, 100, 0], [5, 120, 10]])
+    assert.equal(f.controller.explicitTurn, true)
+    assert.equal(f.turns[0].cancelled, false)
+    f.release()
+    await f.flush()
+    await f.frame()
+    assert.equal(await result, true)
+    assert.deepEqual(f.turns[0].commits, [options])
+    f.controller.destroy()
+})
+
+test('the mounted document reserves a horizontal touchmove in either event order', async () => {
+    for (const touchFirst of [false, true]) {
+        const f = fixture()
+        const pointer = (type, x) => f.pointer(type, x, 0, {}, f.doc)
+        const terminal = []
+        f.env.__manabiTimelineTraceAll = true
+        f.env.__manabiTimelineMark = (event, payload) => terminal.push({ event, ...payload })
+        if (!touchFirst) pointer('pointerdown', 100)
+        assert.equal(f.touch('touchstart', [[4, 100, 0]]).defaultPrevented, false)
+        if (touchFirst) pointer('pointerdown', 100)
+        assert.equal(f.touch('touchmove', [[4, 104, 0]]).defaultPrevented, false)
+        if (!touchFirst) pointer('pointermove', 580)
+        assert.equal(f.touch('touchmove', [[4, 580, 0]]).defaultPrevented, true)
+        if (touchFirst) pointer('pointermove', 580)
+        assert.equal(f.touch('touchend', []).defaultPrevented, false)
+        pointer('pointerup', 600)
+        await f.flush()
+        await f.frame()
+        assert.equal(f.turns.length, 1)
+        assert.equal(f.turns[0].commits.length, 1)
+        assert.deepEqual(terminal, [{
+            event: 'slideDrag.end', terminal: 'pointerup', progress: 0.625, commitRequested: true,
+        }])
+        f.controller.destroy()
+    }
+})
+
+test('touchmove keeps vertical, selected, control and scrolling gestures native', () => {
+    const f = fixture()
+    const pointer = (type, x) => f.pointer(type, x, 0, {}, f.doc)
+    f.touch('touchstart', [[4, 400, 0]])
+    pointer('pointerdown', 400)
+    assert.equal(f.touch('touchmove', [[4, 410, 100]]).defaultPrevented, false)
+    assert.equal(f.touch('touchmove', [[4, 500, 100]]).defaultPrevented, false)
+    f.touch('touchend', [])
+    pointer('pointerup', 500)
+
+    const horizontalMoveIsReserved = () => {
+        f.touch('touchstart', [[4, 400, 0]])
+        pointer('pointerdown', 400)
+        const reserved = f.touch('touchmove', [[4, 500, 0]]).defaultPrevented
+        f.touch('touchend', [])
+        pointer('pointerup', 500)
+        return reserved
+    }
+    f.doc.getSelection = () => ({ toString: () => 'selected text' })
+    assert.equal(horizontalMoveIsReserved(), false)
+    f.doc.getSelection = () => ({ toString: () => '' })
+    f.doc.closest = () => ({})
+    assert.equal(horizontalMoveIsReserved(), false)
+    delete f.doc.closest
+    f.renderer.scrolled = true
+    assert.equal(horizontalMoveIsReserved(), false)
+    f.renderer.scrolled = false
+
+    f.touch('touchstart', [[4, 400, 0]])
+    pointer('pointerdown', 400)
+    assert.equal(f.touch('touchmove', [[4, 500, 0]]).defaultPrevented, true)
+    assert.equal(f.touch('touchstart', [[4, 500, 0], [5, 510, 10]]).defaultPrevented, false)
+    assert.equal(f.touch('touchmove', [[4, 500, 0], [5, 530, 30]]).defaultPrevented, false)
+    assert.equal(f.touch('touchmove', [[4, 600, 0]]).defaultPrevented, false)
+    assert.equal(f.turns.length, 0)
     f.controller.destroy()
 })
 
