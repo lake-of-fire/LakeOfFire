@@ -47,6 +47,54 @@ fileprivate extension URL {
     }
 }
 
+/// Owns the durable writes of one URL load. Retirement and commit share the
+/// same boundary so an older request cannot publish after retirement returns.
+public final class ReaderContentLoadAdmission: @unchecked Sendable {
+    // A synchronous Realm commit can deliver notifications on its own thread.
+    private let lock = NSRecursiveLock()
+    private let account: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)?
+    private var isRetired = false
+
+    public init(account: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)? = nil) {
+        self.account = account
+    }
+
+    public func retire() {
+        lock.withLock { isRetired = true }
+    }
+
+    public func checkActive() throws {
+        try lock.withLock { try checkActiveWhileLocked() }
+        if let account {
+            guard account.snapshot.identity != .transitioning,
+                  account.access.snapshot == account.snapshot else { throw CancellationError() }
+        }
+    }
+
+    private func checkActiveWhileLocked() throws {
+        try Task.checkCancellation()
+        guard !isRetired else { throw CancellationError() }
+    }
+
+    @RealmBackgroundActor
+    func commit(in realm: Realm, validateStorage: () throws -> Void) throws {
+        try lock.withLock {
+            try checkActiveWhileLocked()
+            if let account {
+                // The request lock is outermost, as for other Reader publication fences.
+                try ReaderContentAccountCommit.commit(in: realm, account: account) {
+                    try validateStorage()
+                    try checkActiveWhileLocked()
+                }
+            } else {
+                try validateStorage()
+                try checkActiveWhileLocked()
+                try realm.commitWrite()
+            }
+        }
+    }
+}
+
 /// Loads from any source by URL.
 public struct ReaderContentLoader {
 #if DEBUG
@@ -1111,21 +1159,29 @@ public struct ReaderContentLoader {
         url: URL,
         persist: Bool = true,
         countsAsHistoryVisit: Bool = false,
-        source: String = "ReaderContentLoader.load"
+        source: String = "ReaderContentLoader.load",
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws -> (any ReaderContentProtocol)? {
-        if url.isTranscriptURL {
-            try Task.checkCancellation()
-            let content = await TranscriptPageRegistry.shared.makeReaderContent(for: url)
-            try Task.checkCancellation()
-            return content
+        try await withTaskCancellationHandler {
+            try admission?.checkActive()
+            if url.isTranscriptURL {
+                try Task.checkCancellation()
+                let content = await TranscriptPageRegistry.shared.makeReaderContent(for: url)
+                try Task.checkCancellation()
+                try admission?.checkActive()
+                return content
+            }
+            return try await load(
+                url: url,
+                persist: persist,
+                countsAsHistoryVisit: countsAsHistoryVisit,
+                source: source,
+                storage: DiscoveryStorage(),
+                admission: admission
+            )
+        } onCancel: {
+            admission?.retire()
         }
-        return try await load(
-            url: url,
-            persist: persist,
-            countsAsHistoryVisit: countsAsHistoryVisit,
-            source: source,
-            storage: DiscoveryStorage()
-        )
     }
 
     @MainActor
@@ -1134,10 +1190,12 @@ public struct ReaderContentLoader {
         persist: Bool,
         countsAsHistoryVisit: Bool,
         source: String,
-        storage: DiscoveryStorage
+        storage: DiscoveryStorage,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws -> (any ReaderContentProtocol)? {
         let contentRef = try await { @RealmBackgroundActor () -> ReaderContentLoader.ContentReference? in
             try Task.checkCancellation()
+            try admission?.checkActive()
             
             if url.isInternalReaderLoadingURL {
                 // Don't persist about:load
@@ -1159,6 +1217,7 @@ public struct ReaderContentLoader {
                 skipFeedEntries: false,
                 storage: storage
             )
+            try admission?.checkActive()
             match = candidates.max(by: {
                 ($0 as? HistoryRecord)?.lastVisitedAt ?? $0.createdAt < ($1 as? HistoryRecord)?.lastVisitedAt ?? $1.createdAt
             })
@@ -1169,7 +1228,9 @@ public struct ReaderContentLoader {
                     pageURL: url,
                     bookmarkRealmConfiguration: storage.bookmarkConfiguration,
                     historyStorageAdmission: storage.historyAdmission,
-                    bookmarkStorageAdmission: storage.bookmarkAdmission
+                    bookmarkStorageAdmission: storage.bookmarkAdmission,
+                    sourceStorageAdmission: storage.reference(for: nonHistoryMatch)?.storageAdmission,
+                    admission: admission
                 )
                 historyVisitPending = false
             } else if match == nil, !url.isEBookURL {
@@ -1183,8 +1244,12 @@ public struct ReaderContentLoader {
                     )
                     // Another load/capture may have committed while this query
                     // was suspended. Never replace that row with new defaults.
+#if DEBUG
+                    await contentWriteGateForTesting?(.historyCreation)
+#endif
                     match = try await historyRealm.asyncWritePreservingOwnership {
                         try Task.checkCancellation()
+                        try admission?.checkActive()
                         try storage.validate()
                         let timestamp = Date()
                         if let existing = historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: historyRecord.compoundKey) {
@@ -1192,12 +1257,14 @@ public struct ReaderContentLoader {
                                 existing.lastVisitedAt = timestamp
                                 existing.isDeleted = false
                                 existing.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                                try admission?.commit(in: historyRealm) { try storage.validate() }
                             }
                             return existing
                         }
                         if countsAsHistoryVisit { historyRecord.lastVisitedAt = timestamp }
                         historyRealm.add(historyRecord)
                         historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try admission?.commit(in: historyRealm) { try storage.validate() }
                         return historyRecord
                     }
                     historyVisitPending = false
@@ -1207,13 +1274,15 @@ public struct ReaderContentLoader {
             }
             
             try Task.checkCancellation()
+            try admission?.checkActive()
             guard let match, !match.isInvalidated,
                   let reference = storage.reference(for: match) else {
                 try await HistoryRecord.refreshDemotedStatus(forURL: url,
                     historyRealmConfiguration: storage.historyConfiguration,
                     historyStorageAdmission: storage.historyAdmission,
                     bookmarkRealmConfiguration: storage.bookmarkConfiguration,
-                    bookmarkStorageAdmission: storage.bookmarkAdmission)
+                    bookmarkStorageAdmission: storage.bookmarkAdmission,
+                    admission: admission)
                 return nil
             }
             let loadedReference = try await finishLoadedContentAndRefreshDemotion(
@@ -1221,12 +1290,15 @@ public struct ReaderContentLoader {
                 countsAsHistoryVisit: historyVisitPending,
                 readerModeRequired: persist && ((url.isReaderFileURL && url.contains(.plainText)) || url.isEBookURL),
                 bookmarkRealmConfiguration: storage.bookmarkConfiguration,
-                bookmarkStorageAdmission: storage.bookmarkAdmission
+                bookmarkStorageAdmission: storage.bookmarkAdmission,
+                admission: admission
             )
             return loadedReference
         }()
         try Task.checkCancellation()
+        try admission?.checkActive()
         let result = try await contentRef?.resolveOnMainActor()
+        try admission?.checkActive()
         guard let result, !result.isDeleted else { return nil }
         return result
     }
@@ -1237,16 +1309,18 @@ public struct ReaderContentLoader {
         countsAsHistoryVisit: Bool,
         readerModeRequired: Bool,
         bookmarkRealmConfiguration: Realm.Configuration,
-        bookmarkStorageAdmission: RealmStorageAdmission
+        bookmarkStorageAdmission: RealmStorageAdmission,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws -> ContentReference? {
         let loadedReference = try await finishLoadedContent(reference,
-            countsAsHistoryVisit: countsAsHistoryVisit, readerModeRequired: readerModeRequired)
+            countsAsHistoryVisit: countsAsHistoryVisit, readerModeRequired: readerModeRequired,
+            admission: admission)
         // A live final read can reject a provisionally deleted identity. The
         // delivered demotion still belongs to its captured store and must reach
         // settled write evaluation, even when there is no load result to return.
         try await HistoryRecord.refreshDemotedStatus(for: reference,
             bookmarkRealmConfiguration: bookmarkRealmConfiguration,
-            bookmarkStorageAdmission: bookmarkStorageAdmission)
+            bookmarkStorageAdmission: bookmarkStorageAdmission, admission: admission)
         return loadedReference
     }
 
@@ -1254,14 +1328,17 @@ public struct ReaderContentLoader {
     static func finishLoadedContent(
         _ reference: ContentReference,
         countsAsHistoryVisit: Bool,
-        readerModeRequired: Bool
+        readerModeRequired: Bool,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws -> ContentReference? {
+        try admission?.checkActive()
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: reference.realmConfiguration, storageAdmission: reference.storageAdmission)
         if !countsAsHistoryVisit && !readerModeRequired {
             // Discovery alone does not queue a writer. Refresh, then return only
             // a live identity; any demotion update has its own guarded writer.
             await realm.asyncRefresh()
             try Task.checkCancellation()
+            try admission?.checkActive()
             try reference.validateStorage()
             guard let content = realm.object(ofType: reference.contentType,
                 forPrimaryKey: reference.contentKey) as? any ReaderContentProtocol,
@@ -1273,6 +1350,7 @@ public struct ReaderContentLoader {
 #endif
         return try await realm.asyncWritePreservingOwnership {
             try Task.checkCancellation()
+            try admission?.checkActive()
             try reference.validateStorage()
             guard let content = realm.object(ofType: reference.contentType,
                 forPrimaryKey: reference.contentKey) as? any ReaderContentProtocol else { return nil }
@@ -1291,7 +1369,10 @@ public struct ReaderContentLoader {
                 content.isReaderModeByDefault = true
                 changed = true
             }
-            if changed { content.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+            if changed {
+                content.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try admission?.commit(in: realm, validateStorage: reference.validateStorage)
+            }
             return reference
         }
     }
