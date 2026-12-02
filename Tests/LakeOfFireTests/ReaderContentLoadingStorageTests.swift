@@ -1572,6 +1572,7 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
             let primaryClass = primary.objectSchema.className
             let storage = ReaderContentLoader.ReaderModePropagationStorage().capturingPrimary(primary)
 
+            @MainActor
             func propagate() async throws {
                 try await ReaderContentLoader.propagateReaderModeDefaults(
                     for: url, excludingPrimaryKey: primaryKey, primaryClassName: primaryClass,
