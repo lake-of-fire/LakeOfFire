@@ -105,6 +105,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var nextAITTSUtteranceIndexToEnqueue = 0
     private let aittsQueueWindowSize = 8
     private var shouldResumeAITTSAfterAudioInterruption = false
+    private var isReadAloudAudioInterruptionActive = false
     private var didPublishCompletionForCurrentQueue = false
     private static let readAloudPositionsKey = "readerReadAloudPlaybackPositions"
 
@@ -576,6 +577,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func playAITTS() {
         recordAITTSPlaybackInteraction()
+        guard !isReadAloudAudioInterruptionActive else {
+            mediaDebugPrint("# READALOUD ai.play.skip", "reason=audioInterruptionActive")
+            return
+        }
         shouldResumeAITTSAfterAudioInterruption = false
         guard hasPreparedAITTS else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
@@ -950,6 +955,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func activateReadAloudAudioSession() -> Bool {
+        guard !isReadAloudAudioInterruptionActive else { return false }
         guard readAloudAudioSessionLease == nil else { return true }
         do {
             readAloudAudioSessionLease = try readAloudAudioSessionLeaseFactory()
@@ -971,6 +977,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func beginReadAloudAudioInterruption() {
+        let wasAlreadyInterrupted = isReadAloudAudioInterruptionActive
+        isReadAloudAudioInterruptionActive = true
+        guard !wasAlreadyInterrupted else { return }
+        if playbackSource == .aiTextToSpeech { recordAITTSPlaybackInteraction() }
         // Retire pending preparation before it can install and autoplay a queue.
         if isPreparingReadAloud { cancelReadAloudPreparation() }
         guard playbackSource == .aiTextToSpeech else { return }
@@ -980,6 +990,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func endReadAloudAudioInterruption(permitsResume: Bool) {
+        guard isReadAloudAudioInterruptionActive else { return }
+        isReadAloudAudioInterruptionActive = false
+        if playbackSource == .aiTextToSpeech { recordAITTSPlaybackInteraction() }
         let shouldResume = permitsResume && shouldResumeAITTSAfterAudioInterruption
             && playbackSource == .aiTextToSpeech && isMediaPlayerPresented && hasPreparedAITTS
         shouldResumeAITTSAfterAudioInterruption = false
