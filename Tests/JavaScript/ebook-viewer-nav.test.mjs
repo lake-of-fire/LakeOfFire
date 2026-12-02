@@ -449,3 +449,28 @@ test('destroy invalidates pending navigation HUD publication and owned work', as
     assert.deepEqual(applied, [])
     assert.equal(hud.lastRelocateDetail, null)
 })
+
+test('a consumed scrub receipt cannot publish HUD history after retirement', async () => {
+    let resumeSnapshot;
+    const snapshot = new Promise(resolve => { resumeSnapshot = resolve; });
+    const hud = new NavigationHUD({ getRenderer: () => ({ currentIndex: 0 }) });
+    hud._updateRendererSnapshotFromDetail = () => null;
+    hud._refreshRendererSnapshot = () => snapshot;
+    const published = [];
+    hud._applyPageTurnNavigationVisibility = () => published.push('visibility');
+    hud._handleRelocateHistory = () => published.push('history');
+    hud._updatePrimaryLine = () => published.push('label');
+    hud._toggleCompletionStack = () => {};
+    hud._updateSectionProgress = async () => {};
+    hud._updateRelocateButtons = () => {};
+    hud._pruneBackStackIfReturnedToOrigin = () => {};
+    const controller = new AbortController();
+    const receipt = hud.requestExplicitRelocateHistoryMutation('scrub-release', null, controller.signal);
+    const pending = hud.handleRelocate({ index: 1, reason: 'navigation', relocationID: receipt.relocationID });
+    assert.equal(hud._explicitRelocateHistoryMutations.has(receipt.relocationID), false);
+    assert.equal(hud.cancelExplicitRelocateHistoryMutation(receipt), false);
+    controller.abort();
+    resumeSnapshot();
+    await pending;
+    assert.deepEqual(published, []);
+});
