@@ -793,6 +793,30 @@ final class LibraryExportPresentationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: initialURL.path))
     }
 
+    func testAccountChangeInvalidatesAnExportWhileUsernameIsStillUnavailable() async throws {
+        let previousUsername = LibraryDataManager.currentUsername
+        LibraryDataManager.currentUsername = nil
+        defer { LibraryDataManager.currentUsername = previousUsername }
+        let manager = LibraryManagerViewModel(observesRealm: false)
+        let configuration = makeLibraryRealmConfiguration()
+        manager.exportUserOPML = realOPMLExporter(configuration: configuration)
+        let registration = UUID()
+        manager.registerOPMLExportUI(registration)
+        defer {
+            manager.unregisterOPMLExportUI(registration)
+            manager.invalidateOPMLExport()
+        }
+        let prepared = await waitForExport(manager)
+        let previousURL = try XCTUnwrap(prepared)
+        XCTAssertNil(try OPML(file: previousURL).ownerName)
+
+        LibraryDataManager.clearOPMLOwnerForAccountChange()
+        XCTAssertNil(manager.exportedOPMLFileURL)
+        let replacement = await waitForExport(manager, after: previousURL)
+        XCTAssertNotNil(replacement)
+        XCTAssertNotEqual(replacement, previousURL)
+    }
+
     func testUsernameChangeRejectsAnInFlightExportWithThePreviousOwner() async throws {
         let previousUsername = LibraryDataManager.currentUsername
         let originalUsername = "Delayed OPML Owner"

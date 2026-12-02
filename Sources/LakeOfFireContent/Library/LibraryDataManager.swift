@@ -563,7 +563,14 @@ public class LibraryDataManager: NSObject {
         }
     }
 
-    /// Publishes a changed username synchronously after it has been stored.
+    /// Withdraws exports at an account boundary, including when username
+    /// lookup is still pending and the previous export had no owner name.
+    @MainActor public static func clearOPMLOwnerForAccountChange() {
+        if currentUsername == nil { usernameChanges.send() }
+        else { currentUsername = nil }
+    }
+
+    /// Publishes owner invalidation synchronously, after any username change.
     @MainActor public static var currentUsernameChanges: AnyPublisher<Void, Never> {
         usernameChanges.eraseToAnyPublisher()
     }
