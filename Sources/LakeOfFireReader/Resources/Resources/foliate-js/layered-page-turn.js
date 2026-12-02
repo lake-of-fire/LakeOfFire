@@ -189,6 +189,33 @@ export class LayeredPageTurnController {
         const sign = this.renderer.pageTurnDirection === 'rtl' ? 1 : -1
         return pointer.base + sign * (this.point(event).x - pointer.x) / this.width()
     }
+    claimDrag(pointer, point, timeStamp) {
+        if (pointer.claimed) return true
+        const dx = point.x - pointer.x
+        const dy = point.y - pointer.y
+        if (Math.hypot(dx, dy) < 8) return false
+        if (timeStamp - pointer.time > 350 || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
+            this.pointer = undefined
+            return false
+        }
+        if (this.committing || this.renderer.navigationInFlight) {
+            this.releasePointer()
+            return false
+        }
+        // A fresh tap must still be able to activate its page control. Only
+        // interrupt the painted pose when movement establishes a drag.
+        pointer.base = this.direction * this.progress
+        this.interrupt()
+        pointer.claimed = true
+        pointer.awaitDragRelease = guardDragClick(pointer, this.env)
+        this.capturePointer(pointer.target, pointer.id)
+        return true
+    }
+    traceTouchDragEnd(pointer, terminal, commitRequested = false) {
+        if (pointer.type === 'touch' && pointer.claimed && this.env.__manabiTimelineTraceAll === true) {
+            this.env.__manabiTimelineMark?.('slideDrag.end', { terminal, progress: this.progress, commitRequested })
+        }
+    }
     settle(commit) {
         // Pointer/wheel listeners have no caller to receive a navigation error.
         // finish publishes it; explicit turn() callers also receive rejection.
@@ -218,32 +245,12 @@ export class LayeredPageTurnController {
             if (event.pointerType === 'mouse' && target.nodeType === 9) return
             const point = this.point(event)
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp,
-                claimed: false, target: event.target }
+                claimed: false, target: event.target, type: event.pointerType, surface: target }
         }, { signal })
         target.addEventListener('pointermove', event => {
             const pointer = this.pointer
-            if (!pointer || pointer.id !== event.pointerId) return
-            const point = this.point(event)
-            const dx = point.x - pointer.x
-            const dy = point.y - pointer.y
-            if (!pointer.claimed) {
-                if (Math.hypot(dx, dy) < 8) return
-                if (event.timeStamp - pointer.time > 350 || Math.abs(dy) > Math.abs(dx) || this.selected()) {
-                    this.pointer = undefined
-                    return
-                }
-                if (this.committing || this.renderer.navigationInFlight) {
-                    this.releasePointer()
-                    return
-                }
-                // Catch the painted pose only once this press becomes a drag.
-                // A fresh tap must still be able to activate its page control.
-                pointer.base = this.direction * this.progress
-                this.interrupt()
-                pointer.claimed = true
-                pointer.awaitDragRelease = guardDragClick(pointer, this.env)
-                this.capturePointer(pointer.target, event.pointerId)
-            }
+            if (!pointer || pointer.id !== event.pointerId
+                || !this.claimDrag(pointer, this.point(event), event.timeStamp)) return
             event.preventDefault()
             this.move(this.pointerProgress(pointer, event))
         }, { signal, passive: false })
@@ -254,11 +261,16 @@ export class LayeredPageTurnController {
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
                 this.move(this.pointerProgress(pointer, event))
-                this.settle(this.progress >= 0.5)
+                const commit = this.progress >= 0.5
+                this.traceTouchDragEnd(pointer, event.type, commit)
+                this.settle(commit)
             }
         }, { signal })
         const cancelOwnedPointer = event => {
-            if (this.pointer?.id === event.pointerId) this.cancel()
+            const pointer = this.pointer
+            if (pointer?.id !== event.pointerId) return
+            this.traceTouchDragEnd(pointer, event.type)
+            this.cancel()
         }
         target.addEventListener('pointercancel', cancelOwnedPointer, { signal })
         target.addEventListener('lostpointercapture', event => {
@@ -267,11 +279,29 @@ export class LayeredPageTurnController {
             // the retargeted shadow host then emits loss from that old node.
             // Keep the drag if our current target still owns the capture.
             if (pointer?.id === event.pointerId
-                && !pointer.target.hasPointerCapture?.(pointer.id)) this.cancel()
+                && !pointer.target.hasPointerCapture?.(pointer.id)) cancelOwnedPointer(event)
         }, { signal })
+        let touchIdentifier
         target.addEventListener('touchstart', event => {
+            touchIdentifier = event.touches.length === 1 ? event.touches[0].identifier : undefined
             if (event.touches.length > 1) this.cancel()
         }, { signal, passive: true })
+        target.addEventListener('touchmove', event => {
+            const pointer = this.pointer
+            const touch = event.touches[0]
+            if (!event.cancelable || touchIdentifier === undefined || event.touches.length !== 1
+                || touch.identifier !== touchIdentifier || pointer?.type !== 'touch'
+                || pointer.surface !== target || this.renderer.scrolled) return
+            // WebKit can start the outer scroll view despite touch-action and
+            // pointermove cancellation. Use the same axis lock here because a
+            // touchmove can arrive before its corresponding pointermove.
+            if (this.claimDrag(pointer, this.point(touch), event.timeStamp)) event.preventDefault()
+        }, { signal, passive: false })
+        const clearTouch = event => {
+            if (event.touches.length === 0) touchIdentifier = undefined
+        }
+        target.addEventListener('touchend', clearTouch, { signal, passive: true })
+        target.addEventListener('touchcancel', clearTouch, { signal, passive: true })
         target.addEventListener('wheel', event => {
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
                 || this.selected() || this.pointer || this.explicitTurn || this.committing
