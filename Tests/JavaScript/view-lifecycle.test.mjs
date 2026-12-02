@@ -1068,3 +1068,31 @@ for (const [name, body, html, bookLanguage, expectedQuery, expectedRootLanguage,
         } finally { view.close() }
     })
 }
+
+test('an accepted fraction navigation cannot publish history after its owner retires', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    book.sections = [
+        { id: 'chapter-1.xhtml', size: 1500, cfi: 'epubcfi(/6/2)' },
+        { id: 'chapter-2.xhtml', size: 1500, cfi: 'epubcfi(/6/4)' },
+    ]
+    book.splitTOCHref = href => [href]
+    book.getTOCFragment = () => null
+    assert.equal(await view.open(book), true)
+    view.history.pushState({ fraction: 0.1 })
+    const controller = new AbortController()
+    let finishRetired
+    renderer.goToOperation = () => new Promise(resolve => { finishRetired = resolve })
+    const retired = view.goToFraction(0.4, { signal: controller.signal })
+    assert.equal(renderer.goToCalls.length, 1)
+    controller.abort()
+    renderer.goToOperation = async () => true
+    assert.equal(await view.goToFraction(0.7), true)
+    finishRetired(true)
+    assert.equal(await retired, false)
+    assert.equal(view.history.canGoBack, true)
+    assert.equal(await view.history.back(), true)
+    assert.equal(view.history.canGoBack, false)
+})
