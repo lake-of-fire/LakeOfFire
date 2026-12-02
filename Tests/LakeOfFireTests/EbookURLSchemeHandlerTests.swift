@@ -1521,7 +1521,8 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporaryRoot) }
         let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
-        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count)) { position, size in
+        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count),
+            compressionMethod: .deflate) { position, size in
             bytes.subdata(in: Int(position)..<Int(position) + size)
         }
 
