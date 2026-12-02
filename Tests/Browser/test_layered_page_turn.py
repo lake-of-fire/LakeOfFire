@@ -452,6 +452,34 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate('paginatorRoots.get(paginator).querySelectorAll("iframe").length'), 1)
         self.assertEqual(page.evaluate('commits.length + relocations.length'), 0)
 
+    def test_adjacent_preview_uses_the_chapter_base_for_relative_stylesheets(self):
+        page = self.open_reader()
+        chapter = page.evaluate("""async () => {
+            const section = paginator.sections[1];
+            const url = await section.load();
+            try { return await (await fetch(url)).text(); }
+            finally { section.unload(); }
+        }""")
+        chapter = chapter.replace('<head>', '<head><base href="../art/"/>'
+            '<link rel="stylesheet" href="palette.css"/>', 1)
+        page.route('**/publication/text/chapter.xhtml', lambda route: route.fulfill(
+            content_type='application/xhtml+xml', body=chapter))
+        page.route('**/publication/art/palette.css', lambda route: route.fulfill(
+            content_type='text/css', body=':root { --chapter-accent: indigo; }'))
+        result = page.evaluate("""async () => {
+            const section = paginator.sections[1];
+            section.load = async () => location.origin + '/publication/text/chapter.xhtml';
+            section.unload = () => {};
+            const turn = await paginator.preparePageTurn(1);
+            const accent = doc => doc.defaultView.getComputedStyle(doc.documentElement)
+                .getPropertyValue('--chapter-accent').trim();
+            const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe');
+            const preview = sheet ? accent(sheet.contentDocument) : null;
+            turn.cancel();
+            return {preview, index:paginator.displayedIndex, commits};
+        }""")
+        self.assertEqual(result, {'preview': 'indigo', 'index': 0, 'commits': []})
+
     def test_incoming_preview_matches_committed_text_geometry(self):
         scenarios = [
             ('application/xhtml+xml', '', None),

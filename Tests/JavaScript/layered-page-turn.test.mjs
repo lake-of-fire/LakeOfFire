@@ -629,7 +629,10 @@ test('nested wheel scrolling uses the authored axis and remaining travel', () =>
         style: { overflowY: 'auto', overflowX: 'hidden', direction: 'ltr' },
         scrollHeight: 600, clientHeight: 200, scrollTop: 100,
     }
-    const child = { ownerDocument: f.doc, nodeType: 1 }
+    const child = {
+        ownerDocument: f.doc, nodeType: 1,
+        style: { overflowY: 'visible', overflowX: 'visible', direction: 'ltr' },
+    }
     for (const delta of [50, -50]) {
         assert.equal(f.wheel(0, delta, [child, scroller]).defaultPrevented, false)
     }
@@ -638,6 +641,50 @@ test('nested wheel scrolling uses the authored axis and remaining travel', () =>
     assert.equal(f.wheel(0, 50, [child, scroller]).defaultPrevented, true)
     assert.equal(f.turns.length, 1)
     f.controller.destroy()
+})
+
+test('wheel respects authored scroll containment at a nested scroller boundary', () => {
+    const f = fixture()
+    f.doc.defaultView = { getComputedStyle: element => element.style }
+    const scroller = {
+        ownerDocument: f.doc, nodeType: 1,
+        style: { overflowY: 'auto', overscrollBehaviorY: 'contain', overscrollBehaviorX: 'none' },
+        scrollHeight: 600, clientHeight: 200, scrollTop: 400,
+    }
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, false)
+    scroller.style.overscrollBehaviorY = 'none'
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, false)
+    assert.equal(f.turns.length, 0)
+    scroller.style.overscrollBehaviorY = 'auto'
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, true)
+    assert.equal(f.turns.length, 1)
+    f.controller.destroy()
+})
+
+test('wheel containment applies to zero-range and hidden scroll containers on the chosen axis', () => {
+    for (const [overflow, hasRange, vertical, defaultPrevented] of [
+        ['auto', false, true, false],
+        ['scroll', false, true, false],
+        ['hidden', false, true, false],
+        ['hidden', true, true, false],
+        ['clip', false, true, true],
+        ['visible', false, true, true],
+        ['auto', false, false, true],
+    ]) {
+        const f = fixture()
+        f.doc.defaultView = { getComputedStyle: element => element.style }
+        const scroller = {
+            ownerDocument: f.doc, nodeType: 1,
+            style: { overflowX: overflow, overflowY: overflow, overscrollBehaviorY: 'contain' },
+            scrollWidth: 200, clientWidth: 200, scrollLeft: 0,
+            scrollHeight: hasRange ? 600 : 200, clientHeight: 200, scrollTop: 0,
+        }
+        try {
+            const wheel = f.wheel(vertical ? 0 : 450, vertical ? 450 : 0, [scroller])
+            assert.equal(wheel.defaultPrevented, defaultPrevented, overflow)
+            assert.equal(f.turns.length, Number(defaultPrevented), overflow)
+        } finally { f.controller.destroy() }
+    }
 })
 
 test('horizontal RTL wheel scrolling honors negative scroll offsets', () => {

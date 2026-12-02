@@ -6735,10 +6735,19 @@ export class Paginator extends HTMLElement {
         if (!response.ok) throw new Error(`pageTurnPreviewHTTP:${response.status}`)
         const text = await waitForPreview(response.text())
         requireCurrent()
-        return {
-            sourceDoc: parsePageTurnPreviewDocument(text, response.headers.get('content-type')),
-            baseURL: src,
+        const sourceDoc = parsePageTurnPreviewDocument(text, response.headers.get('content-type'))
+        // DOMParser uses the viewer's URL. The live iframe resolves the first
+        // base href against the final chapter URL, including after redirects.
+        const chapterURL = response.url || src
+        const declaredBase = sourceDoc.querySelector('base[href]')?.getAttribute('href')
+        let baseURL = chapterURL
+        if (declaredBase != null) {
+            try {
+                const url = new URL(declaredBase, chapterURL)
+                if (url.protocol !== 'data:' && url.protocol !== 'javascript:') baseURL = url.href
+            } catch { /* An invalid base leaves the document URL in effect. */ }
         }
+        return { sourceDoc, baseURL }
     }
     async preparePageTurn(direction) {
         if (direction !== -1 && direction !== 1) return null
