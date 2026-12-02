@@ -640,6 +640,24 @@ test('nested wheel scrolling uses the authored axis and remaining travel', () =>
     f.controller.destroy()
 })
 
+test('wheel respects authored scroll containment at a nested scroller boundary', () => {
+    const f = fixture()
+    f.doc.defaultView = { getComputedStyle: element => element.style }
+    const scroller = {
+        ownerDocument: f.doc, nodeType: 1,
+        style: { overflowY: 'auto', overscrollBehaviorY: 'contain', overscrollBehaviorX: 'none' },
+        scrollHeight: 600, clientHeight: 200, scrollTop: 400,
+    }
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, false)
+    scroller.style.overscrollBehaviorY = 'none'
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, false)
+    assert.equal(f.turns.length, 0)
+    scroller.style.overscrollBehaviorY = 'auto'
+    assert.equal(f.wheel(0, 450, [scroller]).defaultPrevented, true)
+    assert.equal(f.turns.length, 1)
+    f.controller.destroy()
+})
+
 test('horizontal RTL wheel scrolling honors negative scroll offsets', () => {
     const f = fixture()
     f.doc.defaultView = { getComputedStyle: element => element.style }

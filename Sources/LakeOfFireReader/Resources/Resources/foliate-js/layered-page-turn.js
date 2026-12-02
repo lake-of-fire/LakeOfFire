@@ -48,7 +48,7 @@ export function wheelPageDistance(x, y, mode, width) {
     return delta * (mode === 1 ? 16 : mode === 2 ? width : 1)
 }
 
-function wheelTargetCanScroll(event, doc) {
+function wheelTargetOwnsScroll(event, doc) {
     if (!doc?.defaultView) return false
     const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
     const delta = horizontal ? event.deltaX : event.deltaY
@@ -60,6 +60,8 @@ function wheelTargetCanScroll(event, doc) {
         const style = doc.defaultView.getComputedStyle(element)
         const overflow = horizontal ? style.overflowX : style.overflowY
         if (overflow !== 'auto' && overflow !== 'scroll' && overflow !== 'overlay') continue
+        const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
+        if (boundary === 'contain' || boundary === 'none') return true
         const offset = horizontal ? element.scrollLeft : element.scrollTop
         const negative = horizontal && style.direction === 'rtl'
         const min = negative ? -extent : 0
@@ -272,7 +274,7 @@ export class LayeredPageTurnController {
                 || this.renderer.scrolled || this.renderer.navigationInFlight
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
-            if (!Number.isFinite(delta) || delta === 0 || wheelTargetCanScroll(event, this.renderer.getContents()[0]?.doc)) return
+            if (!Number.isFinite(delta) || delta === 0 || wheelTargetOwnsScroll(event, this.renderer.getContents()[0]?.doc)) return
             event.preventDefault()
             this.interrupt()
             this.move(this.direction * this.progress + delta / this.width())
