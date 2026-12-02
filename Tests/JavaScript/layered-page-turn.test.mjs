@@ -184,13 +184,13 @@ test('sheet direction follows book spine direction for both vertical writing mod
     }
 })
 
-test('wheel distance preserves Instant horizontal signs and normalizes delta units', () => {
+test('wheel distance preserves Instant signs and normalizes delta units', () => {
     assert.equal(wheelPageDistance(3, 0, 1, 800), -48)
     assert.equal(wheelPageDistance(-1, 0, 2, 800), 800)
     assert.equal(wheelPageDistance(0, 10, 0, 800), 10)
 })
 
-test('horizontal wheel direction is the same for both spine directions', () => {
+test('horizontal wheel direction matches Instant for either book direction', () => {
     for (const reading of ['ltr', 'rtl']) {
         for (const [delta, direction] of [[400, -1], [-400, 1]]) {
             const f = fixture()

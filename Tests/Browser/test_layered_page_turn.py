@@ -51,8 +51,6 @@ class LayeredPageTurnTests(unittest.TestCase):
         page.set_default_timeout(15000)
         if presentation is not None:
             page.add_init_script('globalThis.__manabiReaderPresentationState=' + json.dumps(presentation))
-        if page_turn is not None:
-            page.add_init_script('globalThis.__manabiEbookPageTurnStyle=' + json.dumps(page_turn))
         page.add_init_script(shell.BRIDGE + """
             window.paginatorRoots = new WeakMap();
             const attach = Element.prototype.attachShadow;
@@ -64,7 +62,10 @@ class LayeredPageTurnTests(unittest.TestCase):
         """)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
-        page.evaluate('layout => loadEBook({url:location.origin+"/fixture.epub",layoutMode:layout})', layout)
+        options = {'layoutMode': layout}
+        if page_turn is not None:
+            options['pageTurnStyle'] = page_turn
+        page.evaluate('options => loadEBook({url:location.origin+"/fixture.epub", ...options})', options)
         wait_for_reader(page, 'globalThis.reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap')
         page.evaluate('loadLastPosition({})')
         page.locator('#loading-indicator').wait_for(state='hidden', timeout=15000)
@@ -131,8 +132,9 @@ class LayeredPageTurnTests(unittest.TestCase):
                     self.assertEqual(len(actual), 7)
                     self.assertEqual(actual, [expected] * 7)
                 # Reused preview surfaces inherit the latest geometry too.
-                page.evaluate('paginator.cancelPageTurn()')
+                page.evaluate("window.preparedSlideSheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet'); turn.cancel()")
                 self.prepare(page)
+                self.assertTrue(page.evaluate("paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet') === preparedSlideSheet"))
                 self.assertEqual(corners(), [['32px', '12px', '0px', '8px']] * 7)
                 page.evaluate("document.documentElement.style.removeProperty('--reader-page-radius')")
                 self.assertEqual(corners(), [['0px'] * 4] * 7)
@@ -301,6 +303,15 @@ class LayeredPageTurnTests(unittest.TestCase):
                     page = self.open_reader(rtl)
                     self.set_inset_reader_layout(page)
                     page.evaluate('setEbookViewerPageTurnStyle("slide")')
+                    page.evaluate("""() => {
+                        window.pointerTrace = [];
+                        for (const type of ['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture']) {
+                            document.addEventListener(type, event => pointerTrace.push({type,
+                                target:event.target?.localName, x:event.clientX, y:event.clientY,
+                                pointerId:event.pointerId, captured:event.target?.hasPointerCapture?.(event.pointerId) ?? false,
+                            }), true);
+                        }
+                    }""")
                     for direction, index in [(1, 1), (-1, 0)]:
                         start, end = (60, 340) if rtl == (direction == 1) else (330, 50)
                         hit = page.evaluate("""({x,y}) => {
@@ -312,7 +323,18 @@ class LayeredPageTurnTests(unittest.TestCase):
                         page.mouse.down()
                         try:
                             page.mouse.move((start+end)/2, y, steps=3)
-                            wait_for_reader(page, 'Math.abs(Number(paginator.dataset.turnProgress)) > .2', timeout=3000)
+                            try:
+                                wait_for_reader(page, 'Math.abs(Number(paginator.dataset.turnProgress)) > .2', timeout=3000)
+                            except AssertionError as error:
+                                state = page.evaluate("""() => ({pageTurnErrors,
+                                    index:paginator.displayedIndex, location:paginator.lastLocation && {
+                                        index:paginator.lastLocation.index, reason:paginator.lastLocation.reason,
+                                        cfi:paginator.lastLocation.cfi,
+                                    }, navigationInFlight:paginator.navigationInFlight,
+                                    previewActive:paginator.pageTurnPreviewActive,
+                                    turnProgress:paginator.dataset.turnProgress ?? null, pointerTrace,
+                                })""")
+                                raise AssertionError(f'{error}; live page-turn state: {state}') from error
                             page.mouse.move(end, y, steps=3)
                         finally:
                             page.mouse.up()
@@ -650,7 +672,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(result['frames'], 1)
 
     def test_normal_open_slides_and_saved_instant_uses_the_same_navigation(self):
-        for preference, expected in [(None, 'slide'), ('instant', 'instant')]:
+        for preference, expected in [(None, 'slide'), ('instant', 'instant'), ('invalid', 'slide')]:
             with self.subTest(preference=preference):
                 page = self.open_reader(page_turn=preference)
                 result = page.evaluate("""async () => {
@@ -667,6 +689,23 @@ class LayeredPageTurnTests(unittest.TestCase):
                 self.assertEqual(result['previews'], int(expected == 'slide'))
                 self.assertEqual(result['commits'], [1])
                 self.assertEqual(result['index'], 1)
+
+    def test_reduced_motion_page_command_moves_without_preparing_a_preview(self):
+        page = self.open_reader()
+        page.emulate_media(reduced_motion='reduce')
+        result = page.evaluate("""async () => {
+            const before = paginator.getAttribute('page-turn');
+            let previews = 0;
+            paginator.addEventListener('pageturnpreviewstart', () => previews++);
+            const options = { allowBookEndcap: false };
+            const forward = await reader.view.next(undefined, options);
+            const backward = await reader.view.prev(undefined, options);
+            return { before, previews, forward, backward, commits, index: paginator.displayedIndex };
+        }""")
+        self.assertEqual(result, {
+            'before': 'slide', 'previews': 0, 'forward': True, 'backward': True,
+            'commits': [1, 0], 'index': 0,
+        })
 
     def test_horizontal_wheel_direction_matches_instant_and_slide(self):
         for rtl in [False, True]:

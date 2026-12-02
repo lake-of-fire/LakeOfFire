@@ -12516,7 +12516,7 @@ function applyViewerPageTurnStyle(view, style) {
 }
 
 window.setEbookViewerPageTurnStyle = (style) => {
-    const normalized = style === 'slide' ? 'slide' : 'instant';
+    const normalized = style === 'instant' ? 'instant' : 'slide';
     globalThis.__manabiEbookPageTurnStyle = normalized;
     applyViewerPageTurnStyle(globalThis.reader?.view, normalized);
 };
@@ -12568,6 +12568,7 @@ window.loadEBook = ({
     url,
     packageSessionID = null,
     layoutMode,
+    pageTurnStyle,
     initialRestore,
     readerPresentationState,
 }) => {
@@ -12782,6 +12783,7 @@ window.loadEBook = ({
     } catch (_error) {}
     let reader = new Reader()
     globalThis.reader = reader
+    if (pageTurnStyle !== undefined) window.setEbookViewerPageTurnStyle(pageTurnStyle);
     const isCurrentLoad = () => globalThis.manabiLoadEBookToken === loadToken
         && globalThis.__manabiLoadRestoreMailbox === loadRestoreMailbox
         && globalThis.reader === reader

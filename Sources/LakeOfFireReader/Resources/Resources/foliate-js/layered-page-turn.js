@@ -39,11 +39,12 @@ export function pageTurnDirectionForSpine(bookDirection) {
     return bookDirection === 'rtl' ? 'rtl' : 'ltr'
 }
 
-// Instant's horizontal wheel convention applies to both spine directions.
+// The unchanged Instant wheel path in paginator.js retains this historical sign.
 export const horizontalWheelPageDelta = deltaX => -deltaX
 
 export function wheelPageDistance(x, y, mode, width) {
-    const delta = Math.abs(x) >= Math.abs(y) ? horizontalWheelPageDelta(x) : y
+    const horizontal = Math.abs(x) >= Math.abs(y)
+    const delta = horizontal ? horizontalWheelPageDelta(x) : y
     return delta * (mode === 1 ? 16 : mode === 2 ? width : 1)
 }
 
@@ -320,6 +321,11 @@ export class LayeredPageTurnController {
         if ((this.committing || this.renderer.navigationInFlight) && direct) return direct()
         if (this.explicitTurn || this.committing) return { ignored: true, reason: 'pageTurnInFlight' }
         if (this.active || this.pointer) this.cancel()
+        // Explicit reduced-motion turns need no paint copy. A hidden viewer
+        // also cannot rely on requestAnimationFrame to commit navigation.
+        if (direct && (this.env.document.hidden || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+            return direct()
+        }
         // Lookup boundary turns retain the selection until movement is proven.
         this.explicitTurn = true
         try {
