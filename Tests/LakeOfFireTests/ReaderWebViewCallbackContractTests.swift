@@ -479,7 +479,9 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         }
         webView.load(generated, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: url)
         await fulfillment(of: [loaded, pending], timeout: 10)
-        let initialOpacity = try await webView.evaluateJavaScript("getComputedStyle(document.body).opacity")
+        let initialOpacity = try await evaluateJavaScriptWithWebKitRetry(
+            in: webView, script: "getComputedStyle(document.body).opacity"
+        )
         XCTAssertEqual(initialOpacity as? String, "0")
         XCTAssertFalse(handler.readerViewModel.state.hasReaderRenderReady)
 
@@ -621,6 +623,27 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             """)
         let finalState = try XCTUnwrap(result as? [String: Bool])
         XCTAssertEqual(finalState, ["visible": true, "pending": false, "installed": true])
+    }
+
+    private func evaluateJavaScriptWithWebKitRetry(
+        in webView: WKWebView, script: String, maxAttempts: Int = 3
+    ) async throws -> Any? {
+        var lastError: Error?
+        for attempt in 0..<maxAttempts {
+            do {
+                return try await webView.evaluateJavaScript(script)
+            } catch {
+                lastError = error
+                let description = String(describing: error)
+                let localized = (error as NSError).localizedDescription
+                guard (description.contains("InvalidTransition") || localized.contains("InvalidTransition")),
+                      attempt + 1 < maxAttempts else {
+                    throw error
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        throw lastError ?? NSError(domain: "ReaderWebKitRetry", code: 1)
     }
 
     private func cachedHistoryRecord(url: URL) throws -> (Realm, HistoryRecord) {
@@ -1585,6 +1608,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
     func testManagedFontRefreshReleasesFirstPaintOnlyForLoadedCurrentFace() throws {
         let context = try XCTUnwrap(JSContext())
         let result = try XCTUnwrap(context.evaluateScript("""
+            (() => {
             const root = { dataset: { mnbFontFirstPaint: 'pending', mnbFontPending: '1', mnbFontReady: '0' } };
             const document = { documentElement: root };
             const Event = function(type) { this.type = type; };
@@ -1607,6 +1631,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             const retired = release(false, [{ status: 'loaded' }]);
             return { loaded, loadedState, missing, missingStayedPending, retired,
                 retiredStayedPending: root.dataset.mnbFontFirstPaint === 'pending' };
+            })()
             """).toDictionary() as? [String: Any])
         XCTAssertEqual((result["loaded"] as? NSNumber)?.boolValue, true)
         XCTAssertEqual((result["loadedState"] as? NSNumber)?.boolValue, true)
