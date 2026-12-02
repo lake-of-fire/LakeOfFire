@@ -475,7 +475,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 })()
                 """, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
-        let script = ReaderDocStateUserScript().userScript
+        var script = ReaderDocStateUserScript().userScript
         controller.addUserScript(script.webKitUserScript)
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
