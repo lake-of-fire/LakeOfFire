@@ -531,6 +531,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     }
                     return
                 }
+                guard ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+                    claimedURL: pageURL,
+                    frameRequestURL: message.requestURL,
+                    frameMainDocumentURL: message.mainDocumentURL,
+                    selectedContentURL: readerContent.pageURL,
+                    isMainFrame: message.isMainFrame
+                ), let receipt = captureReadabilityReceipt(
+                    binding: message.javaScriptBindingToken, expectedURL: readerViewModel.state.pageURL
+                ) else { return }
+
                 let currentContentURL = readerContent.content?.url
                 let currentContentOwnsCompletedRender = currentContentURL.map { contentURL in
                     self.readerContent.pageURL.matchesReaderURL(contentURL)
@@ -543,7 +553,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     pageURL: renderOwnerURL,
                     hasReaderContent: true,
                     renderGeneration: renderGeneration,
-                    navigator: navigator
+                    navigator: navigator,
+                    binding: receipt.binding,
+                    ownsDocument: receipt.isCurrent
                 )
                 ReaderSnippetFinalDocumentDiagnostics.record(
                     "doc-ready.accepted=\(accepted)"
@@ -552,13 +564,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     contentURL: pageURL,
                     generation: renderGeneration
                 )
-                guard accepted else { return }
+                guard accepted, receipt.isCurrent() else { return }
                 if !readerViewModel.state.hasReaderRenderReady {
                     var newState = readerViewModel.state
                     newState.markReaderRenderReady()
                     readerViewModel.state = newState
                 }
-                if readerContent.pageURL.matchesReaderURL(pageURL) {
+                if receipt.isCurrent(), readerContent.pageURL.matchesReaderURL(pageURL) {
                     readerContent.isRenderingReaderHTML = false
                 }
             }),

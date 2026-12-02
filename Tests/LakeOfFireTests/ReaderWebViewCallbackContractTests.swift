@@ -108,29 +108,29 @@ private func makeReaderWebViewHandlerFixture() -> (
 
 @MainActor
 private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
-    let html: Data
     let loaded: XCTestExpectation
     let pending: XCTestExpectation
     let ready: XCTestExpectation
     let receive: @Sendable (WebViewMessage) async -> Void
+    let currentBinding: @MainActor () -> WebViewScriptCaller.JavaScriptBindingToken?
     let nativeIsReady: @MainActor () -> Bool
     private var reportedPending = false
     private var reportedReady = false
     private var messageTasks: [Task<Void, Never>] = []
 
     init(
-        html: Data,
         loaded: XCTestExpectation,
         pending: XCTestExpectation,
         ready: XCTestExpectation,
         receive: @escaping @Sendable (WebViewMessage) async -> Void,
+        currentBinding: @escaping @MainActor () -> WebViewScriptCaller.JavaScriptBindingToken?,
         nativeIsReady: @escaping @MainActor () -> Bool
     ) {
-        self.html = html
         self.loaded = loaded
         self.pending = pending
         self.ready = ready
         self.receive = receive
+        self.currentBinding = currentBinding
         self.nativeIsReady = nativeIsReady
     }
 
@@ -138,11 +138,13 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
         let url = urlSchemeTask.request.url!
         // Exercise the real local-scheme injection with a deterministic system
         // font stylesheet. No bundled font file or network access is needed.
-        let isStylesheet = url.path == "/manabi-fonts.css"
-        let payload = isStylesheet ? Data("html { font-family: serif; }".utf8) : html
+        guard url.path == "/manabi-fonts.css" else {
+            urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
+            return
+        }
+        let payload = Data("html { font-family: serif; }".utf8)
         urlSchemeTask.didReceive(URLResponse(
-            url: url, mimeType: isStylesheet ? "text/css" : "text/html",
-            expectedContentLength: payload.count, textEncodingName: "utf-8"
+            url: url, mimeType: "text/css", expectedContentLength: payload.count, textEncodingName: "utf-8"
         ))
         urlSchemeTask.didReceive(payload)
         urlSchemeTask.didFinish()
@@ -157,7 +159,8 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
         let receipt = WebViewMessage(
-            frameInfo: message.frameInfo, uuid: UUID(), name: message.name, body: body
+            frameInfo: message.frameInfo, uuid: UUID(), name: message.name, body: body,
+            javaScriptBindingToken: currentBinding()
         )
         messageTasks.append(Task { @MainActor in
             await receive(receipt)
@@ -259,8 +262,9 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         defer { withExtendedLifetime(messageHandlers) {} }
         let receive = try XCTUnwrap(messageHandlers.webViewMessageHandlers.handlers["readerDocState"])
         let nativeFixture = ReaderGeneratedReadinessFixture(
-            html: html, loaded: loaded, pending: pending, ready: ready,
+            loaded: loaded, pending: pending, ready: ready,
             receive: receive,
+            currentBinding: { fixture.handler.scriptCaller.currentJavaScriptBindingToken },
             nativeIsReady: { fixture.handler.readerViewModel.state.hasReaderRenderReady }
         )
         let controller = WKUserContentController()
@@ -300,7 +304,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             previousKeyWindow?.makeKeyAndVisible()
 #endif
         }
-        webView.load(URLRequest(url: url))
+        webView.load(html, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: url)
         await fulfillment(of: [loaded, pending], timeout: 10)
         await nativeFixture.drainMessages()
         XCTAssertFalse(fixture.handler.readerViewModel.state.hasReaderRenderReady)
@@ -1466,9 +1470,81 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         )
     }
 
+    func testReaderModeCompletionKeepsTheLoadStartedByAPendingURLSubscriber() {
+        let original = URL(string: "https://example.com/reader/original")!
+        let different = URL(string: "https://example.com/reader/next")!
+        for successor in [original, different] {
+            let mode = ReaderModeViewModel()
+            mode.beginReaderModeLoad(for: original)
+            var completions: [URL] = []
+            mode.readerModeLoadCompletionHandler = { completions.append($0) }
+            let replacement = mode.$pendingReaderModeURL.dropFirst().filter { $0 == nil }.prefix(1).sink { _ in
+                mode.beginReaderModeLoad(for: successor)
+                mode.expectSyntheticReaderLoaderCommit(for: successor)
+            }
+
+            mode.markReaderModeLoadComplete(for: original)
+
+            XCTAssertEqual(mode.pendingReaderModeURL, successor)
+            XCTAssertEqual(mode.expectedSyntheticReaderLoaderURL, successor)
+            XCTAssertTrue(mode.isReaderModeLoading)
+            XCTAssertEqual(mode.loadingState.pendingReaderModeURL, successor)
+            XCTAssertTrue(completions.isEmpty)
+            withExtendedLifetime(replacement) {}
+        }
+    }
+
+    func testReaderModeCancellationKeepsTheLoadStartedByAPendingURLSubscriber() {
+        let original = URL(string: "https://example.com/reader/original")!
+        let different = URL(string: "https://example.com/reader/next")!
+        for successor in [original, different] {
+            let mode = ReaderModeViewModel()
+            let reader = ReaderContent()
+            reader.pageURL = original
+            reader.isRenderingReaderHTML = true
+            mode.beginReaderModeLoad(for: original)
+            let replacement = mode.$pendingReaderModeURL.dropFirst().filter { $0 == nil }.prefix(1).sink { _ in
+                mode.beginReaderModeLoad(for: successor)
+                mode.expectSyntheticReaderLoaderCommit(for: successor)
+            }
+
+            mode.cancelReaderModeLoad(for: original, readerContent: reader)
+
+            XCTAssertEqual(mode.pendingReaderModeURL, successor)
+            XCTAssertEqual(mode.expectedSyntheticReaderLoaderURL, successor)
+            XCTAssertTrue(mode.isReaderModeLoading)
+            XCTAssertTrue(reader.isRenderingReaderHTML)
+            withExtendedLifetime(replacement) {}
+        }
+    }
+
+    func testReaderModeCompletionKeepsTheSpinnerStartedByALoadingSubscriber() {
+        let original = URL(string: "https://example.com/reader/original")!
+        let successor = URL(string: "https://example.com/reader/successor")!
+        let mode = ReaderModeViewModel()
+        mode.beginReaderModeLoad(for: original)
+        let replacement = mode.$isReaderModeLoading.dropFirst().filter { !$0 }.prefix(1).sink { _ in
+            mode.beginReaderModeLoad(for: successor)
+        }
+
+        mode.markReaderModeLoadComplete(for: original)
+
+        XCTAssertEqual(mode.pendingReaderModeURL, successor)
+        XCTAssertTrue(mode.isReaderModeLoading)
+        XCTAssertTrue(mode.loadingState.isReaderModeLoading)
+        withExtendedLifetime(replacement) {}
+    }
+
+    func testSameURLNavigatorIntentPreventsSuspendedRenderDispatch() async throws {
+        try await verifyPreparedDocumentURLAnnouncement(
+            supersededByUserNavigation: false, supersededBeforeHTMLDispatch: true
+        )
+    }
+
     private func verifyPreparedDocumentURLAnnouncement(
         supersededByUserNavigation: Bool, distinctSameDocumentIntent: Bool = false,
-        cancelBeforeReadiness: Bool = false, distinctBeforePhysicalCommit: Bool = false
+        cancelBeforeReadiness: Bool = false, distinctBeforePhysicalCommit: Bool = false,
+        supersededBeforeHTMLDispatch: Bool = false
     ) async throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let mode = fixture.readerModeViewModel
@@ -1513,7 +1589,14 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         reader.isRenderingReaderHTML = true
         mode.readabilityContent = "<html><body><div id='reader-content'><p>Prepared reader selection.</p></div></body></html>"
         var generatedHTML: Data?
+        let processingGate = ReaderCallbackGate()
+        let processingEntered = supersededBeforeHTMLDispatch
+            ? expectation(description: "initial Reader render is processing HTML") : nil
         mode.processHTMLBytes = { bytes, _ in
+            if let processingEntered {
+                processingEntered.fulfill()
+                await processingGate.wait()
+            }
             await MainActor.run { generatedHTML = Data(bytes) }
             return bytes
         }
@@ -1523,6 +1606,17 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             withExtendedLifetime(realm) {}
         }
         mode.showReaderView(readerContent: reader, scriptCaller: caller)
+        if let processingEntered {
+            let navigator = fixture.handler.navigator
+            await fulfillment(of: [processingEntered], timeout: 5)
+            navigator.load(URLRequest(url: url))
+            let newerIntent = navigator.navigationIntent
+            await processingGate.release()
+            await mode.waitForReaderModeRender(for: url)
+            XCTAssertTrue(navigator.isCurrent(newerIntent))
+            XCTAssertNil(navigator.issuedDataNavigationIdentity)
+            return
+        }
         await mode.waitForReaderModeRender(for: url)
         let html = try XCTUnwrap(generatedHTML)
         let document = try SwiftSoup.parse(String(decoding: html, as: UTF8.self))
@@ -1535,6 +1629,13 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         state.isLoading = true
         if supersededByUserNavigation {
             fixture.handler.navigator.load(URLRequest(url: url))
+            // WebKit still displays the original document and binding. The
+            // newer native request already owns this exact same address.
+            XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+                pageURL: url, hasReaderContent: true, renderGeneration: generation,
+                navigator: fixture.handler.navigator
+            ))
+            XCTAssertTrue(mode.isReaderModeLoading)
             XCTAssertFalse(mode.expectsSyntheticReaderLoaderCommit(for: url))
             state.urlTransitionIntent = WebViewURLTransitionIntent(
                 destinationURL: url, javaScriptBindingToken: binding
@@ -1652,11 +1753,69 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
             pageURL: url, hasReaderContent: true, renderGeneration: UUID()
         ))
+        let replacementNavigator = WebViewNavigator()
+        mode.navigator = replacementNavigator
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation,
+            navigator: replacementNavigator
+        ))
+        XCTAssertTrue(mode.isReaderModeLoading)
+
+        let originatingNavigator = fixture.handler.navigator
+        mode.navigator = originatingNavigator
+        var logicalCompletions = [URL]()
+        mode.readerModeLoadCompletionHandler = { logicalCompletions.append($0) }
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation,
+            navigator: originatingNavigator, ownsDocument: { false }
+        ))
+        XCTAssertTrue(mode.isReaderModeLoading)
+
+        var documentChecks = 0
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation,
+            navigator: originatingNavigator, ownsDocument: {
+                documentChecks += 1
+                return documentChecks == 1
+            }
+        ))
+        XCTAssertTrue(mode.isReaderModeLoading)
         XCTAssertTrue(mode.handleRenderedReaderDocumentReady(
-            pageURL: url, hasReaderContent: true, renderGeneration: generation
+            pageURL: url, hasReaderContent: true, renderGeneration: generation, navigator: originatingNavigator,
+            binding: binding, ownsDocument: { caller.currentJavaScriptBindingToken == binding }
         ))
         XCTAssertFalse(mode.isReaderModeLoading)
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation, navigator: originatingNavigator,
+            binding: binding, ownsDocument: { caller.currentJavaScriptBindingToken == binding }
+        ))
+        caller.installBinding(
+            ownedBy: UUID(), asyncCaller: { _, _, _, _ in .init(nil) },
+            unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil }
+        )
+        let replacementBinding = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        XCTAssertNotEqual(replacementBinding, binding)
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation, navigator: originatingNavigator,
+            binding: binding, ownsDocument: { caller.currentJavaScriptBindingToken == binding }
+        ))
+        XCTAssertTrue(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation, navigator: originatingNavigator,
+            binding: replacementBinding, ownsDocument: { caller.currentJavaScriptBindingToken == replacementBinding }
+        ))
+        XCTAssertEqual(logicalCompletions, [url])
         mode.beginReaderModeLoad(for: url)
+        caller.installBinding(
+            ownedBy: UUID(), asyncCaller: { _, _, _, _ in .init(nil) },
+            unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil }
+        )
+        let replayBinding = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        XCTAssertNotEqual(replayBinding, replacementBinding)
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: url, hasReaderContent: true, renderGeneration: generation, navigator: originatingNavigator,
+            binding: replayBinding, ownsDocument: { caller.currentJavaScriptBindingToken == replayBinding }
+        ))
+        XCTAssertTrue(mode.isReaderModeLoading)
         XCTAssertFalse(mode.isPreparedReaderDocumentURLAnnouncement(for: url, intent: preparedIntent),
             "Completed preparation cannot exempt a later same-URL selection")
     }

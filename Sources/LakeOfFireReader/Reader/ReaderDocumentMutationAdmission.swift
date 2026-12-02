@@ -1,4 +1,5 @@
 import Foundation
+import LakeOfFireContent
 import LakeOfFireCore
 
 /// Admission rules for JavaScript messages which can durably mutate reader data.
@@ -48,6 +49,21 @@ enum ReaderDocumentMutationAdmission {
             return false
         }
         return true
+    }
+
+    static func acceptsReaderModeReadiness(
+        claimedURL: URL,
+        frameRequestURL: URL?,
+        frameMainDocumentURL: URL?,
+        selectedContentURL: URL,
+        isMainFrame: Bool
+    ) -> Bool {
+        guard isMainFrame,
+              !claimedURL.isNativeReaderView,
+              let frameRequestURL,
+              frameRequestURL.matchesReaderURL(claimedURL),
+              (frameMainDocumentURL ?? frameRequestURL).matchesReaderURL(claimedURL) else { return false }
+        return selectedContentURL.matchesReaderURL(claimedURL)
     }
 
     static func acceptsFrameTarget(
