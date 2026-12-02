@@ -457,7 +457,7 @@ public struct ReaderContentLoader {
         try validateLifetime()
         let targets = try await discoverCapturedContent(
             url: url, skipContentFiles: false, skipFeedEntries: false, storage: storage
-        ) { content in
+        ) { content -> CapturedReaderPropagationRow? in
             guard !(content.compoundKey == primaryKey && content.objectSchema.className == primaryClassName) else {
                 return nil
             }
