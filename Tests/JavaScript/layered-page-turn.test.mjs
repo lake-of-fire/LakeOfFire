@@ -51,7 +51,14 @@ function fixture({ reduced = false, deferred = false } = {}) {
         const event = new Event(type, { cancelable: true })
         Object.assign(event, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true,
             clientX: x, clientY: y, ...extra })
+        env.document.dispatchEvent(event) // Model the document's capture phase.
         renderer.dispatchEvent(event)
+        return event
+    }
+    function click(extra = {}, target = env.document) {
+        const event = new Event('click', { cancelable: true })
+        Object.assign(event, { detail: 1, clientX: 100, clientY: 0, ...extra })
+        target.dispatchEvent(event)
         return event
     }
     function wheel(x, y, elements = []) {
@@ -63,7 +70,8 @@ function fixture({ reduced = false, deferred = false } = {}) {
         } else renderer.dispatchEvent(event)
         return event
     }
-    return { controller, renderer, doc, env, turns, captures, frame, flush, pointer, wheel, release: () => release?.() }
+    return { controller, renderer, doc, env, turns, captures, frame, flush, pointer, click, wheel,
+        release: () => release?.() }
 }
 
 test('losing the active pointer capture cancels paint and permits a fresh drag', async () => {
@@ -174,14 +182,24 @@ test('sheet direction follows book spine direction for both vertical writing mod
         assert.equal(pageTurnDirectionForSpine('ltr'), 'ltr', `${writingMode} in an LTR spine`)
         assert.equal(pageTurnDirectionForSpine('rtl'), 'rtl', `${writingMode} in an RTL spine`)
     }
-    assert.equal(wheelPageDistance(10, 0, 0, 800, pageTurnDirectionForSpine('ltr')), 10)
-    assert.equal(wheelPageDistance(10, 0, 0, 800, pageTurnDirectionForSpine('rtl')), -10)
 })
 
-test('wheel distance handles line/page units and reverses only horizontal RTL input', () => {
-    assert.equal(wheelPageDistance(3, 0, 1, 800, 'ltr'), 48)
-    assert.equal(wheelPageDistance(1, 0, 2, 800, 'rtl'), -800)
-    assert.equal(wheelPageDistance(0, 10, 0, 800, 'rtl'), 10)
+test('wheel distance preserves Instant horizontal signs and normalizes delta units', () => {
+    assert.equal(wheelPageDistance(3, 0, 1, 800), -48)
+    assert.equal(wheelPageDistance(-1, 0, 2, 800), 800)
+    assert.equal(wheelPageDistance(0, 10, 0, 800), 10)
+})
+
+test('horizontal wheel direction is the same for both spine directions', () => {
+    for (const reading of ['ltr', 'rtl']) {
+        for (const [delta, direction] of [[400, -1], [-400, 1]]) {
+            const f = fixture()
+            f.renderer.pageTurnDirection = reading
+            assert.equal(f.wheel(delta, 0).defaultPrevented, true)
+            assert.equal(f.turns[0].direction, direction)
+            f.controller.destroy()
+        }
+    }
 })
 
 test('held drag paints without committing, short drag returns to origin', async () => {
@@ -210,10 +228,57 @@ test('drag commits exactly once after settling and suppresses its following clic
     assert.equal(f.turns[0].commits.length, 0)
     await f.frame()
     assert.equal(f.turns[0].commits.length, 1)
-    const click = new Event('click', { cancelable: true })
-    f.renderer.dispatchEvent(click)
-    assert.equal(click.defaultPrevented, true)
+    assert.equal(f.click({ detail: 0 }).defaultPrevented, false, 'Keyboard and assistive activation')
+    assert.equal(f.click({ pointerId: 2 }).defaultPrevented, false, 'Other pointer')
+    assert.equal(f.click({ pointerId: 1 }).defaultPrevented, true, 'Drag compatibility click')
+    assert.equal(f.click({ pointerId: 1 }).defaultPrevented, false, 'Consumed only once')
     f.controller.destroy()
+})
+
+test('WebKit-style mouse clicks match only the drag release point and surface', async () => {
+    const f = fixture()
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    f.pointer('pointerup', 100)
+    assert.equal(f.click({ clientX: 200 }).defaultPrevented, false)
+    assert.equal(f.click({}, f.doc).defaultPrevented, false)
+    assert.equal(f.click().defaultPrevented, true)
+    f.controller.destroy()
+})
+
+test('a newer separate press preserves a legacy mouse click at the same point', () => {
+    const f = fixture()
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    f.pointer('pointerup', 100)
+    f.pointer('pointerdown', 100, 0, { pointerId: 2 })
+    f.pointer('pointerup', 100, 0, { pointerId: 2 })
+    assert.equal(f.click().defaultPrevented, false)
+    f.controller.destroy()
+})
+
+test('a cancelled drag still consumes the compatibility click from its release', async () => {
+    for (const cancel of ['lostpointercapture', 'pointercancel', 'destroy']) {
+        const f = fixture()
+        f.pointer('pointerdown', 700)
+        f.pointer('pointermove', 100)
+        await f.flush()
+        if (cancel === 'lostpointercapture') {
+            f.renderer.releasePointerCapture(1)
+            f.pointer(cancel, 100)
+        } else if (cancel === 'destroy') {
+            f.controller.destroy()
+        } else {
+            f.pointer(cancel, 100)
+        }
+        if (cancel !== 'pointercancel') f.pointer('pointerup', 100)
+        assert.equal(f.controller.active, false)
+        assert.equal(f.click({ detail: 0 }).defaultPrevented, false)
+        assert.equal(f.click({ pointerId: 2 }).defaultPrevented, false)
+        assert.equal(f.click({ pointerId: 1 }).defaultPrevented, true)
+        if (cancel !== 'destroy') f.controller.destroy()
+    }
 })
 
 test('catching a settling slide preserves its pose and can reverse into a cancelled turn', async () => {
@@ -362,9 +427,7 @@ test('a fresh tap after a drag is not swallowed as its compatibility click', asy
     await f.frame()
     f.pointer('pointerdown', 100)
     f.pointer('pointerup', 100)
-    const click = new Event('click', { cancelable: true })
-    f.renderer.dispatchEvent(click)
-    assert.equal(click.defaultPrevented, false)
+    assert.equal(f.click({ pointerId: 1 }).defaultPrevented, false)
     f.controller.destroy()
 })
 

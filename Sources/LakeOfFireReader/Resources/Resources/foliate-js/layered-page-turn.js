@@ -39,10 +39,12 @@ export function pageTurnDirectionForSpine(bookDirection) {
     return bookDirection === 'rtl' ? 'rtl' : 'ltr'
 }
 
-export function wheelPageDistance(x, y, mode, width, reading) {
-    const horizontal = Math.abs(x) >= Math.abs(y)
-    const pixels = (horizontal ? x : y) * (mode === 1 ? 16 : mode === 2 ? width : 1)
-    return pixels * (horizontal && reading === 'rtl' ? -1 : 1)
+// Instant's horizontal wheel convention applies to both spine directions.
+export const horizontalWheelPageDelta = deltaX => -deltaX
+
+export function wheelPageDistance(x, y, mode, width) {
+    const delta = Math.abs(x) >= Math.abs(y) ? horizontalWheelPageDelta(x) : y
+    return delta * (mode === 1 ? 16 : mode === 2 ? width : 1)
 }
 
 function wheelTargetCanScroll(event, doc) {
@@ -66,6 +68,61 @@ function wheelTargetCanScroll(event, doc) {
     return false
 }
 
+// This listener follows the claimed press, including a release after loss of
+// capture, resize or a style change. A keyboard/assistive click has detail 0.
+function guardDragClick(pointer, env) {
+    const events = new AbortController()
+    const options = { capture: true, signal: events.signal }
+    let timer
+    let released = false
+    let legacyRelease
+    const dispose = () => {
+        env.clearTimeout(timer)
+        events.abort()
+    }
+    const expireAfter = ms => {
+        if (events.signal.aborted) return
+        env.clearTimeout(timer)
+        timer = env.setTimeout(dispose, ms)
+    }
+    const pointerDown = event => {
+        if (event.pointerId === pointer.id) dispose()
+        else legacyRelease = null
+    }
+    const pointerEnd = event => {
+        legacyRelease = null
+        if (event.pointerId !== pointer.id) return
+        released = true
+        legacyRelease = { target: event.target, x: event.clientX, y: event.clientY }
+        expireAfter(500)
+    }
+    const click = event => {
+        if (!released || !(event.detail > 0)) return
+        // Older WebKit delivers MouseEvent rather than PointerEvent. Use the
+        // release target and point only if no newer press or release intervened.
+        const matches = Number.isInteger(event.pointerId) && event.pointerId >= 0
+            ? event.pointerId === pointer.id
+            : legacyRelease?.target === event.target
+                && Math.abs(event.clientX - legacyRelease.x) <= 1
+                && Math.abs(event.clientY - legacyRelease.y) <= 1
+        if (!matches) return
+        dispose()
+        event.preventDefault()
+        event.stopImmediatePropagation()
+    }
+    for (const doc of new Set([env.document, pointer.target?.ownerDocument ?? env.document])) {
+        doc.addEventListener('pointerdown', pointerDown, options)
+        doc.addEventListener('pointerup', pointerEnd, options)
+        doc.addEventListener('pointercancel', pointerEnd, options)
+        doc.addEventListener('click', click, options)
+    }
+    return () => {
+        // A cancelled visual turn can still receive the physical release. Bound
+        // the wait if the pointer leaves the WebView or the reader is destroyed.
+        if (!released) expireAfter(5000)
+    }
+}
+
 // Preparation only paints; the renderer's existing navigation transaction owns
 // the eventual commit. Every pending callback is fenced by this generation.
 export class LayeredPageTurnController {
@@ -76,7 +133,6 @@ export class LayeredPageTurnController {
         this.generation = 0
         this.progress = 0
         this.direction = 1
-        this.suppressClickUntil = 0
         this.bind(renderer, this.lifetime.signal)
         renderer.addEventListener('document-committed', () => this.bindDocument(), { signal: this.lifetime.signal })
         // An unclaimed mouse press has no capture. Its release can land on
@@ -110,6 +166,7 @@ export class LayeredPageTurnController {
         const pointer = this.pointer
         // Clear ownership first: releasing capture can deliver a loss event.
         this.pointer = undefined
+        pointer?.awaitDragRelease?.()
         try {
             if (pointer?.target?.hasPointerCapture?.(pointer.id)) {
                 pointer.target.releasePointerCapture(pointer.id)
@@ -146,7 +203,7 @@ export class LayeredPageTurnController {
     bind(target, signal) {
         target.addEventListener('pointerdown', event => {
             if (!event.isPrimary) { this.cancel(); return }
-            this.suppressClickUntil = 0
+            if (this.pointer && this.pointer.id !== event.pointerId) this.cancel()
             if (event.button !== 0 || this.explicitTurn || this.committing || this.renderer.scrolled || this.renderer.navigationInFlight
                 || this.inputControl(event.target) || this.selected()
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
@@ -177,6 +234,7 @@ export class LayeredPageTurnController {
                 pointer.base = this.direction * this.progress
                 this.interrupt()
                 pointer.claimed = true
+                pointer.awaitDragRelease = guardDragClick(pointer, this.env)
                 this.capturePointer(pointer.target, event.pointerId)
             }
             event.preventDefault()
@@ -189,7 +247,6 @@ export class LayeredPageTurnController {
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
                 this.move(this.pointerProgress(pointer, event))
-                this.suppressClickUntil = this.env.performance.now() + 500
                 this.settle(this.progress >= 0.5)
             }
         }, { signal })
@@ -208,20 +265,12 @@ export class LayeredPageTurnController {
         target.addEventListener('touchstart', event => {
             if (event.touches.length > 1) this.cancel()
         }, { signal, passive: true })
-        target.addEventListener('click', event => {
-            if (this.env.performance.now() < this.suppressClickUntil) {
-                this.suppressClickUntil = 0
-                event.preventDefault()
-                event.stopImmediatePropagation()
-            }
-        }, { signal, capture: true })
         target.addEventListener('wheel', event => {
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
                 || this.selected() || this.pointer || this.explicitTurn || this.committing
                 || this.renderer.scrolled || this.renderer.navigationInFlight
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
-            const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode,
-                this.width(), this.renderer.pageTurnDirection)
+            const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
             if (!Number.isFinite(delta) || delta === 0 || wheelTargetCanScroll(event, this.renderer.getContents()[0]?.doc)) return
             event.preventDefault()
             this.interrupt()

@@ -668,6 +668,25 @@ class LayeredPageTurnTests(unittest.TestCase):
                 self.assertEqual(result['commits'], [1])
                 self.assertEqual(result['index'], 1)
 
+    def test_horizontal_wheel_direction_matches_instant_and_slide(self):
+        for rtl in [False, True]:
+            for style in ['instant', 'slide']:
+                for start, target, delta in [(0, 1, -300), (1, 0, 300)]:
+                    with self.subTest(rtl=rtl, style=style, start=start):
+                        page = self.open_reader(rtl=rtl, page_turn=style)
+                        if start:
+                            page.evaluate('paginator.goTo({index:1,anchor:()=>0})')
+                            wait_for_reader(page, 'paginator.displayedIndex === 1')
+                        page.evaluate("""delta => {
+                            commits.length = 0;
+                            paginator.dispatchEvent(new WheelEvent('wheel', {
+                                deltaX: delta, bubbles: true, cancelable: true,
+                            }));
+                        }""", delta)
+                        wait_for_reader(page, f'paginator.displayedIndex === {target}'
+                            ' && !paginator.navigationInFlight && !paginator.pageTurnPreviewActive')
+                        self.assertEqual(page.evaluate('commits'), [target])
+
     def test_renderer_capabilities_match_reflowable_and_fixed_layout(self):
         page = self.open_reader()
         self.assertEqual(page.evaluate('paginator.supportedPageTurnStyles'), ['instant', 'slide'])

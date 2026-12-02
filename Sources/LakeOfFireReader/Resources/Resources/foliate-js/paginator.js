@@ -18,7 +18,7 @@ import {
     scrolledPageTurnDecision as manabiScrolledPageTurnDecision,
     shouldSuppressPostPageTurnDuplicate as manabiShouldSuppressPostPageTurnDuplicate,
 } from './paginator-decisions.js'
-import { LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry } from './layered-page-turn.js'
+import { horizontalWheelPageDelta, LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry } from './layered-page-turn.js'
 import {
     createPageTurnPreviewSurface,
     paintPageTurnPreview,
@@ -4389,14 +4389,12 @@ export class Paginator extends HTMLElement {
         if (this.#wheelArmed && Math.abs(e.deltaX) > TRIGGER_THRESHOLD) {
             this.#wheelArmed = false;
             this.#wheelCooldown = true;
-            this.#dispatchForegroundPageTurnActivity(this.#logicalDirectionForSwipeDelta(e.deltaX, 'wheel'), {
-                input: 'wheel',
-                source: 'paginator.wheel',
-            });
-            if (e.deltaX > 0) {
-                await this.prev();
-            } else {
+            const direction = this.#logicalDirectionForSwipeDelta(e.deltaX, 'wheel');
+            this.#dispatchForegroundPageTurnActivity(direction, { input: 'wheel', source: 'paginator.wheel' });
+            if (direction === 'forward') {
                 await this.next();
+            } else {
+                await this.prev();
             }
             if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
             this.#updateSwipeChevron(e.deltaX, TRIGGER_THRESHOLD, { input: 'wheel' })
@@ -5028,7 +5026,7 @@ export class Paginator extends HTMLElement {
     }
     #logicalDirectionForSwipeDelta(dx, input = 'touch') {
         if (dx === 0) return null;
-        if (input === 'wheel') return dx > 0 ? 'backward' : 'forward';
+        if (input === 'wheel') return horizontalWheelPageDelta(dx) < 0 ? 'backward' : 'forward';
         const swipedLeft = dx < 0;
         return this.bookDir === 'rtl'
             ? (swipedLeft ? 'backward' : 'forward')
