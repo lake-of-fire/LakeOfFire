@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import LakeOfFireWeb
@@ -172,6 +173,14 @@ private final class ReaderReadabilityOwnerLifetime: @unchecked Sendable {
         return isCurrent
     }
 
+    func commitWhileCurrent(_ commit: () throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try Task.checkCancellation()
+        guard isCurrent else { throw CancellationError() }
+        try commit()
+    }
+
     func withdraw() {
         lock.lock()
         isCurrent = false
@@ -205,6 +214,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     private var lastNavigationVisibilityEvent: NavigationVisibilityEvent?
     private var lastNonEBookReaderProgress: (url: URL, fractionalCompletion: Float)?
     private let trackingSizeHistoryLimit = 10
+    let objectWillChange = ObservableObjectPublisher()
     private var readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
     internal private(set) var automaticReadabilityTask: Task<Void, Never>?
 
@@ -266,6 +276,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         let caller: WebViewScriptCaller
         let binding: WebViewScriptCaller.JavaScriptBindingToken
         let permitsMutation: @Sendable () -> Bool
+        let publicationFence: ReaderContentPublicationFence
         let isCurrent: @MainActor () -> Bool
     }
 
@@ -296,8 +307,14 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 && self.documentIsStillCurrent(expectedURL)
         }
         guard isCurrent() else { return nil }
-        return ReadabilityReceipt(caller: caller, binding: binding,
-                                  permitsMutation: permitsMutation, isCurrent: isCurrent)
+        let publicationFence: ReaderContentPublicationFence = { commit in
+            try ownerLifetime.commitWhileCurrent {
+                guard bindingIsCurrent(), selectionIsCurrent() else { throw CancellationError() }
+                try commit()
+            }
+        }
+        return ReadabilityReceipt(caller: caller, binding: binding, permitsMutation: permitsMutation,
+                                  publicationFence: publicationFence, isCurrent: isCurrent)
     }
 
     private func scheduleAutomaticReadability(
@@ -352,7 +369,78 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         urlsMatchWithoutHash(expectedURL, readerViewModel.state.pageURL)
     }
     
-    lazy var webViewMessageHandlers = {
+    func handleRSSURLs(
+        _ reportedPairs: [[String]],
+        windowURL: URL?,
+        frameMainDocumentURL: URL?,
+        frameRequestURL: URL? = nil,
+        isMainFrame: Bool,
+        binding: WebViewScriptCaller.JavaScriptBindingToken?,
+        storage: ReaderContentLoader.MutationStorage
+    ) async -> ReaderContentMutationOutcome? {
+        guard let windowURL,
+              ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
+                claimedURL: windowURL,
+                frameMainDocumentURL: frameMainDocumentURL,
+                frameRequestURL: frameRequestURL,
+                currentPageURL: readerViewModel.state.pageURL,
+                requiresMainFrame: true,
+                isMainFrame: isMainFrame
+              ),
+              let receipt = captureReadabilityReceipt(binding: binding, expectedURL: windowURL) else { return nil }
+        let pairs: [(URL, String)] = reportedPairs.prefix(10).compactMap { pair in
+            guard let rawURL = pair.first, let url = URL(string: rawURL) else { return nil }
+            return (url, pair.last ?? rawURL)
+        }
+        let urls = pairs.map { $0.0 }
+        let titles = pairs.map { $0.1 }
+        let isRSSAvailable = !urls.isEmpty
+        return await ReaderContentLoader.updateContentWithOutcome(
+            url: windowURL,
+            storage: storage,
+            createsHistoryIfMissing: (windowURL.scheme == "https" || windowURL.scheme == "http") && isRSSAvailable,
+            permitsCommit: receipt.permitsMutation,
+            publicationFence: receipt.publicationFence,
+            validateAuthority: {}
+        ) { object in
+            // FeedEntry derives these values from its imported Feed; only
+            // Reader representations own persisted discovery metadata.
+            guard !(object is FeedEntry),
+                  Array(object.rssURLs) != urls
+                    || Array(object.rssTitles) != titles
+                    || object.isRSSAvailable != isRSSAvailable else { return false }
+            object.rssURLs.removeAll()
+            object.rssTitles.removeAll()
+            object.rssURLs.append(objectsIn: urls)
+            object.rssTitles.append(objectsIn: titles)
+            object.isRSSAvailable = isRSSAvailable
+            return true
+        }
+    }
+
+    var webViewMessageHandlers: WebViewMessageHandlers {
+        let installedOwner = readabilityOwnerLifetime
+        return sharedWebViewMessageHandlers + WebViewMessageHandlers([
+            ("rssURLs", { @MainActor [weak self] message in
+                // A callback queued by the previous installation must not
+                // recapture a successor when the same URL and binding survive.
+                guard let self, installedOwner.permitsCommit(),
+                      let result = RSSURLsMessage(fromMessage: message) else { return }
+                let account = readerModeViewModel.readerAccountSessionAccess.map { ($0, $0.snapshot) }
+                let outcome = await handleRSSURLs(
+                    result.rssURLs, windowURL: result.windowURL,
+                    frameMainDocumentURL: message.mainDocumentURL, frameRequestURL: message.requestURL,
+                    isMainFrame: message.isMainFrame, binding: message.javaScriptBindingToken,
+                    storage: .capture(account: account)
+                )
+                if let outcome, !outcome.cancelledBeforeCommit, let error = outcome.errorMessage {
+                    print(error)
+                }
+            })
+        ])
+    }
+
+    private lazy var sharedWebViewMessageHandlers = {
         WebViewMessageHandlers([
             ("readerConsoleLog", { [weak self] message in
                 guard let self else { return }
@@ -947,44 +1035,6 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
             //                    debugPrint(result)
             //                }
             //            },
-            ("rssURLs", { @MainActor [weak self] message in
-                guard let self else { return }
-                do {
-                    guard let result = RSSURLsMessage(fromMessage: message) else { return }
-                    guard let windowURL = result.windowURL,
-                          ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-                            claimedURL: windowURL,
-                            frameMainDocumentURL: message.frameInfo.request.mainDocumentURL,
-                            currentPageURL: readerViewModel.state.pageURL,
-                            requiresMainFrame: true,
-                            isMainFrame: message.frameInfo.isMainFrame
-                          ),
-                          let _ = try await contentForWindowURL(windowURL, source: "rssURLs"),
-                          documentIsStillCurrent(windowURL) else { return }
-                    let pairs = result.rssURLs.prefix(10)
-                    let urls = pairs.compactMap { $0.first }.compactMap { URL(string: $0) }
-                    let titles = pairs.map { $0.last ?? $0.first ?? "" }
-                    guard documentIsStillCurrent(windowURL) else { return }
-                    try await ReaderContentLoader.updateContent(url: windowURL) { object in
-                        let existingURLs = Array(object.rssURLs)
-                        let existingTitles = Array(object.rssTitles)
-                        let isRSSAvailable = !urls.isEmpty
-                        guard existingURLs != urls
-                            || existingTitles != titles
-                            || object.isRSSAvailable != isRSSAvailable else {
-                            return false
-                        }
-                        object.rssURLs.removeAll()
-                        object.rssTitles.removeAll()
-                        object.rssURLs.append(objectsIn: urls)
-                        object.rssTitles.append(objectsIn: titles)
-                        object.isRSSAvailable = isRSSAvailable
-                        return true
-                    }
-                } catch {
-                    print(error)
-                }
-            }),
             ("pageMetadataUpdated", { @MainActor [weak self] message in
                 guard let self else { return }
                 do {
@@ -1205,9 +1255,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         colorScheme: ColorScheme,
         mediaLanguageIdentifier: String? = nil
     ) {
-        if self.scriptCaller !== scriptCaller || self.readerContent !== readerContent
+        let didReplaceOwner = self.scriptCaller !== scriptCaller || self.readerContent !== readerContent
             || self.readerViewModel !== readerViewModel || self.readerModeViewModel !== readerModeViewModel
-            || self.navigator !== navigator {
+            || self.navigator !== navigator
+        if didReplaceOwner {
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
             automaticReadabilityTask?.cancel()
@@ -1225,6 +1276,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         self.ebookOpeningPreparer = ebookOpeningPreparer
         self.colorScheme = colorScheme
         self.mediaLanguageIdentifier = mediaLanguageIdentifier
+        if didReplaceOwner { objectWillChange.send() }
     }
     
     // MARK: Readability
