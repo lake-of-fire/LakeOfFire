@@ -2040,6 +2040,12 @@ public class ReaderModeViewModel: ObservableObject {
         if (prior?.root === root && BigInt(prior.requestSequence ?? '0') >= BigInt(fontRequestSequence)) return false;
         """
 
+    static let managedFontFirstPaintReleaseCondition = """
+        ownsStyle()
+            && root.dataset.mnbFontFirstPaint === 'pending'
+            && faces.some(face => face.status === 'loaded')
+        """
+
     func bindManagedFontsToPreparedReaderDocument(
         pageURL: URL, scriptCaller: WebViewScriptCaller, navigator: WebViewNavigator
     ) {
@@ -2151,10 +2157,14 @@ public class ReaderModeViewModel: ObservableObject {
                 style.addEventListener('load', async () => {
                     if (!ownsStyle()) return;
                     const family = routedFamilies[root.dataset.mnbInjectedFontFamily];
+                    let faces = [];
                     if (family && document.fonts?.load) {
-                        try { await document.fonts.load('1em ' + JSON.stringify(family), '日本語'); } catch (_) {}
+                        try { faces = await document.fonts.load('1em ' + JSON.stringify(family), '日本語'); } catch (_) {}
                     }
                     if (!ownsStyle()) return;
+                    if (\(Self.managedFontFirstPaintReleaseCondition)) {
+                        (\(releaseReaderFontFirstPaintJavaScript))(root);
+                    }
                     try { globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('managed-font-refresh'); } catch (_) {}
                     window.dispatchEvent(new Event('resize'));
                 }, { once: true });

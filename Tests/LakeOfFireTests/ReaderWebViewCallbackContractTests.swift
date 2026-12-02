@@ -1582,6 +1582,40 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             "A replacement document owns a distinct installation sequence")
     }
 
+    func testManagedFontRefreshReleasesFirstPaintOnlyForLoadedCurrentFace() throws {
+        let context = try XCTUnwrap(JSContext())
+        let result = try XCTUnwrap(context.evaluateScript("""
+            const root = { dataset: { mnbFontFirstPaint: 'pending', mnbFontPending: '1', mnbFontReady: '0' } };
+            const document = { documentElement: root };
+            const Event = function(type) { this.type = type; };
+            root.dispatchEvent = event => { root.lastEvent = event.type; };
+            const release = (owns, faces) => {
+                const ownsStyle = () => owns;
+                const shouldRelease = \(ReaderModeViewModel.managedFontFirstPaintReleaseCondition);
+                if (shouldRelease) { (\(releaseReaderFontFirstPaintJavaScript))(root); }
+                return shouldRelease;
+            };
+            const loaded = release(true, [{ status: 'loaded' }]);
+            const loadedState = root.dataset.mnbFontFirstPaint === 'revealed'
+                && !root.dataset.mnbFontPending && root.dataset.mnbFontReady === '1'
+                && root.lastEvent === 'manabi-reader-font-first-paint-settled';
+            root.dataset.mnbFontFirstPaint = 'pending';
+            root.dataset.mnbFontPending = '1';
+            root.dataset.mnbFontReady = '0';
+            const missing = release(true, []);
+            const missingStayedPending = root.dataset.mnbFontFirstPaint === 'pending';
+            const retired = release(false, [{ status: 'loaded' }]);
+            return { loaded, loadedState, missing, missingStayedPending, retired,
+                retiredStayedPending: root.dataset.mnbFontFirstPaint === 'pending' };
+            """).toDictionary() as? [String: Any])
+        XCTAssertEqual((result["loaded"] as? NSNumber)?.boolValue, true)
+        XCTAssertEqual((result["loadedState"] as? NSNumber)?.boolValue, true)
+        XCTAssertEqual((result["missing"] as? NSNumber)?.boolValue, false)
+        XCTAssertEqual((result["missingStayedPending"] as? NSNumber)?.boolValue, true)
+        XCTAssertEqual((result["retired"] as? NSNumber)?.boolValue, false)
+        XCTAssertEqual((result["retiredStayedPending"] as? NSNumber)?.boolValue, true)
+    }
+
     func testSharedFontInjectionCannotAdoptReplacementBinding() async throws {
         let viewModel = ReaderModeViewModel()
         let caller = WebViewScriptCaller()
