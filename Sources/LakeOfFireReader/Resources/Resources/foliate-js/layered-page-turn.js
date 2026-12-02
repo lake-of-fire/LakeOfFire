@@ -236,8 +236,15 @@ export class LayeredPageTurnController {
     }
     bind(target, signal) {
         target.addEventListener('pointerdown', event => {
-            if (!event.isPrimary) { this.cancel(); return }
-            if (this.pointer && this.pointer.id !== event.pointerId) this.cancel()
+            const pointer = this.pointer
+            if (pointer) {
+                // Ignore unrelated presses while another input owns the
+                // gesture. Only a second touch interrupts an owned touch drag.
+                if (pointer.type === 'touch' && event.pointerType === 'touch'
+                    && !event.isPrimary && pointer.id !== event.pointerId) this.cancel()
+                return
+            }
+            if (!event.isPrimary) return
             if (event.button !== 0 || this.explicitTurn || this.committing || this.renderer.scrolled || this.renderer.navigationInFlight
                 || this.inputControl(event.target) || this.selected()
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
@@ -284,7 +291,7 @@ export class LayeredPageTurnController {
         let touchIdentifier
         target.addEventListener('touchstart', event => {
             touchIdentifier = event.touches.length === 1 ? event.touches[0].identifier : undefined
-            if (event.touches.length > 1) this.cancel()
+            if (event.touches.length > 1 && this.pointer?.type === 'touch') this.cancel()
         }, { signal, passive: true })
         target.addEventListener('touchmove', event => {
             const pointer = this.pointer

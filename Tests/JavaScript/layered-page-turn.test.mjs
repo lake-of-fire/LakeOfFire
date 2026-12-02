@@ -168,6 +168,47 @@ test('other pointer cancellation cannot cancel the current drag', async () => {
     f.controller.destroy()
 })
 
+test('an unrelated right-click cannot cancel an owned touch drag', async () => {
+    const f = fixture()
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    f.pointer('pointerdown', 200, 0, {
+        pointerId: 2, pointerType: 'mouse', isPrimary: true, button: 2,
+    })
+    assert.equal(f.controller.active, true)
+    assert.equal(f.turns[0].cancelled, false)
+    f.pointer('pointerup', 100)
+    await f.flush()
+    await f.frame()
+    assert.equal(f.turns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('a second touch cancels only the owned drag and a fresh touch can turn', async () => {
+    const f = fixture()
+    f.touch('touchstart', [[4, 700, 0]])
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    assert.equal(f.controller.active, true)
+    f.touch('touchstart', [[4, 100, 0], [5, 120, 10]])
+    assert.equal(f.controller.active, false)
+    assert.equal(f.turns[0].cancelled, true)
+    assert.equal(f.turns[0].commits.length, 0)
+
+    f.touch('touchstart', [[6, 700, 0]])
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    assert.equal(f.controller.active, true)
+    f.pointer('pointerup', 100)
+    await f.flush()
+    await f.frame()
+    assert.equal(f.turns[1].commits.length, 1)
+    f.controller.destroy()
+})
+
 test('forward and backward sheet poses mirror for RTL at quarter, half and three-quarter displacement', () => {
     for (const progress of [0, .25, .5, .75, 1]) {
         for (const direction of [-1, 1]) {
@@ -361,6 +402,23 @@ test('an explicit turn can navigate with selected text without clearing it durin
     await f.frame()
     assert.equal(await result, true)
     assert.deepEqual(f.turns[0].commits, [{ allowBookEndcap: false }])
+    f.controller.destroy()
+})
+
+test('multitouch does not cancel explicit turn preparation or lose its receipt', async () => {
+    const f = fixture({ deferred: true })
+    const options = { allowBookEndcap: false }
+    const result = f.controller.turn(1, options)
+    await f.flush()
+    assert.equal(f.turns.length, 1)
+    f.touch('touchstart', [[4, 100, 0], [5, 120, 10]])
+    assert.equal(f.controller.explicitTurn, true)
+    assert.equal(f.turns[0].cancelled, false)
+    f.release()
+    await f.flush()
+    await f.frame()
+    assert.equal(await result, true)
+    assert.deepEqual(f.turns[0].commits, [options])
     f.controller.destroy()
 })
 
