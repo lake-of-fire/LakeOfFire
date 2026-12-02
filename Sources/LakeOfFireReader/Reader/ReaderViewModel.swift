@@ -20,7 +20,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
     private static var inFlightContentTasks: [String: Task<(any ReaderContentProtocol)?, Error>] = [:]
 
     public var navigator: WebViewNavigator?
-    @Published public var state: WebViewState = .empty
+    @Published public var state: WebViewState = .empty {
+        didSet {
+            if oldValue.pageURL != state.pageURL { setEbookPageTurnStyles([]) }
+        }
+    }
+    @Published public private(set) var ebookPageTurnStyles: [String] = []
     @Published public private(set) var ebookViewerLoadedProbeSummary: String?
     @Published public private(set) var ebookChromeInsetsResyncID: UInt64 = 0
     @Published public private(set) var ebookNativeOverlayPercentLabel: String = ""
@@ -66,6 +71,15 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
         ebookViewerLoadedProbeSummary = summary
+        if summary == nil { setEbookPageTurnStyles([]) }
+    }
+
+    @MainActor
+    public func setEbookPageTurnStyles(_ styles: [String]) {
+        let supportedStyles = ["instant", "slide"].filter { styles.contains($0) }
+        if ebookPageTurnStyles != supportedStyles {
+            ebookPageTurnStyles = supportedStyles
+        }
     }
 
     @MainActor

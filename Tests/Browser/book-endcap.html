@@ -23,7 +23,7 @@ const long = parameters.get('long') === 'true'
 const body = `<p>${'昨日の午後、図書館で本を読みました。 '.repeat(long ? 100 : 2)}</p>`
 const urls = [0,1,2].map(i => URL.createObjectURL(new Blob([
     `<html><head><meta name="viewport" content="width=800,height=1000"><style>
-    html {writing-mode:${vertical?'vertical-rl':'horizontal-tb'}}
+    html {writing-mode:${parameters.get('verticalLR') === 'true' ? 'vertical-lr' : vertical ? 'vertical-rl' : 'horizontal-tb'}}
     body{font:20px/1.6 serif} p{margin:0 24px}
     </style></head><body>${body}</body></html>`
 ], {type:'text/html'})))

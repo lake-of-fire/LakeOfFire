@@ -8462,6 +8462,7 @@ class Reader {
     }
     #postVisiblePageLookupTargets(doc, result, reason = 'unspecified', shouldPost = true) {
         if (!shouldPost) return null;
+        if (this.view?.renderer?.pageTurnPreviewActive) return null;
         // A delayed callback must never publish after its iframe stops being
         // the renderer's committed displayed document.
         if (getCurrentRendererDocument(this.view?.renderer, doc) !== doc) return null;
@@ -9338,10 +9339,25 @@ class Reader {
         if (typeof window.initialLayoutMode !== 'undefined') {
             this.view.renderer.setAttribute('flow', window.initialLayoutMode)
         }
+        // Flow determines whether Slide is supported. Admit the preference
+        // only after the renderer knows its initial layout mode.
+        applyViewerPageTurnStyle(this.view, globalThis.__manabiEbookPageTurnStyle ?? 'slide');
+        this.#listen(this.view.renderer, 'pageturnpreviewstart', () => {
+            // Native hit rectangles describe the stationary committed sheet.
+            // Retire them while it moves, then republish from the same sidecar
+            // on cancellation or the newly committed sidecar on completion.
+            this.#invalidateVisiblePageSegmentSnapshot('page-turn-swipe-intent');
+        });
+        this.#listen(this.view.renderer, 'pageturnpreviewend', () => {
+            this.refreshNativeLookupHitTargets('slide-preview-ended');
+        });
         this.#installVisibleRendererGoToGuard();
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
+        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc } }) => {
+            this.#prepareDocumentLayout(doc, 'slide-preview');
+        })
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
         this.#listen(this.view, 'relocate', this.#onRelocate.bind(this))
@@ -11319,6 +11335,32 @@ class Reader {
         this.#applyHideNavigationDueToScrollToBookContent(this.navHUD?.hideNavigationDueToScroll === true, 'reader.didDisplay');
         this.#scheduleInitialPaginatorSettle('did-display');
     }
+    #prepareDocumentLayout(doc, reason) {
+        applyLayoutSettingsToEbookDocument(doc);
+        applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, reason);
+        applyNavigationHiddenStateToEbookDocument(doc, reason);
+        if (!isCacheWarmerDocument(doc)) {
+            classifySingleMediaDocumentForInitialLayout(doc, reason);
+        }
+        // Foliate fires document load before the paginator has rendered/columnized the
+        // content. Running visible-segment sampling here forces layout, finds no
+        // candidates, and cannot safely clear loading. The didDisplay path performs
+        // the real visible-content pass after render.
+        try {
+            window.manabiForwardReaderFontToEbookDocuments?.(reason, doc);
+        } catch {
+        }
+        try {
+            window.manabiApplyReaderThemeToEbookDocuments?.(reason, doc);
+        } catch (_error) {}
+        try {
+            window.manabiApplyReaderFontSizeToEbookDocuments?.(reason, doc);
+        } catch {
+        }
+        if (!isCacheWarmerDocument(doc)) {
+            normalizeManabiSegmentWhitespace(doc);
+        }
+    }
     #onLoad({
         detail: {
             doc,
@@ -11330,30 +11372,7 @@ class Reader {
         const scope = this.#beginDocumentScope({ doc, location, index })
         if (!scope) return
         applyStoredChromeInsets('reader.documentLoad');
-        applyLayoutSettingsToEbookDocument(doc);
-        applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, 'document-load');
-        applyNavigationHiddenStateToEbookDocument(doc, 'document-load');
-        if (!isCacheWarmerDocument(doc)) {
-            classifySingleMediaDocumentForInitialLayout(doc, 'document-load');
-        }
-        // Foliate fires document load before the paginator has rendered/columnized the
-        // content. Running visible-segment sampling here forces layout, finds no
-        // candidates, and cannot safely clear loading. The didDisplay path performs
-        // the real visible-content pass after render.
-        try {
-            window.manabiForwardReaderFontToEbookDocuments?.('document-load', doc);
-        } catch {
-        }
-        try {
-            window.manabiApplyReaderThemeToEbookDocuments?.('document-load', doc);
-        } catch (_error) {}
-        try {
-            window.manabiApplyReaderFontSizeToEbookDocuments?.('document-load', doc);
-        } catch {
-        }
-        if (!isCacheWarmerDocument(doc)) {
-            normalizeManabiSegmentWhitespace(doc);
-        }
+        this.#prepareDocumentLayout(doc, 'document-load');
         if (doc?.fonts?.ready?.then) {
             doc.fonts.ready.then(() => {
                 this.#refreshCommittedDocumentAfterFonts(scope, 'document.fonts-ready');
@@ -12489,6 +12508,19 @@ class Reader {
 //else dropTarget.style.visibility = 'visible'
 
 
+function applyViewerPageTurnStyle(view, style) {
+    view?.renderer?.setPageTurnStyle?.(style);
+    // Fixed layout/cache warmers can decline Slide. Only expand paper for a
+    // renderer that actually enabled it, including after a new book is opened.
+    view?.toggleAttribute('data-slide-pages', view?.renderer?.getAttribute('page-turn') === 'slide');
+}
+
+window.setEbookViewerPageTurnStyle = (style) => {
+    const normalized = style === 'instant' ? 'instant' : 'slide';
+    globalThis.__manabiEbookPageTurnStyle = normalized;
+    applyViewerPageTurnStyle(globalThis.reader?.view, normalized);
+};
+
 window.setEbookViewerLayout = (layoutMode) => {
     const normalizedLayoutMode = typeof layoutMode === 'string' && layoutMode.length > 0 ? layoutMode : 'paginated';
     if (globalThis.__manabiEbookViewerLayoutMode === normalizedLayoutMode) {
@@ -12536,6 +12568,7 @@ window.loadEBook = ({
     url,
     packageSessionID = null,
     layoutMode,
+    pageTurnStyle,
     initialRestore,
     readerPresentationState,
 }) => {
@@ -12750,6 +12783,7 @@ window.loadEBook = ({
     } catch (_error) {}
     let reader = new Reader()
     globalThis.reader = reader
+    if (pageTurnStyle !== undefined) window.setEbookViewerPageTurnStyle(pageTurnStyle);
     const isCurrentLoad = () => globalThis.manabiLoadEBookToken === loadToken
         && globalThis.__manabiLoadRestoreMailbox === loadRestoreMailbox
         && globalThis.reader === reader
@@ -12956,6 +12990,7 @@ window.loadEBook = ({
                     }) ?? null;
                     window.webkit.messageHandlers.ebookViewerLoaded.postMessage({
                         topWindowURL: window.top.location.href,
+                        pageTurnStyles: reader.view?.renderer?.supportedPageTurnStyles ?? ['instant'],
                         probe,
                         initialRestoreResult,
                         initialRestoreHandled: initialRestoreResult?.restoreSatisfied ?? false,

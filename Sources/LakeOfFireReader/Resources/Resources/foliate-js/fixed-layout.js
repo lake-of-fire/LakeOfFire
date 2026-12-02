@@ -160,6 +160,7 @@ export class FixedLayout extends HTMLElement {
     get navigationInFlight() {
         return this.#navigationTransaction !== null
     }
+    get supportedPageTurnStyles() { return ['instant'] }
     #finishNavigation(transaction) {
         transaction?.cancellationListeners?.clear?.()
         if (this.#navigationTransaction === transaction) {

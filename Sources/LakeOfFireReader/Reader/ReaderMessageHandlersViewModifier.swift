@@ -1171,6 +1171,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             var loadArguments: [String: any Sendable] = [
                                 "url": loaderURL.absoluteString,
                                 "layoutMode": defaults.string(forKey: "ebookViewerLayout") ?? "paginated",
+                                "pageTurnStyle": defaults.string(forKey: "ebookPageTurnStyle") ?? "slide",
                                 "readerPresentationState": readerPresentationState,
                                 "packageSessionID":
                                     preparedOpen?.packageSessionID ?? NSNull(),
@@ -1186,6 +1187,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                     url,
                                     packageSessionID,
                                     layoutMode,
+                                    pageTurnStyle,
                                     initialRestore,
                                     readerPresentationState
                                 });
