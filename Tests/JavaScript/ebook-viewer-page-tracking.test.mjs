@@ -9,6 +9,7 @@ import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkRead
 import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { ebookProgressFractionForRelocate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-reading-progress.js'
 import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
+import { createReaderProgressScrubController } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/reader-progress-scrub.js'
 
 // Evaluate the complete shipping Reader class. Only the module/startup adapter
 // and DOM/native collaborators are replaced; no command or render method is
@@ -139,6 +140,14 @@ function fixture({ realCoordinator = false, onControl, deferProgressPosts = fals
     }; Reader`, context)
     const reader = new Reader()
     context.reader = reader
+    context.nativeProgressScrub = createReaderProgressScrubController({
+        getReader: () => context.reader,
+        navigate: (view, fraction, relocationID, isCurrent, signal) => isCurrent()
+            && view.goToFraction(fraction, { relocationID, signal }),
+        onRelease: cancel => context.markRestorePositionSaveUserInput(
+            cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit'
+        ),
+    })
     // Startup adapter for the actual shipping native scrub entrypoint.
     vm.runInContext(source.slice(source.indexOf('window.manabiBeginReaderProgressScrub ='),
         source.indexOf('\nwindow.manabiEndReaderProgressScrub =')), context)
@@ -1434,7 +1443,8 @@ test('grabbing native progress scrub without movement revokes old Mark movement 
     f.reader.navHUD = { scrubSession: { active: false },
         getCurrentLocationDescriptor: () => ({ fraction: 0.5 }),
         beginProgressScrubSession() { beginnings++; this.scrubSession.active = true } }
-    assert.equal(f.context.manabiBeginReaderProgressScrub(), true)
+    const owner = { sheetID: 'sheet-fixture-1', ownerID: 'owner-fixture-1' }
+    assert.equal(f.context.manabiBeginReaderProgressScrub(owner.sheetID, owner.ownerID), true)
     assert.equal(beginnings, 1)
     assert.equal(originalNavigation(), false)
     assert.equal(f.deliver(), true)
@@ -1442,6 +1452,6 @@ test('grabbing native progress scrub without movement revokes old Mark movement 
     assert.deepEqual(Array.from(f.reader.articleReadingProgress.readSegmentIdentifiers), ['current-page-segment'])
     assert.deepEqual(f.moves, [])
     const afterBegin = captureVisibleMarkReadNavigation(f.doc)
-    assert.equal(f.context.manabiBeginReaderProgressScrub(), true)
+    assert.equal(f.context.manabiBeginReaderProgressScrub(owner.sheetID, owner.ownerID), true)
     assert.equal(afterBegin(), true, 'A duplicate begin does not become a new navigation intent')
 })
