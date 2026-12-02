@@ -311,6 +311,7 @@ public struct ReaderContentHorizontalList<C: ReaderContentProtocol, EmptyState: 
     let postSortTransform: (@ReaderContentListActor ([C]) -> [C])?
 
     @StateObject private var viewModel = ReaderContentListViewModel<C>()
+    @State private var contentsReloadTask: Task<Void, Never>?
     @ScaledMetric(relativeTo: .headline) private var maxCellHeight: CGFloat = 130
     @Environment(\.controlSize) private var controlSize
     var contentFilter: (@ReaderContentListActor (Int, C) async throws -> Bool) = { @ReaderContentListActor _, _ in true }
@@ -371,8 +372,14 @@ public struct ReaderContentHorizontalList<C: ReaderContentProtocol, EmptyState: 
                 postSortTransform: postSortTransform
             )
         }
-        .onChange(of: contents, debounceTime: 0.1) { contents in
-            Task { @MainActor in
+        .onChange(of: contents) { _, contents in
+            contentsReloadTask?.cancel()
+            contentsReloadTask = Task { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                } catch {
+                    return
+                }
                 try? await viewModel.load(
                     contents: contents,
                     contentFilter: contentFilter,
@@ -380,6 +387,10 @@ public struct ReaderContentHorizontalList<C: ReaderContentProtocol, EmptyState: 
                     postSortTransform: postSortTransform
                 )
             }
+        }
+        .onDisappear {
+            contentsReloadTask?.cancel()
+            contentsReloadTask = nil
         }
     }
 
