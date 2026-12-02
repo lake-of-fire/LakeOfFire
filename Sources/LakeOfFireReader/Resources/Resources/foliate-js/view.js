@@ -199,9 +199,10 @@ export class View extends HTMLElement {
                 this.renderer === renderer && this.#openGeneration === openGeneration,
         })
     }
-    async #navigateAndPush(operation, state) {
+    async #navigateAndPush(operation, state, signal) {
+        if (signal?.aborted) return false
         const result = await this.#runRendererNavigation(operation)
-        if (!rendererNavigationAccepted(result)) return false
+        if (signal?.aborted || !rendererNavigationAccepted(result)) return false
         this.history.pushState(state)
         return true
     }
@@ -665,7 +666,8 @@ export class View extends HTMLElement {
         const [index, anchor] = this.#sectionProgress.getSection(frac)
         return await this.#navigateAndPush(
             renderer => renderer.goTo({ index, anchor }, options),
-            { fraction: frac }
+            { fraction: frac },
+            options.signal
         )
     }
     async select(target, options = {}) {

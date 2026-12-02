@@ -200,13 +200,14 @@ export class NavigationHUD {
         return true;
     }
 
-    requestExplicitRelocateHistoryMutation(source = 'unknown', relocationID = null) {
-        if (this.destroyed) return null;
+    requestExplicitRelocateHistoryMutation(source = 'unknown', relocationID = null, signal = null) {
+        if (this.destroyed || signal?.aborted) return null;
         const resolvedRelocationID = typeof relocationID === 'string'
             && relocationID.length > 0
             ? relocationID
             : `nav-relocate-${++this._explicitRelocateHistoryMutationSequence}`;
         const ownership = { source, relocationID: resolvedRelocationID };
+        if (signal) ownership.signal = signal;
         this._explicitRelocateHistoryMutations.set(resolvedRelocationID, ownership);
         return ownership;
     }
@@ -612,13 +613,14 @@ export class NavigationHUD {
             cancelAnimationFrame(this.rendererSnapshotRefreshHandle);
             this.rendererSnapshotRefreshHandle = null;
         }
-        const explicitRelocateSource =
-            this.#consumeExplicitRelocateHistoryMutation(detail);
+        const explicitRelocateOwnership = this.#explicitRelocateOwnershipForDetail(detail);
+        const explicitRelocateSource = this.#consumeExplicitRelocateHistoryMutation(detail);
         // Invalidate any older section-progress calculation immediately. A newer
         // relocation can await its renderer snapshot before reaching the normal
         // progress refresh, which must not leave the older request able to commit.
         this.sectionProgressRequestToken += 1;
-        const isCurrentRelocate = () => !this.destroyed && relocateSequence === this.relocateSequence;
+        const isCurrentRelocate = () => !this.destroyed && relocateSequence === this.relocateSequence
+            && !explicitRelocateOwnership?.signal?.aborted;
         const locTotal = typeof detail?.location?.total === 'number' ? detail.location.total : null;
         if (locTotal != null && locTotal > 0) {
             this.lastKnownLocationTotal = locTotal;
@@ -653,6 +655,7 @@ export class NavigationHUD {
             await this._refreshRendererSnapshot();
             if (!isCurrentRelocate()) return;
         }
+        if (!isCurrentRelocate()) return;
         this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
         this.lastRelocateDetail = detail;
         this._handleRelocateHistory(detail, explicitRelocateSource);
