@@ -411,6 +411,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         }
         mode.showReaderView(readerContent: reader, scriptCaller: handler.scriptCaller)
         await mode.waitForReaderModeRender(for: url)
+        print("saved-first-paint diagnostic: render-dispatched")
         let generated = try XCTUnwrap(generatedHTML)
         XCTAssertEqual(handler.navigator.debugLoadSnapshot.lastDataLoadBaseURL, url.absoluteString)
 
@@ -477,17 +478,21 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             previousKeyWindow?.makeKeyAndVisible()
 #endif
         }
+        print("saved-first-paint diagnostic: before-load-data")
         webView.load(generated, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: url)
+        print("saved-first-paint diagnostic: after-load-data")
         await fulfillment(of: [loaded, pending], timeout: 10)
+        print("saved-first-paint diagnostic: loaded-and-pending")
         let initialOpacity = try await evaluateJavaScriptWithWebKitRetry(
             in: webView, script: "getComputedStyle(document.body).opacity"
         )
+        print("saved-first-paint diagnostic: initial-opacity-read")
         XCTAssertEqual(initialOpacity as? String, "0")
         XCTAssertFalse(handler.readerViewModel.state.hasReaderRenderReady)
 
         // Keep the actual WebKit stylesheet load and visibility checks. Supply
         // deterministic face settlement on systems without the optional font.
-        _ = try await webView.evaluateJavaScript("""
+        _ = try await evaluateJavaScriptWithWebKitRetry(in: webView, script: """
             document.fonts.load = async (descriptor, text) => {
                 window.firstPaintFontProbe = {
                     descriptor,
@@ -499,6 +504,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 return [{ status: 'loaded' }]
             }
             """)
+        print("saved-first-paint diagnostic: font-probe-installed")
         if testCase == .retiredRoot {
             _ = try await webView.evaluateJavaScript("""
                 (() => {
