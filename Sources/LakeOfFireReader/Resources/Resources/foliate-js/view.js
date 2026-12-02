@@ -363,6 +363,10 @@ export class View extends HTMLElement {
             this.renderer = renderer
             renderer.setAttribute('exportparts', 'head,foot') //,filter')
             this.#listenToRenderer(renderer, 'load', e => this.#onLoad(e.detail))
+            this.#listenToRenderer(renderer, 'pageturnpreviewload', e => {
+                this.#applyDocumentLanguage(e.detail.doc)
+                this.#emit('pageturnpreviewload', e.detail)
+            })
             this.#listenToRenderer(renderer, 'document-committed', e =>
                 this.#emit('document-committed', e.detail))
             this.#listenToRenderer(renderer, 'document-unload', e => {
@@ -489,7 +493,7 @@ export class View extends HTMLElement {
             this.history.replaceState(cfi)
             this.#emit('relocate', this.lastLocation)
             }
-    #onLoad({ doc, location, index }) {
+    #applyDocumentLanguage(doc) {
         const declaredLanguage = getDocumentLanguage(doc)
         const language = languageInfo(declaredLanguage ?? this.language?.canonical)
         // A package fallback cannot overwrite a chapter declaration, including
@@ -498,6 +502,9 @@ export class View extends HTMLElement {
             doc.documentElement.lang = language.canonical
         if (!language.isCJK && language.direction)
             doc.documentElement.dir ||= language.direction
+    }
+    #onLoad({ doc, location, index }) {
+        this.#applyDocumentLanguage(doc)
 
         this.#handleLinks(doc, index)
         this.#emit('load', { doc, location, index })
