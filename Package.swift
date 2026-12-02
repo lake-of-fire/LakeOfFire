@@ -229,6 +229,7 @@ let package = Package(
                 "LakeOfFireContent",
                 "LakeOfFireCore",
                 "LakeOfFireLibrary",
+                "LakeOfFire",
                 "LakeOfFireReader",
                 "LakeOfFireWeb",
                 "LakeOfFireOPDS",
