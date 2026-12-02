@@ -55,13 +55,17 @@ function wheelTargetOwnsScroll(event, doc) {
     for (const element of event.composedPath()) {
         if (element.nodeType !== 1 || element.ownerDocument !== doc
             || element === doc.body || element === doc.documentElement) continue
-        const extent = horizontal ? element.scrollWidth - element.clientWidth : element.scrollHeight - element.clientHeight
-        if (!(extent > 0)) continue
         const style = doc.defaultView.getComputedStyle(element)
         const overflow = horizontal ? style.overflowX : style.overflowY
-        if (overflow !== 'auto' && overflow !== 'scroll' && overflow !== 'overlay') continue
+        const scrollable = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
+        if (!scrollable && overflow !== 'hidden') continue
+        // Hidden scroll containers and containers without remaining range can
+        // still require the wheel event to stop at their boundary.
         const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
         if (boundary === 'contain' || boundary === 'none') return true
+        if (!scrollable) continue
+        const extent = horizontal ? element.scrollWidth - element.clientWidth : element.scrollHeight - element.clientHeight
+        if (!(extent > 0)) continue
         const offset = horizontal ? element.scrollLeft : element.scrollTop
         const negative = horizontal && style.direction === 'rtl'
         const min = negative ? -extent : 0
