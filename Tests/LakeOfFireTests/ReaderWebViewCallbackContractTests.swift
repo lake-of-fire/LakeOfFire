@@ -411,7 +411,6 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         }
         mode.showReaderView(readerContent: reader, scriptCaller: handler.scriptCaller)
         await mode.waitForReaderModeRender(for: url)
-        print("saved-first-paint diagnostic: render-dispatched")
         let generated = try XCTUnwrap(generatedHTML)
         XCTAssertEqual(handler.navigator.debugLoadSnapshot.lastDataLoadBaseURL, url.absoluteString)
 
@@ -443,7 +442,40 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         )
         let controller = WKUserContentController()
         controller.add(nativeFixture, name: "readerDocState")
-        var script = ReaderDocStateUserScript().userScript
+        controller.addUserScript(WKUserScript(source: """
+            document.fonts.load = async (descriptor, text) => {
+                window.firstPaintFontProbe = {
+                    descriptor,
+                    text,
+                    stylesheetLoaded: !!document.getElementById('mnb-custom-fonts-inline')?.sheet,
+                    opacity: getComputedStyle(document.body).opacity,
+                    fontStack: getComputedStyle(document.querySelector('#reader-content p')).fontFamily
+                }
+                return [{ status: 'loaded' }]
+            }
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if testCase == .retiredRoot {
+            controller.addUserScript(WKUserScript(source: """
+                (() => {
+                    const link = document.createElement('link')
+                    link.id = 'mnb-custom-fonts-inline'
+                    link.rel = 'stylesheet'
+                    ;(document.head || document.documentElement).appendChild(link)
+                    const add = link.addEventListener.bind(link)
+                    const remove = link.removeEventListener.bind(link)
+                    window.oldFontLinkListeners = new Map()
+                    link.addEventListener = (type, listener, options) => {
+                        window.oldFontLinkListeners.set(type, listener)
+                        add(type, listener, options)
+                    }
+                    link.removeEventListener = (type, listener, options) => {
+                        if (window.oldFontLinkListeners.get(type) === listener) window.oldFontLinkListeners.delete(type)
+                        remove(type, listener, options)
+                    }
+                })()
+                """, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        let script = ReaderDocStateUserScript().userScript
         controller.addUserScript(script.webKitUserScript)
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
@@ -478,55 +510,13 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             previousKeyWindow?.makeKeyAndVisible()
 #endif
         }
-        print("saved-first-paint diagnostic: before-load-data")
         webView.load(generated, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: url)
-        print("saved-first-paint diagnostic: after-load-data")
         await fulfillment(of: [loaded, pending], timeout: 10)
-        print("saved-first-paint diagnostic: loaded-and-pending")
         let initialOpacity = try await evaluateJavaScriptWithWebKitRetry(
             in: webView, script: "getComputedStyle(document.body).opacity"
         )
-        print("saved-first-paint diagnostic: initial-opacity-read")
         XCTAssertEqual(initialOpacity as? String, "0")
         XCTAssertFalse(handler.readerViewModel.state.hasReaderRenderReady)
-
-        // Keep the actual WebKit stylesheet load and visibility checks. Supply
-        // deterministic face settlement on systems without the optional font.
-        _ = try await evaluateJavaScriptWithWebKitRetry(in: webView, script: """
-            document.fonts.load = async (descriptor, text) => {
-                window.firstPaintFontProbe = {
-                    descriptor,
-                    text,
-                    stylesheetLoaded: !!document.getElementById('mnb-custom-fonts-inline')?.sheet,
-                    opacity: getComputedStyle(document.body).opacity,
-                    fontStack: getComputedStyle(document.querySelector('#reader-content p')).fontFamily
-                }
-                return [{ status: 'loaded' }]
-            }
-            """)
-        print("saved-first-paint diagnostic: font-probe-installed")
-        if testCase == .retiredRoot {
-            _ = try await webView.evaluateJavaScript("""
-                (() => {
-                    // With no href this real link cannot complete a CSS load.
-                    const link = document.createElement('link')
-                    link.id = 'mnb-custom-fonts-inline'
-                    link.rel = 'stylesheet'
-                    document.head.appendChild(link)
-                    const add = link.addEventListener.bind(link)
-                    const remove = link.removeEventListener.bind(link)
-                    window.oldFontLinkListeners = new Map()
-                    link.addEventListener = (type, listener, options) => {
-                        window.oldFontLinkListeners.set(type, listener)
-                        add(type, listener, options)
-                    }
-                    link.removeEventListener = (type, listener, options) => {
-                        if (window.oldFontLinkListeners.get(type) === listener) window.oldFontLinkListeners.delete(type)
-                        remove(type, listener, options)
-                    }
-                })()
-                """)
-        }
         handler.scriptCaller.installBinding(
             ownedBy: owner,
             asyncCaller: { source, arguments, frame, world in
