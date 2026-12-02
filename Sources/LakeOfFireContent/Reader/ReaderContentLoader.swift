@@ -896,6 +896,7 @@ public struct ReaderContentLoader {
     public static func updateContentWithOutcome(
         url: URL, storage: MutationStorage,
         skipContentFiles: Bool = false, skipFeedEntries: Bool = false,
+        createsHistoryIfMissing: Bool = false,
         account: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)? = nil,
         permitsCommit: (@Sendable () -> Bool)? = nil,
         publicationFence: ReaderContentPublicationFence? = nil,
@@ -905,7 +906,8 @@ public struct ReaderContentLoader {
         await performContentMutation(
             url: url, skipContentFiles: skipContentFiles, skipFeedEntries: skipFeedEntries,
             storage: storage, account: account, permitsCommit: permitsCommit,
-            publicationFence: publicationFence, validateAuthority: validateAuthority, mutate: mutate).outcome
+            publicationFence: publicationFence, createsHistoryIfMissing: createsHistoryIfMissing,
+            validateAuthority: validateAuthority, mutate: mutate).outcome
     }
 
     @RealmBackgroundActor
@@ -916,6 +918,7 @@ public struct ReaderContentLoader {
         permitsCommit: (@Sendable () -> Bool)?,
         publicationFence: ReaderContentPublicationFence?,
         allowsTombstone: Bool = false,
+        createsHistoryIfMissing: Bool = false,
         validateAuthority: @Sendable () throws -> Void,
         mutate: (Object & ReaderContentProtocol) -> Bool
     ) async -> (outcome: ReaderContentMutationOutcome, error: Error?) {
@@ -937,6 +940,34 @@ public struct ReaderContentLoader {
             }
             try storage.validate(includeFeed: !skipFeedEntries)
         }
+        func settle(_ realm: Realm, validateStorageAndRow: () throws -> Void) throws {
+            try validateStorageAndRow()
+            if let publicationFence {
+                var didCommit = false
+                do {
+                    // The external replica fence is entered before Session.
+                    // It may call commit once; a later callback failure cannot
+                    // reclassify an already durable transaction as failure.
+                    try publicationFence {
+                        guard !didCommit else { return }
+                        try validateStorageAndRow()
+                        if let account {
+                            try ReaderContentAccountCommit.commit(in: realm, account: account,
+                                validateCommit: validateStorageAndRow)
+                        } else {
+                            try realm.commitWrite()
+                        }
+                        didCommit = true
+                    }
+                } catch {
+                    if !didCommit { throw error }
+                }
+                guard didCommit else { throw CancellationError() }
+            } else if let account {
+                try ReaderContentAccountCommit.commit(in: realm, account: account,
+                    validateCommit: validateStorageAndRow)
+            }
+        }
         do {
             try validateLifetime()
             // Freeze each physical row as soon as it matches, before any further
@@ -950,6 +981,37 @@ public struct ReaderContentLoader {
 #endif
             try validateLifetime()
             let timestamp = Date()
+            if rows.isEmpty, createsHistoryIfMissing {
+                // RSS can arrive before the regular browse load has created
+                // history. Create and populate it in the same owned write.
+                let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                    for: storage.historyConfiguration, storageAdmission: storage.historyAdmission)
+                let wrote: Bool? = try await realm.asyncWritePreservingOwnership {
+                    try validateLifetime()
+                    let newRecord = HistoryRecord()
+                    newRecord.url = url
+                    newRecord.updateCompoundKey()
+                    let existing = realm.object(ofType: HistoryRecord.self, forPrimaryKey: newRecord.compoundKey)
+                    guard existing?.isDeleted != true else { return nil }
+                    let record = existing ?? newRecord
+                    if existing == nil { realm.add(record) }
+                    let changed = mutate(record) || existing == nil
+                    if changed { record.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+                    try validateLifetime()
+                    try settle(realm) {
+                        try Task.checkCancellation()
+                        try storage.validate(includeFeed: !skipFeedEntries)
+                        guard !record.isInvalidated, !record.isDeleted, record.url == url else {
+                            throw CancellationError()
+                        }
+                    }
+                    return changed
+                }
+                if let wrote {
+                    committed += 1
+                    if wrote { mutated += 1 }
+                }
+            }
             for capturedRow in rows {
                 try validateLifetime()
                 let reference = capturedRow.reference
@@ -974,32 +1036,7 @@ public struct ReaderContentLoader {
                         try reference.validateStorage()
                         guard capturedRow.resolve(in: realm, allowingDeleted: allowsTombstone) != nil else { throw CancellationError() }
                     }
-                    try validateStorageAndRow()
-                    if let publicationFence {
-                        var didCommit = false
-                        do {
-                            // The external replica fence is entered before Session.
-                            // It may call commit once; a later callback failure cannot
-                            // reclassify an already durable transaction as failure.
-                            try publicationFence {
-                                guard !didCommit else { return }
-                                try validateStorageAndRow()
-                                if let account {
-                                    try ReaderContentAccountCommit.commit(in: realm, account: account,
-                                        validateCommit: validateStorageAndRow)
-                                } else {
-                                    try realm.commitWrite()
-                                }
-                                didCommit = true
-                            }
-                        } catch {
-                            if !didCommit { throw error }
-                        }
-                        guard didCommit else { throw CancellationError() }
-                    } else if let account {
-                        try ReaderContentAccountCommit.commit(in: realm, account: account,
-                            validateCommit: validateStorageAndRow)
-                    }
+                    try settle(realm, validateStorageAndRow: validateStorageAndRow)
                     return changed
                 }
                 // The writer joins durable settlement even if cancelled after a
