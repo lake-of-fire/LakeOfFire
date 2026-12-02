@@ -372,7 +372,7 @@ public struct ReaderContentHorizontalList<C: ReaderContentProtocol, EmptyState: 
                 postSortTransform: postSortTransform
             )
         }
-        .onChange(of: contents) { _, contents in
+        .onChange(of: contents) { contents in
             contentsReloadTask?.cancel()
             contentsReloadTask = Task { @MainActor in
                 do {
