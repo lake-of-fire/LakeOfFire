@@ -145,15 +145,21 @@ export class FixedLayout extends HTMLElement {
         return transaction
     }
     async #runNavigation(operation, options = {}) {
+        const { signal } = options
+        if (signal?.aborted) return fixedLayoutNonOwningResult('fixedLayoutNavigationSuperseded')
         const transaction = this.#beginNavigation(options)
         if (!transaction) {
             return fixedLayoutNonOwningResult('rendererNavigationInFlight', {
                 superseded: false,
             })
         }
+        const cancel = () => this.#cancelNavigation(transaction, 'fixedLayoutNavigationSuperseded')
+        signal?.addEventListener('abort', cancel, { once: true })
+        if (signal?.aborted) cancel()
         try {
             return await operation(transaction)
         } finally {
+            signal?.removeEventListener('abort', cancel)
             this.#finishNavigation(transaction)
         }
     }
@@ -743,7 +749,8 @@ export class FixedLayout extends HTMLElement {
             this.#publishFrameLoadAndCommit(frame, committedContainer)
         }
         if (
-            this.#activeContainer === committedContainer
+            !transaction.cancelled
+            && this.#activeContainer === committedContainer
             && this.index === committedSectionIndex
         ) {
             this.#reportLocation(reason, transaction.relocationID)

@@ -5887,11 +5887,16 @@ export class Paginator extends HTMLElement {
         return this.#locked || this.#directNavigationOwner !== null
     }
     async goTo(target, options = {}) {
+        const { signal } = options
+        if (signal?.aborted) return rendererNavigationNotOwned('rendererNavigationSuperseded')
         if (this.#destroyed || this.#locked) {
             return rendererNavigationNotOwned('rendererNavigationInFlight')
         }
         const owner = this.#beginDirectNavigation(options)
         if (!owner) return rendererNavigationNotOwned('rendererNavigationInFlight')
+        const cancel = () => this.#cancelDirectNavigation(owner, 'rendererNavigationSuperseded')
+        signal?.addEventListener('abort', cancel, { once: true })
+        if (signal?.aborted) cancel()
         try {
             await this.#waitForNavigationBoundary(owner, owner.predecessorSettled)
             const resolved = await this.#waitForNavigationBoundary(owner, target)
@@ -5906,6 +5911,7 @@ export class Paginator extends HTMLElement {
             }
             throw error
         } finally {
+            signal?.removeEventListener('abort', cancel)
             this.#finishDirectNavigation(owner)
         }
     }
