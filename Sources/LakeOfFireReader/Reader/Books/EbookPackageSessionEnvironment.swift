@@ -11,8 +11,12 @@ private struct ReaderEBookPackageSessionsKey: EnvironmentKey {
 /// authority.
 public struct ReaderEBookPreparedOpen: Sendable, Equatable {
     public let packageSessionID: String?
+    let onInitializationFinished: (@MainActor @Sendable (Result<Void, any Error>) -> Void)?
 
-    public init(packageSessionID: String?) throws {
+    public init(
+        packageSessionID: String?,
+        onInitializationFinished: (@MainActor @Sendable (Result<Void, any Error>) -> Void)? = nil
+    ) throws {
         if let packageSessionID,
            !ReaderEBookServingSessionStore.isCanonicalSessionID(
                 packageSessionID
@@ -20,6 +24,11 @@ public struct ReaderEBookPreparedOpen: Sendable, Equatable {
             throw ReaderEBookServingError.unavailableSession
         }
         self.packageSessionID = packageSessionID
+        self.onInitializationFinished = onInitializationFinished
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.packageSessionID == rhs.packageSessionID
     }
 }
 
