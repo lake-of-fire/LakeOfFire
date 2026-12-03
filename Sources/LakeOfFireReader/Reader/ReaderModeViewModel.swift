@@ -3462,6 +3462,7 @@ public class ReaderModeViewModel: ObservableObject {
                 html = resolvedHTML
             }
             guard ownsContent() else { return }
+            let fallbackTitle = content.titleForDisplay
 
             let resolvedReadabilityHTML: String?
             ReaderArticleRenderTrace.record("Reader Local Extraction Start", url: contentURL, generation: renderGeneration)
@@ -3469,7 +3470,7 @@ public class ReaderModeViewModel: ObservableObject {
                 resolvedReadabilityHTML = rebuildCanonicalSnippetReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
-                    fallbackTitle: titleFromReadabilityHTML(html)
+                    fallbackTitle: fallbackTitle
                 )
             } else {
                 let publicationDateFallback: String?

@@ -17,6 +17,26 @@ private actor ReaderSnippetRecoveryTestRecorder {
 }
 
 final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
+    func testCanonicalStoredReadabilityFallsBackToRecordDisplayTitleWhenHeadingIsEmpty() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/stored-reader-title"))
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            fallbackTitle: "Saved record title"
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Saved record title")
+        XCTAssertEqual(try document.getElementById("reader-content")?.text(), "本文を表示します。")
+    }
+
     func testUnchangedSnippetTitlePreservesPreparedRubyAndLookupIdentity() throws {
         let document = try SwiftSoup.parse("""
         <html><body><h1 id="reader-title"><m-c><m-s><m-m id="native-title-word"><ruby class="mnb-gen"><m-t>学校</m-t><rt>がっこう</rt><rp>(</rp></ruby></m-m>へ行く</m-s></m-c></h1>

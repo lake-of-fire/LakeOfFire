@@ -216,6 +216,16 @@ final class ReaderWebViewHandler {
             )
             try requireCurrentCommit()
             guard ownsLoadedSelection() else { throw CancellationError() }
+            // Initialize playback from the exact selected record before reader
+            // mode work can suspend or cancel this commit. The selection fence
+            // still prevents stale work from proceeding after the await.
+            try await readerMediaPlayerViewModel.onNavigationCommitted(
+                content: content,
+                newState: state,
+                startsNewDocument: startsNewPlaybackLoad
+            )
+            try requireCurrentCommit()
+            guard ownsLoadedSelection() else { throw CancellationError() }
             if let urlChangeContext {
                 try requireCurrentURLChange(urlChangeContext)
                 try await readerModeViewModel.onSameDocumentURLChanged(
@@ -237,12 +247,6 @@ final class ReaderWebViewHandler {
                   currentContent.url.matchesReaderURL(state.pageURL) else {
                 throw CancellationError()
             }
-            try await readerMediaPlayerViewModel.onNavigationCommitted(
-                content: currentContent,
-                newState: state,
-                startsNewDocument: startsNewPlaybackLoad
-            )
-            try Task.checkCancellation()
         } catch is CancellationError {
             ReaderArticleRenderTrace.record("Reader Commit Cancelled", url: state.pageURL)
             ReaderSnippetFinalDocumentDiagnostics.record("commit-cancelled", contentURL: state.pageURL)
