@@ -18,9 +18,24 @@ import WebKit
 
 private actor ReaderCallbackGate {
     private var isOpen = false
+    private var hasEntered = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilEntered() async {
+        guard !hasEntered else { return }
+        await withCheckedContinuation { continuation in
+            entryWaiters.append(continuation)
+        }
+    }
 
     func wait() async {
+        if !hasEntered {
+            hasEntered = true
+            let entryWaiters = entryWaiters
+            self.entryWaiters.removeAll()
+            entryWaiters.forEach { $0.resume() }
+        }
         guard !isOpen else { return }
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
