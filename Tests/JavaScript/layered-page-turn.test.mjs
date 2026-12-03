@@ -7,9 +7,11 @@ function fixture({ reduced = false, deferred = false } = {}) {
     let id = 0
     const frames = new Map()
     const timers = new Map()
-    const doc = Object.assign(new EventTarget(), {
+    const makeDocument = () => Object.assign(new EventTarget(), {
         nodeType: 9, documentElement: { style: {} }, getSelection: () => ({ toString: () => '' }),
     })
+    const doc = makeDocument()
+    let currentDoc = doc
     const env = Object.assign(new EventTarget(), {
         document: Object.assign(new EventTarget(), { hidden: false }),
         performance: { now: () => now },
@@ -27,7 +29,7 @@ function fixture({ reduced = false, deferred = false } = {}) {
         hasPointerCapture: id => captures.has(id),
         releasePointerCapture: id => captures.delete(id),
         pageTurnDirection: 'ltr', getBoundingClientRect: () => ({ width: 800 }),
-        getContents: () => [{ doc }], cancelPageTurn() { turns.at(-1)?.cancel() },
+        getContents: () => [{ doc: currentDoc }], cancelPageTurn() { turns.at(-1)?.cancel() },
         preparePageTurn(direction) {
             const turn = { direction, updates: [], commits: [], cancelled: false,
                 update(progress) { if (!this.cancelled) this.updates.push(progress) },
@@ -46,6 +48,10 @@ function fixture({ reduced = false, deferred = false } = {}) {
         frames.clear()
         await Promise.all(work.map(callback => callback(now)))
         await flush()
+    }
+    function commitDocument(document = currentDoc) {
+        currentDoc = document
+        renderer.dispatchEvent(new Event('document-committed'))
     }
     function pointer(type, x, y = 0, extra = {}, surface = renderer) {
         const event = new Event(type, { cancelable: true })
@@ -78,8 +84,8 @@ function fixture({ reduced = false, deferred = false } = {}) {
         } else renderer.dispatchEvent(event)
         return event
     }
-    return { controller, renderer, doc, env, turns, captures, frame, flush, pointer, touch, click, wheel,
-        release: () => release?.() }
+    return { controller, renderer, doc, makeDocument, env, turns, captures, frame, flush, pointer, touch, click, wheel,
+        commitDocument, release: () => release?.() }
 }
 
 test('losing the active pointer capture cancels paint and permits a fresh drag', async () => {
@@ -714,6 +720,64 @@ test('a fresh tap can navigate while a short drag is settling', async () => {
     assert.equal(f.turns[0].commits.length, 0)
     assert.equal(f.turns[1].direction, -1)
     assert.deepEqual(f.turns[1].commits, [options])
+    f.controller.destroy()
+})
+
+test('document replacement clears an outgoing document press without interrupting its committing receipt', async () => {
+    const f = fixture()
+    const outgoingDoc = f.doc
+    f.pointer('pointerdown', 700)
+    f.pointer('pointermove', 100)
+    await f.flush()
+    f.pointer('pointerup', 100)
+    await f.flush()
+
+    // A subthreshold press can begin on the outgoing document during settle.
+    f.pointer('pointerdown', 500, 0, { pointerId: 2 }, outgoingDoc)
+    const incomingDoc = f.makeDocument()
+    const commit = f.turns[0].commit.bind(f.turns[0])
+    f.turns[0].commit = options => {
+        const receipt = commit(options)
+        f.commitDocument(incomingDoc)
+        return receipt
+    }
+    await f.frame()
+    assert.deepEqual(f.turns[0].commits, [{}])
+
+    // The old document no longer owns listeners, so this release is lost.
+    const lostRelease = new Event('pointerup', { cancelable: true })
+    Object.assign(lostRelease, { pointerId: 2 })
+    outgoingDoc.dispatchEvent(lostRelease)
+    assert.equal(f.controller.pointer, undefined)
+
+    f.pointer('pointerdown', 700, 0, { pointerId: 3 }, incomingDoc)
+    f.pointer('pointermove', 100, 0, { pointerId: 3 }, incomingDoc)
+    await f.flush()
+    assert.equal(f.controller.pointer?.id, 3)
+    assert.equal(f.controller.pointer?.claimed, true)
+    f.pointer('pointerup', 100, 0, { pointerId: 3 }, incomingDoc)
+    await f.flush()
+    await f.frame()
+    assert.equal(f.turns[1].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('document rebinding preserves host-owned and same-document presses', () => {
+    const f = fixture()
+    f.touch('touchstart', [[7, 400, 0]])
+    f.pointer('pointerdown', 400, 0, { pointerId: 2 }, f.doc)
+    f.commitDocument(f.doc)
+    assert.equal(f.controller.pointer?.id, 2)
+    const fallbackMove = f.touch('touchmove', [[7, 390, 0]])
+    assert.equal(fallbackMove.defaultPrevented, true)
+    f.pointer('pointerup', 400, 0, { pointerId: 2 }, f.doc)
+    assert.equal(f.controller.pointer, undefined)
+
+    f.pointer('pointerdown', 400, 0, { pointerId: 3 }, f.renderer)
+    f.commitDocument(f.makeDocument())
+    assert.equal(f.controller.pointer?.id, 3)
+    f.pointer('pointerup', 400, 0, { pointerId: 3 }, f.renderer)
+    assert.equal(f.controller.pointer, undefined)
     f.controller.destroy()
 })
 

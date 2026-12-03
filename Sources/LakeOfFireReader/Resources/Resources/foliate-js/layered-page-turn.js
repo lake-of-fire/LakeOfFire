@@ -222,9 +222,13 @@ export class LayeredPageTurnController {
         void this.finish(commit).catch(() => {})
     }
     bindDocument() {
+        const previousDoc = this.boundDocument
+        const doc = this.renderer.getContents()[0]?.doc
+        if (doc === previousDoc) return
         this.documentEvents?.abort()
         this.documentEvents = new AbortController()
-        const doc = this.renderer.getContents()[0]?.doc
+        if (previousDoc !== doc && this.pointer?.surface === previousDoc) this.releasePointer()
+        this.boundDocument = doc
         if (doc) {
             const previous = doc.documentElement.style.touchAction
             doc.documentElement.style.touchAction = 'pan-y pinch-zoom'
