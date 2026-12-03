@@ -680,6 +680,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
             utterances: [utterances[0]], autoplay: true))
         let current = try XCTUnwrap(synthesizer.utterances.first)
         let completion = viewModel.ttsPlaybackCompletionGeneration
+        synthesizer.becomeIdle()
         viewModel.speechSynthesizer(AVSpeechSynthesizer(), didCancel: current)
         XCTAssertFalse(viewModel.isPlaying)
         XCTAssertTrue(viewModel.hasPreparedAITTS)
