@@ -1321,17 +1321,20 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
             return
         }
         ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
-        guard readAloudAudioSessionLease != nil else {
-            // Cancellation after playback authority was withdrawn can consume
-            // native queue entries without advancing the saved logical cursor.
+        let cancelledLease = readAloudAudioSessionLease
+        if cancelledLease == nil || (!synthesizer.isSpeaking && !synthesizer.isPaused) {
+            // Preserve the logical cursor when the native queue cannot continue.
+            readAloudAudioSessionLease = nil
             retireAITTSQueueForRebuild()
-            isPlaying = false
-            return
-        }
-        if !synthesizer.isSpeaking && !synthesizer.isPaused {
-            retireAITTSQueueForRebuild()
-            isPlaying = false
-            deactivateReadAloudAudioSession()
+            if isPlaying {
+                isPlaying = false
+                // @Published notifies before storing. An observer may start
+                // playback again during that notification.
+                if !isPlaying, readAloudAudioSessionLease != nil {
+                    isPlaying = true
+                }
+            }
+            releaseReadAloudAudioSessionLease(cancelledLease)
         }
         mediaDebugPrint(
             "# READALOUD ai.delegate.didCancel",

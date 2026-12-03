@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import XCTest
 @testable import JapaneseLanguageTools
 @testable import LakeOfFireReader
@@ -739,6 +740,73 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
     }
 
+    func testIdleCancellationPreservesSuccessorStartedByPlaybackObserver() throws {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let cancelledLease = SpeechOwnershipTestAudioSessionLease()
+        let successorLease = SpeechOwnershipTestAudioSessionLease()
+        var acquisitions = 0
+        let viewModel = ReaderMediaPlayerViewModel(
+            readAloudController: ReaderReadAloudController(synthesizer: synthesizer),
+            readAloudAudioSessionLeaseFactory: {
+                acquisitions += 1
+                return acquisitions == 1 ? cancelledLease : successorLease
+            })
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
+        let cancelled = try XCTUnwrap(synthesizer.utterances.first)
+        let completion = viewModel.ttsPlaybackCompletionGeneration
+        var didReplay = false
+        let playbackObserver = viewModel.$isPlaying.sink { playing in
+            guard !playing, !didReplay else { return }
+            didReplay = true
+            viewModel.pauseAITTS()
+            viewModel.playAITTS()
+        }
+        defer { playbackObserver.cancel() }
+        synthesizer.becomeIdle()
+        let callbackSource = AVSpeechSynthesizer()
+
+        viewModel.speechSynthesizer(callbackSource, didCancel: cancelled)
+
+        XCTAssertTrue(didReplay)
+        XCTAssertEqual(acquisitions, 2)
+        XCTAssertEqual(cancelledLease.releaseCount, 1)
+        XCTAssertEqual(successorLease.releaseCount, 0)
+        XCTAssertTrue(viewModel.isPlaying)
+        XCTAssertEqual(synthesizer.utterances.count, 4)
+        let successor = try XCTUnwrap(synthesizer.utterances.dropFirst(2).first)
+        viewModel.speechSynthesizer(callbackSource, didFinish: successor)
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2")
+        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
+    }
+
+    func testIdleCancellationPreservesSuccessorStartedByLeaseRelease() throws {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let cancelledLease = SpeechOwnershipTestAudioSessionLease()
+        let successorLease = SpeechOwnershipTestAudioSessionLease()
+        var acquisitions = 0
+        let viewModel = ReaderMediaPlayerViewModel(
+            readAloudController: ReaderReadAloudController(synthesizer: synthesizer),
+            readAloudAudioSessionLeaseFactory: {
+                acquisitions += 1
+                return acquisitions == 1 ? cancelledLease : successorLease
+            })
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
+        let cancelled = try XCTUnwrap(synthesizer.utterances.first)
+        cancelledLease.onRelease = { viewModel.playAITTS() }
+        synthesizer.becomeIdle()
+
+        viewModel.speechSynthesizer(AVSpeechSynthesizer(), didCancel: cancelled)
+
+        XCTAssertEqual(acquisitions, 2)
+        XCTAssertEqual(cancelledLease.releaseCount, 1)
+        XCTAssertEqual(successorLease.releaseCount, 0)
+        XCTAssertTrue(viewModel.isPlaying)
+        XCTAssertEqual(synthesizer.utterances.count, 4)
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
+    }
+
     func testDelayedFinishAfterRefusedResumeRebuildsFromRetainedCursor() throws {
         let defaults = UserDefaults.standard
         let positionsKey = "readerReadAloudPlaybackPositions"
@@ -907,9 +975,13 @@ private enum SpeechOwnershipTestFailure: Error {
 @MainActor
 private final class SpeechOwnershipTestAudioSessionLease: ReaderReadAloudAudioSessionLease {
     private(set) var releaseCount = 0
+    var onRelease: (() -> Void)?
 
     func release() throws {
         releaseCount += 1
+        let callback = onRelease
+        onRelease = nil
+        callback?()
     }
 }
 
