@@ -85,7 +85,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         }
     }
 
-    func testExplicitPlaySupersedesPendingInterruptionResume() {
+    func testExplicitPlayWaitsForPermittedInterruptionEnd() {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let lease = SpeechOwnershipTestAudioSessionLease()
         let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
@@ -94,7 +94,8 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         viewModel.beginReadAloudAudioInterruption()
         viewModel.playAITTS()
         let count = synthesizer.utterances.count
-        XCTAssertTrue(viewModel.isPlaying)
+        XCTAssertFalse(viewModel.isPlaying)
+        XCTAssertEqual(synthesizer.continueCount, 0)
 
         viewModel.endReadAloudAudioInterruption(permitsResume: true)
 
