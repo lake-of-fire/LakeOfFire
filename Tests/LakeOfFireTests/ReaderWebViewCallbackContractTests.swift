@@ -2594,6 +2594,58 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         withExtendedLifetime(realm) {}
     }
 
+    func testInitialRestoredRecordedAudioSurvivesFirstPhysicalCommitButNotReload() async throws {
+        for dismissBeforeCommit in [false, true] {
+            let fixture = makeReaderWebViewHandlerFixture()
+            fixture.handler.readerViewModel = ReaderCallbackViewModel(
+                realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
+            let url = URL(string: "https://example.com/cold-restored-recorded-audio")!
+            let audioURL = URL(string: "https://example.com/cold-restored-recorded-audio.m4a")!
+            let (realm, record) = try cachedHistoryRecord(url: url)
+            try realm.write {
+                record.voiceAudioURL = audioURL
+                record.autoOpenMediaPlayer = false
+            }
+            fixture.readerContent.pageURL = url
+            fixture.readerContent.preloadResolvedContent(record, for: url)
+            try await fixture.readerContent.load(url: url)
+
+            let media = fixture.handler.readerMediaPlayerViewModel
+            XCTAssertTrue(media.prepareInitialRestoreRecordedAudio(
+                contentKey: record.compoundKey,
+                contentURL: url,
+                audioURLs: record.resolvedVoiceAudioURLs
+            ))
+            let restoredLoadID = media.currentContentLoadID
+            if dismissBeforeCommit { media.closePlaybackPresentation() }
+            var state = WebViewState.empty
+            state.pageURL = url
+
+            // Exercise the physical SwiftUIWebView callback boundary: invalidation
+            // is delivered before the matching navigation commit.
+            fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
+            XCTAssertEqual(media.currentContentLoadID, restoredLoadID)
+            XCTAssertEqual(media.audioURLs, [audioURL])
+            try await fixture.handler.handleNavigationCommitted(state: state)
+
+            XCTAssertEqual(media.currentContentLoadID, restoredLoadID)
+            XCTAssertEqual(media.audioURLs, [audioURL])
+            XCTAssertEqual(media.isMediaPlayerPresented, !dismissBeforeCommit)
+            XCTAssertTrue(media.hasAnyPlayableMedia)
+            XCTAssertFalse(record.autoOpenMediaPlayer)
+
+            if !dismissBeforeCommit {
+                fixture.handler.navigator.reload()
+                fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
+                XCTAssertNotEqual(media.currentContentLoadID, restoredLoadID)
+                XCTAssertFalse(media.isMediaPlayerPresented)
+                XCTAssertFalse(media.shouldShowMinimizedPlaybackControls)
+                try await fixture.handler.handleNavigationCommitted(state: state)
+            }
+            withExtendedLifetime(realm) {}
+        }
+    }
+
     func testSyntheticReaderCommitRetainsPlayedArticleAndNativePresentation() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
         fixture.handler.readerViewModel = ReaderCallbackViewModel(
@@ -2762,6 +2814,101 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             XCTAssertEqual(fixture.readerModeViewModel.isReaderModeLoading, !missingCurrentContent, change)
             XCTAssertEqual(fixture.readerModeViewModel.readabilityContent, missingCurrentContent ? nil : html, change)
         }
+    }
+
+    func testAutoOpenMediaIsReadyWhileReaderModeCommitIsPendingAndStaleWorkCannotReplaceIt() async throws {
+        let fixture = makeReaderWebViewHandlerFixture()
+        let libraryConfiguration = makeReaderCallbackLibraryConfiguration()
+        let navigationGate = ReaderCallbackGate()
+        let callbackReaderViewModel = ReaderCallbackViewModel(
+            realmConfiguration: libraryConfiguration, systemScripts: []
+        )
+        callbackReaderViewModel.beforeCommitReturns = { await navigationGate.wait() }
+        fixture.handler.readerViewModel = callbackReaderViewModel
+        let url = URL(string: "https://example.com/restored-audio-reader-pending")!
+        let audioURL = URL(string: "https://example.com/restored-audio.m4a")!
+        let (realm, record) = try cachedHistoryRecord(url: url)
+        try realm.write {
+            record.voiceAudioURLs.append(audioURL)
+            record.autoOpenMediaPlayer = true
+            record.isReaderModeByDefault = true
+            record.rssContainsFullContent = true
+        }
+        fixture.readerContent.content = record
+        fixture.readerContent.pageURL = url
+        fixture.readerModeViewModel.beginReaderModeLoad(for: url)
+
+        let media = ReaderMediaPlayerViewModel(readAloudController: ReaderReadAloudController())
+        fixture.handler.readerMediaPlayerViewModel = media
+        let gate = ReaderCallbackGate()
+        let caller = fixture.handler.scriptCaller
+        let bindingOwner = UUID()
+        caller.installBinding(
+            ownedBy: bindingOwner,
+            asyncCaller: { _, _, _, _ in
+                await gate.wait()
+                return .init(nil)
+            },
+            unsafeCaller: nil,
+            snapshotCapture: nil,
+            coordinateOriginInWindow: { nil }
+        )
+        defer {
+            _ = caller.clearBinding(ownedBy: bindingOwner)
+            fixture.readerModeViewModel.cancelReaderModeLoad(for: url)
+            Task {
+                await navigationGate.release()
+                await gate.release()
+            }
+        }
+
+        var state = WebViewState.empty
+        state.pageURL = url
+        let commit = Task { @MainActor in
+            try await fixture.handler.handleNavigationCommitted(state: state)
+        }
+        await navigationGate.waitUntilEntered()
+        XCTAssertEqual(callbackReaderViewModel.committedCount, 1)
+        XCTAssertEqual(media.audioURLs, [audioURL])
+        XCTAssertTrue(media.hasAnyPlayableMedia)
+        XCTAssertTrue(media.isMediaPlayerPresented)
+        await navigationGate.release()
+        await gate.waitUntilEntered()
+
+        XCTAssertTrue(fixture.readerModeViewModel.isReaderModeLoadPending(for: url))
+        XCTAssertEqual(media.audioURLs, [audioURL])
+        XCTAssertTrue(media.hasAnyPlayableMedia)
+        XCTAssertTrue(media.isMediaPlayerPresented)
+
+        let newerURL = URL(string: "https://example.com/newer-media-selection")!
+        let newerAudioURL = URL(string: "https://example.com/newer-audio.m4a")!
+        let (newerRealm, newerRecord) = try cachedHistoryRecord(url: newerURL)
+        try newerRealm.write {
+            newerRecord.voiceAudioURLs.append(newerAudioURL)
+            newerRecord.autoOpenMediaPlayer = false
+        }
+        fixture.readerContent.content = newerRecord
+        fixture.readerContent.pageURL = newerURL
+        var newerState = WebViewState.empty
+        newerState.pageURL = newerURL
+        try await media.onNavigationCommitted(
+            content: newerRecord,
+            newState: newerState,
+            startsNewDocument: true
+        )
+        await gate.release()
+
+        do {
+            try await commit.value
+            XCTFail("The suspended old commit must be cancelled after selection changes")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(fixture.readerContent.validCachedContent?.url, newerURL)
+        XCTAssertEqual(media.audioURLs, [newerAudioURL])
+        XCTAssertFalse(media.isMediaPlayerPresented)
+        withExtendedLifetime((realm, record, newerRealm, newerRecord)) {}
     }
 
     func testFinishRevalidatesCachedRowAfterModeCallback() async throws {

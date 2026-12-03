@@ -1262,6 +1262,24 @@ private func trimmedNonEmptyReadabilityText(_ raw: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
+internal func storedReaderDisplayTitleFallback(
+    for content: any ReaderContentProtocol
+) -> String? {
+    trimmedNonEmptyReadabilityText(content.title)
+}
+
+internal func rebuildCanonicalStoredReadabilityHTML(
+    html: String,
+    contentURL: URL,
+    content: any ReaderContentProtocol
+) -> String? {
+    rebuildCanonicalSnippetReadabilityHTML(
+        html: html,
+        contentURL: contentURL,
+        fallbackTitle: storedReaderDisplayTitleFallback(for: content)
+    )
+}
+
 func buildSnippetCanonicalReadabilityHTML(
     html: String,
     contentURL: URL,
@@ -1319,8 +1337,9 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     guard let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let extractedTitle = (try? document.getElementById("reader-title")?.text(trimAndNormaliseWhitespace: false))
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let extractedTitle = trimmedNonEmptyReadabilityText(
+        readerHeadingTextWithoutRuby(try? document.getElementById("reader-title"))
+    )
     let extractedByline = (try? document.getElementById("reader-byline")?.text(trimAndNormaliseWhitespace: false))
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let extractedPublicationDate = (try? document.getElementById("reader-publication-date")?.text(trimAndNormaliseWhitespace: false))
@@ -1331,9 +1350,17 @@ private func rebuildCanonicalSnippetReadabilityHTML(
         return nil
     }
 
+    // A requested title wins, then the saved record title. Use saved HTML
+    // headings and document metadata when the record has no meaningful title.
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(extractedTitle)
         ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? extractedTitle
+        ?? {
+            let alternateHeadingTitle = trimmedNonEmptyReadabilityText(
+                readerHeadingTextWithoutRuby(try? document.getElementsByTag("h1").first())
+            )
+            return alternateHeadingTitle ?? trimmedNonEmptyReadabilityText(try? document.title())
+        }()
         ?? ""
     let sanitizedTitle = sanitizeReadabilityFragment(resolvedTitle)
     let sanitizedByline = sanitizeReadabilityFragment(extractedByline ?? "")
@@ -3466,10 +3493,10 @@ public class ReaderModeViewModel: ObservableObject {
             let resolvedReadabilityHTML: String?
             ReaderArticleRenderTrace.record("Reader Local Extraction Start", url: contentURL, generation: renderGeneration)
             if hasCanonicalReadabilityMarkup(in: html) {
-                resolvedReadabilityHTML = rebuildCanonicalSnippetReadabilityHTML(
+                resolvedReadabilityHTML = rebuildCanonicalStoredReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
-                    fallbackTitle: titleFromReadabilityHTML(html)
+                    content: content
                 )
             } else {
                 let publicationDateFallback: String?

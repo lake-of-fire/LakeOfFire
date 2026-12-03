@@ -96,6 +96,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var currentContentKey: String?
     private var currentContentURL: URL?
     private var initialRestorePresentation: (contentKey: String, contentLoadID: UUID, interactionRevision: UInt64)?
+    private var didPreserveInitialRestoreDocumentCommit = false
     private var ttsUtterances = [ReaderTTSUtterance]()
     private var ttsSentenceIdentifierToIndex = [String: Int]()
     private var ttsUtteranceObjectIdentifierToIndex = [ObjectIdentifier: Int]()
@@ -383,6 +384,12 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             }
             stopAITTSPlayback(clearQueue: true)
         }
+        if beginsNewPlaybackLoad && initialRestoreMatchesCurrentLoad {
+            // The first matching physical commit has consumed restoration's
+            // one-shot protection. Later reloads must retire this load.
+            initialRestorePresentation = nil
+            didPreserveInitialRestoreDocumentCommit = false
+        }
     }
 
     @MainActor
@@ -478,6 +485,23 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             contentLoadID: currentContentLoadID,
             interactionRevision: playbackInteractionRevision
         )
+        didPreserveInitialRestoreDocumentCommit = false
+        return true
+    }
+
+    /// Protects the exact first physical document commit for a locally restored
+    /// article. The following same-URL reload is a new playback load.
+    @MainActor
+    public func preserveInitialRestoreForFirstDocumentCommit(at url: URL) -> Bool {
+        guard !didPreserveInitialRestoreDocumentCommit,
+              let initialRestorePresentation,
+              initialRestorePresentation.contentKey == currentContentKey,
+              initialRestorePresentation.contentLoadID == currentContentLoadID,
+              let currentContentURL,
+              currentContentURL.matchesReaderURL(url) else {
+            return false
+        }
+        didPreserveInitialRestoreDocumentCommit = true
         return true
     }
 
@@ -807,6 +831,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func invalidatePlaybackForDocumentLoad() {
         initialRestorePresentation = nil
+        didPreserveInitialRestoreDocumentCommit = false
         automaticRefreshPlayback = nil
         currentContentLoadID = UUID()
         currentContentKey = nil
