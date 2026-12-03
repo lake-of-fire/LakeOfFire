@@ -595,6 +595,7 @@ public class BookLibraryViewModel: ObservableObject {
         var downloadable: Downloadable?
         var importedURL: URL?
         var content: (any ReaderContentProtocol)?
+        var isAlreadySelectedReader = false
         let stages = OpenStageOperations(
             resolveDownloadable: {
                 guard let downloadURL = publication.downloadURL else {
@@ -626,10 +627,12 @@ public class BookLibraryViewModel: ObservableObject {
                     countsAsHistoryVisit: true,
                     source: "BookLibraryView.openOrDownloadPublication"
                 )
-                return content?.url.matchesReaderURL(readerPageURL) == false
+                isAlreadySelectedReader = content?.url.matchesReaderURL(readerPageURL) == true
+                return content != nil
             },
             navigate: { claim in
                 guard let content else { return }
+                guard !isAlreadySelectedReader else { return }
                 try await navigator.load(
                     content: content,
                     readerFileManager: readerFileManager,
