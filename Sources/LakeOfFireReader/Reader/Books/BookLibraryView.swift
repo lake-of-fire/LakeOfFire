@@ -579,6 +579,7 @@ public class BookLibraryViewModel: ObservableObject {
         var importedURL: URL?
         var content: (any ReaderContentProtocol)?
         var isAlreadySelectedReader = false
+        var isAlreadySelectedReader = false
         let stages = OpenStageOperations(
             resolveDownloadable: {
                 guard let downloadURL = publication.downloadURL else {
@@ -610,7 +611,9 @@ public class BookLibraryViewModel: ObservableObject {
                     countsAsHistoryVisit: true,
                     source: "BookLibraryView.openOrDownloadPublication"
                 )
-                isAlreadySelectedReader = content?.url.matchesReaderURL(readerPageURL) == true
+                isAlreadySelectedReader = content.map {
+                    !Self.shouldLoadNewReaderContent($0.url, currentPageURL: readerPageURL)
+                } ?? false
                 return content != nil
             },
             navigate: { claim in
@@ -646,6 +649,10 @@ public class BookLibraryViewModel: ObservableObject {
                 self?.isCurrentOpenSelection(selection) == true
             }
         )
+    }
+
+    static func shouldLoadNewReaderContent(_ contentURL: URL, currentPageURL: URL) -> Bool {
+        !contentURL.matchesReaderURL(currentPageURL)
     }
 
     @MainActor
@@ -728,12 +735,12 @@ public class BookLibraryViewModel: ObservableObject {
                     countsAsHistoryVisit: true,
                     source: "BookLibraryView.openDownloaded"
                 )
-                return content?.url.matchesReaderURL(
-                    readerContent.pageURL
-                ) == false
+                isAlreadySelectedReader = content?.url.matchesReaderURL(readerContent.pageURL) == true
+                return content != nil
             },
             navigate: { claim in
                 guard let content else { return }
+                guard !isAlreadySelectedReader else { return }
                 try await navigator.load(
                     content: content,
                     readerFileManager: readerFileManager,

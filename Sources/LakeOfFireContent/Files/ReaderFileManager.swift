@@ -235,6 +235,15 @@ public class ReaderFileManager: ObservableObject {
             && !$0.url.isEBookURL
         }
     }
+
+    /// Documents fallback on iOS 15 can open EPUBs even though the dedicated
+    /// Books category is only available starting with iOS 16.
+    @MainActor public var readerContentFilesIncludingEBooks: [ContentFile]? {
+        files?.filter {
+            ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
+            && !$0.isDeleted
+        }
+    }
     
     private var hasInitializedUbiquityContainerIdentifier = false
     // Like the installed drives/configuration, this selection identity must

@@ -30,6 +30,20 @@ private actor BookOpenSelectionGate {
 }
 
 final class BookOpenSelectionOwnershipTests: XCTestCase {
+    func testOpeningTheAlreadySelectedPublicationDoesNotLoadASecondReader() {
+        let selected = URL(string: "ebook://ebook/load/local/Books/selected.epub")!
+        let another = URL(string: "ebook://ebook/load/local/Books/another.epub")!
+
+        XCTAssertFalse(BookLibraryViewModel.shouldLoadNewReaderContent(
+            selected,
+            currentPageURL: selected
+        ))
+        XCTAssertTrue(BookLibraryViewModel.shouldLoadNewReaderContent(
+            another,
+            currentPageURL: selected
+        ))
+    }
+
     @MainActor
     func testEditorPickDecisionOpensUniqueLegacyCopyDespiteValidAcquisitionLink() {
         let title = "注文の多い料理店"
