@@ -31,6 +31,69 @@ private actor BookOpenSelectionGate {
 
 final class BookOpenSelectionOwnershipTests: XCTestCase {
     @MainActor
+    func testEditorPickDecisionOpensUniqueLegacyCopyDespiteValidAcquisitionLink() {
+        let title = "注文の多い料理店"
+        let author = "宮沢賢治"
+        let filename = "\(title) - \(author).epub"
+        let downloadURL = URL(string: "https://catalog.example/")!.appendingPathComponent(filename)
+        let publication = LakeOfFireReader.Publication(title: title, author: author, downloadURL: downloadURL)
+        let legacy = bookFile(filename: filename, title: "\(title) - \(author)")
+        let unrelated = bookFile(filename: "other.epub", title: title, author: "別人")
+        let removed = bookFile(filename: "removed.epub", title: title, author: author)
+        removed.isDeleted = true
+
+        guard case let .openLocal(file) = BookLibraryRowAction.resolve(
+            publication: publication, localFiles: [legacy, unrelated, removed], downloadIsReady: false
+        ) else {
+            return XCTFail("The author-qualified installed filename should open before offering the current download")
+        }
+        XCTAssertEqual(file.url, legacy.url)
+
+        guard case .openDownloaded = BookLibraryRowAction.resolve(
+            publication: publication, localFiles: [legacy], downloadIsReady: true
+        ) else {
+            return XCTFail("The verified current acquisition should take priority")
+        }
+    }
+
+    @MainActor
+    func testEditorPickDecisionOffersGetForUninstalledOrAmbiguousCopies() {
+        let link = URL(string: "https://catalog.example/book.epub")!
+        let author = "芥川龍之介"
+        var publication = LakeOfFireReader.Publication(title: "羅生門", author: author, downloadURL: link)
+        let first = bookFile(filename: "first.epub", title: publication.title, author: author)
+        let second = bookFile(filename: "second.epub", title: publication.title, author: author)
+
+        for inventory in [[], [first, second]] {
+            guard case .get = BookLibraryRowAction.resolve(
+                publication: publication, localFiles: inventory, downloadIsReady: false
+            ) else {
+                return XCTFail("An unmatched current acquisition should offer Get")
+            }
+        }
+        publication.downloadURL = nil
+        guard case .openLocal = BookLibraryRowAction.resolve(
+            publication: publication, localFiles: [first], downloadIsReady: false
+        ) else {
+            return XCTFail("One local file with matching title and author should be openable without a current acquisition")
+        }
+        guard case .unavailable = BookLibraryRowAction.resolve(
+            publication: publication, localFiles: [first, second], downloadIsReady: false
+        ) else {
+            return XCTFail("An ambiguous local-only publication must remain read-only")
+        }
+    }
+
+    @MainActor
+    private func bookFile(filename: String, title: String, author: String = "") -> ContentFile {
+        let file = ContentFile()
+        file.url = URL(string: "ebook://ebook/load/local/Books/")!.appendingPathComponent(filename)
+        file.title = title
+        file.author = author
+        return file
+    }
+
+    @MainActor
     func testCatalogRepairsUnreceiptedExistingBytesBeforeImmediateImport() async throws {
         try await withCatalogDownload { download, controller, payload in
             try Data("unadmitted retained bytes".utf8).write(to: download.localDestination)

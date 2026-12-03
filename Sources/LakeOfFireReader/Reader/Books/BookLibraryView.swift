@@ -84,11 +84,10 @@ public extension View {
 fileprivate struct EditorsPicksView: View {
     @ObservedObject var viewModel: BookLibraryViewModel
 
-    @EnvironmentObject private var readerContent: ReaderContent
-    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
-    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
 
     var body: some View {
+        let localFiles = readerFileManager.files(ofTypes: viewModel.fileTypes)
         Group {
             if let errorMessage = viewModel.errorMessage {
                 VStack(alignment: .leading, spacing: 10) {
@@ -103,23 +102,7 @@ fileprivate struct EditorsPicksView: View {
                     BookListRow(
                         publication: publication,
                         selectionOwner: viewModel,
-                        onSelected: { wasAlreadyDownloaded, selection in
-                            guard wasAlreadyDownloaded else { return }
-                            do {
-                                try await viewModel.open(
-                                    publication: publication,
-                                    selection: selection,
-                                    readerFileManager: ReaderFileManager.shared,
-                                    readerPageURL: readerContent.pageURL,
-                                    navigator: navigator,
-                                    readerModeViewModel: readerModeViewModel
-                                )
-                            } catch {
-                                if viewModel.isCurrentOpenSelection(selection) {
-                                    viewModel.errorMessage = ReaderFileOperationMessageMapper.openMessage(for: error) ?? error.localizedDescription
-                                }
-                            }
-                        },
+                        localFiles: localFiles,
                         onNavigateToReader: viewModel.onNavigateToReader
                     )
                     .accessibilityIdentifier("BookLibrary.EditorsPick.Row.\(publication.title)")
