@@ -106,7 +106,7 @@ enum BookLibraryRowAction {
         let filename = file.url.lastPathComponent
         let stem = normalized(file.url.deletingPathExtension().lastPathComponent)
         if let acquisitionURL = publication.downloadURL,
-           acquisitionURL.lakePathExtension.lowercased() == "epub",
+           acquisitionURL.lastPathComponent.lowercased().hasSuffix(".epub"),
            filename.utf8.elementsEqual(acquisitionURL.lastPathComponent.utf8),
            localTitle.isEmpty || localTitle == title || localTitle == stem {
             return true
