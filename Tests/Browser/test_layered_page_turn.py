@@ -849,6 +849,54 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate('commits'), [1])
         self.assertEqual(page.evaluate('paginatorRoots.get(paginator).querySelectorAll("iframe").length'), 1)
 
+    def test_cross_chapter_commit_releases_an_unclaimed_outgoing_document_press(self):
+        page = self.open_reader()
+        result = page.evaluate("""() => {
+            setEbookViewerPageTurnStyle('slide');
+            const outgoingDoc = paginator.getContents()[0].doc;
+            window.outgoingPageDocument = outgoingDoc;
+            pointer('pointerdown', 350);
+            pointer('pointermove', 50);
+            pointer('pointerup', 50);
+
+            // The first drag is settling. A short press on its outgoing
+            // document remains unclaimed while the cross-chapter commit swaps
+            // that document and removes its listeners.
+            const options = {pointerId:2, pointerType:'touch', isPrimary:true, button:0,
+                clientX:200, clientY:100, bubbles:true, cancelable:true};
+            outgoingDoc.dispatchEvent(new PointerEvent('pointerdown', options));
+            const shortMove = new PointerEvent('pointermove', {...options, clientX:202});
+            outgoingDoc.dispatchEvent(shortMove);
+            return shortMove.defaultPrevented;
+        }""")
+        self.assertFalse(result, 'The concurrent press should remain subthreshold')
+        wait_for_reader(page, 'paginator.displayedIndex === 1 && !paginator.pageTurnPreviewActive'
+            ' && !paginator.navigationInFlight && paginator.getContents()[0].doc !== originalDocument')
+        second_drag = page.evaluate("""() => {
+            outgoingPageDocument.dispatchEvent(new PointerEvent('pointerup', {pointerId:2, bubbles:true}));
+            const options = {pointerId:3, pointerType:'touch', isPrimary:true, button:0, clientY:100,
+                bubbles:true, cancelable:true};
+            paginator.dispatchEvent(new PointerEvent('pointerdown', {...options, clientX:50}));
+            const move = new PointerEvent('pointermove', {...options, clientX:350});
+            paginator.dispatchEvent(move);
+            return {claimed:move.defaultPrevented, scrolled:paginator.scrolled,
+                navigationInFlight:paginator.navigationInFlight};
+        }""")
+        self.assertTrue(second_drag['claimed'], f'Fresh page drag was ignored: {second_drag}')
+        page.wait_for_timeout(500)
+        second_state = page.evaluate("""() => ({progress:paginator.dataset.turnProgress,
+            pageTurnPreviewActive:paginator.pageTurnPreviewActive,
+            navigationInFlight:paginator.navigationInFlight, index:paginator.displayedIndex,
+            commits, errors:pageTurnErrors})""")
+        self.assertGreater(abs(float(second_state['progress'] or 0)), .7,
+                           f'Fresh page drag did not retain its preview: {second_state}')
+        page.evaluate("""() => {
+            paginator.dispatchEvent(new PointerEvent('pointerup', {pointerId:3, clientX:350,
+                bubbles:true, cancelable:true}));
+        }""")
+        wait_for_reader(page, 'paginator.displayedIndex === 0 && !paginator.pageTurnPreviewActive')
+        self.assertEqual(page.evaluate('commits'), [1, 0])
+
     def test_native_pointer_capture_loss_and_cancellation_release_drag(self):
         for interruption in ['lost', 'blur', 'instant']:
             with self.subTest(interruption=interruption):
