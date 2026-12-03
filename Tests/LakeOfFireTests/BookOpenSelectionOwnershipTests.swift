@@ -49,6 +49,14 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
         }
         XCTAssertEqual(file.url, legacy.url)
 
+        let missingAuthor = bookFile(filename: title + ".epub", title: title)
+        guard case let .openLocal(file) = BookLibraryRowAction.resolve(
+            publication: publication, localFiles: [missingAuthor], downloadIsReady: false
+        ) else {
+            return XCTFail("A unique exact-title EPUB should remain openable when its embedded author metadata is missing")
+        }
+        XCTAssertEqual(file.url, missingAuthor.url)
+
         guard case .openDownloaded = BookLibraryRowAction.resolve(
             publication: publication, localFiles: [legacy], downloadIsReady: true
         ) else {

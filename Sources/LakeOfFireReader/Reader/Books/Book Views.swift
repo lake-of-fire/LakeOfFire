@@ -113,7 +113,10 @@ enum BookLibraryRowAction {
         }
 
         let matchesTitle = localTitle.isEmpty ? stem == title : localTitle == title
-        return matchesTitle && (author.isEmpty || author == localAuthor)
+        // A missing author in EPUB metadata should not hide an otherwise exact
+        // title match. If another local copy has the same title, the row stays
+        // ambiguous and does not offer Open.
+        return matchesTitle && (author.isEmpty || localAuthor.isEmpty || author == localAuthor)
     }
 
     private static func normalized(_ value: String?) -> String {
