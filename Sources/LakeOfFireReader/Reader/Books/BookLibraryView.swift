@@ -84,11 +84,10 @@ public extension View {
 fileprivate struct EditorsPicksView: View {
     @ObservedObject var viewModel: BookLibraryViewModel
 
-    @EnvironmentObject private var readerContent: ReaderContent
-    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
-    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
 
     var body: some View {
+        let localFiles = readerFileManager.files(ofTypes: viewModel.fileTypes)
         Group {
             if let errorMessage = viewModel.errorMessage {
                 VStack(alignment: .leading, spacing: 10) {
@@ -103,23 +102,7 @@ fileprivate struct EditorsPicksView: View {
                     BookListRow(
                         publication: publication,
                         selectionOwner: viewModel,
-                        onSelected: { wasAlreadyDownloaded, selection in
-                            guard wasAlreadyDownloaded else { return }
-                            do {
-                                try await viewModel.open(
-                                    publication: publication,
-                                    selection: selection,
-                                    readerFileManager: ReaderFileManager.shared,
-                                    readerPageURL: readerContent.pageURL,
-                                    navigator: navigator,
-                                    readerModeViewModel: readerModeViewModel
-                                )
-                            } catch {
-                                if viewModel.isCurrentOpenSelection(selection) {
-                                    viewModel.errorMessage = ReaderFileOperationMessageMapper.openMessage(for: error) ?? error.localizedDescription
-                                }
-                            }
-                        },
+                        localFiles: localFiles,
                         onNavigateToReader: viewModel.onNavigateToReader
                     )
                     .accessibilityIdentifier("BookLibrary.EditorsPick.Row.\(publication.title)")
@@ -581,72 +564,6 @@ public class BookLibraryViewModel: ObservableObject {
         // catalog documents and are never stripped or reordered.
         components.fragment = nil
         return components.url ?? url
-    }
-
-    @MainActor
-    func open(
-        publication: Publication,
-        selection: OpenSelection,
-        readerFileManager: ReaderFileManager = .shared,
-        readerPageURL: URL,
-        navigator: WebViewNavigator,
-        readerModeViewModel: ReaderModeViewModel
-    ) async throws {
-        var downloadable: Downloadable?
-        var importedURL: URL?
-        var content: (any ReaderContentProtocol)?
-        let stages = OpenStageOperations(
-            resolveDownloadable: {
-                guard let downloadURL = publication.downloadURL else {
-                    return false
-                }
-                downloadable = try? await readerFileManager.downloadable(
-                    url: downloadURL,
-                    name: publication.title,
-                    mediaType: publication.downloadMediaType
-                )
-                return downloadable != nil
-            },
-            existsLocally: {
-                guard let downloadable else { return false }
-                return await ReaderFileManager.isDownloadReadyForImport(downloadable)
-            },
-            importContent: { existsLocally in
-                guard existsLocally, let downloadable else { return false }
-                importedURL = try await readerFileManager.ensureImported(
-                    downloadable: downloadable
-                )
-                return importedURL != nil
-            },
-            loadContent: {
-                guard let importedURL else { return false }
-                content = try await ReaderContentLoader.load(
-                    url: importedURL,
-                    persist: true,
-                    countsAsHistoryVisit: true,
-                    source: "BookLibraryView.openOrDownloadPublication"
-                )
-                return content?.url.matchesReaderURL(readerPageURL) == false
-            },
-            navigate: { claim in
-                guard let content else { return }
-                try await navigator.load(
-                    content: content,
-                    readerFileManager: readerFileManager,
-                    readerModeViewModel: readerModeViewModel,
-                    shouldLoad: claim.isCurrent
-                )
-            },
-            publishNavigation: { [weak self] in
-                self?.onNavigateToReader?()
-            }
-        )
-        try await Self.runOpenStages(
-            stages: stages,
-            shouldContinue: { [weak self] in
-                self?.isCurrentOpenSelection(selection) == true
-            }
-        )
     }
 
     @MainActor

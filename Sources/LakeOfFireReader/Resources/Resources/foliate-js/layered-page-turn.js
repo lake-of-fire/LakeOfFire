@@ -48,6 +48,24 @@ export function wheelPageDistance(x, y, mode, width) {
     return delta * (mode === 1 ? 16 : mode === 2 ? width : 1)
 }
 
+function scrollRangeIsNegative(style, horizontal) {
+    const vertical = style.writingMode !== 'horizontal-tb'
+    const inline = horizontal !== vertical
+    const rtl = style.direction === 'rtl'
+    let negative = inline
+        ? rtl !== (style.writingMode === 'sideways-lr')
+        : vertical && style.writingMode.endsWith('-rl')
+
+    if (style.display === 'flex' || style.display === 'inline-flex') {
+        const mainAxis = inline === style.flexDirection.startsWith('row')
+        const reversed = mainAxis
+            ? style.flexDirection.endsWith('-reverse')
+            : style.flexWrap === 'wrap-reverse'
+        if (reversed) negative = !negative
+    }
+    return negative
+}
+
 function wheelTargetOwnsScroll(event, doc) {
     if (!doc?.defaultView) return false
     const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
@@ -67,7 +85,7 @@ function wheelTargetOwnsScroll(event, doc) {
         const extent = horizontal ? element.scrollWidth - element.clientWidth : element.scrollHeight - element.clientHeight
         if (!(extent > 0)) continue
         const offset = horizontal ? element.scrollLeft : element.scrollTop
-        const negative = horizontal && style.direction === 'rtl'
+        const negative = scrollRangeIsNegative(style, horizontal)
         const min = negative ? -extent : 0
         const max = negative ? 0 : extent
         if (delta < 0 ? offset > min : offset < max) return true
