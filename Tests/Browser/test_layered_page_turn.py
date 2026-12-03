@@ -754,6 +754,77 @@ class LayeredPageTurnTests(unittest.TestCase):
                             ' && !paginator.navigationInFlight && !paginator.pageTurnPreviewActive')
                         self.assertEqual(page.evaluate('commits'), [target])
 
+    def test_nested_wheel_uses_physical_scroll_boundaries(self):
+        page = self.open_reader(page_turn='slide')
+        cases = [
+            ('horizontal-tb', 'ltr', '', '', 'x', False),
+            ('horizontal-tb', 'rtl', '', '', 'x', True),
+            ('vertical-rl', 'ltr', '', '', 'x', True),
+            ('vertical-lr', 'rtl', '', '', 'x', False),
+            ('vertical-rl', 'rtl', '', '', 'y', True),
+            ('horizontal-tb', 'ltr', 'column-reverse', '', 'y', True),
+            ('vertical-rl', 'ltr', 'row-reverse', '', 'y', True),
+            ('horizontal-tb', 'ltr', 'column', 'wrap-reverse', 'x', True),
+        ]
+        for writing_mode, direction, flex_direction, flex_wrap, axis, negative_range in cases:
+            with self.subTest(writing_mode=writing_mode, direction=direction,
+                              flex_direction=flex_direction, flex_wrap=flex_wrap, axis=axis):
+                result = page.evaluate("""([writingMode, direction, flexDirection, flexWrap, axis]) => {
+                    const doc = paginator.getContents()[0].doc;
+                    const scroller = doc.createElement('div');
+                    Object.assign(scroller.style, {
+                        position: 'absolute', top: '0', left: '0',
+                        width: '80px', height: '80px', overflow: 'auto',
+                        writingMode, direction, overscrollBehavior: 'auto',
+                        display: flexDirection ? 'flex' : 'block',
+                    });
+                    if (flexDirection) scroller.style.flexDirection = flexDirection;
+                    if (flexWrap) scroller.style.flexWrap = flexWrap;
+                    const wrapping = flexWrap === 'wrap-reverse';
+                    const childCount = wrapping ? 4 : 1;
+                    for (let i = 0; i < childCount; i++) {
+                        const child = doc.createElement('div');
+                        Object.assign(child.style, {
+                            width: wrapping ? '60px' : '240px',
+                            height: wrapping ? '40px' : '240px', flex: 'none',
+                        });
+                        scroller.append(child);
+                    }
+                    doc.body.append(scroller);
+                    try {
+                        const offset = axis === 'x' ? 'scrollLeft' : 'scrollTop';
+                        const wheelAxis = axis === 'x' ? 'deltaX' : 'deltaY';
+                        const prevented = [];
+                        const endpoints = [];
+                        for (const edge of [-1, 1]) {
+                            scroller[offset] = edge * 10000;
+                            const endpoint = scroller[offset];
+                            endpoints.push(endpoint);
+                            for (const delta of [-edge, edge]) {
+                                scroller[offset] = endpoint;
+                                const event = new doc.defaultView.WheelEvent('wheel', {
+                                    [wheelAxis]: delta, bubbles: true, cancelable: true,
+                                });
+                                scroller.firstElementChild.dispatchEvent(event);
+                                prevented.push(event.defaultPrevented);
+                                if (event.defaultPrevented) {
+                                    paginator.setPageTurnStyle('instant');
+                                    paginator.setPageTurnStyle('slide');
+                                }
+                            }
+                        }
+                        return {endpoints, prevented};
+                    } finally { scroller.remove(); }
+                }""", [writing_mode, direction, flex_direction, flex_wrap, axis])
+                low, high = result['endpoints']
+                self.assertLess(low, high, 'Nested fixture must have physical scroll range')
+                self.assertEqual(low < 0, negative_range,
+                                 f'physical endpoints={result["endpoints"]}')
+                self.assertEqual(high == 0, negative_range,
+                                 f'physical endpoints={result["endpoints"]}')
+                self.assertEqual(result['prevented'], [False, True, False, True],
+                                 f'physical endpoints={result["endpoints"]}')
+
     def test_renderer_capabilities_match_reflowable_and_fixed_layout(self):
         page = self.open_reader()
         self.assertEqual(page.evaluate('paginator.supportedPageTurnStyles'), ['instant', 'slide'])
