@@ -579,7 +579,6 @@ public class BookLibraryViewModel: ObservableObject {
         var importedURL: URL?
         var content: (any ReaderContentProtocol)?
         var isAlreadySelectedReader = false
-        var isAlreadySelectedReader = false
         let stages = OpenStageOperations(
             resolveDownloadable: {
                 guard let downloadURL = publication.downloadURL else {
@@ -704,6 +703,7 @@ public class BookLibraryViewModel: ObservableObject {
         var downloadable: Downloadable?
         var importedURL: URL?
         var content: (any ReaderContentProtocol)?
+        var isAlreadySelectedReader = false
         let stages = OpenStageOperations(
             resolveDownloadable: {
                 guard let downloadURL = publication.downloadURL else {
@@ -735,7 +735,9 @@ public class BookLibraryViewModel: ObservableObject {
                     countsAsHistoryVisit: true,
                     source: "BookLibraryView.openDownloaded"
                 )
-                isAlreadySelectedReader = content?.url.matchesReaderURL(readerContent.pageURL) == true
+                isAlreadySelectedReader = content.map {
+                    !Self.shouldLoadNewReaderContent($0.url, currentPageURL: readerContent.pageURL)
+                } ?? false
                 return content != nil
             },
             navigate: { claim in
