@@ -76,32 +76,99 @@ struct HorizontalBooks: View {
     }
 }
 
+enum BookLibraryRowAction {
+    case openDownloaded
+    case openLocal(ContentFile)
+    case get
+    case unavailable
+
+    @MainActor
+    static func resolve(publication: Publication, localFiles: [ContentFile], downloadIsReady: Bool) -> Self {
+        if downloadIsReady { return .openDownloaded }
+
+        let matches = localFiles.filter {
+            !$0.isInvalidated && !$0.isDeleted && matchesLocalCopy($0, publication: publication)
+        }
+        if matches.count == 1, let file = matches.first { return .openLocal(file) }
+        return publication.downloadURL == nil ? .unavailable : .get
+    }
+
+    @MainActor
+    private static func matchesLocalCopy(_ file: ContentFile, publication: Publication) -> Bool {
+        let title = normalized(publication.title)
+        guard !title.isEmpty else { return false }
+
+        let author = normalized(publication.author)
+        let localTitle = normalized(file.title)
+        let localAuthor = normalized(file.author)
+        if !author.isEmpty && !localAuthor.isEmpty && author != localAuthor { return false }
+
+        let filename = file.url.lastPathComponent
+        let stem = normalized(file.url.deletingPathExtension().lastPathComponent)
+        if let acquisitionURL = publication.downloadURL,
+           acquisitionURL.pathExtension.lowercased() == "epub",
+           filename.utf8.elementsEqual(acquisitionURL.lastPathComponent.utf8),
+           localTitle.isEmpty || localTitle == title || localTitle == stem {
+            return true
+        }
+
+        let matchesTitle = localTitle.isEmpty ? stem == title : localTitle == title
+        return matchesTitle && (author.isEmpty || author == localAuthor)
+    }
+
+    private static func normalized(_ value: String?) -> String {
+        (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
+
 struct BookListRow: View {
     let publication: Publication
     let selectionOwner: BookLibraryViewModel
-    var onSelected: (@MainActor (Bool, BookLibraryViewModel.OpenSelection) async -> Void)? = nil
-    var onNavigateToReader: (() -> Void)? = nil
+    let localFiles: [ContentFile]?
+    let onNavigateToReader: (() -> Void)?
 
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
+    @EnvironmentObject private var readerContent: ReaderContent
+    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
+    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @State private var downloadable: Downloadable?
+    @State private var downloadIsReady = false
+    @State private var errorMessage: String?
 
     var body: some View {
         let download = BookDownloadIdentity(
             url: publication.downloadURL, name: publication.title, mediaType: publication.downloadMediaType
         )
-        Group {
-            if let downloadable {
-                DownloadableBookListRow(
-                    publication: publication,
-                    selectionOwner: selectionOwner,
-                    onSelected: onSelected,
-                    onNavigateToReader: onNavigateToReader,
-                    downloadable: downloadable
-                )
-            } else {
-                StaticBookListRow(
-                    publication: publication,
-                    onNavigateToReader: onNavigateToReader
-                )
+        let action = rowAction
+        BookListRowContent(
+            imageURL: publication.coverURL,
+            title: publication.title,
+            author: publication.author,
+            publicationDate: publication.publicationDate,
+            summary: publication.summary,
+            hasContentAudio: publication.hasContentAudio,
+            onTopTap: topAction(for: action)
+        ) {
+            VStack(alignment: .trailing, spacing: 6) {
+                if let downloadable {
+                    BookListDownloadStatus(downloadable: downloadable, refresh: refreshDownloadable) { isActive in
+                        if case .get = action, isActive {
+                            HidingDownloadButton(downloadable: downloadable, downloadText: "Get")
+                                .accessibilityIdentifier("BookLibrary.Download.\(publication.title)")
+                        } else {
+                            actionButton(for: action)
+                        }
+                    }
+                } else {
+                    actionButton(for: action)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("BookLibrary.Open.Error.\(publication.title)")
+                }
             }
         }
         .padding(.horizontal, 4)
@@ -111,268 +178,162 @@ struct BookListRow: View {
         .listRowSeparatorIfAvailable(.hidden)
         .task(id: download) { @MainActor in
             guard !Task.isCancelled else { return }
+            downloadIsReady = false
             downloadable = nil
-            guard let url = download.url else { return }
-            let result = try? await ReaderFileManager.shared.downloadable(
-                url: url, name: download.name, mediaType: download.mediaType
-            )
-            guard !Task.isCancelled else { return }
+            let result = try? await resolveDownload()
+            guard !Task.isCancelled, downloadable == nil else { return }
             downloadable = result
         }
     }
-}
 
-fileprivate struct StaticBookListRow: View {
-    let publication: Publication
-
-    @EnvironmentObject private var readerFileManager: ReaderFileManager
-    @EnvironmentObject private var readerContent: ReaderContent
-    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
-    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
-    @State private var recoveryMessage: String?
-    let onNavigateToReader: (() -> Void)?
-
-    var body: some View {
-        BookListRowContent(
-            imageURL: publication.coverURL,
-            title: publication.title,
-            author: publication.author,
-            publicationDate: publication.publicationDate,
-            summary: publication.summary,
-            hasContentAudio: publication.hasContentAudio,
-            onTopTap: nil
-        ) {
-            VStack(alignment: .leading, spacing: 6) {
-                Button("Open", action: openInstalledCopy)
-                    .accessibilityIdentifier("BookLibrary.Open.\(publication.title)")
-                    .font(.caption)
-                    .textCase(.uppercase)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                if let recoveryMessage {
-                    Text(recoveryMessage)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("BookLibrary.Open.Error.\(publication.title)")
-                }
-            }
-        }
-        .contentShape(Rectangle())
+    @MainActor private var rowAction: BookLibraryRowAction {
+        BookLibraryRowAction.resolve(
+            publication: publication, localFiles: localFiles ?? [], downloadIsReady: downloadIsReady
+        )
     }
 
-    private func openInstalledCopy() {
-        guard let files = readerFileManager.files(ofTypes: [.epub, .epubZip]) else {
-            recoveryMessage = "Your Books library is still loading. Try Open again in a moment."
-            return
-        }
-        let matches = files.filter {
-            BookLibraryLocalCopyMatcher.matches(
-                publicationTitle: publication.title,
-                contentTitle: $0.title,
-                filename: $0.url.lastPathComponent
-            )
-        }
-        guard matches.count == 1, let file = matches.first else {
-            recoveryMessage = matches.isEmpty
-                ? "This book isn't available in your library. Add its EPUB file, then try again."
-                : "More than one local copy matches this title. Rename one copy in My Books, then try again."
-            return
-        }
-
-        Task { @MainActor in
-            do {
-                try await navigator.openReaderContentSelection(
-                    file,
-                    currentPageURL: readerContent.pageURL,
-                    readerModeViewModel: readerModeViewModel,
-                    source: "BookLibraryView.openInstalledEditorPick"
-                )
-                onNavigateToReader?()
-                recoveryMessage = nil
-            } catch {
-                recoveryMessage = "Couldn't open \(publication.title). "
-                    + (ReaderFileOperationMessageMapper.openMessage(for: error)
-                       ?? error.localizedDescription)
-            }
-        }
+    private func topAction(for action: BookLibraryRowAction) -> (() -> Void)? {
+        if case .unavailable = action { return nil }
+        return { select(action) }
     }
-}
 
-enum BookLibraryLocalCopyMatcher {
-    static func matches(publicationTitle: String, contentTitle: String, filename: String) -> Bool {
-        let title = publicationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return false }
-        let contentTitle = contentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !contentTitle.isEmpty {
-            return contentTitle.caseInsensitiveCompare(title) == .orderedSame
-        }
-        let filenameTitle = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return filenameTitle.caseInsensitiveCompare(title) == .orderedSame
-    }
-}
-
-fileprivate struct DownloadableBookListRow: View {
-    let publication: Publication
-    let selectionOwner: BookLibraryViewModel
-    let onSelected: (@MainActor (Bool, BookLibraryViewModel.OpenSelection) async -> Void)?
-    let onNavigateToReader: (() -> Void)?
-    @ObservedObject var downloadable: Downloadable
-
-    @State private var wasDownloaded = false
-    @AppStorage("errorMessage") private var errorMessage = ""
-    @ObservedObject private var downloadController = DownloadController.shared
-    @EnvironmentObject private var readerContent: ReaderContent
-    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
-    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
-
-    var body: some View {
-        BookListRowContent(
-            imageURL: publication.coverURL,
-            title: publication.title,
-            author: publication.author,
-            publicationDate: publication.publicationDate,
-            summary: publication.summary,
-            hasContentAudio: publication.hasContentAudio,
-            onTopTap: topTap
-        ) {
-            HStack(spacing: 8) {
-                HidingDownloadButton(
-                    downloadable: downloadable,
-                    downloadText: "Get",
-                    downloadedText: "In Library"
-                ) { _ in
-                    buttonPress()
-                }
+    @ViewBuilder
+    private func actionButton(for action: BookLibraryRowAction) -> some View {
+        switch action {
+        case .openDownloaded, .openLocal:
+            Button("Open") { select(action) }
+                .accessibilityIdentifier("BookLibrary.Open.\(publication.title)")
+                .font(.caption)
+                .textCase(.uppercase)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        case .get:
+            Button("Get") { select(action) }
                 .accessibilityIdentifier("BookLibrary.Download.\(publication.title)")
                 .font(.caption)
                 .textCase(.uppercase)
-                .foregroundStyle(.primary)
-                .modifier {
-                    if #available(macOS 13, iOS 16, *) {
-                        $0.fontWeight(.bold)
-                    } else {
-                        $0
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        case .unavailable:
+            if localFiles != nil {
+                Text("Unavailable")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @MainActor
+    private func select(_ action: BookLibraryRowAction) {
+        if case .get = action, downloadable?.isActive == true { return }
+        selectionOwner.startOpenSelection { selection in
+            errorMessage = nil
+            let isCurrent = { @MainActor in selectionOwner.isCurrentOpenSelection(selection) }
+            do {
+                switch action {
+                case .openDownloaded:
+                    guard let downloadable else { return }
+                    guard await ReaderFileManager.isDownloadReadyForImport(downloadable) else {
+                        if isCurrent() { downloadIsReady = false }
+                        return
                     }
-                }
-
-                if wasDownloaded {
-                    Button("Open", action: topTap)
-                        .accessibilityIdentifier("BookLibrary.Open.\(publication.title)")
-                        .font(.caption)
-                        .textCase(.uppercase)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .modifier {
-                            if #available(macOS 13, iOS 16, *) {
-                                $0.fontWeight(.bold)
-                            } else {
-                                $0
-                            }
-                        }
-                }
-            }
-        }
-        .contentShape(Rectangle())
-        .task { @MainActor in
-            await refreshDownloadable()
-        }
-        .onChange(of: downloadable.isFinishedDownloading) { _ in
-            Task { @MainActor in
-                await refreshDownloadable()
-            }
-        }
-    }
-
-    private func buttonPress() {
-        selectionOwner.startOpenSelection { selection in
-            await performButtonPress(selection: selection)
-        }
-    }
-
-    @MainActor
-    private func performButtonPress(
-        selection: BookLibraryViewModel.OpenSelection
-    ) async {
-            let wasAlreadyDownloaded = await ReaderFileManager.isDownloadReadyForImport(downloadable)
-            guard selectionOwner.isCurrentOpenSelection(selection) else {
-                return
-            }
-            if !wasAlreadyDownloaded {
-                await downloadController.ensureDownloaded([downloadable])
-            }
-            guard selectionOwner.isCurrentOpenSelection(selection) else {
-                return
-            }
-            let importOutcome = await BookDownloadImportAttempt.perform(
-                importing: downloadable.localDestination
-            ) {
-                try await ReaderFileManager.shared.ensureImported(
-                    downloadable: downloadable
-                )
-            }
-            guard selectionOwner.isCurrentOpenSelection(selection) else {
-                return
-            }
-            if let message = importOutcome.userFacingMessage {
-                errorMessage = message
-            }
-            guard importOutcome.shouldContinueSelection else { return }
-            await onSelected?(wasAlreadyDownloaded, selection)
-    }
-
-    @MainActor
-    private func refreshDownloadable() async {
-        if await ReaderFileManager.isDownloadReadyForImport(downloadable) && !wasDownloaded {
-            let importOutcome = await BookDownloadImportAttempt.perform(
-                importing: downloadable.localDestination
-            ) {
-                try await ReaderFileManager.shared.ensureImported(
-                    downloadable: downloadable
-                )
-            }
-            if let message = importOutcome.userFacingMessage {
-                errorMessage = message
-            }
-            wasDownloaded = importOutcome.shouldMarkDownloaded
-        }
-    }
-
-    private func topTap() {
-        selectionOwner.startOpenSelection { selection in
-            let alreadyDownloaded = await ReaderFileManager.isDownloadReadyForImport(downloadable)
-            guard selectionOwner.isCurrentOpenSelection(selection) else {
-                return
-            }
-            if alreadyDownloaded {
-                do {
+                    guard isCurrent() else { return }
                     try await BookLibraryViewModel.openDownloaded(
                         publication: publication,
-                        readerFileManager: ReaderFileManager.shared,
+                        readerFileManager: readerFileManager,
                         readerContent: readerContent,
                         navigator: navigator,
                         readerModeViewModel: readerModeViewModel,
-                        shouldOpen: {
-                            selectionOwner.isCurrentOpenSelection(selection)
-                        },
+                        shouldOpen: isCurrent,
                         onNavigateToReader: onNavigateToReader
                     )
-                } catch {
-                    guard selectionOwner.isCurrentOpenSelection(selection)
-                    else { return }
-                    if let message = BookDownloadOpenFailurePresentation.message(
-                        for: error,
-                        title: publication.title
+                case let .openLocal(file):
+                    let canOpen = { @MainActor in isCurrent() && !file.isInvalidated && !file.isDeleted }
+                    guard canOpen() else { return }
+                    switch ReaderContentSelectionOpenAction.resolve(
+                        contentURL: file.url, currentPageURL: readerContent.pageURL
                     ) {
-                        errorMessage = message
+                    case .recordHistoryVisit:
+                        try await ReaderContentLoader.recordHistoryVisit(
+                            for: file, source: "BookLibraryView.openInstalledEditorPick.alreadyLoaded"
+                        )
+                    case .navigate:
+                        try await navigator.load(
+                            content: file, readerFileManager: readerFileManager,
+                            readerModeViewModel: readerModeViewModel, shouldLoad: canOpen
+                        )
                     }
-                    print("Failed to open downloaded book: \(error)")
+                    guard canOpen() else { return }
+                    onNavigateToReader?()
+                case .get:
+                    try await getBook(isCurrent: isCurrent)
+                case .unavailable:
+                    return
                 }
-            } else {
-                await performButtonPress(selection: selection)
+            } catch is CancellationError {
+            } catch {
+                guard isCurrent() else { return }
+                errorMessage = BookDownloadOpenFailurePresentation.message(for: error, title: publication.title)
             }
         }
+    }
+
+    @MainActor
+    private func resolveDownload() async throws -> Downloadable? {
+        guard let url = publication.downloadURL else { return nil }
+        return try await readerFileManager.downloadable(
+            url: url, name: publication.title, mediaType: publication.downloadMediaType
+        )
+    }
+
+    @MainActor
+    private func refreshDownloadable(_ download: Downloadable) async {
+        let ready = await ReaderFileManager.isDownloadReadyForImport(download)
+        guard !Task.isCancelled, downloadable === download else { return }
+        downloadIsReady = ready
+    }
+
+    @MainActor
+    private func getBook(isCurrent: @MainActor () -> Bool) async throws {
+        guard downloadable?.isActive != true else { return }
+        let candidate: Downloadable?
+        if let downloadable {
+            candidate = downloadable
+        } else {
+            candidate = try await resolveDownload()
+        }
+        guard isCurrent() else { return }
+        guard let candidate else {
+            errorMessage = "Book storage is unavailable. Try again in a moment."
+            return
+        }
+
+        downloadable = candidate
+        let isReady = await ReaderFileManager.isDownloadReadyForImport(candidate)
+        guard isCurrent() else { return }
+        if !isReady {
+            await DownloadController.shared.ensureDownloaded([candidate])
+        }
+        guard isCurrent() else { return }
+        let result = await BookDownloadImportAttempt.perform(importing: candidate.localDestination) {
+            try await readerFileManager.ensureImported(downloadable: candidate)
+        }
+        guard isCurrent() else { return }
+        errorMessage = result.userFacingMessage
+        if result.shouldMarkDownloaded { downloadIsReady = true }
+    }
+}
+
+fileprivate struct BookListDownloadStatus<Content: View>: View {
+    @ObservedObject var downloadable: Downloadable
+    let refresh: @MainActor (Downloadable) async -> Void
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        content(downloadable.isActive)
+            .task(id: [downloadable.isFinishedDownloading, downloadable.isFailed, downloadable.isActive]) {
+                await refresh(downloadable)
+            }
     }
 }
 
@@ -472,26 +433,23 @@ fileprivate struct BookListRowContent<Trailing: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 12)
+        }
+
+        HStack(spacing: 12) {
+            if let onTopTap {
+                Button(action: onTopTap) {
+                    content.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("BookLibrary.Row.\(title)")
+            } else {
+                content
+            }
             trailing()
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 14)
-        .contentShape(Rectangle())
-
-        if let onTopTap {
-            Button(action: onTopTap) {
-                content
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("BookLibrary.Row.\(title)")
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        } else {
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var summaryView: some View {
