@@ -639,6 +639,10 @@ public class BookLibraryViewModel: ObservableObject {
         )
     }
 
+    static func shouldLoadNewReaderContent(_ contentURL: URL, currentPageURL: URL) -> Bool {
+        !contentURL.matchesReaderURL(currentPageURL)
+    }
+
     @MainActor
     private static func runOpenStages(
         stages: OpenStageOperations,
@@ -743,7 +747,10 @@ public class BookLibraryViewModel: ObservableObject {
                 return true
             },
             navigate: { claim in
-                guard let content, canOpen(), !content.url.matchesReaderURL(readerContent.pageURL) else { return }
+                guard let content, canOpen(), Self.shouldLoadNewReaderContent(
+                    content.url,
+                    currentPageURL: readerContent.pageURL
+                ) else { return }
                 try await navigator.load(
                     content: content,
                     readerFileManager: readerFileManager,
