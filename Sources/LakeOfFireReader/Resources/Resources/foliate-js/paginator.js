@@ -1790,8 +1790,6 @@ export class Paginator extends HTMLElement {
     #scrollBounds
     #touchState
     #isCacheWarmer = false
-    #skipTouchEndOpacity = false
-    #isAdjustingSelectionHandle = false
     #wheelArmed = true // Hysteresis-based horizontal wheel paging
     #wheelCooldown = false
     #wheelCooldownTimer = null
@@ -2088,6 +2086,7 @@ export class Paginator extends HTMLElement {
             ['touchstart', own(this.#onTouchStart), opts],
             ['touchmove', own(this.#onTouchMove), opts],
             ['touchend', own(this.#onTouchEnd), undefined],
+            ['touchcancel', own(this.#onTouchEnd), undefined],
             ['load', own(event => this.#installDocumentInputHandlers(event?.detail?.doc, opts)), undefined],
             ['wheel', own(this.#onWheel), opts],
         ]
@@ -2107,8 +2106,6 @@ export class Paginator extends HTMLElement {
         this.#wheelArmed = true
         this.#lastWheelDeltaX = 0
         this.#touchState = null
-        this.#skipTouchEndOpacity = false
-        this.#isAdjustingSelectionHandle = false
     }
 
     // NOTE: In this foliate-js fork, currently paginator can only open a book once
@@ -2119,6 +2116,7 @@ export class Paginator extends HTMLElement {
             'rendererReopened'
         )
         this.#releaseHostInputHandlers()
+        this.#releaseAllDocumentInputHandlers()
         this.#destroyed = false
         this.#lifecycleGeneration += 1
         // Keep layout measurable; hide visually until first anchor is settled.
@@ -2146,6 +2144,7 @@ export class Paginator extends HTMLElement {
             ['touchstart', this.#onTouchStart.bind(this), opts],
             ['touchmove', this.#onTouchMove.bind(this), opts],
             ['touchend', this.#onTouchEnd.bind(this), undefined],
+            ['touchcancel', this.#onTouchEnd.bind(this), undefined],
         ]
         for (const [type, listener, options] of registrations) {
             doc.addEventListener(type, listener, options)
@@ -2162,6 +2161,7 @@ export class Paginator extends HTMLElement {
         if (!cleanup) return false
         this.#documentInputCleanups.delete(doc)
         try { cleanup() } catch (_error) {}
+        if (this.#touchState?.surface === doc) this.#finishTouch()
         return true
     }
     #releaseAllDocumentInputHandlers() {
@@ -4078,24 +4078,32 @@ export class Paginator extends HTMLElement {
         })
     }
     #onTouchStart(e) {
-        const touch = e.changedTouches[0];
-        // Determine if touch began in host container or inside the iframe’s document
-        const target = touch.target;
-        const inHost = this.#container.contains(target);
-        const inIframe = this.#view?.document && target.ownerDocument === this.#view.document;
-        if (!inHost && !inIframe) {
-            this.#touchState = null;
+        const touch = e.changedTouches?.[0];
+        if (!touch) return;
+        const surface = e.currentTarget;
+        const inHost = surface === this && this.#container.contains(touch.target);
+        const inIframe = surface === this.#view?.document && touch.target.ownerDocument === surface;
+        if (!inHost && !inIframe) return;
+
+        const state = this.#touchState;
+        if (state) {
+            // Touch lists can be local to a document. A new contact on the
+            // other reader surface still cancels the current single-touch swipe.
+            if (e.touches.length !== 1 || state.surface !== surface || state.identifier !== touch.identifier) {
+                this.#finishTouch();
+            }
             return;
         }
+        if (e.touches.length !== 1) return;
+
         this.#touchState = {
-            startX: touch?.screenX,
-            startY: touch?.screenY,
-            x: touch?.screenX,
-            y: touch?.screenY,
-            t: e.timeStamp,
-            vx: 0,
-            vy: 0,
-            pinched: false,
+            surface,
+            identifier: touch.identifier,
+            startX: touch.screenX,
+            startY: touch.screenY,
+            adjustingSelection: false,
+            showedChevron: false,
+            skipEndOpacity: false,
             triggered: false,
         };
         // Only block in paginated mode (not 'scrolled')
@@ -4116,27 +4124,28 @@ export class Paginator extends HTMLElement {
                     y >= rect.top - hitTolerance && y <= rect.bottom + hitTolerance
                 );
                 if (nearStart || nearEnd) {
-                    this.#isAdjustingSelectionHandle = true;
+                    this.#touchState.adjustingSelection = true;
                     return;
                 }
             }
         }
-        this.#isAdjustingSelectionHandle = false;
     }
     async #onTouchMove(e) {
-        // If touchStart was ignored or missing, do nothing
-        if (!this.#touchState) return;
-        if (this.#isAdjustingSelectionHandle) return;
-        e.preventDefault();
-        const touch = e.changedTouches[0];
         const state = this.#touchState;
+        if (!state || state.surface !== e.currentTarget) return;
+        if (e.touches.length !== 1) {
+            this.#finishTouch();
+            return;
+        }
+        const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier);
+        if (!touch || state.adjustingSelection) return;
+        e.preventDefault();
         if (state.triggered) return;
-        state.x = touch.screenX;
-        state.y = touch.screenY;
-        const dx = state.x - state.startX;
-        const dy = state.y - state.startY;
+        const dx = touch.screenX - state.startX;
+        const dy = touch.screenY - state.startY;
         const minSwipe = 36; // px threshold
 
+        state.showedChevron = true;
         this.#updateSwipeChevron(dx, minSwipe, { input: 'touch' });
 
         if (!state.triggered && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > minSwipe) {
@@ -4154,14 +4163,15 @@ export class Paginator extends HTMLElement {
         }
     }
     #onTouchEnd(e) {
-        const touch = e.changedTouches?.[0] ?? null;
-        const touchState = this.#touchState;
+        const state = this.#touchState;
+        if (!state || state.surface !== e.currentTarget
+            || !Array.from(e.changedTouches).some(touch => touch.identifier === state.identifier)) return;
+        this.#finishTouch();
+    }
+    #finishTouch() {
+        const state = this.#touchState;
         this.#touchState = null;
-        // If we just loaded a new section, skip the opacity reset
-        if (this.#skipTouchEndOpacity) {
-            this.#skipTouchEndOpacity = false
-            return
-        }
+        if (!state?.showedChevron || state.skipEndOpacity) return;
         this.dispatchEvent(new CustomEvent('sideNavChevronOpacity', {
             bubbles: true,
             composed: true,
@@ -5165,7 +5175,7 @@ export class Paginator extends HTMLElement {
                 )
                 requireCurrent()
             } else {
-                this.#skipTouchEndOpacity = true
+                if (this.#touchState?.triggered) this.#touchState.skipEndOpacity = true
                 this.#suspendOnExpandAnchor = true
 
                 this.#cachedSizes = null
