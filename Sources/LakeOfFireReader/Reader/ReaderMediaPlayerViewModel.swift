@@ -73,7 +73,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @Published public private(set) var ttsUtteranceCount: Int = 0
     @Published public private(set) var hasPreparedAITTS = false
     @Published public private(set) var ttsQueueGeneration: Int = 0
-    /// Changes for explicit TTS play, pause, and seek intents within one queue.
+    /// Changes for TTS transport intents and audio interruption boundaries within one queue.
     /// Async viewport alignment must not overwrite a newer transport action.
     public private(set) var ttsPlaybackInteractionRevision: UInt64 = 0
     @Published public private(set) var ttsPlaybackCompletionGeneration: Int = 0
@@ -584,6 +584,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func playAITTS() {
         recordAITTSPlaybackInteraction()
+        playAITTSPlayback()
+    }
+
+    private func playAITTSPlayback() {
         guard !isReadAloudAudioInterruptionActive else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=audioInterruptionActive")
             return
@@ -996,6 +1000,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         // Close playback admission before observable preparation cancellation
         // can call back into Play, including before the source switches to TTS.
         isReadAloudAudioInterruptionActive = true
+        if !wasAlreadyInterrupted, playbackSource == .aiTextToSpeech {
+            recordAITTSPlaybackInteraction()
+        }
         // Retire pending preparation before it can install and autoplay a queue.
         if isPreparingReadAloud { cancelReadAloudPreparation() }
         guard !wasAlreadyInterrupted, isReadAloudAudioInterruptionActive else { return }
@@ -1008,6 +1015,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     func endReadAloudAudioInterruption(permitsResume: Bool) {
         guard isReadAloudAudioInterruptionActive else { return }
         isReadAloudAudioInterruptionActive = false
+        if playbackSource == .aiTextToSpeech { recordAITTSPlaybackInteraction() }
         guard permitsResume else {
             shouldResumeAITTSAfterAudioInterruption = false
             // A later lookup dismissal cannot revive denied resume permission.
@@ -1022,7 +1030,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             shouldResumeAITTSAfterLookupDismissal = true
             return
         }
-        playAITTS()
+        // Resuming is part of this boundary, not a second transport intent.
+        playAITTSPlayback()
     }
 
 #if os(iOS)
