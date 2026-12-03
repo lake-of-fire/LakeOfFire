@@ -2,6 +2,48 @@ import XCTest
 @testable import LakeOfFireReader
 
 final class ReaderDocumentMutationAdmissionTests: XCTestCase {
+    func testArticleReadinessRequiresCurrentMainFrameProvenance() {
+        let target = URL(string: "https://example.com/article#section")!
+        let article = URL(string: "https://example.com/article")!
+        let other = URL(string: "https://example.com/stale")!
+
+        XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: nil,
+            selectedContentURL: article, isMainFrame: true
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: article,
+            selectedContentURL: article, isMainFrame: false
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: target, frameRequestURL: nil, frameMainDocumentURL: article,
+            selectedContentURL: article, isMainFrame: true
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: other,
+            selectedContentURL: article, isMainFrame: true
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: article,
+            selectedContentURL: other, isMainFrame: true
+        ))
+    }
+
+    func testSnippetReadinessAcceptsCanonicalAndLegacyAddressesOfTheSameSnippet() {
+        let selected = URL(string: "internal://local/snippet?key=owned")!
+        let legacy = URL(string: "about:snippet?key=owned")!
+        let otherSnippet = URL(string: "internal://local/snippet?key=other")!
+
+        XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: selected, frameRequestURL: legacy, frameMainDocumentURL: legacy,
+            selectedContentURL: selected, isMainFrame: true
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+            claimedURL: selected, frameRequestURL: legacy, frameMainDocumentURL: legacy,
+            selectedContentURL: otherSnippet, isMainFrame: true
+        ))
+    }
+
     private let current = URL(string: "https://example.com/article#visible")!
 
     func testTopLevelAdmissionRequiresPayloadWebKitAndCurrentDocumentToAgree() {
