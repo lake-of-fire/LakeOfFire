@@ -823,6 +823,35 @@ test('an admitted commit delegates later explicit requests to renderer arbitrati
     f.controller.destroy()
 })
 
+test('a pan inside a chapter scroller stays native through release in either event order', () => {
+    for (const first of ['pointermove', 'touchmove']) {
+        const f = fixture()
+        const scroller = { ownerDocument: f.doc, nodeType: 1, style: { overflowX: 'auto' },
+            clientWidth: 200, scrollWidth: 600, scrollLeft: 0 }
+        f.doc.defaultView = { getComputedStyle: computedStyle }
+        const begin = () => {
+            f.pointer('pointerdown', 700, 0, { composedPath: () => [scroller, f.doc] }, f.doc)
+            f.touch('touchstart', [[1, 700, 0]])
+        }
+        const move = (type, x) => type === 'touchmove'
+            ? f.touch(type, [[1, x, 0]]) : f.pointer(type, x, 0, {}, f.doc)
+        try {
+            begin()
+            assert.equal(move(first, 620).defaultPrevented, false, first)
+            // Native scrolling reaches its edge without releasing the finger.
+            scroller.scrollLeft = 400
+            assert.equal(move(first === 'touchmove' ? 'pointermove' : 'touchmove', 150).defaultPrevented, false)
+            f.pointer('pointerup', 150, 0, {}, f.doc)
+            f.touch('touchend', [])
+            assert.equal(f.turns.length, 0)
+
+            // A new drag at the same edge can now page.
+            begin()
+            assert.equal(move(first, 620).defaultPrevented, true, first)
+        } finally { f.controller.destroy() }
+    }
+})
+
 test('nested wheel scrolling uses the authored axis and remaining travel', () => {
     const f = fixture()
     f.doc.defaultView = { getComputedStyle: computedStyle }
