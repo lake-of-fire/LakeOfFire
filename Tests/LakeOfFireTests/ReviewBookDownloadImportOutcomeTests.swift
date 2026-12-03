@@ -111,4 +111,27 @@ final class ReviewBookDownloadImportOutcomeTests: XCTestCase {
             )
         )
     }
+
+    func testLegacyEditorPickMatchesOneExactInstalledTitleOrFilenameWithoutNetworkIdentity() {
+        XCTAssertTrue(BookLibraryLocalCopyMatcher.matches(
+            publicationTitle: "注文の多い料理店",
+            contentTitle: "注文の多い料理店",
+            filename: "legacy-copy.epub"
+        ))
+        XCTAssertTrue(BookLibraryLocalCopyMatcher.matches(
+            publicationTitle: "羅生門",
+            contentTitle: "",
+            filename: "羅生門.epub"
+        ))
+        XCTAssertFalse(BookLibraryLocalCopyMatcher.matches(
+            publicationTitle: "注文の多い料理店",
+            contentTitle: "注文の多い料理店 別版",
+            filename: "注文の多い料理店.epub"
+        ))
+        XCTAssertFalse(BookLibraryLocalCopyMatcher.matches(
+            publicationTitle: "",
+            contentTitle: "",
+            filename: "legacy-copy.epub"
+        ))
+    }
 }

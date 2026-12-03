@@ -98,7 +98,10 @@ struct BookListRow: View {
                     downloadable: downloadable
                 )
             } else {
-                StaticBookListRow(publication: publication)
+                StaticBookListRow(
+                    publication: publication,
+                    onNavigateToReader: onNavigateToReader
+                )
             }
         }
         .padding(.horizontal, 4)
@@ -122,6 +125,13 @@ struct BookListRow: View {
 fileprivate struct StaticBookListRow: View {
     let publication: Publication
 
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
+    @EnvironmentObject private var readerContent: ReaderContent
+    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
+    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
+    @State private var recoveryMessage: String?
+    let onNavigateToReader: (() -> Void)?
+
     var body: some View {
         BookListRowContent(
             imageURL: publication.coverURL,
@@ -132,9 +142,74 @@ fileprivate struct StaticBookListRow: View {
             hasContentAudio: publication.hasContentAudio,
             onTopTap: nil
         ) {
-            EmptyView()
+            VStack(alignment: .leading, spacing: 6) {
+                Button("Open", action: openInstalledCopy)
+                    .accessibilityIdentifier("BookLibrary.Open.\(publication.title)")
+                    .font(.caption)
+                    .textCase(.uppercase)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                if let recoveryMessage {
+                    Text(recoveryMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("BookLibrary.Open.Error.\(publication.title)")
+                }
+            }
         }
         .contentShape(Rectangle())
+    }
+
+    private func openInstalledCopy() {
+        guard let files = readerFileManager.files(ofTypes: [.epub, .epubZip]) else {
+            recoveryMessage = "Your Books library is still loading. Try Open again in a moment."
+            return
+        }
+        let matches = files.filter {
+            BookLibraryLocalCopyMatcher.matches(
+                publicationTitle: publication.title,
+                contentTitle: $0.title,
+                filename: $0.url.lastPathComponent
+            )
+        }
+        guard matches.count == 1, let file = matches.first else {
+            recoveryMessage = matches.isEmpty
+                ? "This book isn't available in your library. Add its EPUB file, then try again."
+                : "More than one local copy matches this title. Rename one copy in My Books, then try again."
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                try await navigator.openReaderContentSelection(
+                    file,
+                    currentPageURL: readerContent.pageURL,
+                    readerModeViewModel: readerModeViewModel,
+                    source: "BookLibraryView.openInstalledEditorPick"
+                )
+                onNavigateToReader?()
+                recoveryMessage = nil
+            } catch {
+                recoveryMessage = "Couldn't open \(publication.title). "
+                    + (ReaderFileOperationMessageMapper.openMessage(for: error)
+                       ?? error.localizedDescription)
+            }
+        }
+    }
+}
+
+enum BookLibraryLocalCopyMatcher {
+    static func matches(publicationTitle: String, contentTitle: String, filename: String) -> Bool {
+        let title = publicationTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return false }
+        let contentTitle = contentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !contentTitle.isEmpty {
+            return contentTitle.caseInsensitiveCompare(title) == .orderedSame
+        }
+        let filenameTitle = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return filenameTitle.caseInsensitiveCompare(title) == .orderedSame
     }
 }
 
@@ -162,22 +237,40 @@ fileprivate struct DownloadableBookListRow: View {
             hasContentAudio: publication.hasContentAudio,
             onTopTap: topTap
         ) {
-            HidingDownloadButton(
-                downloadable: downloadable,
-                downloadText: "Get",
-                downloadedText: "In Library"
-            ) { _ in
-                buttonPress()
-            }
-            .accessibilityIdentifier("BookLibrary.Download.\(publication.title)")
-            .font(.caption)
-            .textCase(.uppercase)
-            .foregroundStyle(.primary)
-            .modifier {
-                if #available(macOS 13, iOS 16, *) {
-                    $0.fontWeight(.bold)
-                } else {
-                    $0
+            HStack(spacing: 8) {
+                HidingDownloadButton(
+                    downloadable: downloadable,
+                    downloadText: "Get",
+                    downloadedText: "In Library"
+                ) { _ in
+                    buttonPress()
+                }
+                .accessibilityIdentifier("BookLibrary.Download.\(publication.title)")
+                .font(.caption)
+                .textCase(.uppercase)
+                .foregroundStyle(.primary)
+                .modifier {
+                    if #available(macOS 13, iOS 16, *) {
+                        $0.fontWeight(.bold)
+                    } else {
+                        $0
+                    }
+                }
+
+                if wasDownloaded {
+                    Button("Open", action: topTap)
+                        .accessibilityIdentifier("BookLibrary.Open.\(publication.title)")
+                        .font(.caption)
+                        .textCase(.uppercase)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .modifier {
+                            if #available(macOS 13, iOS 16, *) {
+                                $0.fontWeight(.bold)
+                            } else {
+                                $0
+                            }
+                        }
                 }
             }
         }
