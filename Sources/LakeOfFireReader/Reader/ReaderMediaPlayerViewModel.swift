@@ -1322,7 +1322,7 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
         }
         ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
         let cancelledLease = readAloudAudioSessionLease
-        if cancelledLease == nil || (!synthesizer.isSpeaking && !synthesizer.isPaused) {
+        if cancelledLease == nil || (!readAloudController.isSpeaking && !readAloudController.isPaused) {
             // Preserve the logical cursor when the native queue cannot continue.
             readAloudAudioSessionLease = nil
             retireAITTSQueueForRebuild()
