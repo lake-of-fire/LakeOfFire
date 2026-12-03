@@ -1535,6 +1535,41 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         withExtendedLifetime(replacement) {}
     }
 
+    func testReaderModeCompletionKeepsSuccessorStartedByRenderedURLSubscriber() async {
+        let original = URL(string: "https://example.com/reader/original")!
+        let successor = URL(string: "https://example.com/reader/successor")!
+        let mode = ReaderModeViewModel()
+        mode.isReaderMode = true
+        mode.sharedFontCSSBase64Provider = { nil }
+        mode.readabilityContent = "<main>Original document</main>"
+        mode.beginReaderModeLoad(for: original)
+        var completions: [URL] = []
+        mode.readerModeLoadCompletionHandler = { completions.append($0) }
+        let replacement = mode.$lastRenderedURL.filter { $0 == original }.prefix(1).sink { _ in
+            mode.beginReaderModeLoad(for: successor)
+            mode.expectSyntheticReaderLoaderCommit(for: successor)
+            XCTAssertFalse(mode.hasRenderedReadabilityContent)
+        }
+
+        mode.markReaderModeLoadComplete(for: original)
+
+        XCTAssertNil(mode.lastRenderedURL)
+        XCTAssertNil(mode.loadingState.lastRenderedURL)
+        XCTAssertEqual(mode.pendingReaderModeURL, successor)
+        XCTAssertEqual(mode.expectedSyntheticReaderLoaderURL, successor)
+        XCTAssertTrue(completions.isEmpty)
+
+        var state = WebViewState.empty
+        state.pageURL = successor
+        await mode.onNavigationFinished(newState: state, scriptCaller: WebViewScriptCaller())
+
+        XCTAssertEqual(mode.expectedSyntheticReaderLoaderURL, successor)
+        XCTAssertTrue(mode.isReaderModeLoadPending(for: successor))
+        XCTAssertTrue(mode.loadingState.isReaderModeLoading)
+        XCTAssertTrue(completions.isEmpty)
+        withExtendedLifetime(replacement) {}
+    }
+
     func testSameURLNavigatorIntentPreventsSuspendedRenderDispatch() async throws {
         try await verifyPreparedDocumentURLAnnouncement(
             supersededByUserNavigation: false, supersededBeforeHTMLDispatch: true
