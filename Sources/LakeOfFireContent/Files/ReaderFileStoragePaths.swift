@@ -39,6 +39,15 @@ enum ReaderFileStoragePaths {
         return filename
     }
 
+    static func isManagedDownloadPath(_ relativePath: String) -> Bool {
+        let slot = Array(relativePath.split(separator: "/").suffix(3))
+        guard slot.count == 3, slot[0] == downloadsDirectory else { return false }
+        let digest = slot[1].utf8
+        return digest.count == 64 && digest.allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
+        }
+    }
+
     static func isDownloadArtifact(_ fileURL: URL) -> Bool {
         DownloadStagingPaths.isDownloadArtifact(fileURL)
     }
