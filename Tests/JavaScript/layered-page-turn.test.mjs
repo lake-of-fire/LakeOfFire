@@ -2,6 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry, wheelPageDistance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/layered-page-turn.js'
 
+function computedStyle(element) {
+    return {
+        writingMode: 'horizontal-tb', direction: 'ltr', display: 'block',
+        flexDirection: 'row', flexWrap: 'nowrap', ...element.style,
+    }
+}
+
 function fixture({ reduced = false, deferred = false } = {}) {
     let now = 0
     let id = 0
@@ -818,7 +825,7 @@ test('an admitted commit delegates later explicit requests to renderer arbitrati
 
 test('nested wheel scrolling uses the authored axis and remaining travel', () => {
     const f = fixture()
-    f.doc.defaultView = { getComputedStyle: element => element.style }
+    f.doc.defaultView = { getComputedStyle: computedStyle }
     const scroller = {
         ownerDocument: f.doc, nodeType: 1,
         style: { overflowY: 'auto', overflowX: 'hidden', direction: 'ltr' },
@@ -840,7 +847,7 @@ test('nested wheel scrolling uses the authored axis and remaining travel', () =>
 
 test('wheel respects authored scroll containment at a nested scroller boundary', () => {
     const f = fixture()
-    f.doc.defaultView = { getComputedStyle: element => element.style }
+    f.doc.defaultView = { getComputedStyle: computedStyle }
     const scroller = {
         ownerDocument: f.doc, nodeType: 1,
         style: { overflowY: 'auto', overscrollBehaviorY: 'contain', overscrollBehaviorX: 'none' },
@@ -867,7 +874,7 @@ test('wheel containment applies to zero-range and hidden scroll containers on th
         ['auto', false, false, true],
     ]) {
         const f = fixture()
-        f.doc.defaultView = { getComputedStyle: element => element.style }
+        f.doc.defaultView = { getComputedStyle: computedStyle }
         const scroller = {
             ownerDocument: f.doc, nodeType: 1,
             style: { overflowX: overflow, overflowY: overflow, overscrollBehaviorY: 'contain' },
@@ -884,7 +891,7 @@ test('wheel containment applies to zero-range and hidden scroll containers on th
 
 test('horizontal RTL wheel scrolling honors negative scroll offsets', () => {
     const f = fixture()
-    f.doc.defaultView = { getComputedStyle: element => element.style }
+    f.doc.defaultView = { getComputedStyle: computedStyle }
     const scroller = {
         ownerDocument: f.doc, nodeType: 1,
         style: { overflowX: 'scroll', direction: 'rtl' },
