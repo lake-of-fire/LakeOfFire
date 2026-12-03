@@ -108,6 +108,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var cachedReadAloudVoice: AVSpeechSynthesisVoice?
     private var readAloudPreparationID: UUID?
     private var nextAITTSUtteranceIndexToEnqueue = 0
+    private var needsReadAloudQueueRebuild = false
     private let aittsQueueWindowSize = 8
     private var shouldResumeAITTSAfterAudioInterruption = false
     private var isReadAloudAudioInterruptionActive = false
@@ -646,7 +647,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         // A prepared result also retires its own request at this playback
         // handoff; cancellation after that handoff cannot undo the new queue.
         cancelReadAloudPreparation()
-        if readAloudController.isPaused {
+        if readAloudController.isPaused && !needsReadAloudQueueRebuild {
             guard activateReadAloudAudioSession() else {
                 isPlaying = false
                 return
@@ -659,6 +660,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             if shouldEnqueueSpeechSynthesizerUtterances {
                 fillAITTSQueueWindow()
             }
+            guard readAloudAudioSessionLease != nil else { return }
             isPlaying = true
             registerPlaybackStart(contentKey: currentContentKey, contentLoadID: currentContentLoadID)
             mediaDebugPrint("# READALOUD ai.play.resumed")
@@ -717,11 +719,12 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
         let nativeQueuePaused = readAloudController.isPaused
             || (readAloudController.isSpeaking && readAloudController.pauseSpeaking(at: .immediate))
-        if !nativeQueuePaused && !ttsUtteranceObjectIdentifierToIndex.isEmpty {
+        if !nativeQueuePaused && (!ttsUtteranceObjectIdentifierToIndex.isEmpty || needsReadAloudQueueRebuild) {
             // Some synthesizer states cannot be paused (for example, speech
             // queued but not started). Retire native callbacks while keeping
             // the prepared logical queue available for a later explicit play.
             stopAITTSSynthesizerForQueueSwap()
+            needsReadAloudQueueRebuild = true
         }
         mediaDebugPrint("# READALOUD ai.pause")
     }
@@ -865,9 +868,11 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         ttsCurrentCharacterRange = nil
         stopAITTSSynthesizerForQueueSwap()
         guard activateReadAloudAudioSession() else {
+            needsReadAloudQueueRebuild = readAloudController.isPaused
             isPlaying = false
             return
         }
+        needsReadAloudQueueRebuild = false
 
         guard shouldEnqueueSpeechSynthesizerUtterances else {
             isPlaying = true
@@ -1018,6 +1023,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         // Retire obsolete callbacks before native stop can deliver them synchronously.
         ttsUtteranceObjectIdentifierToIndex.removeAll(keepingCapacity: true)
         nextAITTSUtteranceIndexToEnqueue = 0
+        needsReadAloudQueueRebuild = false
         _ = readAloudController.stopSpeaking(at: .immediate)
     }
 
@@ -1244,8 +1250,14 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         let key = ObjectIdentifier(utterance)
-        guard readAloudAudioSessionLease != nil,
-              let index = ttsUtteranceObjectIdentifierToIndex[key] else { return }
+        guard let index = ttsUtteranceObjectIdentifierToIndex[key] else { return }
+        if index >= ttsUtterances.count - 1 && readAloudAudioSessionLease == nil {
+            // A terminal callback without playback authority cannot complete
+            // the logical queue. Rebuild from the retained cursor on Play.
+            ttsUtteranceObjectIdentifierToIndex.removeAll(keepingCapacity: true)
+            needsReadAloudQueueRebuild = true
+            return
+        }
         ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
         fillAITTSQueueWindow()
         if index >= (ttsUtterances.count - 1) {
