@@ -30,6 +30,7 @@ private actor BookOpenSelectionGate {
 }
 
 final class BookOpenSelectionOwnershipTests: XCTestCase {
+    @MainActor
     func testOpeningTheAlreadySelectedPublicationDoesNotLoadASecondReader() {
         let selected = URL(string: "ebook://ebook/load/local/Books/selected.epub")!
         let another = URL(string: "ebook://ebook/load/local/Books/another.epub")!
