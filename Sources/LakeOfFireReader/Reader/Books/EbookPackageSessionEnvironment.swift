@@ -11,7 +11,7 @@ private struct ReaderEBookPackageSessionsKey: EnvironmentKey {
 /// authority.
 public struct ReaderEBookPreparedOpen: Sendable, Equatable {
     public let packageSessionID: String?
-    let onInitializationFinished: (@MainActor @Sendable (Result<Void, any Error>) -> Void)?
+    private let onInitializationFinished: (@MainActor @Sendable (Result<Void, any Error>) -> Void)?
 
     public init(
         packageSessionID: String?,
@@ -25,6 +25,13 @@ public struct ReaderEBookPreparedOpen: Sendable, Equatable {
         }
         self.packageSessionID = packageSessionID
         self.onInitializationFinished = onInitializationFinished
+    }
+
+    /// Report the terminal renderer/restore outcome after validating the
+    /// caller’s current WebView binding and initialization receipt.
+    @MainActor
+    public func finishInitialization(_ outcome: Result<Void, any Error>) {
+        onInitializationFinished?(outcome)
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {

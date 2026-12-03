@@ -1,6 +1,8 @@
 import XCTest
 import Foundation
 import SwiftUIDownloads
+import SwiftUIWebView
+import UniformTypeIdentifiers
 @testable import LakeOfFireContent
 @testable import LakeOfFireOPDS
 @testable import LakeOfFireReader
@@ -43,7 +45,9 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
         removed.isDeleted = true
 
         guard case let .openLocal(file) = BookLibraryRowAction.resolve(
-            publication: publication, localFiles: [legacy, unrelated, removed], downloadIsReady: false
+            publication: publication,
+            localFile: BookLibraryLocalCopies([legacy, unrelated, removed]).matching(publication),
+            downloadIsReady: false
         ) else {
             return XCTFail("The author-qualified installed filename should open before offering the current download")
         }
@@ -51,14 +55,18 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
 
         let missingAuthor = bookFile(filename: title + ".epub", title: title)
         guard case let .openLocal(file) = BookLibraryRowAction.resolve(
-            publication: publication, localFiles: [missingAuthor], downloadIsReady: false
+            publication: publication,
+            localFile: BookLibraryLocalCopies([missingAuthor]).matching(publication),
+            downloadIsReady: false
         ) else {
             return XCTFail("A unique exact-title EPUB should remain openable when its embedded author metadata is missing")
         }
         XCTAssertEqual(file.url, missingAuthor.url)
 
         guard case .openDownloaded = BookLibraryRowAction.resolve(
-            publication: publication, localFiles: [legacy], downloadIsReady: true
+            publication: publication,
+            localFile: BookLibraryLocalCopies([legacy]).matching(publication),
+            downloadIsReady: true
         ) else {
             return XCTFail("The verified current acquisition should take priority")
         }
@@ -74,22 +82,107 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
 
         for inventory in [[], [first, second]] {
             guard case .get = BookLibraryRowAction.resolve(
-                publication: publication, localFiles: inventory, downloadIsReady: false
+                publication: publication,
+                localFile: BookLibraryLocalCopies(inventory).matching(publication),
+                downloadIsReady: false
             ) else {
                 return XCTFail("An unmatched current acquisition should offer Get")
             }
         }
         publication.downloadURL = nil
         guard case .openLocal = BookLibraryRowAction.resolve(
-            publication: publication, localFiles: [first], downloadIsReady: false
+            publication: publication,
+            localFile: BookLibraryLocalCopies([first]).matching(publication),
+            downloadIsReady: false
         ) else {
             return XCTFail("One local file with matching title and author should be openable without a current acquisition")
         }
         guard case .unavailable = BookLibraryRowAction.resolve(
-            publication: publication, localFiles: [first, second], downloadIsReady: false
+            publication: publication,
+            localFile: BookLibraryLocalCopies([first, second]).matching(publication),
+            downloadIsReady: false
         ) else {
             return XCTFail("An ambiguous local-only publication must remain read-only")
         }
+    }
+
+    @MainActor
+    func testEditorPickPrefersRecordedSourceAndRejectsSameFilenameFromAnotherAcquisition() {
+        let source = URL(string: "https://catalog.example/book.epub?edition=one#cover")!
+        let publication = LakeOfFireReader.Publication(title: "星", author: "作者", downloadURL: source)
+        let exact = bookFile(filename: "renamed.epub", title: "A locally edited title")
+        exact.sourceDownloadURL = URL(string: "https://catalog.example/book.epub?edition=one")!
+        let otherEdition = bookFile(filename: "book.epub", title: publication.title)
+        otherEdition.sourceDownloadURL = URL(string: "https://catalog.example/book.epub?edition=two")!
+
+        XCTAssertEqual(BookLibraryLocalCopies([exact, otherEdition]).matching(publication)?.url, exact.url)
+        XCTAssertNil(BookLibraryLocalCopies([otherEdition]).matching(publication))
+    }
+
+    @MainActor
+    func testEditorPickLegacyMatchingKeepsTitleAndAuthorDisambiguation() {
+        let source = URL(string: "https://catalog.example/book.epub")!
+        let publication = LakeOfFireReader.Publication(title: "星", author: "作者", downloadURL: source)
+        let genericFilename = bookFile(filename: "book.epub", title: "book")
+        let anotherAuthor = bookFile(filename: "other.epub", title: publication.title, author: "別人")
+        let expected = bookFile(filename: "renamed.epub", title: publication.title, author: "作者")
+
+        XCTAssertNil(BookLibraryLocalCopies([genericFilename, anotherAuthor]).matching(publication))
+        XCTAssertEqual(
+            BookLibraryLocalCopies([genericFilename, anotherAuthor, expected]).matching(publication)?.url,
+            expected.url
+        )
+    }
+
+    @MainActor
+    func testSameTitleFromDifferentAuthorsNeedsAuthorEvidenceInTheCatalog() {
+        let alice = LakeOfFireReader.Publication(
+            title: "星", author: "作者一", downloadURL: URL(string: "https://catalog.example/first.epub")!
+        )
+        let bob = LakeOfFireReader.Publication(
+            title: "星", author: "作者二", downloadURL: URL(string: "https://catalog.example/second.epub")!
+        )
+        let legacy = bookFile(filename: "星.epub", title: alice.title)
+
+        let unidentified = BookLibraryLocalCopies([legacy], publications: [alice, bob])
+        XCTAssertNil(unidentified.matching(alice))
+        XCTAssertNil(unidentified.matching(bob))
+
+        legacy.author = "作者一"
+        let identified = BookLibraryLocalCopies([legacy], publications: [alice, bob])
+        XCTAssertEqual(identified.matching(alice)?.url, legacy.url)
+        XCTAssertNil(identified.matching(bob))
+    }
+
+    @MainActor
+    func testUnverifiedManagedSlotsNeverBecomeLegacyOpenActions() {
+        let source = URL(string: "https://catalog.example/book.epub")!
+        let publication = LakeOfFireReader.Publication(title: "星", author: "作者", downloadURL: source)
+        let current = bookFile(filename: "book.epub", title: publication.title)
+        let other = bookFile(filename: "book.epub", title: publication.title)
+        let localRoot = URL(string: "ebook://ebook/load/local/Books/")!
+        let cloudRoot = URL(string: "reader-file://file/load/icloud/Books/")!
+        current.url = localRoot.appendingPathComponent("manabi-downloads-v1")
+            .appendingPathComponent(String(repeating: "a", count: 64)).appendingPathComponent("book.epub")
+        current.sourceDownloadURL = source
+        other.url = cloudRoot.appendingPathComponent("manabi-downloads-v1")
+            .appendingPathComponent(String(repeating: "b", count: 64)).appendingPathComponent("book.epub")
+
+        let localCopy = BookLibraryLocalCopies([current, other]).matching(publication)
+        guard case .get = BookLibraryRowAction.resolve(
+            publication: publication, localFile: localCopy, downloadIsReady: false
+        ) else { return XCTFail("An unverified managed slot must offer Get") }
+        guard case .downloading = BookLibraryRowAction.resolve(
+            publication: publication, localFile: localCopy, downloadIsActive: true, downloadIsReady: true
+        ) else { return XCTFail("An active replacement must show its transfer control despite stale readiness") }
+        guard case .openDownloaded = BookLibraryRowAction.resolve(
+            publication: publication, localFile: localCopy, downloadIsReady: true
+        ) else { return XCTFail("A verified managed slot should still open through the acquisition") }
+
+        let legacy = bookFile(filename: "book.epub", title: publication.title)
+        legacy.url = localRoot.appendingPathComponent("manabi-downloads-v1")
+            .appendingPathComponent("my-books").appendingPathComponent("book.epub")
+        XCTAssertEqual(BookLibraryLocalCopies([current, other, legacy]).matching(publication)?.url, legacy.url)
     }
 
     @MainActor
@@ -117,6 +210,29 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
             XCTAssertFalse(download.isFailed)
             XCTAssertTrue(readyAfterRepair)
             XCTAssertEqual(try Data(contentsOf: download.localDestination), payload)
+        }
+    }
+
+    @MainActor
+    func testOpenWithAnUnverifiedCatalogFileReportsUnavailableWithoutNavigating() async throws {
+        try await withCatalogDownload { download, _, payload in
+            try payload.write(to: download.localDestination)
+            var didNavigate = false
+            do {
+                try await BookLibraryViewModel.openDownloaded(
+                    download: download,
+                    readerFileManager: ReaderFileManager(),
+                    readerContent: ReaderContent(),
+                    navigator: WebViewNavigator(),
+                    readerModeViewModel: ReaderModeViewModel(),
+                    shouldOpen: { true },
+                    onNavigateToReader: { didNavigate = true }
+                )
+                XCTFail("An unverified download must fail visibly")
+            } catch let error as BookSelectionError {
+                XCTAssertEqual(error, .downloadUnavailable)
+            }
+            XCTAssertFalse(didNavigate)
         }
     }
 
@@ -486,6 +602,28 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
     }
 
     @MainActor
+    func testMangaCatalogSkipsUnsupportedAcquisitionsAndKeepsDuplicateTitlesDistinct() throws {
+        let document = try catalogDocument(#"""
+        {"metadata":{"title":"Manga"},"publications":[
+          {"metadata":{"title":"同じ題名","author":["作者一"]},"links":[
+            {"href":"book.epub","type":"application/epub+zip","rel":"acquisition"},
+            {"href":"wrong.zip","type":"application/pdf","rel":"acquisition"},
+            {"href":"first.zip","type":"application/zip","rel":"acquisition"}]},
+          {"metadata":{"title":"同じ題名","author":["作者二"]},"links":[
+            {"href":"second.ZIP","type":"application/octet-stream","rel":"acquisition"}]},
+          {"metadata":{"title":"同じ題名","author":["作者三"]},"links":[
+            {"href":"unsupported.pdf","type":"application/pdf","rel":"acquisition"}]}
+        ]}
+        """#)
+        let books = try XCTUnwrap(BookLibraryViewModel.mappedPublications(
+            in: document, relativeTo: catalogRequestURL, requiresEPUB: false, alternateFileTypes: [.zip]
+        ))
+
+        XCTAssertEqual(books.map { $0.downloadURL?.lastPathComponent }, ["first.zip", "second.ZIP", nil])
+        XCTAssertEqual(Set(books.map(\.id)).count, 3)
+    }
+
+    @MainActor
     func testStandaloneJSONCatalogEntryKeepsOpenAccessDownloadAndMetadata() throws {
         let document = try catalogDocument(#"""
         {"metadata":{"title":"Standalone","author":["First","Second"],
@@ -686,6 +824,30 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
             return try OPDS1Parser.parse(xmlData: Data(body.utf8), url: catalogRequestURL, response: response)
         }
         return try OPDS2Parser.parse(jsonData: Data(body.utf8), url: catalogRequestURL, response: response)
+    }
+
+    @MainActor
+    func testRepeatedTapForTheSameEditorPickKeepsItsInFlightSelection() async throws {
+        let viewModel = BookLibraryViewModel()
+        let publicationID = UUID()
+        let gate = BookOpenSelectionGate()
+        var firstSelectionStayedCurrent = false
+        var duplicateStarted = false
+        let first = try XCTUnwrap(viewModel.startOpenSelection(publicationID: publicationID) { selection in
+            await gate.suspendIgnoringCancellation()
+            firstSelectionStayedCurrent = viewModel.isCurrentOpenSelection(selection)
+        })
+        await gate.waitUntilSuspended()
+        let second = viewModel.startOpenSelection(publicationID: publicationID) { _ in
+            duplicateStarted = true
+        }
+        viewModel.cancelOpenSelection(for: UUID())
+        await gate.release()
+        await first.value
+        await second?.value
+
+        XCTAssertTrue(firstSelectionStayedCurrent)
+        XCTAssertFalse(duplicateStarted)
     }
 
     @MainActor

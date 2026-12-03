@@ -466,7 +466,7 @@ public class ReaderFileManager: ObservableObject {
     @MainActor public func files(ofTypes types: [UTType]) -> [ContentFile]? {
         let allowedMimeTypes = Set(types.compactMap { $0.preferredMIMEType?.lowercased() })
         return files?.filter {
-            !$0.isDeleted && (
+            !$0.isInvalidated && !$0.isDeleted && (
                 allowedMimeTypes.contains($0.mimeType.lowercased())
                 || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension) == .markdown)
             )
@@ -2240,6 +2240,13 @@ public class ReaderFileManager: ObservableObject {
         return false
     }
 
+    /// Managed download slots require a verified acquisition before opening.
+    /// Their indexed files are not legacy copies, even after a catalog changes its URL.
+    public static func isManagedDownloadReaderFileURL(_ fileURL: URL) -> Bool {
+        guard let relativePath = try? extractRelativePath(fileURL: fileURL) else { return false }
+        return ReaderFileStoragePaths.isManagedDownloadPath(relativePath.path)
+    }
+
     public static func isInternalStorageReaderFileURL(_ fileURL: URL) -> Bool {
         guard let relativePath = try? extractRelativePath(fileURL: fileURL) else {
             return false
@@ -2259,6 +2266,11 @@ public class ReaderFileManager: ObservableObject {
 
 public extension ReaderFileManager {
     // Downloadables
+
+    /// The requested resource identity used to name a catalog download slot.
+    static func downloadIdentity(for url: URL) -> String {
+        ReaderFileStoragePaths.downloadIdentity(for: url)
+    }
     
     @MainActor
     func downloadable(url: URL, name: String, mediaType: String? = nil) async throws -> Downloadable? {

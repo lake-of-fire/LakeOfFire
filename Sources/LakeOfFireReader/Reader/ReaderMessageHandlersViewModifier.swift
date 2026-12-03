@@ -1199,7 +1199,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             }
                         },
                         didFinish: { preparedOpen, outcome in
-                            preparedOpen?.onInitializationFinished?(outcome)
+                            preparedOpen?.finishInitialization(outcome)
                         }
                     )
                 } catch is CancellationError {
