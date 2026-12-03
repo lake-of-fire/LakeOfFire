@@ -7,6 +7,30 @@ import XCTest
 @MainActor
 final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
 
+    func testAIAudioInterruptionAdvancesInteractionRevisionOncePerBoundary() {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let lease = SpeechOwnershipTestAudioSessionLease()
+        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+        let initialRevision = viewModel.ttsPlaybackInteractionRevision
+
+        viewModel.beginReadAloudAudioInterruption()
+        let beganRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.beginReadAloudAudioInterruption()
+
+        XCTAssertEqual(beganRevision, initialRevision + 1)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, beganRevision)
+
+        viewModel.endReadAloudAudioInterruption(permitsResume: false)
+        let endedRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.endReadAloudAudioInterruption(permitsResume: true)
+
+        XCTAssertEqual(endedRevision, beganRevision + 1)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, endedRevision)
+        XCTAssertFalse(viewModel.isPlaying)
+    }
+
     func testPausedSeekAndPlayPauseAdvanceInteractionRevisionWithinQueue() {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let lease = SpeechOwnershipTestAudioSessionLease()
@@ -87,17 +111,21 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         defer { viewModel.clearAITTSPlaybackQueue() }
         XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
         let count = synthesizer.utterances.count
+        let revision = viewModel.ttsPlaybackInteractionRevision
 
         viewModel.beginReadAloudAudioInterruption()
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, revision + 1)
         XCTAssertFalse(viewModel.isPlaying)
         XCTAssertTrue(synthesizer.isPaused)
         XCTAssertEqual(lease.releaseCount, 1)
         viewModel.endReadAloudAudioInterruption(permitsResume: true)
 
         XCTAssertTrue(viewModel.isPlaying)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, revision + 2)
         XCTAssertEqual(synthesizer.continueCount, 1)
         XCTAssertEqual(synthesizer.utterances.count, count)
         viewModel.endReadAloudAudioInterruption(permitsResume: true)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, revision + 2)
         XCTAssertEqual(synthesizer.continueCount, 1)
         XCTAssertEqual(synthesizer.utterances.count, count)
     }
@@ -380,9 +408,12 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         defer { viewModel.clearAITTSPlaybackQueue() }
         XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
         let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
+        let revision = viewModel.ttsPlaybackInteractionRevision
+        var revisionAtCancellation: UInt64?
         var attemptedPlay = false
         let observer = viewModel.$readAloudPreparationState.sink { state in
             guard case .idle = state, !attemptedPlay else { return }
+            revisionAtCancellation = viewModel.ttsPlaybackInteractionRevision
             attemptedPlay = true
             viewModel.playAITTS()
         }
@@ -391,6 +422,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         viewModel.beginReadAloudAudioInterruption()
 
         XCTAssertTrue(attemptedPlay)
+        XCTAssertEqual(revisionAtCancellation, revision + 1)
         XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(preparation))
         XCTAssertFalse(viewModel.isPlaying)
         XCTAssertEqual(lease.acquisitionCount, 0)
