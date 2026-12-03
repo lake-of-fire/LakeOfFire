@@ -66,11 +66,11 @@ function scrollRangeIsNegative(style, horizontal) {
     return negative
 }
 
-function wheelTargetOwnsScroll(event, doc) {
+function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
     if (!doc?.defaultView) return false
-    const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
-    const delta = horizontal ? event.deltaX : event.deltaY
-    for (const element of event.composedPath()) {
+    const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
+    const delta = horizontal ? deltaX : deltaY
+    for (const element of path) {
         if (element.nodeType !== 1 || element.ownerDocument !== doc
             || element === doc.body || element === doc.documentElement) continue
         const style = doc.defaultView.getComputedStyle(element)
@@ -78,7 +78,7 @@ function wheelTargetOwnsScroll(event, doc) {
         const scrollable = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
         if (!scrollable && overflow !== 'hidden') continue
         // Hidden scroll containers and containers without remaining range can
-        // still require the wheel event to stop at their boundary.
+        // still require scrolling to stop at their boundary.
         const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
         if (boundary === 'contain' || boundary === 'none') return true
         if (!scrollable) continue
@@ -216,6 +216,12 @@ export class LayeredPageTurnController {
             this.pointer = undefined
             return false
         }
+        // A finger moves in the opposite direction to the content scroll offset.
+        // Once the chapter owns a pan, leave it there through release.
+        if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {
+            this.pointer = undefined
+            return false
+        }
         if (this.committing || this.renderer.navigationInFlight) {
             this.releasePointer()
             return false
@@ -274,7 +280,8 @@ export class LayeredPageTurnController {
             if (event.pointerType === 'mouse' && target.nodeType === 9) return
             const point = this.point(event)
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp,
-                claimed: false, target: event.target, type: event.pointerType, surface: target }
+                claimed: false, target: event.target, type: event.pointerType, surface: target,
+                scrollPath: event.pointerType === 'touch' && target.nodeType === 9 ? event.composedPath() : null }
         }, { signal })
         target.addEventListener('pointermove', event => {
             const pointer = this.pointer
@@ -337,7 +344,9 @@ export class LayeredPageTurnController {
                 || this.renderer.scrolled || this.renderer.navigationInFlight
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
-            if (!Number.isFinite(delta) || delta === 0 || wheelTargetOwnsScroll(event, this.renderer.getContents()[0]?.doc)) return
+            if (!Number.isFinite(delta) || delta === 0) return
+            if (nestedScrollOwnsInput(event.composedPath(), this.renderer.getContents()[0]?.doc,
+                event.deltaX, event.deltaY)) return
             event.preventDefault()
             this.interrupt()
             this.move(this.direction * this.progress + delta / this.width())

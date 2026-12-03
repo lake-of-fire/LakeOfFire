@@ -1006,6 +1006,45 @@ class LayeredPageTurnTests(unittest.TestCase):
                 wait_for_reader(page, 'paginator.displayedIndex === 1 && !paginator.pageTurnPreviewActive')
                 self.assertEqual(page.evaluate('commits'), [1])
 
+    def test_trusted_touch_scrolls_wide_chapter_content_without_turning(self):
+        if os.environ.get('PAGE_TURN_BROWSER', 'chromium') != 'chromium':
+            self.skipTest('Trusted touch injection uses the Chromium input protocol')
+        page = self.open_reader(page_turn='slide')
+        box = page.evaluate("""() => {
+            const doc = paginator.getContents()[0].doc;
+            const scroller = doc.createElement('div');
+            Object.assign(scroller.style, {position:'fixed', top:'120px', left:'20px',
+                width:'280px', height:'80px', overflowX:'auto', direction:'ltr',
+                writingMode:'horizontal-tb', zIndex:'10'});
+            const wide = doc.createElement('div');
+            Object.assign(wide.style, {width:'1200px', height:'60px'});
+            scroller.append(wide);
+            doc.body.append(scroller);
+            window.chapterScroller = scroller;
+            window.touchPreviews = 0;
+            paginator.addEventListener('pageturnpreviewstart', () => touchPreviews++);
+            const rect = scroller.getBoundingClientRect();
+            const frame = doc.defaultView.frameElement.getBoundingClientRect();
+            return {start:frame.left + rect.right - 15, end:frame.left + rect.left + 15,
+                y:frame.top + rect.top + rect.height / 2};
+        }""")
+        session = page.context.new_cdp_session(page)
+        try:
+            def send(kind, x):
+                points = [] if x is None else [{'x':x, 'y':box['y']}]
+                session.send('Input.dispatchTouchEvent', {'type':kind, 'touchPoints':points})
+            send('touchStart', box['start'])
+            try:
+                send('touchMove', box['start'] - 50)
+                send('touchMove', box['end'])
+            finally:
+                send('touchEnd', None)
+            wait_for_reader(page, 'chapterScroller.scrollLeft > 0')
+            self.assertEqual(page.evaluate('({previews:touchPreviews, index:paginator.displayedIndex, commits})'),
+                             {'previews':0, 'index':0, 'commits':[]})
+        finally:
+            session.detach()
+
     def test_trusted_touch_drag_in_content_commits_once(self):
         if os.environ.get('PAGE_TURN_BROWSER', 'chromium') != 'chromium':
             self.skipTest('Trusted touch injection uses the Chromium input protocol')
