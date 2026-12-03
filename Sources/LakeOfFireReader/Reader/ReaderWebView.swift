@@ -259,7 +259,10 @@ final class ReaderWebViewHandler {
             try await readerMediaPlayerViewModel.onNavigationCommitted(
                 content: currentContent,
                 newState: state,
-                startsNewDocument: startsNewPlaybackLoad
+                // Playback already consumed this physical document commit
+                // before reader-mode processing. This second pass refreshes
+                // metadata for the same load and must not retire restored media.
+                startsNewDocument: false
             )
             try Task.checkCancellation()
         } catch is CancellationError {
