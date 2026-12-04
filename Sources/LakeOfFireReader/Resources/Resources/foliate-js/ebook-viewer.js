@@ -1386,8 +1386,17 @@ const visibleSVGImageReadiness = (image) => {
     const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
     return state?.href === resourceKey ? state : null;
 };
+const visibleHTMLImageResourceKey = (image) => JSON.stringify({
+    currentSrc: image?.currentSrc || '',
+    src: image?.getAttribute?.('src') || '',
+    srcset: image?.getAttribute?.('srcset') || '',
+});
+const visibleImageFailureResourceKey = (image) => image?.localName === 'img'
+    ? visibleHTMLImageResourceKey(image)
+    : visibleSVGImageResourceKey(image);
 
 const svgImageFailureRecoveryAttribute = 'data-mnb-svg-image-failure-recovery';
+const imageFailureRecoveryAttribute = 'data-mnb-image-failure-recovery';
 const svgImageFailureRecoveryByDocument = new WeakMap();
 const svgImageFailureDisplayKey = (reader, doc) => JSON.stringify({
     documentURL: doc?.location?.href ?? '',
@@ -1413,7 +1422,7 @@ const hasCurrentSVGImageFailureRecovery = (doc, reader) => {
     const currentDisplayKey = svgImageFailureDisplayKey(reader, doc);
     if (record.reader !== reader || record.displayKey !== currentDisplayKey
         || record.image.ownerDocument !== doc || !record.image.isConnected
-        || visibleSVGImageResourceKey(record.image) !== record.href
+        || visibleImageFailureResourceKey(record.image) !== record.href
         || !record.status?.isConnected) {
         removeSVGImageFailureRecovery(doc, record);
         return false;
@@ -1422,9 +1431,10 @@ const hasCurrentSVGImageFailureRecovery = (doc, reader) => {
 };
 const showSVGImageFailureRecovery = (doc, failure, reader) => {
     const image = failure?.image;
-    const href = failure?.href;
+    const href = failure?.href || visibleImageFailureResourceKey(image);
+    const kind = failure?.kind || (image?.localName === 'img' ? 'html' : 'svg');
     if (!doc?.body || !image || image.ownerDocument !== doc || !image.isConnected || !href
-        || visibleSVGImageResourceKey(image) !== href) return false;
+        || visibleImageFailureResourceKey(image) !== href) return false;
     const displayKey = svgImageFailureDisplayKey(reader, doc);
     const existing = svgImageFailureRecoveryByDocument.get(doc);
     if (existing?.reader === reader && existing?.displayKey === displayKey
@@ -1432,7 +1442,8 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
     removeSVGImageFailureRecovery(doc);
 
     const status = doc.createElement('div');
-    status.setAttribute(svgImageFailureRecoveryAttribute, '');
+    status.setAttribute(imageFailureRecoveryAttribute, '');
+    if (kind === 'svg') status.setAttribute(svgImageFailureRecoveryAttribute, '');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     status.textContent = 'Image unavailable';
@@ -1445,12 +1456,15 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
     });
     const record = { reader, displayKey, image, href, status, observer: null };
     const observer = new MutationObserver(() => {
-        if (image.ownerDocument !== doc || !image.isConnected || visibleSVGImageResourceKey(image) !== href) {
+        if (image.ownerDocument !== doc || !image.isConnected || visibleImageFailureResourceKey(image) !== href) {
             removeSVGImageFailureRecovery(doc, record);
         }
     });
     record.observer = observer;
-    observer.observe(image, { attributes: true, attributeFilter: ['href', 'xlink:href'] });
+    observer.observe(image, {
+        attributes: true,
+        attributeFilter: kind === 'html' ? ['src', 'srcset'] : ['href', 'xlink:href'],
+    });
     svgImageFailureRecoveryByDocument.set(doc, record);
     doc.body.append(status);
     doc.defaultView?.addEventListener?.('pagehide', () => removeSVGImageFailureRecovery(doc, record), { once: true });
@@ -1459,7 +1473,9 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
 
 // Page readiness also applies to title pages and illustrations that have no lookup targets.
 // Inspect the displayed chapter's layout only when the visible segment probe is empty.
-const visibleUnsegmentedContentKind = (doc, pendingVisibleSVGImages = [], failedVisibleSVGImages = []) => {
+const visibleUnsegmentedContentKind = (
+    doc, pendingVisibleSVGImages = [], failedVisibleSVGImages = [], failedVisibleHTMLImages = []
+) => {
     const root = doc?.querySelector('[data-mnb-reader-content-root]')
         || doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
     const win = doc?.defaultView;
@@ -1474,7 +1490,7 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleSVGImages = [], failed
     if (!visibleBounds) return null;
 
     const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, clipPath, mask, marker, pattern'
-        + ', [data-mnb-svg-image-failure-recovery]';
+        + ', [data-mnb-image-failure-recovery], [data-mnb-svg-image-failure-recovery]';
     const media = 'img, image, video, canvas, object, embed, iframe, use, path, rect, circle, ellipse, line, polygon, polyline';
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
@@ -1485,6 +1501,7 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleSVGImages = [], failed
     const range = doc.createRange();
     let hasPendingVisibleImage = false;
     let hasFailedVisibleImage = false;
+    let hasVisibleHTMLImageFallback = false;
     let hasPendingVisibleSVGImage = false;
     for (let node = root; node; node = walker.nextNode()) {
         const text = node.nodeType === Node.TEXT_NODE;
@@ -1524,6 +1541,16 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleSVGImages = [], failed
             if (text) return 'text';
             if (failedImage) {
                 hasFailedVisibleImage = true;
+                const hasFallback = !!node.alt?.trim();
+                if (hasFallback) {
+                    hasVisibleHTMLImageFallback = true;
+                } else {
+                    failedVisibleHTMLImages.push({
+                        image: node,
+                        href: visibleHTMLImageResourceKey(node),
+                        kind: 'html',
+                    });
+                }
                 continue;
             }
             if (pendingImage) {
@@ -1549,7 +1576,9 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleSVGImages = [], failed
         }
     }
     if (hasPendingVisibleImage || hasPendingVisibleSVGImage) return 'pending-image';
+    if (hasVisibleHTMLImageFallback) return 'media';
     if (failedVisibleSVGImages.length) return 'failed-svg-image';
+    if (failedVisibleHTMLImages.length) return 'failed-html-image';
     return hasFailedVisibleImage ? 'media' : null;
 };
 
@@ -1557,8 +1586,11 @@ const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = n
     const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
     const pendingVisibleSVGImages = [];
     const failedVisibleSVGImages = [];
+    const failedVisibleHTMLImages = [];
     const unsegmentedKind = textState.hasVisibleJapaneseText
-        ? null : visibleUnsegmentedContentKind(doc, pendingVisibleSVGImages, failedVisibleSVGImages);
+        ? null : visibleUnsegmentedContentKind(
+            doc, pendingVisibleSVGImages, failedVisibleSVGImages, failedVisibleHTMLImages
+        );
     const hasVisibleMedia = unsegmentedKind === 'media';
     const hasVisibleRecovery = hasCurrentSVGImageFailureRecovery(doc, reader);
     return {
@@ -1571,7 +1603,9 @@ const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = n
         ],
         hasPendingVisibleSVGImage: pendingVisibleSVGImages.length + failedVisibleSVGImages.length > 0,
         failedVisibleSVGImages,
+        failedVisibleHTMLImages,
         hasTerminalVisibleSVGFailure: unsegmentedKind === 'failed-svg-image',
+        hasTerminalVisibleHTMLImageFailure: unsegmentedKind === 'failed-html-image',
         hasVisibleMedia,
         hasVisibleRecovery,
         hasVisibleSingleMedia: hasVisibleMedia
@@ -11167,7 +11201,7 @@ class Reader {
         const activeContents = activeRendererContentsForLookup(renderer);
         let observedSegmentCount = 0;
         let visibleSegmentCount = 0;
-        let terminalSVGFailure = null;
+        let terminalImageFailure = null;
         for (const content of activeContents) {
             const doc = content?.doc || content?.document || null;
             if (!isDocumentLike(doc)) { continue; }
@@ -11185,7 +11219,10 @@ class Reader {
             }
             if (visibleContentState.hasTerminalVisibleSVGFailure === true
                 && visibleContentState.failedVisibleSVGImages.length > 0) {
-                terminalSVGFailure ??= { doc, failure: visibleContentState.failedVisibleSVGImages[0] };
+                terminalImageFailure ??= { doc, failure: visibleContentState.failedVisibleSVGImages[0] };
+            } else if (visibleContentState.hasTerminalVisibleHTMLImageFailure === true
+                && visibleContentState.failedVisibleHTMLImages.length > 0) {
+                terminalImageFailure ??= { doc, failure: visibleContentState.failedVisibleHTMLImages[0] };
             }
             if (visibleContentState.hasRenderableContent === true) {
                 const clearReason = `initialDisplay.visible-content:${reason}`;
@@ -11216,10 +11253,12 @@ class Reader {
                 };
             }
         }
-        if (terminalSVGFailure && showSVGImageFailureRecovery(terminalSVGFailure.doc, terminalSVGFailure.failure, this)) {
+        if (terminalImageFailure && showSVGImageFailureRecovery(
+            terminalImageFailure.doc, terminalImageFailure.failure, this
+        )) {
             return {
                 settled: false,
-                reason: 'svg-image-failure-recovery-added',
+                reason: 'image-failure-recovery-added',
                 visibleSegmentCount,
                 observedSegmentCount,
             };
@@ -11454,16 +11493,23 @@ class Reader {
                 const settleAfterImage = () => {
                     image.removeEventListener('load', settleAfterImage);
                     image.removeEventListener('error', settleAfterImage);
-                    const frameWindow = displayDocument?.defaultView;
-                    frameWindow?.requestAnimationFrame?.(() => {
+                    let recoveryPaintFrameScheduled = false;
+                    const settleAtFrame = () => {
                         if (!isCurrentDidDisplay()) return;
                         const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
-                        if (!isCurrentDidDisplay() || settled?.settled !== true) return;
+                        if (!isCurrentDidDisplay()) return;
+                        if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
+                            recoveryPaintFrameScheduled = true;
+                            displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+                            return;
+                        }
+                        if (settled?.settled !== true) return;
                         if (document.body?.classList?.contains?.('loading')) {
                             this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
                             markReaderRenderReady('didDisplay.visible-image-settled');
                         }
-                    });
+                    };
+                    displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
                 };
                 image.addEventListener('load', settleAfterImage, { once: true });
                 image.addEventListener('error', settleAfterImage, { once: true });
@@ -11480,7 +11526,7 @@ class Reader {
                         if (!isCurrentDidDisplay()) return;
                         const settled = this.#settleInitialDisplayFromVisibleContent(reason);
                         if (!isCurrentDidDisplay()) return;
-                        if (settled?.reason === 'svg-image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
+                        if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
                             recoveryPaintFrameScheduled = true;
                             displayDocument.defaultView?.requestAnimationFrame?.(settleAtFrame);
                             return;
@@ -12462,6 +12508,11 @@ class Reader {
                 && relocatedState.failedVisibleSVGImages.length > 0) {
                 showSVGImageFailureRecovery(
                     relocatedDocument, relocatedState.failedVisibleSVGImages[0], this
+                );
+            } else if (relocatedState.hasTerminalVisibleHTMLImageFailure
+                && relocatedState.failedVisibleHTMLImages.length > 0) {
+                showSVGImageFailureRecovery(
+                    relocatedDocument, relocatedState.failedVisibleHTMLImages[0], this
                 );
             } else {
                 // A real relocation owns a new visible-page decision. Do not let
