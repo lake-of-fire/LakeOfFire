@@ -381,6 +381,8 @@ public enum ReaderWebMediaBridge {
         const svgNamespace = 'http://www.w3.org/2000/svg';
         const states = new WeakMap();
         const listeners = new WeakMap();
+        const observedImages = new WeakSet();
+        const processedEvents = new WeakSet();
         const keyFor = image => {
             const href = image.getAttribute('href')
                 || image.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
@@ -415,6 +417,8 @@ public enum ReaderWebMediaBridge {
             return () => callbacks.delete(callback);
         };
         const capture = event => {
+            if (processedEvents.has(event)) return;
+            processedEvents.add(event);
             const image = event.target;
             if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace) return;
             const href = keyFor(image);
@@ -430,6 +434,24 @@ public enum ReaderWebMediaBridge {
             }
             if (completed) listeners.delete(image);
         };
+        const observeImage = image => {
+            if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || observedImages.has(image)) return;
+            observedImages.add(image);
+            image.addEventListener('load', capture);
+            image.addEventListener('error', capture);
+        };
+        const observeSubtree = root => {
+            if (!root) return;
+            observeImage(root);
+            for (const image of root.querySelectorAll?.('image') || []) observeImage(image);
+        };
+        const mutationObserver = new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) observeSubtree(node);
+            }
+        });
+        mutationObserver.observe(document, { childList: true, subtree: true });
+        observeSubtree(document);
         document.addEventListener('load', capture, true);
         document.addEventListener('error', capture, true);
         Object.defineProperty(window, '__manabiSVGImageReadiness', {

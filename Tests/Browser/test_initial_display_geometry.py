@@ -262,19 +262,17 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         })()""")
 
     def test_no_decode_svg_readiness_recognizes_cached_displayed_element(self):
-        image_data = base64.b64encode(
-            base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
-                "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
-            )
-        ).decode('ascii')
+        requested, _release, image_url = self.delayed_image_response(
+            '/fixtures/no-decode-cached.svg.png', released=True
+        )
         page = self.open_unsegmented_first_chapter(
             "no-decode-cached-svg-image",
             '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
-            f'<image id="cached-opening-svg-image" width="80" height="80" href="data:image/png;base64,{image_data}"/>'
+            f'<image id="cached-opening-svg-image" width="80" height="80" href="{image_url}"/>'
             '</svg>',
             additional_init_script=self.no_decode_svg_readiness_init_script(),
         )
+        self.assertTrue(requested.wait(timeout=5), "the cached SVG resource request did not start")
         wait_for_reader(page, """(() => {
             const doc = reader.view.renderer.getContents()[0].doc;
             const image = doc.getElementById('cached-opening-svg-image');
