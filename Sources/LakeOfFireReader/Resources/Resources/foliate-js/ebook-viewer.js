@@ -1396,8 +1396,12 @@ const visibleUnsegmentedContentKind = (doc) => {
         if (text) range.selectNodeContents(node);
         const rects = (text ? range : node).getClientRects();
         const visibleRects = Array.from(rects);
-        const pendingImage = !text && node.localName === 'img'
-            && (node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc));
+        const isImage = !text && node.localName === 'img';
+        const imageHasSource = isImage && (node.hasAttribute('src') || node.hasAttribute('srcset'));
+        const pendingImage = isImage
+            && (node.complete !== true || (node.naturalWidth <= 0 && !imageHasSource));
+        const failedImage = isImage && imageHasSource
+            && node.complete === true && node.naturalWidth <= 0;
         // An intrinsic-size image can expose only its insertion point until it decodes.
         const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
             && Number.isFinite(rect?.top)
@@ -1406,11 +1410,11 @@ const visibleUnsegmentedContentKind = (doc) => {
             && rect.top >= visibleBounds.top
             && rect.top < visibleBounds.bottom;
         const intersectsVisibleBounds = visibleRects.some(rect => rectIntersectsBounds(rect, visibleBounds));
-        const pendingImageHasVisibleAnchor = pendingImage && (
+        const imageHasVisibleAnchor = (pendingImage || failedImage) && (
             visibleRects.some(visiblePendingImageAnchor)
             || (visibleRects.length === 0 && visiblePendingImageAnchor(node.getBoundingClientRect()))
         );
-        if (!intersectsVisibleBounds && !pendingImageHasVisibleAnchor) continue;
+        if (!intersectsVisibleBounds && !imageHasVisibleAnchor) continue;
 
         const element = text ? node.parentElement : node;
         if (win.getComputedStyle(element).visibility !== 'visible') continue;
@@ -1422,9 +1426,8 @@ const visibleUnsegmentedContentKind = (doc) => {
         }
         if (!ancestor) {
             if (text) return 'text';
-            if (node.localName === 'img' && (
-                node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc)
-            )) {
+            if (failedImage) return 'media';
+            if (pendingImage) {
                 hasPendingVisibleImage = true;
                 continue;
             }
@@ -11297,7 +11300,9 @@ class Reader {
         if (!isCurrentDidDisplay()) return;
         if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
-                if (image.complete && (image.naturalWidth > 0 || image.currentSrc)) continue;
+                if (image.complete && (
+                    image.naturalWidth > 0 || image.hasAttribute('src') || image.hasAttribute('srcset')
+                )) continue;
                 const settleAfterImage = () => {
                     image.removeEventListener('load', settleAfterImage);
                     image.removeEventListener('error', settleAfterImage);

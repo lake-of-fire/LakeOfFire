@@ -262,6 +262,50 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             timeout=5000,
         )
 
+    def test_failed_intrinsic_only_image_releases_after_error(self):
+        image_path = "/fixtures/failed-intrinsic-image.png"
+        image_url = f'http://127.0.0.1:{self.server.server_port}{image_path}'
+        requested, release = self.defer_image_response(
+            image_path, 404, "image/png", b""
+        )
+        page = self.open_unsegmented_first_chapter(
+            "failed-intrinsic-image",
+            '<img id="failed-intrinsic-image" alt=""/>',
+            before_first_display=lambda page: page.evaluate(
+                "src => { reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').src = src; }",
+                image_url,
+            ),
+            init_script_extra=DISPLAY_COMPLETION_BRIDGE,
+        )
+        self.assertTrue(requested.wait(timeout=5))
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        before_load = page.evaluate("""() => {
+            const image = reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image');
+            const rect = image.getBoundingClientRect();
+            return {complete:image.complete,width:rect.width,height:rect.height,
+                ready:document.documentElement.dataset.mnbReaderRenderReady};
+        }""")
+        self.assertFalse(before_load['complete'])
+        self.assertEqual(before_load['width'], 0)
+        self.assertEqual(before_load['height'], 0)
+        self.assertNotEqual(before_load['ready'], '1')
+        page.evaluate("reader.view.renderer.dispatchEvent(new CustomEvent('didDisplay'))")
+        page.evaluate("async () => await displayCompletions.at(-1)")
+
+        release.set()
+        wait_for_reader(
+            page,
+            "reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').naturalWidth === 0"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').currentSrc !== ''",
+        )
+        wait_for_reader(
+            page,
+            "document.documentElement.dataset.mnbReaderRenderReady === '1'"
+            " && !document.body.classList.contains('loading')",
+            timeout=5000,
+        )
+
     def test_hidden_and_offscreen_chapter_content_does_not_reveal_reader(self):
         image_body = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
