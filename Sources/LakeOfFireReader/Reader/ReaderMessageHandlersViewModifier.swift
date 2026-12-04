@@ -1435,6 +1435,27 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         }
     }
 
+    func updateNonEBookNavigationVisibility(url: URL, fractionalCompletion: Float) {
+        let previousProgress = lastNonEBookReaderProgress
+        lastNonEBookReaderProgress = (url, fractionalCompletion)
+        // Position restoration and loader resizing can change reported progress
+        // before the visible article owns the scroll position.
+        guard !readerContent.isReaderProvisionallyNavigating,
+              !readerContent.isRenderingReaderHTML,
+              !readerModeViewModel.isReaderModeLoading,
+              let previousProgress,
+              previousProgress.url == url,
+              previousProgress.fractionalCompletion != fractionalCompletion else { return }
+
+        let isForwardProgress = fractionalCompletion > previousProgress.fractionalCompletion
+        setHideNavigationDueToScroll(
+            isForwardProgress,
+            reason: "live-scroll",
+            source: "updateReadingProgress",
+            direction: isForwardProgress ? "forward" : "backward"
+        )
+    }
+
     private func handleNavigationVisibility(for result: FractionalCompletionMessage) {
         let normalizedReason = result.reason.lowercased()
         let messageURL = result.mainDocumentURL ?? readerContent.pageURL
@@ -1446,19 +1467,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         }
         if !isEBookProgressMessage,
            normalizedReason == "live-scroll" {
-            let previousProgress = lastNonEBookReaderProgress
-            lastNonEBookReaderProgress = (messageURL, result.fractionalCompletion)
-            if let previousProgress,
-               previousProgress.url == messageURL,
-               previousProgress.fractionalCompletion != result.fractionalCompletion {
-                let isForwardProgress = result.fractionalCompletion > previousProgress.fractionalCompletion
-                setHideNavigationDueToScroll(
-                    isForwardProgress,
-                    reason: normalizedReason,
-                    source: "updateReadingProgress",
-                    direction: isForwardProgress ? "forward" : "backward"
-                )
-            }
+            updateNonEBookNavigationVisibility(url: messageURL, fractionalCompletion: result.fractionalCompletion)
             return
         }
         if ["navigation", "selection", "live-scroll"].contains(normalizedReason) {
