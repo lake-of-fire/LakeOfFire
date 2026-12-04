@@ -11285,7 +11285,12 @@ class Reader {
                     const frameWindow = displayDocument?.defaultView;
                     frameWindow?.requestAnimationFrame?.(() => {
                         if (!isCurrentDidDisplay()) return;
-                        this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-loaded');
+                        const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-loaded');
+                        if (!isCurrentDidDisplay() || settled?.settled !== true) return;
+                        if (document.body?.classList?.contains?.('loading')) {
+                            this.setLoadingIndicator(false, 'didDisplay.visible-image-loaded', { paintCommitted: true });
+                            markReaderRenderReady('didDisplay.visible-image-loaded');
+                        }
                     });
                 }, { once: true });
             }
