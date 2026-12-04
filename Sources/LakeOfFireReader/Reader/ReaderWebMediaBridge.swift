@@ -382,6 +382,7 @@ public enum ReaderWebMediaBridge {
         const states = new WeakMap();
         const listeners = new WeakMap();
         const observedImages = new WeakSet();
+        const observedHrefs = new WeakMap();
         const processedEvents = new WeakSet();
         const keyFor = image => {
             const href = image.getAttribute('href')
@@ -401,11 +402,6 @@ public enum ReaderWebMediaBridge {
             if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || typeof callback !== 'function') {
                 return () => {};
             }
-            const state = stateFor(image);
-            if (state) {
-                callback(state);
-                return () => {};
-            }
             let callbacks = listeners.get(image);
             if (!callbacks) {
                 callbacks = new Set();
@@ -413,7 +409,7 @@ public enum ReaderWebMediaBridge {
             }
             callbacks.add(callback);
             const current = stateFor(image);
-            if (current) callback(current);
+            if (current && callback(current) === true) callbacks.delete(callback);
             return () => callbacks.delete(callback);
         };
         const capture = event => {
@@ -438,6 +434,7 @@ public enum ReaderWebMediaBridge {
         const observeImage = image => {
             if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || observedImages.has(image)) return;
             observedImages.add(image);
+            observedHrefs.set(image, keyFor(image));
             image.addEventListener('load', capture);
             image.addEventListener('error', capture);
         };
@@ -448,10 +445,23 @@ public enum ReaderWebMediaBridge {
         };
         const mutationObserver = new MutationObserver(records => {
             for (const record of records) {
+                if (record.type === 'attributes') {
+                    const image = record.target;
+                    if (image?.localName === 'image' && image.namespaceURI === svgNamespace) {
+                        const href = keyFor(image);
+                        if (observedHrefs.get(image) !== href) {
+                            states.delete(image);
+                            observedHrefs.set(image, href);
+                        }
+                    }
+                    continue;
+                }
                 for (const node of record.addedNodes) observeSubtree(node);
             }
         });
-        mutationObserver.observe(document, { childList: true, subtree: true });
+        mutationObserver.observe(document, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'xlink:href'],
+        });
         observeSubtree(document);
         document.addEventListener('load', capture, true);
         document.addEventListener('error', capture, true);

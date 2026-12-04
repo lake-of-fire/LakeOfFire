@@ -373,18 +373,19 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         requested, release, image_url = self.delayed_image_response(
             '/fixtures/no-decode-single-broken.svg.png', status=404, body=b''
         )
+        replacement_requested, replacement_release, replacement_url = self.delayed_image_response(
+            '/fixtures/no-decode-replacement.svg.png'
+        )
         page = self.open_unsegmented_first_chapter(
             "no-decode-single-broken-svg-image",
             '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<title>Cover illustration</title><desc>Full page illustration</desc>'
             '<image id="single-broken-opening-svg-image" width="80" height="80"/>'
             '</svg>',
             additional_init_script=self.no_decode_svg_readiness_init_script(),
         )
         wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
         self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
-        self.assertTrue(page.evaluate(
-            'document.body.classList.contains("reader-is-single-media-element-without-text")'
-        ))
         page.evaluate("""src => {
             const image = reader.view.renderer.getContents()[0].doc.getElementById(
                 'single-broken-opening-svg-image'
@@ -409,9 +410,23 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             const doc = reader.view.renderer.getContents()[0].doc;
             const image = doc.getElementById('single-broken-opening-svg-image');
             return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error'
+                && doc.querySelector('[data-mnb-svg-image-failure-recovery]')?.textContent === 'Image unavailable'
                 && reader.initialDisplaySettled
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
                 && !document.body.classList.contains('loading');
+        })()""")
+        page.evaluate("""src => {
+            reader.view.renderer.getContents()[0].doc
+                .getElementById('single-broken-opening-svg-image').setAttribute('href', src);
+        }""", replacement_url)
+        wait_for_reader(page, "!reader.view.renderer.getContents()[0].doc.querySelector('[data-mnb-svg-image-failure-recovery]')")
+        self.assertTrue(replacement_requested.wait(timeout=5), "the replacement SVG resource request did not start")
+        replacement_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'loaded'
+                && !doc.querySelector('[data-mnb-svg-image-failure-recovery]');
         })()""")
 
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
