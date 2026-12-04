@@ -2282,7 +2282,10 @@ public extension ReaderFileManager {
     }
     
     @MainActor
-    func downloadable(url: URL, name: String, mediaType: String? = nil) async throws -> Downloadable? {
+    func downloadable(
+        url: URL, name: String, mediaType: String? = nil,
+        downloadController: DownloadController = .shared
+    ) async throws -> Downloadable? {
         let selection = try metadataRefreshSelection(realmConfiguration: resolvedHistoryRealmConfiguration)
         guard let drive = ((selection.cloudDrive?.isConnected ?? false)
             ? selection.cloudDrive : nil) ?? selection.localDrive else { return nil }
@@ -2310,20 +2313,38 @@ public extension ReaderFileManager {
                 localDestination: try targetFilePath.fileURL(forRoot: drive.rootDirectory))
         }
 
-        let preferred = try descriptor(on: drive)
+        let preferredResult = Result { try descriptor(on: drive) }
         guard let localDrive = selection.localDrive,
-              drive !== localDrive, localDrive.isConnected else { return preferred }
+              drive !== localDrive, localDrive.isConnected,
+              let localDownload = try? descriptor(on: localDrive) else { return try preferredResult.get() }
+        let preferred = try? preferredResult.get()
 
-        // A catalog book installed while iCloud was unavailable can still be
-        // opened from its verified local slot after the preferred drive changes.
-        let existsOnPreferredDrive = await preferred.existsLocally()
-        try validateMetadataRefreshSelection(selection)
-        guard !existsOnPreferredDrive,
-              let localDownload = try? descriptor(on: localDrive) else { return preferred }
+        @MainActor
+        func activeDescriptor() -> Downloadable? {
+            [preferred, localDownload].compactMap { $0 }.first {
+                downloadController.isDownloading($0)
+                    || downloadController.downloadable(for: $0.id)?.isActive == true
+            }
+        }
 
-        let localCopyIsReady = await Self.isDownloadReadyForImport(localDownload)
+        // A drive change must preserve an in-flight transfer or a verified
+        // installation of this exact catalog resource.
+        if let active = activeDescriptor() { return active }
+        let localCopyIsReady = await Self.isDownloadReadyForImport(
+            downloadController.downloadable(for: localDownload.id) ?? localDownload
+        )
         try validateMetadataRefreshSelection(selection)
-        return localCopyIsReady ? localDownload : preferred
+        guard localCopyIsReady else {
+            if let active = activeDescriptor() { return active }
+            return try preferredResult.get()
+        }
+        guard let preferred else { return localDownload }
+
+        let preferredCopyIsReady = await Self.isDownloadReadyForImport(
+            downloadController.downloadable(for: preferred.id) ?? preferred
+        )
+        try validateMetadataRefreshSelection(selection)
+        return activeDescriptor() ?? (preferredCopyIsReady ? preferred : localDownload)
     }
 }
 
