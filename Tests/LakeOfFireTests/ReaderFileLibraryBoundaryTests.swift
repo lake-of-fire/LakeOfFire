@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 import XCTest
 import ZIPFoundation
 @testable import LakeOfFireContent
+@testable import LakeOfFireReader
 
 private final class LibraryBoundaryDownloadProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool {
@@ -150,6 +151,17 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
             XCTAssertNotEqual(cloud.localDestination, local.localDestination)
             XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
 
+            local.isFailed = true
+            controller.failedDownloads.insert(local)
+            let afterLocalFailure = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(afterLocalFailure.id, cloud.id)
+            let canReplaceFailedLocal = await BookListRow.isVerifiedDownloadReplacement(afterLocalFailure, for: local)
+            XCTAssertFalse(canReplaceFailedLocal, "An unverified destination must preserve the failed row")
+            controller.failedDownloads.remove(local)
+            local.isFailed = false
+
             local.shouldCheckForUpdates = false
             await controller.ensureDownloaded(download: local)
             let localIsReady = await ReaderFileManager.isDownloadReadyForImport(local)
@@ -191,6 +203,8 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
                 source.absoluteString, manager: f.manager, controller: controller
             )
             XCTAssertEqual(afterCloudFailure.localDestination, local.localDestination)
+            let canReplaceFailedCloud = await BookListRow.isVerifiedDownloadReplacement(afterCloudFailure, for: cloud)
+            XCTAssertTrue(canReplaceFailedCloud, "A verified local copy can replace the failed cloud transfer")
             controller.failedDownloads.remove(cloud)
             cloud.isFailed = false
 
