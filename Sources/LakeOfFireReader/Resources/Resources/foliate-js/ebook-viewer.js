@@ -6596,7 +6596,19 @@ class Reader {
             this.goToLocationNumber(pageNumber, 'schedule-location-number')
                 .catch((error) => console.error(error));
         }, 120);
-        this.scheduleGoToFraction = debounce((fraction) => {
+        this.scheduleGoToFraction = debounce((fraction, scrubSession = null) => {
+            const scrubDocument = scrubSession
+                ? readerProgressScrubDocuments.get(scrubSession)
+                : null;
+            const scrubSessionIsCurrent = () => !scrubSession || (
+                globalThis.reader === this
+                && scrubDocument?.reader === this
+                && scrubDocument.view === this.view
+                && this.isClosed !== true
+                && this.navHUD?.scrubSession === scrubSession
+                && scrubSession.active
+            );
+            if (!scrubSessionIsCurrent()) return;
             const clampedFraction = Math.max(0, Math.min(1, Number(fraction)));
             const currentDescriptor = this.navHUD?.getCurrentLocationDescriptor?.() ?? null;
             const targetDescriptor = this.navHUD?._descriptorFromFraction?.(clampedFraction) ?? null;
@@ -6642,7 +6654,9 @@ class Reader {
                 source: 'live-schedule',
                 target: 'view.goToFraction',
                 fraction: clampedFraction,
-            }, () => this.view.goToFraction(clampedFraction))
+            }, () => scrubSessionIsCurrent()
+                ? this.view.goToFraction(clampedFraction)
+                : false)
                 .catch((error) => {
                     console.error(error);
                 });
@@ -14325,35 +14339,74 @@ window.manabiGoToReaderHref = async (href) => {
     return await globalThis.reader?.goToHref?.(href, 'window.manabiGoToReaderHref');
 }
 
-window.manabiScheduleReaderFractionGoTo = (fraction) => {
-    markRestorePositionSaveUserInput('bridge.scheduleReaderFractionGoTo');
-    globalThis.reader?.scheduleGoToFraction?.(fraction);
-}
+const readerProgressScrubDocuments = new WeakMap();
 
-window.manabiCancelScheduledReaderFractionGoTo = () => {
-    globalThis.reader?.scheduleGoToFraction?.cancel?.();
+const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
+    if ((session?.ownerID ?? null) !== ownerID) return false;
+    if (!session) return true;
+    const document = readerProgressScrubDocuments.get(session);
+    return document?.reader === reader && document.view === reader?.view;
+};
+
+window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null) => {
+    const reader = globalThis.reader;
+    const session = reader?.navHUD?.scrubSession ?? null;
+    if (!reader || (session?.ownerID ?? null) !== ownerID) return false;
+    if (session && !readerProgressScrubDocuments.has(session)) {
+        readerProgressScrubDocuments.set(session, { reader, view: reader.view });
+    }
+    if (session && !readerProgressScrubOwnerMatches(reader, session, ownerID)) return false;
+    markRestorePositionSaveUserInput('bridge.scheduleReaderFractionGoTo');
+    reader.scheduleGoToFraction?.(fraction, session);
     return true;
 }
 
-window.manabiBeginReaderProgressScrub = () => {
-    markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
+window.manabiCancelScheduledReaderFractionGoTo = (ownerID = null) => {
+    const reader = globalThis.reader;
+    const session = reader?.navHUD?.scrubSession ?? null;
+    if ((session?.ownerID ?? null) !== ownerID) return false;
+    if (session && !readerProgressScrubOwnerMatches(reader, session, ownerID)) return false;
+    reader?.scheduleGoToFraction?.cancel?.();
+    return true;
+}
+
+window.manabiBeginReaderProgressScrub = (ownerID = null) => {
     const reader = globalThis.reader;
     const navHUD = reader?.navHUD;
-    if (navHUD?.scrubSession?.active) {
-        return true;
+    const currentSession = navHUD?.scrubSession ?? null;
+    if (currentSession?.active && ownerID == null && currentSession.ownerID != null) return false;
+    markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
+    if (currentSession?.active && (currentSession.ownerID ?? null) === ownerID) {
+        if (!readerProgressScrubDocuments.has(currentSession)) {
+            readerProgressScrubDocuments.set(currentSession, { reader, view: reader?.view });
+        }
+        return readerProgressScrubOwnerMatches(reader, currentSession, ownerID);
+    }
+    reader?.scheduleGoToFraction?.cancel?.();
+    if (currentSession) {
+        navHUD.endProgressScrubSession?.(navHUD.getCurrentLocationDescriptor?.() ?? null, { cancel: true });
     }
     reader?.observeNativeNavigationIntent?.();
     if (globalThis.reader !== reader || reader?.navHUD !== navHUD) return false;
     const originDescriptor = navHUD?.getCurrentLocationDescriptor?.() ?? null;
     navHUD?.beginProgressScrubSession?.(originDescriptor);
+    const session = navHUD?.scrubSession ?? null;
+    if (session) {
+        session.ownerID = ownerID;
+        readerProgressScrubDocuments.set(session, { reader, view: reader?.view });
+    }
     return true;
 }
 
-window.manabiEndReaderProgressScrub = async (fraction, cancel = false) => {
+window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null) => {
+    const scrubReader = globalThis.reader;
+    const navHUD = scrubReader?.navHUD;
+    const session = navHUD?.scrubSession ?? null;
+    const view = scrubReader?.view;
+    if ((session?.ownerID ?? null) !== ownerID) return false;
+    if (session && !readerProgressScrubOwnerMatches(scrubReader, session, ownerID)) return false;
     markRestorePositionSaveUserInput(cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit');
-    const navHUD = globalThis.reader?.navHUD;
-    const view = globalThis.reader?.view;
-    globalThis.reader?.scheduleGoToFraction?.cancel?.();
+    scrubReader?.scheduleGoToFraction?.cancel?.();
     const numericFraction = Number(fraction);
     const clampedFraction = Number.isFinite(numericFraction)
         ? Math.max(0, Math.min(1, numericFraction))
@@ -14361,11 +14414,19 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false) => {
     const finalDescriptor = clampedFraction != null
         ? (navHUD?._descriptorFromFraction?.(clampedFraction) ?? { fraction: clampedFraction })
         : (navHUD?.getCurrentLocationDescriptor?.() ?? null);
+    const scrubSessionIsCurrent = () => globalThis.reader === scrubReader
+        && scrubReader?.navHUD === navHUD
+        && scrubReader?.view === view
+        && navHUD?.scrubSession === session
+        && (session?.ownerID ?? null) === ownerID
+        && (!session || readerProgressScrubOwnerMatches(scrubReader, session, ownerID));
     const finalizeScrubSession = () => {
+        if (!scrubSessionIsCurrent()) return false;
         navHUD?.endProgressScrubSession?.(finalDescriptor, {
             cancel: !!cancel,
             releaseFraction: clampedFraction,
         });
+        return true;
     };
     if (!cancel && Number.isFinite(clampedFraction) && view) {
         const explicitRelocateOwnership = navHUD?.requestExplicitRelocateHistoryMutation?.(
@@ -14376,9 +14437,9 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false) => {
                 source: 'scrub-release',
                 target: 'view.goToFraction',
                 fraction: clampedFraction,
-            }, () => view.goToFraction(clampedFraction, {
+            }, () => scrubSessionIsCurrent() ? view.goToFraction(clampedFraction, {
                 relocationID: explicitRelocateOwnership?.relocationID ?? null,
-            }));
+            }) : false);
             if (accepted !== true) {
                 navHUD?.cancelExplicitRelocateHistoryMutation?.(explicitRelocateOwnership);
             }
