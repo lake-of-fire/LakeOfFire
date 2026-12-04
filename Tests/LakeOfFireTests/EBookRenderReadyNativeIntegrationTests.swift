@@ -1,13 +1,15 @@
 import Foundation
 import WebKit
 import XCTest
+import RealmSwift
 #if os(iOS)
 import UIKit
 #endif
 @preconcurrency @testable import LakeOfFireReader
+@testable import LakeOfFireContent
 @testable import SwiftUIWebView
 
-final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
+final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
     @MainActor
     static func mountWebView(_ webView: WKWebView) throws -> (@MainActor () -> Void) {
 #if os(iOS)
@@ -88,6 +90,70 @@ final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    private final class SVGReadinessFixture: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
+        let loaded: XCTestExpectation
+        private var didReportLoad = false
+
+        init(loaded: XCTestExpectation) {
+            self.loaded = loaded
+        }
+
+        func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+            guard let url = urlSchemeTask.request.url else {
+                urlSchemeTask.didFailWithError(URLError(.badURL))
+                return
+            }
+            if url.path == "/svg-success.png" {
+                let png = Data(base64Encoded:
+                    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+                )!
+                urlSchemeTask.didReceive(URLResponse(
+                    url: url, mimeType: "image/png", expectedContentLength: png.count, textEncodingName: nil))
+                urlSchemeTask.didReceive(png)
+                urlSchemeTask.didFinish()
+                return
+            }
+            if url.path == "/svg-error.png" {
+                urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
+                return
+            }
+            let html: String
+            if url.path == "/load/svg-fixture.epub" {
+                html = """
+                <!doctype html><html><body>
+                <iframe id="processed" src="ebook://ebook/processed-section"></iframe>
+                </body></html>
+                """
+            } else if url.path == "/processed-section" {
+                html = """
+                <!doctype html><html><body>
+                <svg xmlns="http://www.w3.org/2000/svg" width="160" height="80">
+                    <image id="native-svg-ready" width="80" height="80" href="ebook://ebook/svg-success.png"/>
+                    <image id="native-svg-error" x="80" width="80" height="80" href="ebook://ebook/svg-error.png"/>
+                </svg>
+                </body></html>
+                """
+            } else {
+                urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
+                return
+            }
+            urlSchemeTask.didReceive(URLResponse(
+                url: url, mimeType: "text/html", expectedContentLength: html.utf8.count,
+                textEncodingName: "utf-8"))
+            urlSchemeTask.didReceive(Data(html.utf8))
+            urlSchemeTask.didFinish()
+        }
+
+        func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !didReportLoad else { return }
+            didReportLoad = true
+            loaded.fulfill()
+        }
+    }
+
+    @MainActor
     func testEBookFontCompletionPublishesReadinessWithoutAnotherRendererEvent() async throws {
         let loaded = expectation(description: "native EPUB document loaded")
         let pending = expectation(description: "renderer readiness waits for font completion")
@@ -157,6 +223,66 @@ final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
         await fulfillment(of: [loaded, ready], timeout: 10)
         XCTAssertEqual(fixture.readyBody?["reason"] as? String, "initial")
         XCTAssertEqual(fixture.readyBody?["hasReaderRenderReady"] as? Bool, true)
+    }
+
+    @MainActor
+    func testSVGImageReadinessBridgeCapturesProcessedSectionLoadAndError() async throws {
+        var realmConfiguration = DefaultRealmConfiguration.configuration
+        realmConfiguration.fileURL = nil
+        realmConfiguration.inMemoryIdentifier = "svg-readiness-\(UUID().uuidString)"
+        let readerViewModel = ReaderViewModel(realmConfiguration: realmConfiguration, systemScripts: [])
+        var descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
+            $0.source.contains("__manabiSVGImageReadiness")
+        })
+        XCTAssertEqual(descriptor.injectionTime, .atDocumentStart)
+        XCTAssertFalse(descriptor.isForMainFrameOnly)
+
+        let loaded = expectation(description: "SVG fixture's EPUB shell loaded")
+        let fixture = SVGReadinessFixture(loaded: loaded)
+        let controller = WKUserContentController()
+        controller.addUserScript(descriptor.webKitUserScript)
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController = controller
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(fixture, forURLScheme: "ebook")
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 430, height: 932), configuration: configuration)
+        webView.navigationDelegate = fixture
+        let closeHost = try Self.mountWebView(webView)
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            closeHost()
+        }
+
+        webView.load(URLRequest(url: URL(string: "ebook://ebook/load/svg-fixture.epub")!))
+        await fulfillment(of: [loaded], timeout: 10)
+        let deadline = Date().addingTimeInterval(10)
+        var evidence: [String: Any]?
+        while Date() < deadline {
+            evidence = try await webView.evaluateJavaScript("""
+                (() => {
+                    const frame = document.getElementById('processed')?.contentWindow;
+                    const doc = frame?.document;
+                    const bridge = frame?.__manabiSVGImageReadiness;
+                    return {
+                        frameURL: String(frame?.location?.href ?? ''),
+                        success: bridge?.stateFor(doc?.getElementById('native-svg-ready'))?.status ?? 'pending',
+                        failure: bridge?.stateFor(doc?.getElementById('native-svg-error'))?.status ?? 'pending'
+                    };
+                })()
+                """) as? [String: Any]
+            if evidence?["success"] as? String == "loaded",
+               evidence?["failure"] as? String == "error" {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(URL(string: evidence?["frameURL"] as? String ?? "")?.path, "/processed-section")
+        XCTAssertEqual(evidence?["success"] as? String, "loaded")
+        XCTAssertEqual(evidence?["failure"] as? String, "error")
+        withExtendedLifetime(readerViewModel) {}
+        withExtendedLifetime(fixture) {}
+        withExtendedLifetime(webView) {}
     }
 
     func testEBookReadinessRequiresExactDocumentReceiptAndSelectedBook() {

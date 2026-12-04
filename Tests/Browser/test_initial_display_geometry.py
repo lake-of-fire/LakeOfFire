@@ -1,6 +1,7 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
 import base64
 import unittest
+import textwrap
 import test_book_endcap_shell as shell
 from threading import Event
 from browser_wait import wait_for_reader
@@ -29,6 +30,27 @@ DISPLAY_COMPLETION_BRIDGE = """
 
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
+
+    @staticmethod
+    def no_decode_svg_readiness_init_script():
+        swift_path = shell.ROOT / "Sources/LakeOfFireReader/Reader/ReaderSVGImageReadinessBridge.swift"
+        source = swift_path.read_text()
+        marker = 'private static let source = #"""\n'
+        start = source.index(marker) + len(marker)
+        end = source.index('\n    """#', start)
+        script = textwrap.dedent(source[start:end])
+        native_route_guard = (
+            "if (url.protocol !== 'ebook:' || url.hostname !== 'ebook' "
+            "|| url.pathname !== '/processed-section') return;"
+        )
+        if native_route_guard not in script:
+            raise AssertionError("SVG bootstrap native-route guard changed")
+        script = script.replace(native_route_guard, "")
+        disable_decode = """(() => {
+            const prototype = globalThis.SVGImageElement?.prototype;
+            if (prototype) Object.defineProperty(prototype, 'decode', { configurable: true, value: undefined });
+        })();"""
+        return disable_decode + script
 
     def defer_image_response(self, path, status, content_type, body):
         requested = Event()
@@ -270,6 +292,243 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                     '昨日の午後、図書館で本を読みました。猫がいます。 two'
                 )""",
         )
+
+    def test_no_decode_single_broken_svg_releases_after_trusted_error(self):
+        failed_path = "/fixtures/no-decode-single-broken.svg.png"
+        success_path = "/fixtures/no-decode-replacement.svg.png"
+        failed_request, failed_release = self.defer_image_response(failed_path, 404, "image/png", b"")
+        success_request, success_release = self.defer_image_response(
+            success_path, 200, "image/png", base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+                "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+            ),
+        )
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-single-broken-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<title>Cover illustration</title><desc>Full page illustration</desc>'
+            '<image id="single-broken-opening-svg-image" width="80" height="80"/>'
+            '</svg>',
+            init_script_extra=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+        page.evaluate("""src => {
+            reader.view.renderer.getContents()[0].doc.getElementById(
+                'single-broken-opening-svg-image'
+            ).setAttribute('href', src);
+        }""", origin + failed_path)
+        self.assertTrue(failed_request.wait(timeout=5), "the broken SVG resource request did not start")
+        self.assertIsNone(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            image.dispatchEvent(new Event('error'));
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image);
+        }"""), "an untrusted synthetic error must not populate SVG readiness")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        failed_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error'
+                && doc.querySelector('[data-mnb-svg-image-failure-recovery]')?.textContent === 'Image unavailable'
+                && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+        page.evaluate("""src => {
+            reader.view.renderer.getContents()[0].doc
+                .getElementById('single-broken-opening-svg-image').setAttribute('href', src);
+        }""", origin + success_path)
+        wait_for_reader(page, "!reader.view.renderer.getContents()[0].doc.querySelector('[data-mnb-svg-image-failure-recovery]')")
+        self.assertTrue(success_request.wait(timeout=5), "the replacement SVG resource request did not start")
+        success_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'loaded'
+                && !doc.querySelector('[data-mnb-svg-image-failure-recovery]');
+        })()""")
+
+    def test_failed_html_and_svg_wait_for_page_owned_recovery_then_clear_on_page_turn(self):
+        html_path = '/fixtures/authored-root-failed-html.png'
+        svg_path = '/fixtures/authored-root-held-svg.png'
+        html_requested, html_release = self.defer_image_response(html_path, 404, 'image/png', b'')
+        svg_requested, svg_release = self.defer_image_response(svg_path, 404, 'image/png', b'')
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        recovery_observer = """(() => {
+            const observer = new MutationObserver(records => {
+                for (const record of records) for (const node of record.addedNodes) {
+                    const recovery = node.nodeType === Node.ELEMENT_NODE
+                        ? (node.matches('[data-mnb-svg-image-failure-recovery]') ? node
+                            : node.querySelector?.('[data-mnb-svg-image-failure-recovery]'))
+                        : null;
+                    if (recovery) {
+                        window.__recoveryAtReveal = {
+                            loading: window.top.document.body.classList.contains('loading'),
+                            ready: window.top.document.documentElement.dataset.mnbReaderRenderReady || null,
+                        };
+                    }
+                }
+            });
+            observer.observe(document, { childList: true, subtree: true });
+        })();"""
+        page = self.open_unsegmented_first_chapter(
+            'authored-root-html-svg-failure',
+            '<div id="cover-root" data-mnb-reader-content-root="true">'
+            '<img id="failed-html-cover" width="80" height="80"/>'
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<image id="held-svg-cover" width="80" height="80"/>'
+            '</svg></div><div style="break-before:page;page-break-before:always">'
+            '<p id="after-cover">Readable second page.</p></div>',
+            before_first_display=lambda page: page.evaluate("""urls => {
+                const doc = reader.view.renderer.getContents()[0].doc;
+                doc.getElementById('failed-html-cover').src = urls[0];
+                doc.getElementById('held-svg-cover').setAttribute('href', urls[1]);
+            }""", [origin + html_path, origin + svg_path]),
+            init_script_extra=self.no_decode_svg_readiness_init_script() + recovery_observer,
+        )
+        self.assertTrue(html_requested.wait(timeout=5), 'the HTML image request did not start')
+        self.assertTrue(svg_requested.wait(timeout=5), 'the SVG image request did not start')
+        wait_for_reader(page, 'reader.hasReachedLoadingDidDisplayBoundary === true')
+        html_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('failed-html-cover');
+            return image.complete && image.naturalWidth === 0;
+        })()""")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertIsNone(page.evaluate("""() => reader.view.renderer.getContents()[0].doc
+            .querySelector('[data-mnb-svg-image-failure-recovery]')"""))
+
+        svg_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('held-svg-cover');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error'
+                && doc.querySelector('[data-mnb-svg-image-failure-recovery]')?.textContent === 'Image unavailable';
+        })()""")
+        recovery_at_reveal = page.evaluate(
+            "reader.view.renderer.getContents()[0].doc.defaultView.__recoveryAtReveal"
+        )
+        self.assertEqual(recovery_at_reveal, {"loading": True, "ready": None})
+        wait_for_reader(page, """reader.initialDisplaySettled
+            && document.documentElement.dataset.mnbReaderRenderReady === '1'
+            && !document.body.classList.contains('loading')""")
+
+        page.evaluate('() => reader.view.renderer.next()')
+        wait_for_reader(page, """reader.navHUD.rendererPageSnapshot.current > 0
+            && reader.view.renderer.getContents()[0].doc.querySelector('#after-cover')
+            && !reader.view.renderer.getContents()[0].doc
+                .querySelector('[data-mnb-svg-image-failure-recovery]')""")
+
+    def test_svg_failure_recovery_is_scoped_to_current_page(self):
+        requested, release = self.defer_image_response(
+            '/fixtures/relocation-broken.svg.png', 404, 'image/png', b''
+        )
+        image_url = f"http://127.0.0.1:{self.server.server_port}/fixtures/relocation-broken.svg.png"
+        page = self.open_unsegmented_first_chapter(
+            "svg-recovery-page-relocation",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<image id="relocation-broken-image" width="80" height="80"/>'
+            '</svg><div style="break-before:page;page-break-before:always">'
+            '<p id="relocation-readable-page">Readable text after the failed cover.</p></div>',
+            init_script_extra=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        page.evaluate("""src => reader.view.renderer.getContents()[0].doc
+            .getElementById('relocation-broken-image').setAttribute('href', src)""", image_url)
+        self.assertTrue(requested.wait(timeout=5), "the broken SVG resource request did not start")
+        release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.querySelector('[data-mnb-svg-image-failure-recovery]')
+                && reader.initialDisplaySettled;
+        })()""")
+        starting_page = page.evaluate('reader.navHUD.rendererPageSnapshot.current')
+        self.assertIsInstance(starting_page, int)
+        page.evaluate('() => reader.view.renderer.next()')
+        wait_for_reader(page, f"reader.navHUD.rendererPageSnapshot.current > {starting_page}")
+        page.wait_for_timeout(250)
+        state = page.evaluate("""(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const paragraph = doc.getElementById('relocation-readable-page');
+            const rect = paragraph?.getBoundingClientRect();
+            return {
+                hasRecovery: !!doc.querySelector('[data-mnb-svg-image-failure-recovery]'),
+                page: reader.navHUD.rendererPageSnapshot.current,
+                total: reader.navHUD.rendererPageSnapshot.total,
+                rect: rect ? { top: rect.top, bottom: rect.bottom, height: rect.height } : null,
+                loading: document.body.classList.contains('loading'),
+            };
+        })()""")
+        self.assertFalse(state['hasRecovery'], state)
+        self.assertTrue(
+            state['rect'] and state['rect']['bottom'] > 0 and state['rect']['top'] < 844,
+            state,
+        )
+
+    def test_sibling_svg_href_replacement_does_not_clear_owned_failure(self):
+        first_requested, first_release = self.defer_image_response(
+            '/fixtures/first-sibling-broken.svg.png', 404, 'image/png', b''
+        )
+        second_requested, second_release = self.defer_image_response(
+            '/fixtures/second-sibling-broken.svg.png', 404, 'image/png', b''
+        )
+        replacement_requested, replacement_release = self.defer_image_response(
+            '/fixtures/second-sibling-retry.svg.png', 404, 'image/png', b''
+        )
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        page = self.open_unsegmented_first_chapter(
+            "svg-recovery-sibling-href",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60">'
+            '<image id="first-broken-sibling" width="60" height="60"/>'
+            '<image id="second-broken-sibling" x="60" width="60" height="60"/>'
+            '</svg>',
+            init_script_extra=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        page.evaluate("""urls => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('first-broken-sibling').setAttribute('href', urls[0]);
+            doc.getElementById('second-broken-sibling').setAttribute('href', urls[1]);
+        }""", [origin + '/fixtures/first-sibling-broken.svg.png',
+              origin + '/fixtures/second-sibling-broken.svg.png'])
+        self.assertTrue(first_requested.wait(timeout=5), "first SVG request did not start")
+        self.assertTrue(second_requested.wait(timeout=5), "second SVG request did not start")
+        first_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('first-broken-sibling')
+            )?.status === 'error';
+        })()""")
+        second_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.querySelector('[data-mnb-svg-image-failure-recovery]')?.textContent === 'Image unavailable';
+        })()""")
+        page.evaluate("""src => reader.view.renderer.getContents()[0].doc
+            .getElementById('second-broken-sibling').setAttribute('href', src)""",
+            origin + '/fixtures/second-sibling-retry.svg.png')
+        self.assertTrue(replacement_requested.wait(timeout=5), "replacement SVG request did not start")
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('second-broken-sibling')
+            ) === null && doc.querySelector('[data-mnb-svg-image-failure-recovery]')
+                ?.textContent === 'Image unavailable';
+        })()""")
+        replacement_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('second-broken-sibling')
+            )?.status === 'error' && doc.querySelector('[data-mnb-svg-image-failure-recovery]')
+                ?.textContent === 'Image unavailable';
+        })()""")
 
     def test_delayed_intrinsic_only_image_settles_after_first_display(self):
         image_path = "/fixtures/delayed-intrinsic-image.png"
