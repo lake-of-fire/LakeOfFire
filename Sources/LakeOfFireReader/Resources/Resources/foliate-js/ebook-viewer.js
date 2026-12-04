@@ -11356,17 +11356,12 @@ class Reader {
                 continue;
             }
 
-            // Older WebKit versions may not expose SVGImageElement.decode(). The
-            // element's load event handles a pending request; a temporary HTML
-            // image probe independently confirms already-cached resources.
+            // Older WebKit versions may not expose SVGImageElement.decode(). Only
+            // the displayed SVG element's own completion event can attest its
+            // request; a second HTML image request can have different credentials,
+            // referrer, or cache outcome and must not release this cover.
             image.addEventListener('load', revealOwnedSVGResource, { once: true });
             image.addEventListener('error', () => revealLoadedImage('didDisplay.visible-svg-image-error'), { once: true });
-            const probeImage = new displayDocument.defaultView.Image();
-            probeImage.addEventListener('load', revealOwnedSVGResource, { once: true });
-            probeImage.addEventListener('error', () => revealLoadedImage('didDisplay.visible-svg-image-error'), { once: true });
-            probeImage.src = resourceKey;
-            if (probeImage.complete && probeImage.naturalWidth > 0) revealOwnedSVGResource();
-            else if (probeImage.complete) revealLoadedImage('didDisplay.visible-svg-image-error');
         }
         this.hasReachedLoadingDidDisplayBoundary = true;
         try {
