@@ -280,6 +280,47 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
 
+    func testRestoringArticleProgressDoesNotChangeNavigationVisibility() throws {
+        let fixture = makeReaderWebViewHandlerFixture()
+        let url = try XCTUnwrap(URL(string: "https://example.com/restoring-article"))
+        var visibilityChanges: [Bool] = []
+        let handlers = ReaderMessageHandlers(
+            forceReaderModeWhenAvailable: false,
+            scriptCaller: fixture.handler.scriptCaller,
+            readerViewModel: fixture.handler.readerViewModel,
+            readerModeViewModel: fixture.readerModeViewModel,
+            readerContent: fixture.readerContent,
+            navigator: fixture.handler.navigator,
+            hideNavigationDueToScroll: Binding(
+                get: { visibilityChanges.last ?? false },
+                set: { visibilityChanges.append($0) }
+            ),
+            showOriginalWillBeginHandler: nil,
+            navigationVisibilityWillChangeHandler: nil,
+            colorScheme: .light
+        )
+
+        fixture.readerContent.isReaderProvisionallyNavigating = true
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.1)
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.3)
+        fixture.readerContent.isReaderProvisionallyNavigating = false
+
+        fixture.readerContent.isRenderingReaderHTML = true
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.4)
+        fixture.readerContent.isRenderingReaderHTML = false
+
+        fixture.readerModeViewModel.readerModeLoading(true)
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
+        fixture.readerModeViewModel.readerModeLoading(false)
+
+        XCTAssertTrue(visibilityChanges.isEmpty)
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
+        XCTAssertTrue(visibilityChanges.isEmpty, "Restoration still updates the progress baseline")
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.6)
+        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
+        XCTAssertEqual(visibilityChanges, [true, false])
+    }
+
     private func withSharedFontWebView(
         syntheticDocument: (url: URL, html: String)? = nil,
         fontAsset: SharedReaderFontAsset? = nil,
