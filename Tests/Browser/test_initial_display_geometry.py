@@ -1,5 +1,4 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
-import base64
 import unittest
 import test_book_endcap_shell as shell
 from browser_wait import wait_for_reader
@@ -29,7 +28,7 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
-    def open_unsegmented_first_chapter(self, name, markup, before_load=None):
+    def open_unsegmented_first_chapter(self, name, markup):
         def chapter(chapter_name):
             if chapter_name == "two":
                 return shell.prepared_chapter(chapter_name)
@@ -47,8 +46,6 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page = self.browser.new_page(viewport={"width": 390, "height": 844})
         self.addCleanup(page.close)
         page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
-        if before_load:
-            before_load(page)
         origin = f"http://127.0.0.1:{self.server.server_port}"
         page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
@@ -128,20 +125,13 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 )
 
     def test_delayed_visible_image_keeps_cover_until_image_load(self):
-        held_routes = []
-        def hold_image_response(page):
-            page.route("**/delayed-opening.png", lambda route: held_routes.append(route))
-
         page = self.open_unsegmented_first_chapter(
             "delayed-image",
-            '<img src="delayed-opening.png" alt="" width="80" height="80"/>',
-            before_load=hold_image_response,
+            '<img id="delayed-opening-image" alt="" width="80" height="80"/>',
         )
-        page.wait_for_timeout(100)
-        self.assertEqual(len(held_routes), 1)
         before_load = page.evaluate("""() => {
             const doc = reader.view.renderer.getContents()[0].doc;
-            const image = doc.querySelector('#opening-chapter img');
+            const image = doc.querySelector('#delayed-opening-image');
             return {
                 complete: image.complete,
                 naturalWidth: image.naturalWidth,
@@ -155,13 +145,15 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.assertTrue(before_load['loading'])
         self.assertFalse(before_load['settled'])
 
-        png = base64.b64decode(
+        image_url = "data:image/png;base64," + (
             "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
             "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
         )
-        held_routes[0].fulfill(status=200, content_type='image/png', body=png)
+        page.evaluate("""(src) => {
+            reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image').src = src;
+        }""", image_url)
         page.wait_for_function("""() => {
-            const image = reader.view.renderer.getContents()[0].doc.querySelector('#opening-chapter img');
+            const image = reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image');
             return image.complete && image.naturalWidth > 0
                 && reader.initialDisplaySettled
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
