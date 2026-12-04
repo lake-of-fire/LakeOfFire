@@ -65,7 +65,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
     
     @MainActor
     public var allScripts: [WebViewUserScript] {
-        Self.builtInReaderScripts + (webViewSystemScripts ?? []) + (webViewUserScripts ?? [])
+        Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
+            + (webViewSystemScripts ?? []) + (webViewUserScripts ?? [])
     }
 
     @MainActor
