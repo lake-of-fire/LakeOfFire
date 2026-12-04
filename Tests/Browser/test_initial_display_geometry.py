@@ -1,6 +1,8 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
+import base64
 import unittest
 import test_book_endcap_shell as shell
+from threading import Event
 from browser_wait import wait_for_reader
 
 NATIVE_TARGET_BRIDGE = """
@@ -28,7 +30,19 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
-    def open_unsegmented_first_chapter(self, name, markup):
+    def defer_image_response(self, path, status, content_type, body):
+        requested = Event()
+        release = Event()
+        fixtures = getattr(self.server, "image_fixtures", {})
+        self.server.image_fixtures = fixtures
+        fixtures[path] = (requested, release, status, content_type, body)
+        self.addCleanup(fixtures.pop, path, None)
+        self.addCleanup(release.set)
+        return requested, release
+
+    def open_unsegmented_first_chapter(
+        self, name, markup, before_first_display=None, init_script_extra=""
+    ):
         def chapter(chapter_name):
             if chapter_name == "two":
                 return shell.prepared_chapter(chapter_name)
@@ -45,7 +59,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.addCleanup(self.server.epub_fixtures.pop, path)
         page = self.browser.new_page(viewport={"width": 390, "height": 844})
         self.addCleanup(page.close)
-        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
+        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE + init_script_extra)
         origin = f"http://127.0.0.1:{self.server.server_port}"
         page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
@@ -54,6 +68,8 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             page,
             "globalThis.reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap",
         )
+        if before_first_display is not None:
+            before_first_display(page)
         page.evaluate("loadLastPosition({})")
         return page
 
@@ -152,20 +168,134 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page.evaluate("""(src) => {
             reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image').src = src;
         }""", image_url)
-        page.wait_for_function("""() => {
+        wait_for_reader(page, """(() => {
             const image = reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image');
             return image.complete && image.naturalWidth > 0
                 && reader.initialDisplaySettled
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
                 && !document.body.classList.contains('loading');
-        }""", timeout=15000)
+        })()""", timeout=15000)
+
+    def test_failed_visible_cover_alt_reaches_ready_and_second_chapter(self):
+        cover_path = "/fixtures/missing-cover.png"
+        requested, release = self.defer_image_response(cover_path, 404, "image/png", b"")
+        missing_cover = f'http://127.0.0.1:{self.server.server_port}{cover_path}'
+        page = self.open_unsegmented_first_chapter(
+            "failed-cover",
+            '<img id="failed-cover" alt="Cover illustration unavailable" width="80" height="80"/>',
+            before_first_display=lambda page: page.evaluate(
+                "src => { reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').src = src; }",
+                missing_cover,
+            ),
+        )
+        self.assertTrue(requested.wait(timeout=5))
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        release.set()
+        wait_for_reader(
+            page,
+            "reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').naturalWidth === 0",
+        )
+        wait_for_reader(
+            page,
+            "document.documentElement.dataset.mnbReaderRenderReady === '1'"
+            " && !document.body.classList.contains('loading')",
+            timeout=5000,
+        )
+        page.evaluate("reader.view.renderer.goTo({index: 1, anchor: () => 1})")
+        wait_for_reader(
+            page,
+            """reader.view.renderer.displayedIndex === 1
+                && reader.view.renderer.getContents()[0]?.doc.body.textContent.includes(
+                    '昨日の午後、図書館で本を読みました。猫がいます。 two'
+                )""",
+        )
+
+    def test_delayed_intrinsic_only_image_settles_after_first_display(self):
+        image_path = "/fixtures/delayed-intrinsic-image.png"
+        image_url = f'http://127.0.0.1:{self.server.server_port}{image_path}'
+        image_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        requested, release = self.defer_image_response(
+            image_path, 200, "image/png", image_bytes
+        )
+        page = self.open_unsegmented_first_chapter(
+            "delayed-intrinsic-image",
+            '<img id="intrinsic-opening-image" alt=""/>',
+            before_first_display=lambda page: page.evaluate(
+                "src => { reader.view.renderer.getContents()[0].doc.querySelector('#intrinsic-opening-image').src = src; }",
+                image_url,
+            ),
+            init_script_extra=DISPLAY_COMPLETION_BRIDGE,
+        )
+        self.assertTrue(requested.wait(timeout=5))
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        before_load = page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.querySelector('#intrinsic-opening-image');
+            const rect = image.getBoundingClientRect();
+            return {
+                complete: image.complete,
+                width: rect.width,
+                height: rect.height,
+                ready: document.documentElement.dataset.mnbReaderRenderReady,
+                loading: document.body.classList.contains('loading'),
+            };
+        }""")
+        self.assertFalse(before_load['complete'])
+        self.assertEqual(before_load['width'], 0)
+        self.assertEqual(before_load['height'], 0)
+        self.assertNotEqual(before_load['ready'], '1')
+        self.assertTrue(before_load['loading'])
+        page.evaluate("reader.view.renderer.dispatchEvent(new CustomEvent('didDisplay'))")
+        page.evaluate("async () => await displayCompletions.at(-1)")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        release.set()
+        wait_for_reader(
+            page,
+            "reader.view.renderer.getContents()[0].doc.querySelector('#intrinsic-opening-image').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#intrinsic-opening-image').naturalWidth > 0"
+            " && document.documentElement.dataset.mnbReaderRenderReady === '1'"
+            " && !document.body.classList.contains('loading')",
+            timeout=5000,
+        )
 
     def test_hidden_and_offscreen_chapter_content_does_not_reveal_reader(self):
+        image_body = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        hidden_path = "/fixtures/hidden-pending-image.png"
+        offscreen_path = "/fixtures/offscreen-pending-image.png"
+        hidden_requested, hidden_release = self.defer_image_response(
+            hidden_path, 200, "image/png", image_body
+        )
+        offscreen_requested, offscreen_release = self.defer_image_response(
+            offscreen_path, 200, "image/png", image_body
+        )
+        image_urls = [
+            f'http://127.0.0.1:{self.server.server_port}{path}'
+            for path in (hidden_path, offscreen_path)
+        ]
         page = self.open_unsegmented_first_chapter(
             "invisible",
             '<p id="hidden-opening" style="visibility:hidden">Hidden text.</p>'
-            '<p id="offscreen-opening" style="position:absolute;top:-2000px">Offscreen text.</p>',
+            '<p id="offscreen-opening" style="position:absolute;top:-2000px">Offscreen text.</p>'
+            '<div style="display:none"><img id="hidden-pending-image" alt=""/></div>'
+            '<img id="offscreen-pending-image" alt="" style="position:absolute;top:-2000px"/>',
+            before_first_display=lambda page: page.evaluate("""urls => {
+                const doc = reader.view.renderer.getContents()[0].doc;
+                doc.querySelector('#hidden-pending-image').src = urls[0];
+                doc.querySelector('#offscreen-pending-image').src = urls[1];
+            }""", image_urls),
+            init_script_extra=DISPLAY_COMPLETION_BRIDGE,
         )
+        self.assertTrue(hidden_requested.wait(timeout=5))
+        self.assertTrue(offscreen_requested.wait(timeout=5))
+        page.evaluate("reader.view.renderer.dispatchEvent(new CustomEvent('didDisplay'))")
+        page.evaluate("async () => await displayCompletions.at(-1)")
         wait_for_reader(
             page,
             """(() => {
@@ -184,6 +314,17 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         )
         self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
         self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(
+            page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1"
+        )
+        hidden_release.set()
+        offscreen_release.set()
+        wait_for_reader(
+            page,
+            "reader.view.renderer.getContents()[0].doc.querySelector('#hidden-pending-image').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#offscreen-pending-image').complete",
+        )
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
         self.assertNotEqual(
             page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1"
         )

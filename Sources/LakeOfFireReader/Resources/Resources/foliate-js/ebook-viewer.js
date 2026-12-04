@@ -1395,7 +1395,22 @@ const visibleUnsegmentedContentKind = (doc) => {
         if (text ? !node.data.trim() : !node.matches(media)) continue;
         if (text) range.selectNodeContents(node);
         const rects = (text ? range : node).getClientRects();
-        if (!Array.from(rects).some(rect => rectIntersectsBounds(rect, visibleBounds))) continue;
+        const visibleRects = Array.from(rects);
+        const pendingImage = !text && node.localName === 'img'
+            && (node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc));
+        // An intrinsic-size image can expose only its insertion point until it decodes.
+        const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
+            && Number.isFinite(rect?.top)
+            && rect.left >= visibleBounds.left
+            && rect.left < visibleBounds.right
+            && rect.top >= visibleBounds.top
+            && rect.top < visibleBounds.bottom;
+        const intersectsVisibleBounds = visibleRects.some(rect => rectIntersectsBounds(rect, visibleBounds));
+        const pendingImageHasVisibleAnchor = pendingImage && (
+            visibleRects.some(visiblePendingImageAnchor)
+            || (visibleRects.length === 0 && visiblePendingImageAnchor(node.getBoundingClientRect()))
+        );
+        if (!intersectsVisibleBounds && !pendingImageHasVisibleAnchor) continue;
 
         const element = text ? node.parentElement : node;
         if (win.getComputedStyle(element).visibility !== 'visible') continue;
@@ -1407,7 +1422,9 @@ const visibleUnsegmentedContentKind = (doc) => {
         }
         if (!ancestor) {
             if (text) return 'text';
-            if (node.localName === 'img' && (!node.complete || node.naturalWidth <= 0)) {
+            if (node.localName === 'img' && (
+                node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc)
+            )) {
                 hasPendingVisibleImage = true;
                 continue;
             }
@@ -11280,19 +11297,23 @@ class Reader {
         if (!isCurrentDidDisplay()) return;
         if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
-                if (image.complete && image.naturalWidth > 0) continue;
-                image.addEventListener('load', () => {
+                if (image.complete && (image.naturalWidth > 0 || image.currentSrc)) continue;
+                const settleAfterImage = () => {
+                    image.removeEventListener('load', settleAfterImage);
+                    image.removeEventListener('error', settleAfterImage);
                     const frameWindow = displayDocument?.defaultView;
                     frameWindow?.requestAnimationFrame?.(() => {
                         if (!isCurrentDidDisplay()) return;
-                        const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-loaded');
+                        const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
                         if (!isCurrentDidDisplay() || settled?.settled !== true) return;
                         if (document.body?.classList?.contains?.('loading')) {
-                            this.setLoadingIndicator(false, 'didDisplay.visible-image-loaded', { paintCommitted: true });
-                            markReaderRenderReady('didDisplay.visible-image-loaded');
+                            this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
+                            markReaderRenderReady('didDisplay.visible-image-settled');
                         }
                     });
-                }, { once: true });
+                };
+                image.addEventListener('load', settleAfterImage, { once: true });
+                image.addEventListener('error', settleAfterImage, { once: true });
             }
         }
         // Keep the loading cover up through the first paint opportunity after the
