@@ -369,6 +369,51 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             && document.documentElement.dataset.mnbReaderRenderReady === '1'
             && !document.body.classList.contains('loading')""")
 
+    def test_no_decode_single_broken_svg_releases_after_trusted_error(self):
+        requested, release, image_url = self.delayed_image_response(
+            '/fixtures/no-decode-single-broken.svg.png', status=404, body=b''
+        )
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-single-broken-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<image id="single-broken-opening-svg-image" width="80" height="80"/>'
+            '</svg>',
+            additional_init_script=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertTrue(page.evaluate(
+            'document.body.classList.contains("reader-is-single-media-element-without-text")'
+        ))
+        page.evaluate("""src => {
+            const image = reader.view.renderer.getContents()[0].doc.getElementById(
+                'single-broken-opening-svg-image'
+            );
+            image.setAttribute('href', src);
+        }""", image_url)
+        self.assertTrue(requested.wait(timeout=5), "the broken SVG resource request did not start")
+        page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('single-broken-opening-svg-image')
+                .dispatchEvent(new Event('error'));
+        }""")
+        self.assertIsNone(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('single-broken-opening-svg-image')
+            );
+        }"""), "an untrusted synthetic error must not populate SVG readiness")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error'
+                && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)

@@ -1406,6 +1406,8 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
             if (resourceKey && (
                 decodedVisibleSVGImageSources.get(node) === resourceKey
                 || (typeof node.decode !== 'function' && readiness?.status === 'loaded')
+                || (readiness?.status === 'error'
+                    && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true)
             )) return 'media';
             pendingVisibleImages.push(node);
             continue;
@@ -1592,7 +1594,11 @@ const classifySingleMediaDocumentForInitialLayout = (doc, _reason = 'unknown') =
         };
     }
     const mediaSelector = 'img, svg, image, picture, video, object';
-    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? []);
+    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? [])
+        // An SVG <image> is a resource inside its owning SVG, not a second
+        // page-level media item. Count the SVG as one surface so an error on
+        // its only image resource can release the broken-media fallback.
+        .filter((element) => !(element.localName === 'image' && element.closest('svg')));
     const textLength = body.textContent?.trim?.().length ?? 0;
     if (textLength > 0 || mediaElements.length !== 1) {
         return {
