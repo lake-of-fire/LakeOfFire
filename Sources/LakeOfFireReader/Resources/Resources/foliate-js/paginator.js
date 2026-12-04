@@ -30,6 +30,7 @@ import {
     synchronizePageTurnPreviewTheme,
 } from './page-turn-preview.js'
 import { installBookContentStyles } from './book-content-style.js'
+import { hasSingleMediaWithoutText } from './renderer-content.js'
 import { rendererNavigationNotOwned } from './renderer-navigation.js'
 import {
     applyObservedWritingDirectionToDocument as manabiApplyPreferredWritingDirectionToDocument,
@@ -3396,12 +3397,7 @@ export class Paginator extends HTMLElement {
         const container = doc?.querySelector('[data-mnb-reader-content-root]')
             || doc?.getElementById('reader-content');
         if (!container) return false;
-        const mediaSelector = 'img, image, svg, video, picture, object, iframe, canvas, embed';
-        // A picture and its fallback image, or an SVG and its embedded image, form one item.
-        const hasOneMediaItem = container.matches(mediaSelector)
-            || Array.from(container.querySelectorAll(mediaSelector))
-                .filter(element => !element.parentElement.closest(mediaSelector)).length === 1;
-        const result = hasOneMediaItem && container.textContent.trim() === '';
+        const result = hasSingleMediaWithoutText(container);
         doc.__manabiSingleMediaElementWithoutTextCache = { ready: true, value: result };
         return result;
     }

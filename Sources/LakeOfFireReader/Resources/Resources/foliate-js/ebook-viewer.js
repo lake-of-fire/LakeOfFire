@@ -60,6 +60,7 @@ import {
     getCurrentRendererDocument,
     getPrimaryRendererContent,
     getPrimaryRendererContentIndex,
+    hasSingleMediaWithoutText,
 } from './renderer-content.js'
 import {
     advanceCurrentRendererSection,
@@ -1764,74 +1765,17 @@ const finishForegroundCriticalSection = (token, reason = 'unspecified') => {
     }
 };
 
-const classifySingleMediaDocumentForInitialLayout = (doc, _reason = 'unknown') => {
+const classifySingleMediaDocumentForInitialLayout = (doc) => {
     const body = doc?.body;
-    if (!body || body.dataset?.mnbSingleMediaInitialLayoutChecked === 'true') {
-        return {
-            applied: false,
-            reason: body ? 'already-checked' : 'missing-body',
-        };
-    }
+    if (!body || body.dataset.mnbSingleMediaInitialLayoutChecked === 'true') return;
     body.dataset.mnbSingleMediaInitialLayoutChecked = 'true';
-    if (body.dataset?.mnbHasReaderSegments === 'true') {
-        return {
-            applied: false,
-            reason: 'reader-segments',
-        };
-    }
-    const mediaSelector = 'img, svg, image, picture, video, object';
-    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? [])
-        .filter((element) => !(element.localName === 'image' && element.closest('svg')));
-    const textLength = body.textContent?.trim?.().length ?? 0;
-    if (textLength > 0 || mediaElements.length !== 1) {
-        return {
-            applied: false,
-            reason: 'not-single-media',
-            textLength,
-            mediaCount: mediaElements.length,
-            substantiveElementCount: null,
-        };
-    }
-    const textNodeType = doc.defaultView?.Node?.TEXT_NODE ?? 3;
-    const substantiveElements = Array.from(body.querySelectorAll?.('*') ?? [])
-        .filter((element) => {
-            if (element?.nodeType !== 1) return false;
-            if (element.matches(mediaSelector)) return false;
-            if (element.closest('m-m, .mnb-tracking-container')) return false;
-            if (element.matches('.h-valign-width, .v-valign-height, .inline-width, .inline-height')) return false;
-            const tagName = element.tagName?.toLowerCase?.() ?? '';
-            if (tagName === 'br' || tagName === 'script' || tagName === 'style') return false;
-            const ownText = Array.from(element.childNodes ?? [])
-                .filter((node) => node.nodeType === textNodeType)
-                .map((node) => node.textContent ?? '')
-                .join('')
-                .trim();
-            return ownText.length > 0;
-        });
-    const shouldApply = textLength === 0 && mediaElements.length === 1 && substantiveElements.length === 0;
-    if (!shouldApply) {
-        return {
-            applied: false,
-            reason: 'not-single-media',
-            textLength,
-            mediaCount: mediaElements.length,
-            substantiveElementCount: substantiveElements.length,
-        };
-    }
+    if (body.dataset.mnbHasReaderSegments === 'true' || !hasSingleMediaWithoutText(body)) return;
     const htmlWritingMode = doc.defaultView?.getComputedStyle?.(doc.documentElement)?.writingMode || '';
     const bodyWritingMode = doc.defaultView?.getComputedStyle?.(body)?.writingMode || '';
     if (htmlWritingMode.startsWith('vertical') || bodyWritingMode.startsWith('vertical')) {
         body.classList.add('reader-vertical-writing');
     }
     body.classList.add('reader-is-single-media-element-without-text');
-    return {
-        applied: true,
-        reason: 'single-media',
-        textLength,
-        mediaCount: mediaElements.length,
-        htmlWritingMode,
-        bodyWritingMode,
-    };
 };
 
 const ignoreNextIncomingHideNavigation = (_source) => {
@@ -11745,7 +11689,7 @@ class Reader {
         applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, reason);
         applyNavigationHiddenStateToEbookDocument(doc, reason);
         if (!isCacheWarmerDocument(doc)) {
-            classifySingleMediaDocumentForInitialLayout(doc, reason);
+            classifySingleMediaDocumentForInitialLayout(doc);
         }
         // Foliate fires document load before the paginator has rendered/columnized the
         // content. Running visible-segment sampling here forces layout, finds no

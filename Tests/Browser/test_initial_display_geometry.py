@@ -105,6 +105,15 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         image = f'<img src="{image_url}" alt="" width="80" height="80"/>'
         marker = 'data-mnb-reader-content-root="true"'
         wrapped_image = f'<div id="cover" {marker} class="mnb-media-wrapper">{image}</div>'
+        accessible_svg = (
+            '<svg id="accessible-cover" xmlns="http://www.w3.org/2000/svg" '
+            'xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="80" '
+            'role="img" aria-labelledby="cover-title" aria-describedby="cover-description">'
+            '<title id="cover-title">The Night Garden</title>'
+            '<desc id="cover-description">Illustrated cover</desc>'
+            '<metadata>Publisher cover metadata</metadata>'
+            f'<image width="80" height="80" xlink:href="{image_url}"/></svg>'
+        )
         cases = {
             "legacy-id": (f'<div id="reader-content">{image}</div>', True),
             "named-wrapper": (wrapped_image, True),
@@ -115,6 +124,20 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 'xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="80">'
                 f'<image width="80" height="80" xlink:href="{image_url}"/></svg>',
                 True,
+            ),
+            "accessible-svg-root": (
+                accessible_svg.replace('<svg ', f'<svg {marker} ', 1),
+                True,
+            ),
+            "accessible-svg-with-caption": (
+                f'<div id="chapter" {marker}>{accessible_svg}<p>Chapter text.</p></div>',
+                False,
+            ),
+            "accessible-svg-with-visible-svg-text": (
+                accessible_svg.replace('<svg ', f'<svg {marker} ', 1).replace(
+                    '</svg>', '<text x="4" y="20">Visible text</text></svg>',
+                ),
+                False,
             ),
             "sibling-image": (
                 f'<div id="chapter" {marker}><div id="reader-content">{image}</div>{image}</div>',
@@ -138,18 +161,46 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                     const doc = reader.view.renderer.getContents()[0].doc;
                     const root = doc.querySelector('[data-mnb-reader-content-root]')
                         || doc.getElementById('reader-content');
+                    const accessibleCover = doc.getElementById('accessible-cover');
+                    const rect = accessibleCover?.getBoundingClientRect();
+                    const bodyStyle = doc.defaultView.getComputedStyle(doc.body);
+                    const bodyRect = doc.body.getBoundingClientRect();
+                    const coverGeometry = rect && {
+                        left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+                        pageCenterX: bodyRect.left + bodyRect.width / 2,
+                        pageCenterY: bodyRect.top + bodyRect.height / 2,
+                        bodyDisplay: bodyStyle.display,
+                        title: doc.getElementById('cover-title')?.textContent,
+                        description: doc.getElementById('cover-description')?.textContent,
+                    };
                     // Exercise the shipped vertical stylesheet in both paginator states.
                     doc.body.classList.add('reader-vertical-writing');
                     root.style.breakInside = 'avoid';
                     return {
                         normalized: doc.body.classList.contains('reader-is-single-media-element-without-text'),
                         wrapperBreakInside: doc.defaultView.getComputedStyle(root).breakInside,
+                        coverGeometry,
                     };
                 }""")
-                self.assertEqual(style["normalized"], is_single_media)
+                self.assertEqual(style["normalized"], is_single_media, style)
                 if is_single_media:
                     metrics = page.evaluate("reader.view.renderer.pageMetrics()")
                     self.assertEqual((metrics["page"], metrics["pages"]), (0, 1), metrics)
+                if name == "accessible-svg-root":
+                    cover = style["coverGeometry"]
+                    self.assertEqual(cover["bodyDisplay"], "flex", cover)
+                    self.assertEqual(cover["title"], "The Night Garden")
+                    self.assertEqual(cover["description"], "Illustrated cover")
+                    self.assertGreater(cover["width"], 0, cover)
+                    self.assertGreater(cover["height"], 0, cover)
+                    self.assertAlmostEqual(
+                        cover["left"] + cover["width"] / 2, cover["pageCenterX"],
+                        delta=2, msg=str(cover),
+                    )
+                    self.assertAlmostEqual(
+                        cover["top"] + cover["height"] / 2, cover["pageCenterY"],
+                        delta=2, msg=str(cover),
+                    )
                 if name == "named-wrapper":
                     self.assertEqual(style["wrapperBreakInside"], "avoid")
                 if name == "sibling-text":
