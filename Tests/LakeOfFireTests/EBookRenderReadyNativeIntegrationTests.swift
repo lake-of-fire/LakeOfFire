@@ -231,7 +231,7 @@ final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
         realmConfiguration.fileURL = nil
         realmConfiguration.inMemoryIdentifier = "svg-readiness-\(UUID().uuidString)"
         let readerViewModel = ReaderViewModel(realmConfiguration: realmConfiguration, systemScripts: [])
-        let descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
+        var descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
             $0.source.contains("__manabiSVGImageReadiness")
         })
         XCTAssertEqual(descriptor.injectionTime, .atDocumentStart)
