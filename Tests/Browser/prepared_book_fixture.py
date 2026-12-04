@@ -1,8 +1,8 @@
-"""Prepared native-sidecar boundary fixture, not a dictionary-processing test.
+"""Prepared native-sidecar fixture for browser cases that exercise tracking.
 
-The production viewer's reveal gate requires processed m-m text or media. Raw
-English paragraphs never satisfy that gate. Keep that production behavior and
-provide a deterministic native-shaped chapter instead of hiding its cover.
+This helper supplies deterministic segment metadata for those cases. The
+viewer also renders ordinary text without dictionary markup; this fixture
+does not define the loading requirement for such books.
 """
 from html import escape
 import json
