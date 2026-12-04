@@ -14371,10 +14371,11 @@ window.manabiCancelScheduledReaderFractionGoTo = (ownerID = null) => {
 }
 
 window.manabiBeginReaderProgressScrub = (ownerID = null) => {
-    markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
     const reader = globalThis.reader;
     const navHUD = reader?.navHUD;
     const currentSession = navHUD?.scrubSession ?? null;
+    if (currentSession?.active && ownerID == null && currentSession.ownerID != null) return false;
+    markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
     if (currentSession?.active && (currentSession.ownerID ?? null) === ownerID) {
         if (!readerProgressScrubDocuments.has(currentSession)) {
             readerProgressScrubDocuments.set(currentSession, { reader, view: reader?.view });
