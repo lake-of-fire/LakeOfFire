@@ -1541,7 +1541,9 @@ const visibleUnsegmentedContentKind = (
             if (text) return 'text';
             if (failedImage) {
                 hasFailedVisibleImage = true;
-                const hasFallback = !!node.alt?.trim();
+                const hasFallback = !!node.alt?.trim()
+                    || node.hasAttribute('width') || node.hasAttribute('height')
+                    || !!node.style?.width || !!node.style?.height;
                 if (hasFallback) {
                     hasVisibleHTMLImageFallback = true;
                 } else {

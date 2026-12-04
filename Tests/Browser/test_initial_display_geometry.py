@@ -261,22 +261,31 @@ class InitialDisplayGeometryTests(unittest.TestCase):
     def test_failed_visible_cover_alt_reaches_ready_and_second_chapter(self):
         cover_path = "/fixtures/missing-cover.png"
         requested, release = self.defer_image_response(cover_path, 404, "image/png", b"")
+        sized_path = '/fixtures/sized-empty-alt-cover.png'
+        sized_requested, sized_release = self.defer_image_response(sized_path, 404, 'image/png', b'')
         missing_cover = f'http://127.0.0.1:{self.server.server_port}{cover_path}'
+        sized_cover = f'http://127.0.0.1:{self.server.server_port}{sized_path}'
         page = self.open_unsegmented_first_chapter(
             "failed-cover",
-            '<img id="failed-cover" alt="Cover illustration unavailable" width="80" height="80"/>',
-            before_first_display=lambda page: page.evaluate(
-                "src => { reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').src = src; }",
-                missing_cover,
-            ),
+            '<img id="failed-cover" alt="Cover illustration unavailable" width="80" height="80"/>'
+            '<img id="sized-empty-alt-cover" alt="" width="80" height="80"/>',
+            before_first_display=lambda page: page.evaluate("""urls => {
+                const doc = reader.view.renderer.getContents()[0].doc;
+                doc.querySelector('#failed-cover').src = urls[0];
+                doc.querySelector('#sized-empty-alt-cover').src = urls[1];
+            }""", [missing_cover, sized_cover]),
         )
         self.assertTrue(requested.wait(timeout=5))
+        self.assertTrue(sized_requested.wait(timeout=5))
         wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
         release.set()
+        sized_release.set()
         wait_for_reader(
             page,
             "reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').complete"
-            " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').naturalWidth === 0",
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-cover').naturalWidth === 0"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#sized-empty-alt-cover').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#sized-empty-alt-cover').naturalWidth === 0",
         )
         wait_for_reader(
             page,
@@ -434,7 +443,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page = self.open_unsegmented_first_chapter(
             'authored-root-html-svg-failure',
             '<div id="cover-root" data-mnb-reader-content-root="true">'
-            '<img id="failed-html-cover" width="80" height="80"/>'
+            '<img id="failed-html-cover" alt=""/>'
             '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
             '<image id="held-svg-cover" width="80" height="80"/>'
             '</svg></div><div style="break-before:page;page-break-before:always">'
