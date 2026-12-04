@@ -119,9 +119,11 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
     }
 
-    private func download(_ raw: String, manager: ReaderFileManager) async throws -> Downloadable {
+    private func download(
+        _ raw: String, manager: ReaderFileManager, controller: DownloadController = .shared
+    ) async throws -> Downloadable {
         let url = try XCTUnwrap(URL(string: raw))
-        let result = try await manager.downloadable(url: url, name: "Book")
+        let result = try await manager.downloadable(url: url, name: "Book", downloadController: controller)
         return try XCTUnwrap(result)
     }
 
@@ -134,28 +136,68 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
 
     func testCatalogKeepsVerifiedLocalDownloadWhenICloudBecomesAvailable() async throws {
         try await withFixture { f in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            let controller = DownloadController(session: session)
             let source = f.root.appendingPathComponent("catalog.epub")
             try self.write("catalog content", to: source)
-            let local = try await self.download(source.absoluteString, manager: f.manager)
+            let local = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
             try self.write("unverified local bytes", to: local.localDestination)
 
             let cloudRoot = f.root.appendingPathComponent("cloud", isDirectory: true)
             f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
-            let cloud = try await self.download(source.absoluteString, manager: f.manager)
+            let cloud = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
             XCTAssertNotEqual(cloud.localDestination, local.localDestination)
             XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
 
-            let session = URLSession(configuration: .ephemeral)
-            defer { session.invalidateAndCancel() }
-            let controller = DownloadController(session: session)
             local.shouldCheckForUpdates = false
             await controller.ensureDownloaded(download: local)
             let localIsReady = await ReaderFileManager.isDownloadReadyForImport(local)
             XCTAssertTrue(localIsReady)
 
-            let restored = try await self.download(source.absoluteString, manager: f.manager)
+            let restored = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
             XCTAssertEqual(restored.localDestination, local.localDestination)
             XCTAssertFalse(FileManager.default.fileExists(atPath: cloud.localDestination.path))
+
+            let cloudSlot = cloud.localDestination.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: cloudSlot.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try FileManager.default.createSymbolicLink(at: cloudSlot, withDestinationURL: f.root)
+            let withEscapingCloudSlot = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(withEscapingCloudSlot.localDestination, local.localDestination)
+            try FileManager.default.moveItem(at: cloudSlot, to: f.root.appendingPathComponent("cloud-link"))
+
+            try self.write("unverified cloud bytes", to: cloud.localDestination)
+            let withPartialCloudCopy = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(withPartialCloudCopy.localDestination, local.localDestination)
+
+            cloud.isActive = true
+            controller.activeDownloads.insert(cloud)
+            let duringCloudTransfer = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(duringCloudTransfer.localDestination, cloud.localDestination)
+            controller.activeDownloads.remove(cloud)
+            cloud.isActive = false
+
+            cloud.isFailed = true
+            controller.failedDownloads.insert(cloud)
+            let afterCloudFailure = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(afterCloudFailure.localDestination, local.localDestination)
+            controller.failedDownloads.remove(cloud)
+            cloud.isFailed = false
+
+            cloud.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: cloud)
+            let preferred = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
+            XCTAssertEqual(preferred.localDestination, cloud.localDestination)
         }
     }
 
