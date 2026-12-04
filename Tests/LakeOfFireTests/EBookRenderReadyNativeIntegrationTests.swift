@@ -7,7 +7,7 @@ import UIKit
 @preconcurrency @testable import LakeOfFireReader
 @testable import SwiftUIWebView
 
-final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
+final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
     @MainActor
     static func mountWebView(_ webView: WKWebView) throws -> (@MainActor () -> Void) {
 #if os(iOS)
