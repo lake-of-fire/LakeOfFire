@@ -1321,34 +1321,58 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
     };
 };
 
+// Cover illustrations and unsegmented title pages still settle the initial display.
+const visibleUnsegmentedContentKind = (doc) => {
+    const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
+    const win = doc?.defaultView;
+    if (!root || !win) return null;
+
+    let { visibleBounds } = viewportBoundsForReaderDocument(doc);
+    const frame = win.frameElement;
+    if (!visibleBounds && frame?.getRootNode()?.host?.localName === 'foliate-fxl') {
+        visibleBounds = { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight };
+    }
+    if (!visibleBounds) return null;
+
+    const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol,'
+        + ' clipPath, mask, marker, pattern';
+    const media = 'img, image, video, canvas, object, embed, iframe, use,'
+        + ' path, rect, circle, ellipse, line, polygon, polyline';
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            return node.nodeType === Node.ELEMENT_NODE && node.matches(ignored)
+                ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    const range = doc.createRange();
+    for (let node = root; node; node = walker.nextNode()) {
+        const isText = node.nodeType === Node.TEXT_NODE;
+        if (isText ? !node.data.trim() : !node.matches(media)) continue;
+        if (isText) range.selectNodeContents(node);
+        const rects = (isText ? range : node).getClientRects();
+        if (!Array.from(rects).some(rect => rectIntersectsBounds(rect, visibleBounds))) continue;
+
+        const element = isText ? node.parentElement : node;
+        if (win.getComputedStyle(element).visibility !== 'visible') continue;
+        let ancestor = element;
+        while (ancestor) {
+            const style = win.getComputedStyle(ancestor);
+            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
+            ancestor = ancestor.parentElement;
+        }
+        if (!ancestor) return isText ? 'text' : 'media';
+    }
+    return null;
+};
+
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
     const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
-    if (textState.hasVisibleJapaneseText === true) {
-        return {
-            ...textState,
-            hasVisibleSingleMedia: false,
-            hasRenderableContent: true,
-        };
-    }
-    const body = doc?.body ?? null;
-    let hasVisibleSingleMedia = false;
-    if (body?.classList?.contains?.('reader-is-single-media-element-without-text') === true) {
-        const media = body.querySelector?.('img, svg, image, picture, video, object') ?? null;
-        const rect = media?.getBoundingClientRect?.() ?? null;
-        const style = media && doc?.defaultView?.getComputedStyle
-            ? doc.defaultView.getComputedStyle(media)
-            : null;
-        hasVisibleSingleMedia = !!rect
-            && rect.width > 1
-            && rect.height > 1
-            && style?.display !== 'none'
-            && style?.visibility !== 'hidden'
-            && Number.parseFloat(style?.opacity || '1') > 0.01;
-    }
+    const unsegmentedKind = textState.hasVisibleJapaneseText ? null : visibleUnsegmentedContentKind(doc);
     return {
         ...textState,
-        hasVisibleSingleMedia,
-        hasRenderableContent: textState.hasVisibleJapaneseText === true || hasVisibleSingleMedia,
+        hasVisibleSingleMedia: unsegmentedKind === 'media'
+            && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
+        hasRenderableContent: textState.hasVisibleJapaneseText || unsegmentedKind !== null,
     };
 };
 
