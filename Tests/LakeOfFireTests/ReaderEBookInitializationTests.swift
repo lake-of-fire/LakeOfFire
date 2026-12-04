@@ -51,9 +51,11 @@ final class ReaderEBookInitializationTests: XCTestCase {
         var observed = [Binding]()
         var inject: ((Stage) throws -> Void)?
         var pause: (Stage, InitializationPause)?
+        var failureAfterPause: Stage?
         var prepared: String? = "native-session"
         var fraction: Double? = 0
         var publication: (String?, Double?)?
+        var completions = [Result<Void, any Error>]()
 
         private func record(_ stage: Stage, _ binding: Binding) throws {
             effects.append(stage)
@@ -65,13 +67,18 @@ final class ReaderEBookInitializationTests: XCTestCase {
             try record(stage, binding)
             if let (pausedStage, gate) = pause, stage == pausedStage {
                 await gate.wait()
+                if stage == failureAfterPause { throw InjectedError.failed }
             }
         }
 
-        func run(receipt: Binding? = .original) async throws {
+        func run(
+            receipt: Binding? = .original,
+            isCurrentAttempt: () -> Bool = { true }
+        ) async throws {
             try await ReaderEBookInitialization.perform(
                 receiptBinding: receipt,
                 currentBinding: { self.current },
+                isCurrentAttempt: isCurrentAttempt,
                 registerFrame: { try self.record(.register, $0) },
                 acknowledge: { try await self.recordAsync(.acknowledge, $0) },
                 prepare: {
@@ -85,7 +92,8 @@ final class ReaderEBookInitializationTests: XCTestCase {
                 publish: {
                     try await self.recordAsync(.publish, $0)
                     self.publication = ($1, $2)
-                }
+                },
+                didFinish: { _, outcome in self.completions.append(outcome) }
             )
         }
     }
@@ -109,6 +117,8 @@ final class ReaderEBookInitializationTests: XCTestCase {
         XCTAssertEqual(probe.observed, Array(repeating: .original, count: 5))
         XCTAssertEqual(probe.publication?.0, "native-session")
         XCTAssertEqual(probe.publication?.1, 0)
+        XCTAssertEqual(probe.completions.count, 1)
+        try probe.completions.first?.get()
     }
 
     func testMissingReceiptCannotBorrowCurrentDocument() async {
@@ -186,7 +196,48 @@ final class ReaderEBookInitializationTests: XCTestCase {
             }
             XCTAssertEqual(probe.effects, Array(Stage.allCases.prefix(failure.rawValue + 1)))
             XCTAssertNil(probe.publication)
+            if failure == .restore || failure == .publish {
+                XCTAssertEqual(probe.completions.count, 1)
+                guard case let .failure(error)? = probe.completions.first,
+                      error is InjectedError else {
+                    XCTFail("Current restore or publish failure must reach the native host")
+                    continue
+                }
+            } else {
+                XCTAssertTrue(probe.completions.isEmpty)
+            }
         }
+    }
+
+    func testSupersededSameBindingPublishCannotReportFailure() async throws {
+        let attempts = ReaderEBookInitialization.Attempts()
+        let original = attempts.begin()
+        let oldProbe = Probe(), gate = InitializationPause()
+        oldProbe.pause = (.publish, gate)
+        // A failure can follow suspension even when the upstream evaluation
+        // returns and still has the exact same WebKit binding.
+        let old = Task { @MainActor in
+            do {
+                try await oldProbe.run(isCurrentAttempt: { attempts.isCurrent(original) })
+                XCTFail("An obsolete receipt completed")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("Unexpected result: \(error)")
+            }
+            attempts.finish(original)
+        }
+        await gate.waitUntilReached()
+        oldProbe.failureAfterPause = .publish
+        let replacement = attempts.begin()
+        gate.resume()
+        await old.value
+        XCTAssertTrue(attempts.isCurrent(replacement))
+        XCTAssertTrue(oldProbe.completions.isEmpty)
+
+        let newProbe = Probe()
+        try await newProbe.run(isCurrentAttempt: { attempts.isCurrent(replacement) })
+        XCTAssertEqual(newProbe.completions.count, 1)
+        try newProbe.completions.first?.get()
     }
 
     func testNoPreparerStillRequiresExactBindingAndAllowsNoSavedState() async throws {
