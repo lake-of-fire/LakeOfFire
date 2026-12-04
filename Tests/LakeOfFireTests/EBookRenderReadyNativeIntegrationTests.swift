@@ -230,6 +230,13 @@ final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
         var realmConfiguration = DefaultRealmConfiguration.configuration
         realmConfiguration.fileURL = nil
         realmConfiguration.inMemoryIdentifier = "svg-readiness-\(UUID().uuidString)"
+        configureLakeOfFireMutationTrackingForTesting(&realmConfiguration)
+        let capturedRealmConfiguration = realmConfiguration
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(
+                for: capturedRealmConfiguration
+            )
+        }
         let readerViewModel = ReaderViewModel(realmConfiguration: realmConfiguration, systemScripts: [])
         var descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
             $0.source.contains("__manabiSVGImageReadiness")
