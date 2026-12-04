@@ -2,6 +2,7 @@ import Foundation
 import WebKit
 import XCTest
 import RealmSwift
+import RealmSwiftGaps
 #if os(iOS)
 import UIKit
 #endif
