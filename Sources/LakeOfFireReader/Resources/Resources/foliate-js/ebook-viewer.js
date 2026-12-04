@@ -1368,7 +1368,8 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
 // Page readiness also applies to title pages and illustrations that have no lookup targets.
 // Inspect the displayed chapter's layout only when the visible segment probe is empty.
 const visibleUnsegmentedContentKind = (doc) => {
-    const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
+    const root = doc?.querySelector('[data-mnb-reader-content-root]')
+        || doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
     const win = doc?.defaultView;
     if (!root || !win) return null;
 
@@ -1390,14 +1391,19 @@ const visibleUnsegmentedContentKind = (doc) => {
     });
     const range = doc.createRange();
     let hasPendingVisibleImage = false;
+    let hasFailedVisibleImage = false;
     for (let node = root; node; node = walker.nextNode()) {
         const text = node.nodeType === Node.TEXT_NODE;
         if (text ? !node.data.trim() : !node.matches(media)) continue;
         if (text) range.selectNodeContents(node);
         const rects = (text ? range : node).getClientRects();
         const visibleRects = Array.from(rects);
-        const pendingImage = !text && node.localName === 'img'
-            && (node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc));
+        const isImage = !text && node.localName === 'img';
+        const imageHasSource = isImage && (node.hasAttribute('src') || node.hasAttribute('srcset'));
+        const pendingImage = isImage
+            && (node.complete !== true || (node.naturalWidth <= 0 && !imageHasSource));
+        const failedImage = isImage && imageHasSource
+            && node.complete === true && node.naturalWidth <= 0;
         // An intrinsic-size image can expose only its insertion point until it decodes.
         const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
             && Number.isFinite(rect?.top)
@@ -1406,11 +1412,11 @@ const visibleUnsegmentedContentKind = (doc) => {
             && rect.top >= visibleBounds.top
             && rect.top < visibleBounds.bottom;
         const intersectsVisibleBounds = visibleRects.some(rect => rectIntersectsBounds(rect, visibleBounds));
-        const pendingImageHasVisibleAnchor = pendingImage && (
+        const imageHasVisibleAnchor = (pendingImage || failedImage) && (
             visibleRects.some(visiblePendingImageAnchor)
             || (visibleRects.length === 0 && visiblePendingImageAnchor(node.getBoundingClientRect()))
         );
-        if (!intersectsVisibleBounds && !pendingImageHasVisibleAnchor) continue;
+        if (!intersectsVisibleBounds && !imageHasVisibleAnchor) continue;
 
         const element = text ? node.parentElement : node;
         if (win.getComputedStyle(element).visibility !== 'visible') continue;
@@ -1422,16 +1428,19 @@ const visibleUnsegmentedContentKind = (doc) => {
         }
         if (!ancestor) {
             if (text) return 'text';
-            if (node.localName === 'img' && (
-                node.complete !== true || (node.naturalWidth <= 0 && !node.currentSrc)
-            )) {
+            if (failedImage) {
+                hasFailedVisibleImage = true;
+                continue;
+            }
+            if (pendingImage) {
                 hasPendingVisibleImage = true;
                 continue;
             }
             return 'media';
         }
     }
-    return hasPendingVisibleImage ? 'pending-image' : null;
+    if (hasPendingVisibleImage) return 'pending-image';
+    return hasFailedVisibleImage ? 'media' : null;
 };
 
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
@@ -11297,7 +11306,9 @@ class Reader {
         if (!isCurrentDidDisplay()) return;
         if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
-                if (image.complete && (image.naturalWidth > 0 || image.currentSrc)) continue;
+                if (image.complete && (
+                    image.naturalWidth > 0 || image.hasAttribute('src') || image.hasAttribute('srcset')
+                )) continue;
                 const settleAfterImage = () => {
                     image.removeEventListener('load', settleAfterImage);
                     image.removeEventListener('error', settleAfterImage);
