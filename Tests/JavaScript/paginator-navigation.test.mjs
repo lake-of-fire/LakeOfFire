@@ -587,6 +587,55 @@ test('paginator consumes a section chevron handoff only for the outgoing swipe',
     })
 })
 
+test('live chapter wheel input respects authored scroll ranges and containment', async () => {
+    const doc = makeLayoutDocument()
+    const nextDoc = makeLayoutDocument()
+    const style = {
+        writingMode: 'vertical-rl', direction: 'ltr', display: 'block',
+        overflowX: 'auto', overflowY: 'auto',
+    }
+    const scrollBox = {
+        ownerDocument: doc, nodeType: 1,
+        scrollLeft: 0, scrollWidth: 400, clientWidth: 200,
+        scrollTop: 50, scrollHeight: 300, clientHeight: 200,
+    }
+    doc.defaultView.getComputedStyle = element =>
+        element === scrollBox ? style : globalThis.getComputedStyle(element)
+    const wheel = (deltaX, deltaY = 0) => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.defineProperties(event, {
+            deltaX: { value: deltaX },
+            deltaY: { value: deltaY },
+            composedPath: { value: () => [scrollBox, doc.body, doc.documentElement, doc] },
+        })
+        doc.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+
+    await withProgressPaginator({ doc, nextDoc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        assert.equal(wheel(-30), false, 'vertical-rl block scroll has negative travel')
+        assert.equal(wheel(0, 30), false, 'vertical wheel travels on the authored inline axis')
+        style.writingMode = 'horizontal-tb'
+        style.display = 'flex'
+        style.flexDirection = 'row-reverse'
+        assert.equal(wheel(-30), false, 'reversed flex scroll also has negative travel')
+        scrollBox.scrollLeft = -200
+        style.overscrollBehaviorX = 'contain'
+        assert.equal(wheel(-30), false, 'containment holds at the physical edge')
+        assert.equal(turns, 0)
+        style.overscrollBehaviorX = 'auto'
+        assert.equal(wheel(-30), true, 'an uncontained edge hands off to the paginator')
+        assert.equal(turns, 1)
+
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        assert.equal(wheel(-30), false, 'a retired chapter cannot own wheel paging')
+        assert.equal(turns, 1)
+    })
+})
+
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {
     const paginator = new Paginator()
     paginator.open({ dir: 'ltr', sections: [] })
