@@ -28,6 +28,166 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
+    def open_unsegmented_first_chapter(self, name, markup):
+        def chapter(chapter_name):
+            if chapter_name == "two":
+                return shell.prepared_chapter(chapter_name)
+            return (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml">'
+                '<head><title>Opening chapter</title></head>'
+                f'<body><div id="opening-chapter">{markup}</div></body></html>'
+            )
+
+        path = f"/fixtures/initial-display-{name}.epub"
+        self.server.epub_fixtures = getattr(self.server, "epub_fixtures", {})
+        self.server.epub_fixtures[path] = shell.make_epub(chapter)
+        self.addCleanup(self.server.epub_fixtures.pop, path)
+        page = self.browser.new_page(viewport={"width": 390, "height": 844})
+        self.addCleanup(page.close)
+        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('url => loadEBook({url, layoutMode: "paginated"})', origin + path)
+        wait_for_reader(
+            page,
+            "globalThis.reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap",
+        )
+        page.evaluate("loadLastPosition({})")
+        return page
+
+    def test_initial_display_reveals_visible_unsegmented_chapter(self):
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        image = f'<img src="{image_url}" alt="" width="80" height="80"/>'
+        cases = {
+            "svg-image": (
+                '<svg xmlns="http://www.w3.org/2000/svg" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink" '
+                'width="80" height="80" viewBox="0 0 80 80">'
+                f'<image width="80" height="80" xlink:href="{image_url}"/>'
+                '</svg>',
+                "svg image",
+                1,
+            ),
+            "multiple-images": (image + image, "img", 2),
+            "plain-text": ("<p>First chapter in plain text.</p>", "p", 1),
+        }
+        for name, (markup, selector, count) in cases.items():
+            with self.subTest(chapter=name):
+                page = self.open_unsegmented_first_chapter(name, markup)
+                page.wait_for_function(
+                    """([selector, count]) => {
+                        const renderer = reader.view.renderer;
+                        if (renderer.displayedIndex !== 0) return false;
+                        const doc = renderer.getContents()[0]?.doc;
+                        const opening = doc?.querySelector('#opening-chapter');
+                        if (!opening || opening.querySelector('m-m')) return false;
+                        const nodes = [...opening.querySelectorAll(selector)];
+                        return nodes.length === count && nodes.every(node => {
+                            if (node.localName === 'img' && !node.naturalWidth) return false;
+                            if (node.localName === 'p' &&
+                                node.textContent !== 'First chapter in plain text.') return false;
+                            const range = doc.createRange();
+                            range.selectNodeContents(node);
+                            const rect = node.localName === 'p'
+                                ? range.getBoundingClientRect() : node.getBoundingClientRect();
+                            return rect.width > 0 && rect.height > 0
+                                && rect.left < doc.defaultView.innerWidth && rect.right > 0
+                                && rect.top < doc.defaultView.innerHeight && rect.bottom > 0;
+                        });
+                    }""",
+                    arg=[selector, count],
+                )
+                wait_for_reader(
+                    page,
+                    """reader.initialDisplaySettled
+                        && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                        && !document.body.classList.contains('loading')""",
+                )
+                self.assertFalse(page.evaluate(
+                    "nativeMessages.some(x => x.name === 'nativeLookupHitTargetsUpdated' && x.payload.targets?.length > 0)"
+                ))
+                page.evaluate("reader.view.next(undefined, {allowBookEndcap: false})")
+                wait_for_reader(
+                    page,
+                    """(() => {
+                        const renderer = reader.view.renderer;
+                        return renderer.displayedIndex === 1 &&
+                            renderer.getContents()[0]?.doc.body.textContent.includes(
+                                '昨日の午後、図書館で本を読みました。猫がいます。 two'
+                            );
+                    })()""",
+                )
+
+    def test_delayed_visible_image_keeps_cover_until_image_load(self):
+        page = self.open_unsegmented_first_chapter(
+            "delayed-image",
+            '<img id="delayed-opening-image" alt="" width="80" height="80"/>',
+        )
+        before_load = page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.querySelector('#delayed-opening-image');
+            return {
+                complete: image.complete,
+                naturalWidth: image.naturalWidth,
+                ready: document.documentElement.dataset.mnbReaderRenderReady,
+                loading: document.body.classList.contains('loading'),
+                settled: reader.initialDisplaySettled,
+            };
+        }""")
+        self.assertFalse(before_load['complete'] and before_load['naturalWidth'] > 0)
+        self.assertNotEqual(before_load['ready'], '1')
+        self.assertTrue(before_load['loading'])
+        self.assertFalse(before_load['settled'])
+
+        image_url = "data:image/png;base64," + (
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        page.evaluate("""(src) => {
+            reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image').src = src;
+        }""", image_url)
+        page.wait_for_function("""() => {
+            const image = reader.view.renderer.getContents()[0].doc.querySelector('#delayed-opening-image');
+            return image.complete && image.naturalWidth > 0
+                && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        }""", timeout=15000)
+
+    def test_hidden_and_offscreen_chapter_content_does_not_reveal_reader(self):
+        page = self.open_unsegmented_first_chapter(
+            "invisible",
+            '<p id="hidden-opening" style="visibility:hidden">Hidden text.</p>'
+            '<p id="offscreen-opening" style="position:absolute;top:-2000px">Offscreen text.</p>',
+        )
+        wait_for_reader(
+            page,
+            """(() => {
+                const renderer = reader.view.renderer;
+                if (renderer.displayedIndex !== 0) return false;
+                const doc = renderer.getContents()[0]?.doc;
+                const hidden = doc?.getElementById('hidden-opening');
+                const offscreen = doc?.getElementById('offscreen-opening');
+                return reader.hasReachedLoadingDidDisplayBoundary && hidden?.getBoundingClientRect().height > 0
+                    && doc.defaultView.getComputedStyle(hidden).visibility === 'hidden'
+                    && offscreen?.getBoundingClientRect().bottom < 0;
+            })()""",
+        )
+        page.evaluate(
+            "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+        )
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(
+            page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1"
+        )
+
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)
