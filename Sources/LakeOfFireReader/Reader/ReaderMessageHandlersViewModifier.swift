@@ -216,6 +216,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     private let trackingSizeHistoryLimit = 10
     let objectWillChange = ObservableObjectPublisher()
     private var readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
+    private let ebookInitializationAttempts = ReaderEBookInitialization.Attempts()
     internal private(set) var automaticReadabilityTask: Task<Void, Never>?
 
     deinit {
@@ -531,6 +532,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     }
                     return
                 }
+                guard ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+                    claimedURL: pageURL,
+                    frameRequestURL: message.requestURL,
+                    frameMainDocumentURL: message.mainDocumentURL,
+                    selectedContentURL: readerContent.pageURL,
+                    isMainFrame: message.isMainFrame
+                ), let receipt = captureReadabilityReceipt(
+                    binding: message.javaScriptBindingToken, expectedURL: readerViewModel.state.pageURL
+                ) else { return }
+
                 let currentContentURL = readerContent.content?.url
                 let currentContentOwnsCompletedRender = currentContentURL.map { contentURL in
                     self.readerContent.pageURL.matchesReaderURL(contentURL)
@@ -543,7 +554,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     pageURL: renderOwnerURL,
                     hasReaderContent: true,
                     renderGeneration: renderGeneration,
-                    navigator: navigator
+                    navigator: navigator,
+                    binding: receipt.binding,
+                    ownsDocument: receipt.isCurrent
                 )
                 ReaderSnippetFinalDocumentDiagnostics.record(
                     "doc-ready.accepted=\(accepted)"
@@ -552,13 +565,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     contentURL: pageURL,
                     generation: renderGeneration
                 )
-                guard accepted else { return }
+                guard accepted, receipt.isCurrent() else { return }
                 if !readerViewModel.state.hasReaderRenderReady {
                     var newState = readerViewModel.state
                     newState.markReaderRenderReady()
                     readerViewModel.state = newState
                 }
-                if readerContent.pageURL.matchesReaderURL(pageURL) {
+                if receipt.isCurrent(), readerContent.pageURL.matchesReaderURL(pageURL) {
                     readerContent.isRenderingReaderHTML = false
                 }
             }),
@@ -1147,10 +1160,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 let loaderURL = url
                 let openingPreparer = ebookOpeningPreparer
                 let caller = scriptCaller
+                guard !Task.isCancelled, let receiptBinding,
+                      caller.currentJavaScriptBindingToken == receiptBinding else { return }
+                let attempts = ebookInitializationAttempts
+                let attempt = attempts.begin()
+                defer { attempts.finish(attempt) }
                 do {
                     try await ReaderEBookInitialization.perform(
                         receiptBinding: receiptBinding,
                         currentBinding: { caller.currentJavaScriptBindingToken },
+                        isCurrentAttempt: { attempts.isCurrent(attempt) },
                         registerFrame: { _ in
                             self.registerEbookViewerFrame(message.frameInfo)
                         },
@@ -1205,20 +1224,18 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
-                            try await caller.evaluateJavaScript(
-                                """
-                                window.loadEBook({
-                                    url,
-                                    packageSessionID,
-                                    layoutMode,
-                                    initialRestore,
-                                    readerPresentationState
-                                });
-                                """,
+                            let ready = try await caller.evaluateJavaScript(
+                                ReaderEBookInitialization.loadViewerScript,
                                 arguments: loadArguments,
                                 in: message.frameInfo,
                                 requiring: bindingToken
                             )
+                            guard ready as? Bool == true else {
+                                throw ReaderEBookInitializationError.viewerDidNotOpen
+                            }
+                        },
+                        didFinish: { preparedOpen, outcome in
+                            preparedOpen?.finishInitialization(outcome)
                         }
                     )
                 } catch is CancellationError {
@@ -1301,6 +1318,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         if didReplaceOwner {
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
+            ebookInitializationAttempts.invalidate()
             automaticReadabilityTask?.cancel()
             automaticReadabilityTask = nil
         }

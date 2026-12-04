@@ -28,6 +28,113 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
+    def open_unsegmented_first_chapter(self, name, markup):
+        def chapter(chapter_name):
+            if chapter_name == "two":
+                return shell.prepared_chapter(chapter_name)
+            return (
+                '<html xmlns="http://www.w3.org/1999/xhtml">'
+                '<head><title>Opening chapter</title></head>'
+                f'<body><div id="opening-chapter">{markup}</div></body></html>'
+            )
+
+        path = f"/fixtures/initial-display-{name}.epub"
+        self.server.epub_fixtures = getattr(self.server, "epub_fixtures", {})
+        self.server.epub_fixtures[path] = shell.make_epub(chapter)
+        self.addCleanup(self.server.epub_fixtures.pop, path)
+        page = self.browser.new_page(viewport={"width": 390, "height": 844})
+        self.addCleanup(page.close)
+        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('url => loadEBook({url, layoutMode: "paginated"})', origin + path)
+        wait_for_reader(page, "reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap")
+        page.evaluate("loadLastPosition({})")
+        return page
+
+    def test_first_display_reveals_visible_unsegmented_content(self):
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        image = f'<img src="{image_url}" alt="" width="80" height="80"/>'
+        cases = {
+            "svg-image": (
+                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+                ' width="80" height="80" viewBox="0 0 80 80">'
+                f'<image width="80" height="80" xlink:href="{image_url}"/></svg>'
+            ),
+            "multiple-images": image + image,
+            "plain-text": "<p>First chapter in plain text.</p>",
+        }
+        for name, markup in cases.items():
+            with self.subTest(chapter=name):
+                page = self.open_unsegmented_first_chapter(name, markup)
+                wait_for_reader(
+                    page,
+                    """reader.view.renderer.displayedIndex === 0 && reader.initialDisplaySettled
+                        && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                        && !document.body.classList.contains('loading')""",
+                )
+                self.assertTrue(page.evaluate(
+                    """!!reader.view.renderer.getContents()[0]?.doc.getElementById('opening-chapter')"""
+                ))
+                self.assertFalse(page.evaluate(
+                    "nativeMessages.some(x => x.name === 'nativeLookupHitTargetsUpdated' && x.payload.targets?.length)"
+                ))
+                page.evaluate("reader.view.next(undefined, {allowBookEndcap: false})")
+                wait_for_reader(page, "reader.view.renderer.displayedIndex === 1")
+
+    def test_hidden_and_offscreen_first_chapter_does_not_reveal_reader(self):
+        page = self.open_unsegmented_first_chapter(
+            "invisible",
+            '<p id="hidden-opening" style="visibility:hidden">Hidden text.</p>'
+            '<p id="offscreen-opening" style="position:absolute;top:-2000px">Offscreen text.</p>',
+        )
+        wait_for_reader(page, """(() => {
+            const renderer = reader.view.renderer;
+            const doc = renderer.getContents()[0]?.doc;
+            const hidden = doc?.getElementById('hidden-opening');
+            const offscreen = doc?.getElementById('offscreen-opening');
+            return renderer.displayedIndex === 0 && reader.hasReachedLoadingDidDisplayBoundary
+                && hidden?.getBoundingClientRect().height > 0
+                && doc.defaultView.getComputedStyle(hidden).visibility === 'hidden'
+                && offscreen?.getBoundingClientRect().bottom < 0;
+        })()""")
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+
+    def test_delayed_opening_image_keeps_cover_until_it_is_loaded(self):
+        page = self.open_unsegmented_first_chapter(
+            "delayed-image",
+            '<img id="delayed-opening-image" alt="" width="80" height="80"/>',
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        page.evaluate("""src => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('delayed-opening-image').src = src;
+        }""", image_url)
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('delayed-opening-image');
+            return image.complete && image.naturalWidth > 0 && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)

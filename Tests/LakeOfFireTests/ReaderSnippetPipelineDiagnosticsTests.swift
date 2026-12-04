@@ -17,6 +17,24 @@ private actor ReaderSnippetRecoveryTestRecorder {
 }
 
 final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
+    func testSavedReaderTitleWinsAndRubyDoesNotLeakIntoTheFallback() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.org/article"))
+        let html = """
+        <html><head><title>Metadata title</title></head><body>
+          <h1 id="reader-title"><ruby>学校<rt>がっこう</rt></ruby>へ行く</h1>
+          <main id="reader-content"><p>本文</p></main>
+        </body></html>
+        """
+        for (stored, expected) in [("My title", "My title"), ("  ", "学校へ行く")] {
+            let restored = try XCTUnwrap(
+                rebuildCanonicalStoredReadabilityHTML(html: html, contentURL: url, storedTitle: stored)
+            )
+            let document = try SwiftSoup.parse(restored)
+            XCTAssertEqual(try document.getElementById("reader-title")?.text(), expected)
+            XCTAssertEqual(try document.getElementById("reader-content")?.text(), "本文")
+        }
+    }
+
     func testUnchangedSnippetTitlePreservesPreparedRubyAndLookupIdentity() throws {
         let document = try SwiftSoup.parse("""
         <html><body>

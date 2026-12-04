@@ -796,11 +796,16 @@ public extension ReaderContentProtocol {
         pageURL: URL,
         bookmarkRealmConfiguration: Realm.Configuration? = nil,
         historyStorageAdmission: RealmStorageAdmission? = nil,
-        bookmarkStorageAdmission: RealmStorageAdmission? = nil
+        bookmarkStorageAdmission: RealmStorageAdmission? = nil,
+        sourceStorageAdmission: RealmStorageAdmission? = nil,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws -> HistoryRecord {
+        try admission?.checkActive()
         guard !isInvalidated, !isDeleted else { throw CancellationError() }
         let bookmarkRealmConfiguration = bookmarkRealmConfiguration ?? ReaderContentLoader.bookmarkRealmConfiguration
-        let sourceReference = ReaderContentLoader.ContentReference(content: self)
+        let sourceReference = ReaderContentLoader.ContentReference(
+            content: self, storageAdmission: sourceStorageAdmission
+        )
         let snapshot = ReaderHistorySourceSnapshot(source: self)
         let historyURL = HistoryRecord.canonicalHistoryURL(for: pageURL)
         let historyAdmission = historyStorageAdmission ?? RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
@@ -814,14 +819,21 @@ public extension ReaderContentProtocol {
             sourceRealm = nil
         }
         let bookmarkRealm = try await RealmBackgroundActor.shared.cachedRealm(for: bookmarkRealmConfiguration, storageAdmission: bookmarkAdmission)
-        await ReaderContentLoader.contentWriteGateForTesting?(.historyCreation)
-        let recordKey = try await realm.asyncWritePreservingOwnership { () throws -> String in
-            try Task.checkCancellation()
-            guard historyAdmission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }),
-                  bookmarkAdmission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: bookmarkRealmConfiguration) }) else {
+        func validateStorage() throws {
+            let actor = RealmBackgroundActor.shared
+            guard historyAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
+                  bookmarkAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: bookmarkRealmConfiguration) }) else {
                 throw RealmBackgroundActorError.realmFileChangedDuringOpen
             }
             try sourceReference?.validateStorage()
+        }
+#if DEBUG
+        await ReaderContentLoader.contentWriteGateForTesting?(.historyCreation)
+#endif
+        let recordKey = try await realm.asyncWritePreservingOwnership { () throws -> String in
+            try Task.checkCancellation()
+            try admission?.checkActive()
+            try validateStorage()
             // A visit may revive its history row, but deleting the discovered
             // source while admission suspends cancels this copy operation.
             if let sourceReference, let sourceRealm {
@@ -831,6 +843,7 @@ public extension ReaderContentProtocol {
                     !source.isDeleted else { throw CancellationError() }
             }
             if bookmarkRealm != realm && bookmarkRealm != sourceRealm { bookmarkRealm.refresh() }
+            try admission?.checkActive()
             let timestamp = Date()
             let matchingRecords = HistoryRecord.records(matching: historyURL, in: realm)
             let canonical = HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html)
@@ -868,7 +881,9 @@ public extension ReaderContentProtocol {
                     || record.rssContainsFullContent || record.isFromClipboard || record.isPhysicalMedia || bookmarked)
             }
             record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
-            return record.compoundKey
+            let recordKey = record.compoundKey
+            try admission?.commit(in: realm, validateStorage: validateStorage)
+            return recordKey
         }
         guard let record = realm.object(ofType: HistoryRecord.self, forPrimaryKey: recordKey), !record.isDeleted else {
             throw CancellationError()

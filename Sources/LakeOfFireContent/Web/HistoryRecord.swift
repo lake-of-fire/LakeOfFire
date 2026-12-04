@@ -161,8 +161,10 @@ public extension HistoryRecord {
         historyStorageAdmission: RealmStorageAdmission? = nil,
         bookmarkRealmConfiguration: Realm.Configuration = ReaderContentLoader.bookmarkRealmConfiguration,
         bookmarkStorageAdmission: RealmStorageAdmission? = nil,
-        skipPreviouslyDemoted: Bool = true
+        skipPreviouslyDemoted: Bool = true,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws {
+        try admission?.checkActive()
         let actor = RealmBackgroundActor.shared
         let historyAdmission = historyStorageAdmission ?? actor.captureStorageAdmission(for: historyRealmConfiguration)
         let bookmarkAdmission = bookmarkStorageAdmission ?? (actor.realmCacheKey(for: bookmarkRealmConfiguration) == actor.realmCacheKey(for: historyRealmConfiguration)
@@ -170,6 +172,7 @@ public extension HistoryRecord {
         let realm = try await actor.cachedRealm(for: historyRealmConfiguration, storageAdmission: historyAdmission)
         if !realm.isFrozen && !realm.isInWriteTransaction { await realm.asyncRefresh() }
         try Task.checkCancellation()
+        try admission?.checkActive()
         guard historyAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: historyRealmConfiguration) }),
               bookmarkAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: bookmarkRealmConfiguration) }) else {
             throw RealmBackgroundActorError.realmFileChangedDuringOpen
@@ -184,7 +187,7 @@ public extension HistoryRecord {
         try await refreshDemotedStatus(for: reference,
             bookmarkRealmConfiguration: bookmarkRealmConfiguration,
             bookmarkStorageAdmission: bookmarkAdmission,
-            skipPreviouslyDemoted: skipPreviouslyDemoted)
+            skipPreviouslyDemoted: skipPreviouslyDemoted, admission: admission)
     }
 
     @RealmBackgroundActor
@@ -208,20 +211,25 @@ public extension HistoryRecord {
         for reference: ReaderContentLoader.ContentReference,
         bookmarkRealmConfiguration: Realm.Configuration = ReaderContentLoader.bookmarkRealmConfiguration,
         bookmarkStorageAdmission: RealmStorageAdmission? = nil,
-        skipPreviouslyDemoted: Bool = true
+        skipPreviouslyDemoted: Bool = true,
+        admission: ReaderContentLoadAdmission? = nil
     ) async throws {
         guard reference.contentType == HistoryRecord.self else { return }
         let actor = RealmBackgroundActor.shared
         let bookmarkAdmission = bookmarkStorageAdmission ?? (actor.realmCacheKey(for: bookmarkRealmConfiguration) == actor.realmCacheKey(for: reference.realmConfiguration)
             ? reference.storageAdmission : actor.captureStorageAdmission(for: bookmarkRealmConfiguration))
-        nonisolated func validateAdmission() throws {
-            try Task.checkCancellation()
+        nonisolated func validateStorage() throws {
             try reference.validateStorage()
             // An explicit bookmark configuration belongs to this operation;
             // do not replace it with the loader's later global configuration.
             guard bookmarkAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: bookmarkRealmConfiguration) }) else {
                 throw RealmBackgroundActorError.realmFileChangedDuringOpen
             }
+        }
+        nonisolated func validateAdmission() throws {
+            try Task.checkCancellation()
+            try admission?.checkActive()
+            try validateStorage()
         }
         try validateAdmission()
         let realm = try await actor.cachedRealm(for: reference.realmConfiguration, storageAdmission: reference.storageAdmission)
@@ -276,7 +284,11 @@ public extension HistoryRecord {
             record.refreshChangeMetadata(explicitlyModified: true)
             // Metadata providers may withdraw storage admission too. A failed
             // final fence rolls back only this operation's fields and journal.
-            try validateAdmission()
+            if let admission {
+                try admission.commit(in: realm, validateStorage: validateStorage)
+            } else {
+                try validateAdmission()
+            }
         }
     }
 }

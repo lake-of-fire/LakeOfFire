@@ -438,6 +438,23 @@ public extension View {
     }
 }
 
+private struct ReaderContentNewBadgeEligibleIDsKey: EnvironmentKey {
+    static let defaultValue: Set<String>? = nil
+}
+
+public extension View {
+    func readerContentNewBadgeEligibleIDs(_ ids: Set<String>) -> some View {
+        environment(\.readerContentNewBadgeEligibleIDs, ids)
+    }
+}
+
+private extension EnvironmentValues {
+    var readerContentNewBadgeEligibleIDs: Set<String>? {
+        get { self[ReaderContentNewBadgeEligibleIDsKey.self] }
+        set { self[ReaderContentNewBadgeEligibleIDsKey.self] = newValue }
+    }
+}
+
 extension ReaderContentProtocol {
     @ViewBuilder public func readerContentCellView(
         appearance: ReaderContentCellAppearance,
@@ -608,6 +625,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
     @Environment(\.readerContentCellReadingProgressRevision) private var readingProgressRevision
     @Environment(\.readerContentCellAnnotationStatusLoader) private var readerContentCellAnnotationStatusLoader
     @Environment(\.readerContentCellAnnotationStatusUpdates) private var readerContentCellAnnotationStatusUpdates
+    @Environment(\.readerContentNewBadgeEligibleIDs) private var readerContentNewBadgeEligibleIDs
     @Environment(\.stackListGroupBoxContentInsets) private var stackListGroupBoxContentInsets
     @Environment(\.controlSize) private var controlSize
 #if DEBUG
@@ -1048,6 +1066,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
         viewModel.hasLoadedDisplayState &&
         viewModel.hasLoadedHistoryState &&
         appearance.showsNewBadge &&
+        (readerContentNewBadgeEligibleIDs?.contains(item.compoundKey) ?? true) &&
         (showsUnreadIndicator || (appearance.isEbookStyle && !isProgressVisible))
     }
 

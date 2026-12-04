@@ -484,6 +484,134 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
         try await task.value
     }
 
+    @MainActor
+    private func loadWithRetiredAdmission(
+        url: URL,
+        at write: ReaderContentLoader.ContentWriteOperation
+    ) async throws {
+        let admission = ReaderContentLoadAdmission()
+        try await withPausedWrite(write, action: {
+            do {
+                _ = try await ReaderContentLoader.load(url: url, countsAsHistoryVisit: true, admission: admission)
+                XCTFail("The retired load must reject its pending write")
+            } catch is CancellationError {}
+        }, mutation: {
+            admission.retire()
+        })
+    }
+
+    @MainActor
+    func testRetiredURLLoadNeitherCreatesHistoryNorRevivesAnExistingTombstone() async throws {
+        try await withConfiguredLoaderRealm { realm in
+            let newURL = URL(string: "https://load-admission.example/new")!
+            let deletedURL = URL(string: "https://load-admission.example/deleted")!
+            let deleted = try managedReaderRecord(in: realm, url: deletedURL, title: "Deleted")
+            try realm.write {
+                deleted.isDeleted = true
+                deleted.lastVisitedAt = .distantPast
+                deleted.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let originalJournal = try journalState(for: deleted, in: realm)
+
+            try await loadWithRetiredAdmission(url: newURL, at: .historyCreation)
+            try await loadWithRetiredAdmission(url: deletedURL, at: .historyCreation)
+
+            await realm.asyncRefresh()
+            XCTAssertEqual(realm.objects(HistoryRecord.self).count, 1)
+            XCTAssertTrue(deleted.isDeleted)
+            XCTAssertEqual(deleted.lastVisitedAt, .distantPast)
+            XCTAssertEqual(try journalState(for: deleted, in: realm), originalJournal)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        }
+    }
+
+    @MainActor
+    func testRetiredURLLoadDoesNotCopyBookmarkToHistoryOrVisitAnExistingRecord() async throws {
+        try await withConfiguredLoaderRealm { realm in
+            let bookmarkURL = URL(string: "https://load-admission.example/bookmark")!
+            let historyURL = URL(string: "https://load-admission.example/visited")!
+            let bookmark = Bookmark()
+            bookmark.url = bookmarkURL
+            bookmark.updateCompoundKey()
+            try realm.write { realm.add(bookmark) }
+            let existing = try managedReaderRecord(in: realm, url: historyURL, title: "Previously visited")
+            let originalVisit = existing.lastVisitedAt
+            let originalJournal = try journalState(for: existing, in: realm)
+
+            try await loadWithRetiredAdmission(url: bookmarkURL, at: .historyCreation)
+            try await loadWithRetiredAdmission(url: historyURL, at: .loadedContent)
+
+            await realm.asyncRefresh()
+            XCTAssertEqual(realm.objects(HistoryRecord.self).count, 1)
+            XCTAssertEqual(existing.lastVisitedAt, originalVisit)
+            XCTAssertEqual(try journalState(for: existing, in: realm), originalJournal)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        }
+    }
+
+    @MainActor
+    func testRetirementBeforeDemotionKeepsTheAlreadyCommittedHistoryAndJournal() async throws {
+        try await withConfiguredLoaderRealm { realm in
+            let url = URL(string: "https://load-admission.example/committed")!
+            try await loadWithRetiredAdmission(url: url, at: .demotion)
+
+            await realm.asyncRefresh()
+            let record = try XCTUnwrap(realm.objects(HistoryRecord.self).first)
+            XCTAssertEqual(record.url, url)
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertNil(record.isDemoted)
+            try assertPendingMutation(for: record, in: realm)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        }
+    }
+
+    @MainActor
+    func testRetirementDuringMetadataRefreshRollsBackCreationAndTheJournal() async throws {
+        let admission = ReaderContentLoadAdmission()
+        let configuration = makeConfiguration()
+        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+            mutationJournalIdentityProvider: {
+                admission.retire()
+                return .init(installationIdentifier: "startup-load-fixture",
+                    replicaBindingGenerationIdentifier: "startup-load-binding")
+            })
+        try await withConfiguredLoaderRealm(configuration: configuration) { realm in
+            let url = URL(string: "https://load-admission.example/retired-in-write")!
+            do {
+                _ = try await ReaderContentLoader.load(url: url, countsAsHistoryVisit: true, admission: admission)
+                XCTFail("Retirement during metadata refresh must prevent commit")
+            } catch is CancellationError {}
+            XCTAssertThrowsError(try admission.checkActive())
+            await realm.asyncRefresh()
+            XCTAssertTrue(realm.objects(HistoryRecord.self).isEmpty)
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        }
+    }
+
+    @MainActor
+    func testAccountReplacementDuringMetadataRefreshRollsBackHistoryAndJournal() async throws {
+        let account = ReaderTitlePropagationAccount()
+        let access = AccountSessionAccess(testSnapshotProvider: { account.snapshot() })
+        let admission = ReaderContentLoadAdmission(account: (access, access.snapshot))
+        let configuration = makeConfiguration()
+        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+            mutationJournalIdentityProvider: {
+                account.replaceAccount()
+                return .init(installationIdentifier: "startup-load-fixture",
+                    replicaBindingGenerationIdentifier: "startup-load-binding")
+            })
+        try await withConfiguredLoaderRealm(configuration: configuration) { realm in
+            let url = URL(string: "https://load-admission.example/replaced-account")!
+            do {
+                _ = try await ReaderContentLoader.load(url: url, countsAsHistoryVisit: true, admission: admission)
+                XCTFail("Account replacement during metadata refresh must prevent commit")
+            } catch is CancellationError {}
+            await realm.asyncRefresh()
+            XCTAssertTrue(realm.objects(HistoryRecord.self).isEmpty)
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        }
+    }
+
     @RealmBackgroundActor
     private func seededHistory(in configuration: Realm.Configuration) async throws -> ReaderContentLoader.ContentReference {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
@@ -1523,8 +1651,11 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
     }
 
     @MainActor
-    private func withArticlePropagationRealm(_ run: @MainActor (Realm) async throws -> Void) async throws {
-        let configuration = makeConfiguration()
+    private func withConfiguredLoaderRealm(
+        configuration: Realm.Configuration? = nil,
+        _ run: @MainActor (Realm) async throws -> Void
+    ) async throws {
+        let configuration = configuration ?? makeConfiguration()
         let priorBookmark = ReaderContentLoader.bookmarkRealmConfiguration
         let priorHistory = ReaderContentLoader.historyRealmConfiguration
         let priorFeed = ReaderContentLoader.feedEntryRealmConfiguration
@@ -1545,7 +1676,7 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
 
     @MainActor
     func testSavedArticleTitleRepairJournalsChangesAndLeavesReplayUnchanged() async throws {
-        try await withArticlePropagationRealm { realm in
+        try await withConfiguredLoaderRealm { realm in
             let url = URL(string: "https://example.com/article/\(UUID().uuidString)")!
             let legacyTitle = "化学賞かがくしょうが決まった"
             let heading = "化学賞が決まった"
@@ -1604,7 +1735,7 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
     @MainActor
     func testSavedArticleTitleRepairDoesNotOverwriteAnEditOrAdoptARecreatedRow() async throws {
         for physicallyReplace in [false, true] {
-            try await withArticlePropagationRealm { realm in
+            try await withConfiguredLoaderRealm { realm in
                 let url = URL(string: "https://example.com/article/\(UUID().uuidString)")!
                 let originalTitle = "化学賞かがくしょうが決まった"
                 let primary = try managedReaderRecord(in: realm, url: url, title: originalTitle)
@@ -1681,7 +1812,7 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
 
     @MainActor
     func testSavedArticleTitlePropagationRejectsAccountReplacementDuringDiscovery() async throws {
-        try await withArticlePropagationRealm { realm in
+        try await withConfiguredLoaderRealm { realm in
             let url = URL(string: "https://example.com/article/\(UUID().uuidString)")!
             let originalTitle = "化学賞かがくしょうが決まった"
             let replacement = "化学賞が決まった"

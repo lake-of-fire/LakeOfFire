@@ -182,14 +182,16 @@ test('animation-frame operations reject instead of stranding their caller', asyn
     )
 })
 
-const withProgressPaginator = async ({ doc, flow }, run) => {
+const withProgressPaginator = async ({ doc, flow, nextDoc }, run) => {
+    const documents = [doc, nextDoc ?? doc]
+    let iframeIndex = 0
     const originalCreateElement = document.createElement
     const originalCreateRange = document.createRange
     document.createRange = doc.createRange
     document.createElement = name => {
         const node = makeLayoutNode()
         if (name === 'iframe') {
-            node.contentDocument = doc
+            node.contentDocument = documents[Math.min(iframeIndex++, documents.length - 1)]
             Object.defineProperty(node, 'src', {
                 set() { setImmediate(() => node.dispatchEvent(new Event('load'))) },
             })
@@ -204,6 +206,7 @@ const withProgressPaginator = async ({ doc, flow }, run) => {
     const resizeObserver = resizeObservers.at(-1)
     paginator.open({ dir: 'ltr', sections: [
         { id: 'current.xhtml', linear: 'yes', load: async () => 'current-document', unload() {} },
+        ...(nextDoc ? [{ id: 'next.xhtml', linear: 'yes', load: async () => 'next-document', unload() {} }] : []),
     ] })
     try {
         await run(paginator, container, resizeObserver)
@@ -449,7 +452,7 @@ test('destroy releases the exact container scroll and resize lifecycle', () => {
 test('destroy and reopen own one exact host input lifecycle', () => {
     const paginator = new Paginator()
     const book = { dir: 'ltr', sections: [] }
-    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'load', 'wheel']
+    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'load', 'wheel']
 
     paginator.open(book)
     for (const type of inputTypes) assert.equal(paginator.listenerCount(type), 1, type)
@@ -460,6 +463,128 @@ test('destroy and reopen own one exact host input lifecycle', () => {
     paginator.open(book)
     for (const type of inputTypes) assert.equal(paginator.listenerCount(type), 1, type)
     paginator.destroy()
+})
+
+const touchAt = (target, identifier, x) => ({
+    target, identifier, screenX: x, screenY: 10, clientX: x, clientY: 10,
+})
+
+const sendTouch = (surface, type, changedTouches, touches = changedTouches) => {
+    const event = new Event(type, { cancelable: true })
+    Object.defineProperties(event, {
+        changedTouches: { value: changedTouches },
+        touches: { value: touches },
+    })
+    surface.dispatchEvent(event)
+    return event.defaultPrevented
+}
+
+test('paginator swipe ignores another touch release and clears the owning chevron', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const start = touchAt(target, 1, 100)
+        const foreign = touchAt(target, 2, 40)
+
+        sendTouch(doc, 'touchstart', [start])
+        assert.equal(sendTouch(doc, 'touchmove', [foreign], [start]), false)
+        sendTouch(doc, 'touchend', [foreign], [start])
+        assert.equal(chevrons.length, 0)
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), true)
+        assert.equal(turns, 1)
+        sendTouch(doc, 'touchend', [start], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+    })
+})
+
+test('paginator cancels a swipe when another surface gains a contact', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async (paginator, container) => {
+        const hostTarget = {}
+        container.contains = node => node === hostTarget
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const start = touchAt(target, 1, 100)
+        sendTouch(doc, 'touchstart', [start])
+        sendTouch(doc, 'touchmove', [touchAt(target, 1, 80)])
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 2, 100)])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 2, 30)]), false)
+        assert.equal(turns, 0)
+        sendTouch(doc, 'touchend', [start], [])
+        sendTouch(paginator, 'touchend', [touchAt(hostTarget, 2, 30)], [])
+
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 3, 100)])
+        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 80)])
+        sendTouch(paginator, 'touchcancel', [touchAt(hostTarget, 3, 80)], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 30)]), false)
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 4, 100)])
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 4, 30)]), true)
+        assert.equal(turns, 1)
+    })
+})
+
+test('paginator leaves selection handle drags to the document', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        doc.getSelection = () => ({
+            isCollapsed: false,
+            rangeCount: 1,
+            getRangeAt: () => ({
+                getBoundingClientRect: () => ({ left: 100, right: 180, top: 0, bottom: 20 }),
+            }),
+        })
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const touch = touchAt(target, 1, 100)
+        sendTouch(doc, 'touchstart', [touch])
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
+        sendTouch(doc, 'touchcancel', [touch], [])
+        assert.equal(turns, 0)
+    })
+})
+
+test('paginator consumes a section chevron handoff only for the outgoing swipe', async () => {
+    const doc = makeLayoutDocument()
+    const nextDoc = makeLayoutDocument()
+    await withProgressPaginator({ doc, nextDoc }, async (paginator, container) => {
+        const hostTarget = {}
+        container.contains = node => node === hostTarget
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        paginator.next = async () => {}
+        const outgoing = touchAt(hostTarget, 1, 100)
+        sendTouch(paginator, 'touchstart', [outgoing])
+        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 1, 30)])
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        const beforeRelease = chevrons.length
+        sendTouch(paginator, 'touchend', [outgoing], [])
+        assert.equal(chevrons.length, beforeRelease)
+
+        const incoming = touchAt({ ownerDocument: nextDoc }, 2, 100)
+        sendTouch(nextDoc, 'touchstart', [incoming])
+        sendTouch(nextDoc, 'touchmove', [touchAt(incoming.target, 2, 80)])
+        assert.equal(chevrons.at(-1)?.rightOpacity > 0, true)
+        const beforeLateRelease = chevrons.length
+        sendTouch(doc, 'touchend', [touchAt({ ownerDocument: doc }, 2, 80)], [])
+        assert.equal(chevrons.length, beforeLateRelease)
+        sendTouch(nextDoc, 'touchcancel', [incoming], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+    })
 })
 
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {

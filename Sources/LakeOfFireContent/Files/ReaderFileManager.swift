@@ -2274,9 +2274,10 @@ public extension ReaderFileManager {
 
         let originalFilename = try? ReaderFileStoragePaths.downloadFilename(for: url)
         let filename = try ReaderFileStoragePaths.downloadFilename(for: url, mediaType: mediaType)
-        // Route by the declared format while preserving the original URL and
-        // its exact query for both the network request and download identity.
-        let destinationHint = originalFilename == filename ? url : url.appendingPathExtension("epub")
+        // Use the validated staged basename when the declaration supplies a
+        // missing EPUB extension. The Downloadable keeps the original URL for
+        // transport and exact slot identity.
+        let destinationHint = originalFilename == filename ? url : URL(fileURLWithPath: filename)
         let targetDirectory = try await Self.rootRelativePath(forImportedURL: destinationHint, drive: drive)
         try validateMetadataRefreshSelection(selection)
         // A basename is not proof that a file came from this catalog resource.

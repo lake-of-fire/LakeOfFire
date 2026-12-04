@@ -1177,6 +1177,15 @@ private func trimmedNonEmptyReadabilityText(_ raw: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
+func rebuildCanonicalStoredReadabilityHTML(html: String, contentURL: URL, storedTitle: String?) -> String? {
+    rebuildCanonicalSnippetReadabilityHTML(
+        html: html,
+        contentURL: contentURL,
+        fallbackTitle: nil,
+        preferredTitle: storedTitle
+    )
+}
+
 func buildSnippetCanonicalReadabilityHTML(
     html: String,
     contentURL: URL,
@@ -1234,8 +1243,9 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     guard let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let extractedTitle = (try? document.getElementById("reader-title")?.text(trimAndNormaliseWhitespace: false))
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let extractedTitle = trimmedNonEmptyReadabilityText(
+        readerHeadingTextWithoutRuby(try? document.getElementById("reader-title"), trimAndNormaliseWhitespace: false)
+    )
     let extractedByline = (try? document.getElementById("reader-byline")?.text(trimAndNormaliseWhitespace: false))
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let extractedPublicationDate = (try? document.getElementById("reader-publication-date")?.text(trimAndNormaliseWhitespace: false))
@@ -1247,8 +1257,10 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     }
 
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(extractedTitle)
+        ?? extractedTitle
         ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby(try? document.getElementsByTag("h1").first()))
+        ?? trimmedNonEmptyReadabilityText(try? document.title())
         ?? ""
     let sanitizedTitle = sanitizeReadabilityFragment(resolvedTitle)
     let sanitizedByline = sanitizeReadabilityFragment(extractedByline ?? "")
@@ -1673,9 +1685,12 @@ public class ReaderModeViewModel: ObservableObject {
     @Published public var isReaderModeLoading = false {
         didSet { updateLoadingStateSnapshot() }
     }
+    private var pendingReaderModeLoading: Bool?
     @Published public private(set) var lastRenderedURL: URL? {
         didSet { updateLoadingStateSnapshot() }
     }
+    private var lastRenderedTargetURL: URL?
+    private var isPublishingLastRenderedURL = false
     @Published public private(set) var expectedSyntheticReaderLoaderURL: URL? {
         didSet { updateLoadingStateSnapshot() }
     }
@@ -1689,19 +1704,22 @@ public class ReaderModeViewModel: ObservableObject {
     @Published public private(set) var pendingReaderModeURL: URL? {
         didSet { updateLoadingStateSnapshot() }
     }
+    private var pendingReaderModeTargetURL: URL?
+    private var isPublishingPendingReaderModeURL = false
+    private var readerModeLoadRevision: UInt64 = 0
     @Published var readabilityContent: String? = nil
     @Published var readabilityContainerSelector: String? = nil
     @Published var readabilityContainerFrameInfo: WKFrameInfo? = nil
     @Published var readabilityFrames = Set<WKFrameInfo>()
 
-    public var hasRenderedReadabilityContent: Bool { lastRenderedURL != nil }
+    public var hasRenderedReadabilityContent: Bool { lastRenderedTargetURL != nil }
 
     private func updateLoadingStateSnapshot() {
         loadingState.set(
-            isReaderModeLoading: isReaderModeLoading,
-            lastRenderedURL: lastRenderedURL,
+            isReaderModeLoading: pendingReaderModeLoading ?? isReaderModeLoading,
+            lastRenderedURL: lastRenderedTargetURL,
             expectedSyntheticReaderLoaderURL: authoritativeSyntheticReaderLoaderURL,
-            pendingReaderModeURL: pendingReaderModeURL
+            pendingReaderModeURL: pendingReaderModeTargetURL
         )
     }
 
@@ -1730,22 +1748,35 @@ public class ReaderModeViewModel: ObservableObject {
     private struct CompletedRenderOwner {
         let key: String
         let generation: UUID
+        let loadRevision: UInt64
         let accountSession: AccountSessionSnapshot?
         let accountBoundaryID: AccountSessionBoundaryID?
+        weak var navigator: WebViewNavigator?
+        let navigationIntent: WebViewNavigator.NavigationIntent
         var contentIsCurrent: (@MainActor () -> Bool)? = nil
     }
 
     private struct ActiveRender {
         let task: Task<Void, Never>
         let generation: UUID
+        let loadRevision: UInt64
         let originatingContentIsCurrent: @MainActor () -> Bool
         var hasDispatchedHTML = false
+        weak var navigator: WebViewNavigator?
+        let navigationIntent: WebViewNavigator.NavigationIntent
         let accountSession: AccountSessionSnapshot?
         let accountBoundaryID: AccountSessionBoundaryID?
     }
 
     private var activeRendersByURL: [String: ActiveRender] = [:]
     private var completedRenderOwner: CompletedRenderOwner?
+    private struct ReaderDocumentReadinessID: Equatable {
+        let generation: UUID
+        let binding: WebViewScriptCaller.JavaScriptBindingToken?
+    }
+
+    private var publishingReaderDocumentReadiness: ReaderDocumentReadinessID?
+    private var settledReaderDocumentReadiness: ReaderDocumentReadinessID?
 
 //    private var contentRulesForReadabilityLoading = """
 //    [\(["image", "style-sheet", "font", "media", "popup", "svg-document", "websocket", "other"].map {
@@ -1765,31 +1796,42 @@ public class ReaderModeViewModel: ObservableObject {
 //    """
     
     internal func readerModeLoading(_ isLoading: Bool) {
-        if isLoading && !isReaderModeLoading {
-            isReaderModeLoading = true
-            if !isReaderMode {
-                lastRenderedURL = nil
+        if pendingReaderModeLoading != nil {
+            pendingReaderModeLoading = isLoading
+            return
+        }
+        guard isLoading != isReaderModeLoading else { return }
+        pendingReaderModeLoading = isLoading
+        defer { pendingReaderModeLoading = nil }
+        while let target = pendingReaderModeLoading, target != isReaderModeLoading {
+            isReaderModeLoading = target
+            if target, pendingReaderModeLoading == target, !isReaderMode {
+                updateLastRenderedURL(nil)
             }
-        } else if !isLoading && isReaderModeLoading {
-            isReaderModeLoading = false
         }
     }
 
     @MainActor
     public func beginReaderModeLoad(for url: URL, suppressSpinner: Bool = false) {
+        readerModeLoadRevision &+= 1
+        let revision = readerModeLoadRevision
         clearPreparationFailure()
+        guard readerModeLoadRevision == revision else { return }
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
-        let pendingMatches = pendingReaderModeURL.map { pendingKeysMatch($0, canonicalURL) } ?? false
+        let pendingMatches = pendingKeysMatch(pendingReaderModeTargetURL, canonicalURL)
         if !pendingMatches {
             if let expectedSyntheticReaderLoaderURL = authoritativeSyntheticReaderLoaderURL,
                !urlsMatchWithoutHashForHotfix(expectedSyntheticReaderLoaderURL, canonicalURL) {
                 publishSyntheticReaderLoaderExpectation(for: nil)
+                guard readerModeLoadRevision == revision else { return }
             }
             updatePendingReaderModeURL(canonicalURL)
+            guard readerModeLoadRevision == revision else { return }
             lastFallbackLoaderURL = nil
         }
-        if let rendered = lastRenderedURL, !pendingKeysMatch(rendered, canonicalURL) {
-            lastRenderedURL = nil
+        if let rendered = lastRenderedTargetURL, !pendingKeysMatch(rendered, canonicalURL) {
+            updateLastRenderedURL(nil)
+            guard readerModeLoadRevision == revision else { return }
         }
         if !suppressSpinner {
             readerModeLoading(true)
@@ -1798,20 +1840,26 @@ public class ReaderModeViewModel: ObservableObject {
 
     @MainActor
     public func cancelReaderModeLoad(for url: URL? = nil) {
-        if let url, let pendingReaderModeURL, !pendingKeysMatch(pendingReaderModeURL, url) {
+        if let url, let pendingReaderModeTargetURL, !pendingKeysMatch(pendingReaderModeTargetURL, url) {
             return
         }
+        readerModeLoadRevision &+= 1
+        let revision = readerModeLoadRevision
         clearPreparationFailure()
-        let completedURL = pendingReaderModeURL ?? url ?? lastRenderedURL
+        guard readerModeLoadRevision == revision else { return }
+        let completedURL = pendingReaderModeTargetURL ?? url ?? lastRenderedTargetURL
         if let url {
             cancelActiveRender(for: url)
         } else {
             cancelOtherActiveRenders(except: nil)
         }
         updatePendingReaderModeURL(nil)
+        guard readerModeLoadRevision == revision else { return }
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
+        guard readerModeLoadRevision == revision else { return }
         expectedSyntheticReaderNavigation = nil
-        lastRenderedURL = nil
+        updateLastRenderedURL(nil)
+        guard readerModeLoadRevision == revision else { return }
         if let completedURL,
            completedRenderOwner?.key == canonicalRenderKey(completedURL) {
             completedRenderOwner = nil
@@ -1827,46 +1875,57 @@ public class ReaderModeViewModel: ObservableObject {
         for url: URL,
         readerContent: ReaderContent
     ) {
-        if readerContent.pageURL.matchesReaderURL(url) {
-            readerContent.isRenderingReaderHTML = false
-        }
+        let expectedRevision = readerModeLoadRevision &+ 1
+        let ownsSelection = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
         cancelReaderModeLoad(for: url)
+        guard readerModeLoadRevision == expectedRevision, ownsSelection(),
+              readerContent.pageURL.matchesReaderURL(url) else { return }
+        readerContent.isRenderingReaderHTML = false
     }
 
     @MainActor
     public func markReaderModeLoadComplete(for url: URL) {
-        guard renderAccountIsCurrent(for: url) else { return }
+        let revision = readerModeLoadRevision
+        completeReaderModeLoad(for: url) { self.readerModeLoadRevision == revision }
+    }
+
+    private func completeReaderModeLoad(for url: URL, ownsCompletion: () -> Bool) {
+        guard ownsCompletion(), renderAccountIsCurrent(for: url) else { return }
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
-        let matchesPending = pendingKeysMatch(pendingReaderModeURL, canonicalURL)
-        let matchesLastRendered = pendingKeysMatch(lastRenderedURL, canonicalURL)
+        let matchesPending = pendingKeysMatch(pendingReaderModeTargetURL, canonicalURL)
+        let matchesLastRendered = pendingKeysMatch(lastRenderedTargetURL, canonicalURL)
         let matchesExpected = authoritativeSyntheticReaderLoaderURL.map {
             urlsMatchWithoutHashForHotfix($0, canonicalURL)
         } ?? false
         guard matchesPending || matchesLastRendered || matchesExpected else {
             return
         }
-        if let pendingReaderModeURL, (readabilityContent?.utf8.count ?? 0) == 0 {
-            if handleEmptyReadabilityCompletion(url: canonicalURL, pendingReaderModeURL: pendingReaderModeURL) {
-                return
-            }
+        if pendingReaderModeTargetURL != nil, (readabilityContent?.utf8.count ?? 0) == 0,
+           handleEmptyReadabilityCompletion(url: canonicalURL, ownsCompletion: ownsCompletion) {
+            return
         }
         updatePendingReaderModeURL(nil)
+        guard ownsCompletion() else { return }
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
+        guard ownsCompletion() else { return }
         expectedSyntheticReaderNavigation = nil
         readerModeLoading(false)
+        guard ownsCompletion() else { return }
         let renderKey = canonicalRenderKey(canonicalURL)
         if let activeRender = activeRendersByURL[renderKey],
            completedRenderOwner?.generation != activeRender.generation {
             completedRenderOwner = CompletedRenderOwner(
                 key: renderKey,
                 generation: activeRender.generation,
+                loadRevision: activeRender.loadRevision,
                 accountSession: activeRender.accountSession,
-                accountBoundaryID: activeRender.accountBoundaryID,
+                accountBoundaryID: activeRender.accountBoundaryID, navigator: activeRender.navigator,
+                navigationIntent: activeRender.navigationIntent,
                 contentIsCurrent: activeRender.originatingContentIsCurrent
             )
         }
-        lastRenderedURL = canonicalURL
-        readerModeLoadCompletionHandler?(canonicalURL)
+        updateLastRenderedURL(canonicalURL)
+        if ownsCompletion() { readerModeLoadCompletionHandler?(canonicalURL) }
     }
 
     @MainActor
@@ -1877,7 +1936,7 @@ public class ReaderModeViewModel: ObservableObject {
     @MainActor
     public func clearReadabilityCache(for url: URL) {
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
-        let matchesLastRendered = pendingKeysMatch(lastRenderedURL, canonicalURL)
+        let matchesLastRendered = pendingKeysMatch(lastRenderedTargetURL, canonicalURL)
         let matchesPending = pendingKeysMatch(pendingReaderModeURL, canonicalURL)
         let isHandling = isReaderModeHandlingURL(canonicalURL)
         let shouldClear = matchesLastRendered || matchesPending || isHandling || readabilityContent != nil
@@ -1889,7 +1948,7 @@ public class ReaderModeViewModel: ObservableObject {
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
         expectedSyntheticReaderNavigation = nil
         if matchesLastRendered {
-            lastRenderedURL = nil
+            updateLastRenderedURL(nil)
             if completedRenderOwner?.key == canonicalRenderKey(canonicalURL) {
                 completedRenderOwner = nil
             }
@@ -1905,50 +1964,98 @@ public class ReaderModeViewModel: ObservableObject {
         pageURL: URL,
         hasReaderContent: Bool,
         renderGeneration: UUID? = nil,
-        navigator committedNavigator: WebViewNavigator? = nil
+        navigator committedNavigator: WebViewNavigator? = nil,
+        binding: WebViewScriptCaller.JavaScriptBindingToken? = nil,
+        ownsDocument: @MainActor () -> Bool = { true }
     ) -> Bool {
         let canonicalURL = pageURL.canonicalReaderContentURLForHotfix()
+        let renderKey = canonicalRenderKey(canonicalURL)
+        let admittedNavigator = committedNavigator ?? navigator
+        let revision = readerModeLoadRevision
+        func ownsReadiness() -> Bool {
+            guard ownsDocument(), readerModeLoadRevision == revision,
+                  isCurrentOrCompletedRenderReady(for: canonicalURL, reportedGeneration: renderGeneration)
+            else { return false }
+            if let completed = completedRenderOwner, completed.key == renderKey,
+               completed.generation == renderGeneration {
+                guard let renderNavigator = completed.navigator, renderNavigator === admittedNavigator else {
+                    return false
+                }
+                return renderNavigator.isCurrent(completed.navigationIntent)
+            }
+            if let active = activeRendersByURL[renderKey] {
+                guard let renderNavigator = active.navigator, renderNavigator === admittedNavigator else {
+                    return false
+                }
+                return renderNavigator.isCurrent(active.navigationIntent)
+            }
+            return true
+        }
         guard hasReaderContent, !pageURL.isReaderURLLoaderURL else { return false }
 
-        let pendingMatches = pendingReaderModeURL.map { pendingKeysMatch($0, canonicalURL) } ?? false
+        let pendingMatches = pendingKeysMatch(pendingReaderModeTargetURL, canonicalURL)
         let expectedMatches = authoritativeSyntheticReaderLoaderURL.map { urlsMatchWithoutHashForHotfix($0, pageURL) } ?? false
         let completedMatches = urlMatchesLastRendered(canonicalURL)
-        guard pendingMatches || expectedMatches || completedMatches,
-              isCurrentOrCompletedRenderReady(
-                for: canonicalURL,
-                reportedGeneration: renderGeneration
-              ) else {
-            return false
+            || (completedRenderOwner?.key == renderKey && completedRenderOwner?.generation == renderGeneration)
+        guard pendingMatches || expectedMatches || completedMatches, ownsReadiness() else { return false }
+        let readiness = renderGeneration.map { ReaderDocumentReadinessID(generation: $0, binding: binding) }
+        if let readiness {
+            // Reattached WebViews can replay the same generated HTML with a
+            // fresh document binding. That document still needs a ready signal.
+            guard publishingReaderDocumentReadiness != readiness,
+                  settledReaderDocumentReadiness != readiness else { return false }
+            publishingReaderDocumentReadiness = readiness
+        }
+        defer {
+            if let readiness, publishingReaderDocumentReadiness == readiness {
+                publishingReaderDocumentReadiness = nil
+            }
         }
 
-        (committedNavigator ?? navigator)?.forceClearLoadingIndicators(
+        admittedNavigator?.forceClearLoadingIndicators(
             reason: "readerMode.syntheticLoad.renderReady",
             pageURL: canonicalURL
         )
 
-        if expectedMatches {
-            publishSyntheticReaderLoaderExpectation(for: nil)
+        guard ownsReadiness() else { return false }
+        // A new binding needs document readiness, but replaying the same
+        // render must not complete the logical load or clear another app load.
+        let renderAlreadySettled = readiness.map {
+            settledReaderDocumentReadiness?.generation == $0.generation
+        } ?? false
+        if !renderAlreadySettled {
+            if expectedMatches {
+                publishSyntheticReaderLoaderExpectation(for: nil)
+            }
+            guard ownsReadiness() else { return false }
+            completeReaderModeLoad(for: canonicalURL, ownsCompletion: ownsReadiness)
         }
-        markReaderModeLoadComplete(for: canonicalURL)
+        guard ownsReadiness() else { return false }
+        if let readiness {
+            settledReaderDocumentReadiness = readiness
+        }
         return true
     }
 
-    private func handleEmptyReadabilityCompletion(url: URL, pendingReaderModeURL: URL) -> Bool {
+    private func handleEmptyReadabilityCompletion(url: URL, ownsCompletion: () -> Bool) -> Bool {
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
 
         if urlMatchesLastRendered(canonicalURL) {
             updatePendingReaderModeURL(nil)
+            guard ownsCompletion() else { return true }
             readerModeLoading(false)
-            readerModeLoadCompletionHandler?(canonicalURL)
+            if ownsCompletion() { readerModeLoadCompletionHandler?(canonicalURL) }
             return true
         }
 
         if canonicalURL.isSnippetURL {
             updatePendingReaderModeURL(nil)
+            guard ownsCompletion() else { return true }
             publishSyntheticReaderLoaderExpectation(for: nil)
+            guard ownsCompletion() else { return true }
             lastFallbackLoaderURL = canonicalURL
             readerModeLoading(false)
-            readerModeLoadCompletionHandler?(canonicalURL)
+            if ownsCompletion() { readerModeLoadCompletionHandler?(canonicalURL) }
             return true
         }
 
@@ -1957,9 +2064,10 @@ public class ReaderModeViewModel: ObservableObject {
         }
 
         updatePendingReaderModeURL(nil)
+        guard ownsCompletion() else { return true }
         lastFallbackLoaderURL = canonicalURL
         readerModeLoading(false)
-        readerModeLoadCompletionHandler?(canonicalURL)
+        if ownsCompletion() { readerModeLoadCompletionHandler?(canonicalURL) }
         return true
     }
 
@@ -1967,7 +2075,7 @@ public class ReaderModeViewModel: ObservableObject {
         if let pendingReaderModeURL, pendingKeysMatch(pendingReaderModeURL, url) {
             return true
         }
-        if let lastRenderedURL, pendingKeysMatch(lastRenderedURL, url) {
+        if let lastRenderedTargetURL, pendingKeysMatch(lastRenderedTargetURL, url) {
             return true
         }
         if hasActiveRender(for: url) {
@@ -2684,12 +2792,31 @@ public class ReaderModeViewModel: ObservableObject {
         return false
     }
 
+    private func updateLastRenderedURL(_ newValue: URL?) {
+        lastRenderedTargetURL = newValue
+        // A willSet subscriber can start another load and invalidate this render
+        // before the published value is stored. Publish the latest target.
+        guard !isPublishingLastRenderedURL else { return }
+        isPublishingLastRenderedURL = true
+        defer { isPublishingLastRenderedURL = false }
+        while lastRenderedURL != lastRenderedTargetURL {
+            lastRenderedURL = lastRenderedTargetURL
+        }
+    }
+
     private func updatePendingReaderModeURL(_ newValue: URL?) {
         if let newValue, newValue.absoluteString == "about:blank" {
             return
         }
-        let canonicalNewValue = newValue?.canonicalReaderContentURLForHotfix()
-        pendingReaderModeURL = canonicalNewValue
+        pendingReaderModeTargetURL = newValue?.canonicalReaderContentURLForHotfix()
+        // Publish the newest pending intent if a willSet subscriber starts
+        // another load while this update is being delivered.
+        guard !isPublishingPendingReaderModeURL else { return }
+        isPublishingPendingReaderModeURL = true
+        defer { isPublishingPendingReaderModeURL = false }
+        while pendingReaderModeURL != pendingReaderModeTargetURL {
+            pendingReaderModeURL = pendingReaderModeTargetURL
+        }
     }
 
     private func normalizedPendingMatchKey(for url: URL?) -> String? {
@@ -2733,11 +2860,12 @@ public class ReaderModeViewModel: ObservableObject {
         guard renderAccountIsCurrent(for: url) else { return false }
         let active = activeRendersByURL[key]
         let activeGeneration = active.flatMap {
-            !$0.task.isCancelled && $0.originatingContentIsCurrent() ? $0.generation : nil
+            $0.loadRevision == readerModeLoadRevision && !$0.task.isCancelled && $0.originatingContentIsCurrent()
+                ? $0.generation : nil
         }
         let hasCompletedOwner = completedRenderOwner?.key == key
-        let completedGeneration = hasCompletedOwner && completedRenderOwner?.contentIsCurrent?() != false
-            ? completedRenderOwner?.generation : nil
+        let completedGeneration = hasCompletedOwner && completedRenderOwner?.loadRevision == readerModeLoadRevision
+            && completedRenderOwner?.contentIsCurrent?() != false ? completedRenderOwner?.generation : nil
         // Rejected render authority cannot adopt legacy nil-generation readiness.
         if (active != nil || hasCompletedOwner), activeGeneration == nil, completedGeneration == nil {
             return false
@@ -2767,8 +2895,8 @@ public class ReaderModeViewModel: ObservableObject {
     }
 
     private func urlMatchesLastRendered(_ url: URL) -> Bool {
-        guard let lastRenderedURL else { return false }
-        return pendingKeysMatch(lastRenderedURL, url)
+        guard let lastRenderedTargetURL else { return false }
+        return pendingKeysMatch(lastRenderedTargetURL, url)
     }
 
     private func hasActiveRender(for url: URL) -> Bool {
@@ -2776,7 +2904,8 @@ public class ReaderModeViewModel: ObservableObject {
         guard let render = activeRendersByURL[key] else {
             return false
         }
-        guard !render.task.isCancelled, render.originatingContentIsCurrent() else {
+        guard render.loadRevision == readerModeLoadRevision,
+              !render.task.isCancelled, render.originatingContentIsCurrent() else {
             activeRendersByURL.removeValue(forKey: key)
             render.task.cancel()
             return false
@@ -2785,7 +2914,8 @@ public class ReaderModeViewModel: ObservableObject {
     }
 
     private func ownsRender(for url: URL, generation: UUID) -> Bool {
-        activeRendersByURL[canonicalRenderKey(url)]?.generation == generation
+        guard let render = activeRendersByURL[canonicalRenderKey(url)] else { return false }
+        return render.generation == generation && render.loadRevision == readerModeLoadRevision
     }
 
     private func retireRender(forKey key: String, ifOwnedBy generation: UUID? = nil) {
@@ -2797,23 +2927,33 @@ public class ReaderModeViewModel: ObservableObject {
         retired?.task.cancel()
     }
 
+    private func ownsPreparationNavigation(for url: URL, generation: UUID) -> Bool {
+        let key = canonicalRenderKey(url)
+        guard let render = activeRendersByURL[key], render.generation == generation,
+              render.loadRevision == readerModeLoadRevision, let navigator = render.navigator else { return false }
+        return navigator.isCurrent(render.navigationIntent)
+    }
+
     private func recordOwnedHTMLDispatch(
-        for url: URL, generation: UUID,
+        for url: URL, generation: UUID, navigator: WebViewNavigator,
         contentIsCurrent: @escaping @MainActor () -> Bool
     ) {
         guard isCurrentRender(for: url, generation: generation) else { return }
         let key = canonicalRenderKey(url)
-        guard let render = activeRendersByURL[key] else { return }
+        guard let render = activeRendersByURL[key], render.loadRevision == readerModeLoadRevision,
+              render.navigator === navigator else { return }
         activeRendersByURL[key]?.hasDispatchedHTML = true
         completedRenderOwner = CompletedRenderOwner(
-            key: key, generation: generation,
+            key: key, generation: generation, loadRevision: render.loadRevision,
             accountSession: render.accountSession, accountBoundaryID: render.accountBoundaryID,
+            navigator: navigator, navigationIntent: navigator.navigationIntent,
             contentIsCurrent: contentIsCurrent
         )
     }
 
     private func isCurrentRender(for url: URL, generation: UUID) -> Bool {
         guard let render = activeRendersByURL[canonicalRenderKey(url)],
+              render.loadRevision == readerModeLoadRevision,
               render.originatingContentIsCurrent() else { return false }
         return readerModeRenderGenerationIsCurrent(
             activeGeneration: render.generation,
@@ -2857,7 +2997,7 @@ public class ReaderModeViewModel: ObservableObject {
         if pendingKeysMatch(pendingReaderModeURL, canonicalURL), readabilityContent != nil {
             return (true, "pendingWithReadability")
         }
-        if pendingKeysMatch(lastRenderedURL, canonicalURL), readabilityContent != nil {
+        if pendingKeysMatch(lastRenderedTargetURL, canonicalURL), readabilityContent != nil {
             return (true, "alreadyRenderedWithReadability")
         }
         return (false, "none")
@@ -2892,6 +3032,7 @@ public class ReaderModeViewModel: ObservableObject {
         for url: URL,
         originatingContentIsCurrent: @escaping @MainActor () -> Bool,
         processingAccount: ReaderModeProcessingAccount?,
+        navigator: WebViewNavigator,
         operation: @escaping @ReaderViewModelActor (_ generation: UUID) async -> Void
     ) -> Bool {
         guard originatingContentIsCurrent() else { return false }
@@ -2902,14 +3043,28 @@ public class ReaderModeViewModel: ObservableObject {
         // Reuse work only for its still-current owner. A replacement selection
         // at the same URL needs its own render instead of inheriting or waiting
         // for an obsolete task that will correctly discard its output.
-        if hasActiveRender(for: canonicalURL) {
-            return false
+        if hasActiveRender(for: canonicalURL), let render = activeRendersByURL[key] {
+            let dispatchedIntent = completedRenderOwner.flatMap {
+                $0.generation == render.generation ? $0.navigationIntent : nil
+            }
+            if render.navigator === navigator, navigator.isCurrent(dispatchedIntent ?? render.navigationIntent) {
+                return false
+            }
+            retireRender(forKey: key, ifOwnedBy: render.generation)
         }
+
+        let navigationIntent = navigator.navigationIntent
+        let loadRevision = readerModeLoadRevision &+ 1
+        beginReaderModeLoad(for: canonicalURL)
+        guard readerModeLoadRevision == loadRevision, navigator.isCurrent(navigationIntent),
+              originatingContentIsCurrent() else { return false }
 
         let generation = UUID()
         ReaderSnippetFinalDocumentDiagnostics.record("render-start", contentURL: canonicalURL, generation: generation)
         completedRenderOwner = nil
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
+        guard readerModeLoadRevision == loadRevision, navigator.isCurrent(navigationIntent),
+              originatingContentIsCurrent() else { return false }
         expectedSyntheticReaderNavigation = nil
         let task = Task { @ReaderViewModelActor [weak self] in
             guard let self else { return }
@@ -2921,7 +3076,10 @@ public class ReaderModeViewModel: ObservableObject {
         activeRendersByURL[key] = ActiveRender(
             task: task,
             generation: generation,
+            loadRevision: loadRevision,
             originatingContentIsCurrent: originatingContentIsCurrent,
+            navigator: navigator,
+            navigationIntent: navigationIntent,
             accountSession: processingAccount?.snapshot,
             accountBoundaryID: processingAccount?.access.boundaryID
         )
@@ -3091,11 +3249,11 @@ public class ReaderModeViewModel: ObservableObject {
                     || self.ownsReaderDocumentBinding(renderBinding, scriptCaller: scriptCaller))
         }
         let publicationDateLoader = readerPublicationDateLoader
-        beginReaderModeLoad(for: contentURL)
         startRenderTaskIfNeeded(
             for: contentURL,
             originatingContentIsCurrent: originatingContentIsCurrent,
-            processingAccount: processingAccount
+            processingAccount: processingAccount,
+            navigator: navigator
         ) { [weak self] generation in
             guard let self else { return }
             guard await self.isCurrentRender(for: contentURL, generation: generation) else {
@@ -3327,10 +3485,10 @@ public class ReaderModeViewModel: ObservableObject {
             let resolvedReadabilityHTML: String?
             let alreadyCanonical = hasCanonicalReadabilityMarkup(in: html)
             if alreadyCanonical {
-                resolvedReadabilityHTML = rebuildCanonicalSnippetReadabilityHTML(
+                resolvedReadabilityHTML = rebuildCanonicalStoredReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
-                    fallbackTitle: titleFromReadabilityHTML(html)
+                    storedTitle: content.title
                 )
             } else {
                 let publicationDateFallback: String?
@@ -3391,21 +3549,29 @@ public class ReaderModeViewModel: ObservableObject {
             let directHTML = prepareHTMLForDirectLoad(html)
             guard ownsContent() else { return }
             let displayURL = readerContent.pageURL.canonicalReaderContentURLForHotfix()
-            recordOwnedHTMLDispatch(for: contentURL, generation: renderGeneration) { [weak self, weak readerContent] in
+            guard ownsPreparationNavigation(for: contentURL, generation: renderGeneration) else {
+                cancelReaderModeLoad(for: contentURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
+                                     originatingContentIsCurrent: originatingContentIsCurrent)
+                return
+            }
+            navigator.load(
+                Data(directHTML.utf8),
+                mimeType: "text/html",
+                characterEncodingName: "UTF-8",
+                baseURL: displayURL
+            )
+            guard navigator.issuedDataNavigationIdentity != nil, ownsContent() else {
+                cancelReaderModeLoad(for: contentURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
+                                     originatingContentIsCurrent: originatingContentIsCurrent)
+                return
+            }
+            recordOwnedHTMLDispatch(
+                for: contentURL, generation: renderGeneration, navigator: navigator
+            ) { [weak self, weak readerContent] in
                 guard let self, let readerContent else { return false }
                 return selectionIsCurrent() && !content.isInvalidated
                     && urlsMatchWithoutHashForHotfix(contentURL, readerContent.pageURL)
                     && self.readerModeContentIsCurrent(content, readerContent: readerContent)
-            }
-            if let htmlData = directHTML.data(using: .utf8) {
-                navigator.load(
-                    htmlData,
-                    mimeType: "text/html",
-                    characterEncodingName: "UTF-8",
-                    baseURL: displayURL
-                )
-            } else {
-                navigator.loadHTML(directHTML, baseURL: displayURL)
             }
         } catch is CancellationError {
             // Retired work has no authority to clean up a newer selection.
@@ -3970,11 +4136,11 @@ public class ReaderModeViewModel: ObservableObject {
                         retireRender(forKey: canonicalRenderKey(requestedURL), ifOwnedBy: renderGeneration)
                         return
                     }
-                    recordOwnedHTMLDispatch(for: requestedURL, generation: renderGeneration) { [weak self, weak readerContent] in
-                        guard let self, let readerContent else { return false }
-                        return selectionIsCurrent() && !content.isInvalidated
-                            && urlsMatchWithoutHashForHotfix(requestedURL, readerContent.pageURL)
-                            && self.readerModeContentIsCurrent(content, readerContent: readerContent)
+                    guard ownsPreparationNavigation(for: requestedURL, generation: renderGeneration) else {
+                        clearSyntheticReaderLoaderExpectation(ifOwnedBy: expectationReceipt)
+                        cancelReaderModeLoad(for: requestedURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
+                                             originatingContentIsCurrent: originatingContentIsCurrent)
+                        return
                     }
                     ReaderSnippetFinalDocumentDiagnostics.record("html-dispatch", contentURL: requestedURL, generation: renderGeneration)
                     navigator.load(
@@ -3983,13 +4149,21 @@ public class ReaderModeViewModel: ObservableObject {
                         characterEncodingName: "UTF-8",
                         baseURL: displayURL
                     )
-                    guard let issued = navigator.issuedDataNavigationIdentity else {
+                    guard let issued = navigator.issuedDataNavigationIdentity, ownsContent() else {
                         cancelReaderModeLoad(
                             for: requestedURL, ifOwnedBy: renderGeneration,
                             readerContent: readerContent,
                             originatingContentIsCurrent: originatingContentIsCurrent
                         )
                         return
+                    }
+                    recordOwnedHTMLDispatch(
+                        for: requestedURL, generation: renderGeneration, navigator: navigator
+                    ) { [weak self, weak readerContent] in
+                        guard let self, let readerContent else { return false }
+                        return selectionIsCurrent() && !content.isInvalidated
+                            && urlsMatchWithoutHashForHotfix(requestedURL, readerContent.pageURL)
+                            && self.readerModeContentIsCurrent(content, readerContent: readerContent)
                     }
                     expectedSyntheticReaderNavigation = PreparedReaderNavigation(
                         navigator: navigator, intent: issued, url: displayURL
@@ -4177,7 +4351,7 @@ public class ReaderModeViewModel: ObservableObject {
            isReaderMode,
            hasRenderedReadabilityContent,
            urlsMatchWithoutHashForHotfix(canonicalNavigationURL, committedURL),
-           lastRenderedURL?.matchesReaderURL(committedURL) == true {
+           lastRenderedTargetURL?.matchesReaderURL(committedURL) == true {
             return
         }
 
