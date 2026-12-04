@@ -17,6 +17,115 @@ private actor ReaderSnippetRecoveryTestRecorder {
 }
 
 final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
+    func testCanonicalStoredReadabilityFallsBackToRecordDisplayTitleWhenHeadingIsEmpty() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/stored-reader-title"))
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            fallbackTitle: "Saved record title"
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Saved record title")
+        XCTAssertEqual(try document.getElementById("reader-content")?.text(), "本文を表示します。")
+    }
+
+    func testCanonicalStoredReadabilityUsesDocumentTitleWhenHeadingAndRecordTitleAreEmpty() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/document-title-fallback"))
+        let blankRecord = HistoryRecord()
+        blankRecord.url = url
+        blankRecord.title = ""
+        let storedHTML = """
+        <html><head><title>Actual article title</title></head><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: blankRecord
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Actual article title")
+    }
+
+    func testCanonicalStoredReadabilityDoesNotFoldRubyReadingIntoTitle() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/ruby-reader-title"))
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"><ruby>漢字<rt>かんじ</rt></ruby></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let record = HistoryRecord()
+        record.url = url
+        record.title = ""
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: record
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "漢字")
+    }
+
+    func testCanonicalStoredReadabilityPreservesLongPreparedHeading() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/long-reader-title"))
+        let title = "日本語の長い見出しをそのまま保存して読み上げの注釈も含めないための文章です"
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title">\(title)</h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let record = HistoryRecord()
+        record.url = url
+        record.title = ""
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: record
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), title)
+    }
+
+    func testCanonicalStoredReadabilityPrefersMeaningfulRecordTitleToHTMLHeading() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/record-title-precedence"))
+        let record = HistoryRecord()
+        record.url = url
+        record.title = "Saved record title"
+        let storedHTML = """
+        <html><head><title>Document title</title></head><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title">HTML heading</h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: record
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Saved record title")
+    }
+
     func testUnchangedSnippetTitlePreservesPreparedRubyAndLookupIdentity() throws {
         let document = try SwiftSoup.parse("""
         <html><body><h1 id="reader-title"><m-c><m-s><m-m id="native-title-word"><ruby class="mnb-gen"><m-t>学校</m-t><rt>がっこう</rt><rp>(</rp></ruby></m-m>へ行く</m-s></m-c></h1>

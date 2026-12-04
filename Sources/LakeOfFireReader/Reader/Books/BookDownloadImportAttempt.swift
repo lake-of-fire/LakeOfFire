@@ -49,6 +49,23 @@ enum BookDownloadImportAttempt {
     }
 }
 
+enum BookSelectionError: LocalizedError, Equatable {
+    case storageUnavailable
+    case downloadUnavailable
+    case libraryCopyUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .storageUnavailable:
+            "Book storage is unavailable. Try again in a moment."
+        case .downloadUnavailable:
+            "This download is unavailable. Get the book again."
+        case .libraryCopyUnavailable:
+            "This copy is no longer available in your library."
+        }
+    }
+}
+
 enum BookDownloadOpenFailurePresentation {
     static func message(
         for error: Error,

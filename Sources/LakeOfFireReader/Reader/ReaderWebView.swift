@@ -210,6 +210,25 @@ final class ReaderWebViewHandler {
                     && (readerContent.content == nil || readerContent.content === content)
             }
             loadedSelectionIsCurrent = ownsLoadedSelection
+            // Playback needs the live selected record before the awaited
+            // history visit can refresh Realm or invalidate its wrapper.
+            // Missing-row cleanup remains the reader mode model's concern.
+            guard ownsLoadedSelection(),
+                  readerContent.validCachedContent === content,
+                  !content.isInvalidated else {
+                throw CancellationError()
+            }
+            try await readerMediaPlayerViewModel.onNavigationCommitted(
+                content: content,
+                newState: state,
+                startsNewDocument: startsNewPlaybackLoad
+            )
+            try requireCurrentCommit()
+            guard ownsLoadedSelection(),
+                  readerContent.validCachedContent === content,
+                  !content.isInvalidated else {
+                throw CancellationError()
+            }
             try await readerViewModel.onNavigationCommitted(
                 content: content,
                 newState: state
@@ -240,7 +259,10 @@ final class ReaderWebViewHandler {
             try await readerMediaPlayerViewModel.onNavigationCommitted(
                 content: currentContent,
                 newState: state,
-                startsNewDocument: startsNewPlaybackLoad
+                // Playback already consumed this physical document commit
+                // before reader-mode processing. This second pass refreshes
+                // metadata for the same load and must not retire restored media.
+                startsNewDocument: false
             )
             try Task.checkCancellation()
         } catch is CancellationError {
@@ -414,7 +436,12 @@ final class ReaderWebViewHandler {
             || readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true)
             && readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
                 contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
-        if reason == .navigationCommitted, !isExpectedReaderCommit, !refreshKeepsCurrentArticle {
+        let restoresInitialPlayback = reason == .navigationCommitted
+            && !isExpectedReaderCommit
+            && !refreshKeepsCurrentArticle
+            && readerMediaPlayerViewModel.preserveInitialRestoreForFirstDocumentCommit(at: state.pageURL)
+        if reason == .navigationCommitted, !isExpectedReaderCommit,
+           !refreshKeepsCurrentArticle, !restoresInitialPlayback {
             readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
         }
         if !isExpectedReaderCommit {
