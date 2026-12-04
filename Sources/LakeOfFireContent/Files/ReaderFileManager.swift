@@ -2303,14 +2303,27 @@ public extension ReaderFileManager {
             .appending(ReaderFileStoragePaths.downloadsDirectory)
             .appending(digest)
             .appending(filename)
-        try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
-        let targetURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
-        
-        return Downloadable(
-            url: url,
-            name: name,
-            localDestination: targetURL
-        )
+
+        func descriptor(on drive: CloudDrive) throws -> Downloadable {
+            try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
+            return Downloadable(url: url, name: name,
+                localDestination: try targetFilePath.fileURL(forRoot: drive.rootDirectory))
+        }
+
+        let preferred = try descriptor(on: drive)
+        guard let localDrive = selection.localDrive,
+              drive !== localDrive, localDrive.isConnected else { return preferred }
+
+        // A catalog book installed while iCloud was unavailable can still be
+        // opened from its verified local slot after the preferred drive changes.
+        let existsOnPreferredDrive = await preferred.existsLocally()
+        try validateMetadataRefreshSelection(selection)
+        guard !existsOnPreferredDrive,
+              let localDownload = try? descriptor(on: localDrive) else { return preferred }
+
+        let localCopyIsReady = await Self.isDownloadReadyForImport(localDownload)
+        try validateMetadataRefreshSelection(selection)
+        return localCopyIsReady ? localDownload : preferred
     }
 }
 

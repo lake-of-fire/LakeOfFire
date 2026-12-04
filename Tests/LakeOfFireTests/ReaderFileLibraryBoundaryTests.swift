@@ -132,6 +132,33 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try Data(text.utf8).write(to: destination)
     }
 
+    func testCatalogKeepsVerifiedLocalDownloadWhenICloudBecomesAvailable() async throws {
+        try await withFixture { f in
+            let source = f.root.appendingPathComponent("catalog.epub")
+            try self.write("catalog content", to: source)
+            let local = try await self.download(source.absoluteString, manager: f.manager)
+            try self.write("unverified local bytes", to: local.localDestination)
+
+            let cloudRoot = f.root.appendingPathComponent("cloud", isDirectory: true)
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
+            let cloud = try await self.download(source.absoluteString, manager: f.manager)
+            XCTAssertNotEqual(cloud.localDestination, local.localDestination)
+            XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
+
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            let controller = DownloadController(session: session)
+            local.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: local)
+            let localIsReady = await ReaderFileManager.isDownloadReadyForImport(local)
+            XCTAssertTrue(localIsReady)
+
+            let restored = try await self.download(source.absoluteString, manager: f.manager)
+            XCTAssertEqual(restored.localDestination, local.localDestination)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cloud.localDestination.path))
+        }
+    }
+
     func testExtensionlessEPUBDownloadsRouteAsBooksAndKeepSignedResourceIdentity() async throws {
         try await withFixture { f in
             ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
