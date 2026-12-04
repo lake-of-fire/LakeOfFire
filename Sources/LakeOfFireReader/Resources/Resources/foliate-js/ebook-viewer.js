@@ -11487,35 +11487,41 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        const settleAfterHTMLImage = () => {
+            let recoveryPaintFrameScheduled = false;
+            const settleAtFrame = () => {
+                if (!isCurrentDidDisplay()) return;
+                const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
+                if (!isCurrentDidDisplay()) return;
+                if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
+                    recoveryPaintFrameScheduled = true;
+                    displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+                    return;
+                }
+                if (settled?.settled !== true) return;
+                if (document.body?.classList?.contains?.('loading')) {
+                    this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
+                    markReaderRenderReady('didDisplay.visible-image-settled');
+                }
+            };
+            displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+        };
         if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
                 if (image.complete && (
                     image.naturalWidth > 0 || image.hasAttribute('src') || image.hasAttribute('srcset')
                 )) continue;
-                const settleAfterImage = () => {
-                    image.removeEventListener('load', settleAfterImage);
-                    image.removeEventListener('error', settleAfterImage);
-                    let recoveryPaintFrameScheduled = false;
-                    const settleAtFrame = () => {
-                        if (!isCurrentDidDisplay()) return;
-                        const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
-                        if (!isCurrentDidDisplay()) return;
-                        if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
-                            recoveryPaintFrameScheduled = true;
-                            displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
-                            return;
-                        }
-                        if (settled?.settled !== true) return;
-                        if (document.body?.classList?.contains?.('loading')) {
-                            this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
-                            markReaderRenderReady('didDisplay.visible-image-settled');
-                        }
-                    };
-                    displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+                const onImageSettled = () => {
+                    image.removeEventListener('load', onImageSettled);
+                    image.removeEventListener('error', onImageSettled);
+                    settleAfterHTMLImage();
                 };
-                image.addEventListener('load', settleAfterImage, { once: true });
-                image.addEventListener('error', settleAfterImage, { once: true });
+                image.addEventListener('load', onImageSettled, { once: true });
+                image.addEventListener('error', onImageSettled, { once: true });
             }
+        } else if (didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+            && didDisplayVisibleContentState.hasVisibleRecovery !== true) {
+            settleAfterHTMLImage();
         }
         if (didDisplayVisibleContentState?.hasPendingVisibleSVGImage === true) {
             for (const image of didDisplayVisibleContentState.visibleSVGImagesToObserve || []) {

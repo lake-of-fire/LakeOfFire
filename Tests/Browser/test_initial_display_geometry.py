@@ -358,6 +358,87 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             && !reader.view.renderer.getContents()[0].doc
                 .querySelector('[data-mnb-image-failure-recovery]')""")
 
+    def test_failed_empty_alt_html_before_first_display_shows_recovery_before_reveal(self):
+        image_path = '/fixtures/empty-alt-before-first-display-404.png'
+        requested = Event()
+        release = Event()
+        release.set()
+        fixtures = getattr(self.server, 'image_fixtures', {})
+        self.server.image_fixtures = fixtures
+        fixtures[image_path] = (requested, release, 404, 'image/png', b'')
+        self.addCleanup(fixtures.pop, image_path, None)
+        self.addCleanup(release.set)
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        did_display_gate = """(() => {
+            const originalAdd = EventTarget.prototype.addEventListener;
+            let release;
+            const gate = new Promise(resolve => { release = resolve; });
+            globalThis.__manabiReleaseDidDisplay = release;
+            EventTarget.prototype.addEventListener = function(type, callback, options) {
+                if (type === 'didDisplay' && callback?.constructor?.name === 'AsyncFunction') {
+                    const originalCallback = callback;
+                    callback = async function(event) {
+                        await gate;
+                        return originalCallback.call(this, event);
+                    };
+                }
+                return originalAdd.call(this, type, callback, options);
+            };
+        })();"""
+        recovery_observer = """(() => {
+            const observer = new MutationObserver(records => {
+                for (const record of records) for (const node of record.addedNodes) {
+                    const recovery = node.nodeType === Node.ELEMENT_NODE
+                        ? (node.matches('[data-mnb-image-failure-recovery]') ? node
+                            : node.querySelector?.('[data-mnb-image-failure-recovery]'))
+                        : null;
+                    if (recovery) {
+                        window.__recoveryAtReveal = {
+                            loading: window.top.document.body.classList.contains('loading'),
+                            ready: window.top.document.documentElement.dataset.mnbReaderRenderReady || null,
+                        };
+                    }
+                }
+            });
+            observer.observe(document, { childList: true, subtree: true });
+        })();"""
+
+        def verify_failed_before_first_display(page):
+            self.assertTrue(requested.wait(timeout=5), 'the immediate 404 request did not start')
+            wait_for_reader(page, """(() => {
+                const image = reader.view.renderer.getContents()[0].doc.getElementById('early-failed-cover');
+                return image.complete && image.naturalWidth === 0
+                    && reader.hasReachedLoadingDidDisplayBoundary !== true;
+            })()""")
+            for frame in page.frames:
+                frame.evaluate('globalThis.__manabiReleaseDidDisplay?.()')
+
+        page = self.open_unsegmented_first_chapter(
+            'empty-alt-html-fails-before-first-display',
+            f'<div data-mnb-reader-content-root="true"><img id="early-failed-cover" alt="" src="{origin}{image_path}"/></div>',
+            before_first_display=verify_failed_before_first_display,
+            init_script_extra=did_display_gate + recovery_observer,
+            wrap_chapter=False,
+        )
+        wait_for_reader(page, 'reader.hasReachedLoadingDidDisplayBoundary === true')
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.querySelector('[data-mnb-image-failure-recovery]')?.textContent === 'Image unavailable';
+        })()""")
+        recovery_at_reveal = page.evaluate(
+            "reader.view.renderer.getContents()[0].doc.defaultView.__recoveryAtReveal"
+        )
+        self.assertEqual(recovery_at_reveal, {'loading': True, 'ready': None})
+        wait_for_reader(page, """reader.initialDisplaySettled
+            && document.documentElement.dataset.mnbReaderRenderReady === '1'
+            && !document.body.classList.contains('loading')""")
+
+        page.evaluate('reader.view.renderer.goTo({index: 1, anchor: () => 1})')
+        wait_for_reader(page, """reader.view.renderer.displayedIndex === 1
+            && reader.view.renderer.getContents()[0].doc.body.textContent.includes('two')
+            && !reader.view.renderer.getContents()[0].doc
+                .querySelector('[data-mnb-image-failure-recovery]')""")
+
     def test_no_decode_single_broken_svg_releases_after_trusted_error(self):
         failed_path = "/fixtures/no-decode-single-broken.svg.png"
         success_path = "/fixtures/no-decode-replacement.svg.png"
