@@ -77,6 +77,50 @@ const MANABI_ENABLE_SIMPLIFIED_SECTION_LOADING = true;
 const MANABI_ENABLE_PAGE_METRICS_CACHE = false;
 const MANABI_NEIGHBOR_PREFETCH_END_PAGE_THRESHOLD = 5;
 const MANABI_MIN_INLINE_CHARS_FOR_MULTICOLUMN = 17;
+function scrollRangeIsNegative(style, horizontal) {
+    const vertical = style.writingMode !== 'horizontal-tb'
+    const inline = horizontal !== vertical
+    const rtl = style.direction === 'rtl'
+    let negative = inline
+        ? rtl !== (style.writingMode === 'sideways-lr')
+        : vertical && style.writingMode.endsWith('-rl')
+
+    if (style.display === 'flex' || style.display === 'inline-flex') {
+        const mainAxis = inline === style.flexDirection.startsWith('row')
+        const reversed = mainAxis
+            ? style.flexDirection.endsWith('-reverse')
+            : style.flexWrap === 'wrap-reverse'
+        if (reversed) negative = !negative
+    }
+    return negative
+}
+
+function wheelTargetOwnsScroll(event, doc) {
+    const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+    const delta = horizontal ? event.deltaX : event.deltaY
+    for (const element of event.composedPath()) {
+        if (element.nodeType !== 1 || element.ownerDocument !== doc
+            || element === doc.body || element === doc.documentElement) continue
+        const style = doc.defaultView.getComputedStyle(element)
+        const overflow = horizontal ? style.overflowX : style.overflowY
+        const scrollable = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
+        if (!scrollable && overflow !== 'hidden') continue
+        const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
+        if (boundary === 'contain' || boundary === 'none') return true
+        if (!scrollable) continue
+        const extent = horizontal
+            ? element.scrollWidth - element.clientWidth
+            : element.scrollHeight - element.clientHeight
+        if (!(extent > 0)) continue
+        const offset = horizontal ? element.scrollLeft : element.scrollTop
+        const negative = scrollRangeIsNegative(style, horizontal)
+        const minimum = negative ? -extent : 0
+        const maximum = negative ? 0 : extent
+        if (delta < 0 ? offset > minimum : offset < maximum) return true
+    }
+    return false
+}
+
 const manabiDocumentIsProcessedEbook = doc => {
     const body = doc?.body;
     const documentElement = doc?.documentElement;
@@ -2145,6 +2189,7 @@ export class Paginator extends HTMLElement {
             ['touchmove', this.#onTouchMove.bind(this), opts],
             ['touchend', this.#onTouchEnd.bind(this), undefined],
             ['touchcancel', this.#onTouchEnd.bind(this), undefined],
+            ['wheel', this.#onWheel.bind(this), opts],
         ]
         for (const [type, listener, options] of registrations) {
             doc.addEventListener(type, listener, options)
@@ -4234,7 +4279,14 @@ export class Paginator extends HTMLElement {
     async #onWheel(e) {
         const lifecycleGeneration = this.#lifecycleGeneration
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
-        if (this.scrolled) return;
+        if (this.scrolled || e.defaultPrevented || e.ctrlKey) return
+        const surface = e.currentTarget
+        if (surface !== this) {
+            // Iframe events do not bubble to the paginator host. Only the
+            // live chapter may hand a wheel gesture off to pagination.
+            if (surface !== this.#view?.document || !surface.defaultView) return
+            if (wheelTargetOwnsScroll(e, surface)) return
+        }
         e.preventDefault();
         if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) return;
 
