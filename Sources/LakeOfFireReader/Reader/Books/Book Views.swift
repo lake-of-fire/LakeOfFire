@@ -381,12 +381,21 @@ struct BookListRow: View {
         verifiedDownload = ready ? download : nil
 
         // When a transfer fails, a verified copy on the other drive can still open.
-        if download.isFailed,
-           let replacement = try? await resolveDownload(), replacement.id != download.id,
-           !Task.isCancelled, currentDownload === download, !download.isActive {
-            descriptor = replacement
-            errorMessage = nil
-        }
+        guard download.isFailed, let replacement = try? await resolveDownload() else { return }
+        let candidate = downloadController.downloadable(for: replacement.id) ?? replacement
+        guard await Self.isVerifiedDownloadReplacement(candidate, for: download),
+              !Task.isCancelled, currentDownload === download, download.isFailed, !download.isActive,
+              (downloadController.downloadable(for: replacement.id) ?? replacement) === candidate,
+              !candidate.isActive, !candidate.isFailed else { return }
+        descriptor = replacement
+        verifiedDownload = candidate
+        errorMessage = nil
+    }
+
+    @MainActor
+    static func isVerifiedDownloadReplacement(_ candidate: Downloadable, for failed: Downloadable) async -> Bool {
+        guard candidate.id != failed.id, !candidate.isActive else { return false }
+        return await ReaderFileManager.isDownloadReadyForImport(candidate)
     }
 
     @MainActor
