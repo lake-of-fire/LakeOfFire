@@ -41,16 +41,17 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         return requested, release
 
     def open_unsegmented_first_chapter(
-        self, name, markup, before_first_display=None, init_script_extra=""
+        self, name, markup, before_first_display=None, init_script_extra="", *, wrap_chapter=True
     ):
         def chapter(chapter_name):
             if chapter_name == "two":
                 return shell.prepared_chapter(chapter_name)
+            body = f'<div id="opening-chapter">{markup}</div>' if wrap_chapter else markup
             return (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<html xmlns="http://www.w3.org/1999/xhtml">'
                 '<head><title>Opening chapter</title></head>'
-                f'<body><div id="opening-chapter">{markup}</div></body></html>'
+                f'<body>{body}</body></html>'
             )
 
         path = f"/fixtures/initial-display-{name}.epub"
@@ -72,6 +73,65 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             before_first_display(page)
         page.evaluate("loadLastPosition({})")
         return page
+
+    def test_initial_display_normalizes_single_media_at_named_reader_root(self):
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        image = f'<img src="{image_url}" alt="" width="80" height="80"/>'
+        marker = 'data-mnb-reader-content-root="true"'
+        wrapped_image = f'<div id="cover" {marker} class="mnb-media-wrapper">{image}</div>'
+        cases = {
+            "legacy-id": (f'<div id="reader-content">{image}</div>', True),
+            "named-wrapper": (wrapped_image, True),
+            "image-root": (image.replace("<img ", f'<img id="cover" {marker} ', 1), True),
+            "picture-root": (f'<picture id="cover" {marker}>{image}</picture>', True),
+            "svg-root": (
+                f'<svg id="cover" {marker} xmlns="http://www.w3.org/2000/svg" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="80">'
+                f'<image width="80" height="80" xlink:href="{image_url}"/></svg>',
+                True,
+            ),
+            "sibling-image": (
+                f'<div id="chapter" {marker}><div id="reader-content">{image}</div>{image}</div>',
+                False,
+            ),
+            "sibling-text": (
+                f'<div id="chapter" {marker} class="mnb-media-wrapper">'
+                f'<div id="reader-content">{image}</div><p>Chapter text.</p></div>',
+                False,
+            ),
+        }
+        for name, (markup, is_single_media) in cases.items():
+            with self.subTest(chapter=name):
+                page = self.open_unsegmented_first_chapter(name, markup, wrap_chapter=False)
+                wait_for_reader(
+                    page,
+                    """reader.initialDisplaySettled && reader.view.renderer.displayedIndex === 0
+                        && document.documentElement.dataset.mnbReaderRenderReady === '1'""",
+                )
+                style = page.evaluate("""() => {
+                    const doc = reader.view.renderer.getContents()[0].doc;
+                    const root = doc.querySelector('[data-mnb-reader-content-root]')
+                        || doc.getElementById('reader-content');
+                    // Exercise the shipped vertical stylesheet in both paginator states.
+                    doc.body.classList.add('reader-vertical-writing');
+                    root.style.breakInside = 'avoid';
+                    return {
+                        normalized: doc.body.classList.contains('reader-is-single-media-element-without-text'),
+                        wrapperBreakInside: doc.defaultView.getComputedStyle(root).breakInside,
+                    };
+                }""")
+                self.assertEqual(style["normalized"], is_single_media)
+                if is_single_media:
+                    metrics = page.evaluate("reader.view.renderer.pageMetrics()")
+                    self.assertEqual((metrics["page"], metrics["pages"]), (0, 1), metrics)
+                if name == "named-wrapper":
+                    self.assertEqual(style["wrapperBreakInside"], "avoid")
+                if name == "sibling-text":
+                    self.assertEqual(style["wrapperBreakInside"], "auto")
 
     def test_initial_display_reveals_visible_unsegmented_chapter(self):
         image_url = (
