@@ -262,22 +262,35 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             timeout=5000,
         )
 
-    def test_failed_intrinsic_only_image_releases_after_error(self):
+    def test_failed_intrinsic_image_does_not_release_while_another_visible_image_is_pending(self):
         image_path = "/fixtures/failed-intrinsic-image.png"
         image_url = f'http://127.0.0.1:{self.server.server_port}{image_path}'
         requested, release = self.defer_image_response(
             image_path, 404, "image/png", b""
         )
+        healthy_path = "/fixtures/pending-healthy-intrinsic-image.png"
+        healthy_url = f'http://127.0.0.1:{self.server.server_port}{healthy_path}'
+        healthy_body = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        healthy_requested, healthy_release = self.defer_image_response(
+            healthy_path, 200, "image/png", healthy_body
+        )
         page = self.open_unsegmented_first_chapter(
             "failed-intrinsic-image",
-            '<img id="failed-intrinsic-image" alt=""/>',
-            before_first_display=lambda page: page.evaluate(
-                "src => { reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').src = src; }",
-                image_url,
-            ),
+            '<main id="reader-content"><img id="failed-intrinsic-image" alt=""/></main>'
+            '<img id="pending-healthy-image" alt=""/>',
+            before_first_display=lambda page: page.evaluate("""urls => {
+                const doc = reader.view.renderer.getContents()[0].doc;
+                doc.querySelector('#opening-chapter').setAttribute('data-mnb-reader-content-root', 'true');
+                doc.querySelector('#failed-intrinsic-image').src = urls[0];
+                doc.querySelector('#pending-healthy-image').src = urls[1];
+            }""", [image_url, healthy_url]),
             init_script_extra=DISPLAY_COMPLETION_BRIDGE,
         )
         self.assertTrue(requested.wait(timeout=5))
+        self.assertTrue(healthy_requested.wait(timeout=5))
         wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
         before_load = page.evaluate("""() => {
             const image = reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image');
@@ -299,9 +312,34 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').naturalWidth === 0"
             " && reader.view.renderer.getContents()[0].doc.querySelector('#failed-intrinsic-image').currentSrc !== ''",
         )
+        still_waiting = page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const healthy = doc.querySelector('#pending-healthy-image');
+            const rect = healthy.getBoundingClientRect();
+            const markerRoot = doc.querySelector('[data-mnb-reader-content-root]');
+            const authoredRoot = doc.getElementById('reader-content');
+            return {complete:healthy.complete,width:rect.width,height:rect.height,
+                selectsMarkerRoot:(doc.querySelector('[data-mnb-reader-content-root], #reader-content') === markerRoot),
+                markerContainsOutsidePendingImage:markerRoot.contains(healthy) && markerRoot !== authoredRoot,
+                ready:document.documentElement.dataset.mnbReaderRenderReady,
+                loading:document.body.classList.contains('loading'),
+                settled:reader.initialDisplaySettled};
+        }""")
+        self.assertFalse(still_waiting['complete'])
+        self.assertEqual(still_waiting['width'], 0)
+        self.assertEqual(still_waiting['height'], 0)
+        self.assertTrue(still_waiting['selectsMarkerRoot'])
+        self.assertTrue(still_waiting['markerContainsOutsidePendingImage'])
+        self.assertNotEqual(still_waiting['ready'], '1')
+        self.assertTrue(still_waiting['loading'])
+        self.assertFalse(still_waiting['settled'])
+
+        healthy_release.set()
         wait_for_reader(
             page,
-            "document.documentElement.dataset.mnbReaderRenderReady === '1'"
+            "reader.view.renderer.getContents()[0].doc.querySelector('#pending-healthy-image').complete"
+            " && reader.view.renderer.getContents()[0].doc.querySelector('#pending-healthy-image').naturalWidth > 0"
+            " && document.documentElement.dataset.mnbReaderRenderReady === '1'"
             " && !document.body.classList.contains('loading')",
             timeout=5000,
         )

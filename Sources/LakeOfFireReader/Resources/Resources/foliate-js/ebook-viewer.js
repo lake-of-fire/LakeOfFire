@@ -1368,7 +1368,8 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
 // Page readiness also applies to title pages and illustrations that have no lookup targets.
 // Inspect the displayed chapter's layout only when the visible segment probe is empty.
 const visibleUnsegmentedContentKind = (doc) => {
-    const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
+    const root = doc?.querySelector('[data-mnb-reader-content-root]')
+        || doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
     const win = doc?.defaultView;
     if (!root || !win) return null;
 
@@ -1390,6 +1391,7 @@ const visibleUnsegmentedContentKind = (doc) => {
     });
     const range = doc.createRange();
     let hasPendingVisibleImage = false;
+    let hasFailedVisibleImage = false;
     for (let node = root; node; node = walker.nextNode()) {
         const text = node.nodeType === Node.TEXT_NODE;
         if (text ? !node.data.trim() : !node.matches(media)) continue;
@@ -1426,7 +1428,10 @@ const visibleUnsegmentedContentKind = (doc) => {
         }
         if (!ancestor) {
             if (text) return 'text';
-            if (failedImage) return 'media';
+            if (failedImage) {
+                hasFailedVisibleImage = true;
+                continue;
+            }
             if (pendingImage) {
                 hasPendingVisibleImage = true;
                 continue;
@@ -1434,7 +1439,8 @@ const visibleUnsegmentedContentKind = (doc) => {
             return 'media';
         }
     }
-    return hasPendingVisibleImage ? 'pending-image' : null;
+    if (hasPendingVisibleImage) return 'pending-image';
+    return hasFailedVisibleImage ? 'media' : null;
 };
 
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
