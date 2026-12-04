@@ -1,6 +1,7 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
 import base64
 import unittest
+import textwrap
 import test_book_endcap_shell as shell
 from threading import Event
 from browser_wait import wait_for_reader
@@ -29,6 +30,27 @@ DISPLAY_COMPLETION_BRIDGE = """
 
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
+
+    @staticmethod
+    def no_decode_svg_readiness_init_script():
+        swift_path = shell.ROOT / "Sources/LakeOfFireReader/Reader/ReaderSVGImageReadinessBridge.swift"
+        source = swift_path.read_text()
+        marker = 'private static let source = #"""\n'
+        start = source.index(marker) + len(marker)
+        end = source.index('\n    """#', start)
+        script = textwrap.dedent(source[start:end])
+        native_route_guard = (
+            "if (url.protocol !== 'ebook:' || url.hostname !== 'ebook' "
+            "|| url.pathname !== '/processed-section') return;"
+        )
+        if native_route_guard not in script:
+            raise AssertionError("SVG bootstrap native-route guard changed")
+        script = script.replace(native_route_guard, "")
+        disable_decode = """(() => {
+            const prototype = globalThis.SVGImageElement?.prototype;
+            if (prototype) Object.defineProperty(prototype, 'decode', { configurable: true, value: undefined });
+        })();"""
+        return disable_decode + script
 
     def defer_image_response(self, path, status, content_type, body):
         requested = Event()
@@ -210,6 +232,65 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                     '昨日の午後、図書館で本を読みました。猫がいます。 two'
                 )""",
         )
+
+    def test_no_decode_single_broken_svg_releases_after_trusted_error(self):
+        failed_path = "/fixtures/no-decode-single-broken.svg.png"
+        success_path = "/fixtures/no-decode-replacement.svg.png"
+        failed_request, failed_release = self.defer_image_response(failed_path, 404, "image/png", b"")
+        success_request, success_release = self.defer_image_response(
+            success_path, 200, "image/png", base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+                "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+            ),
+        )
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-single-broken-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<title>Cover illustration</title><desc>Full page illustration</desc>'
+            '<image id="single-broken-opening-svg-image" width="80" height="80"/>'
+            '</svg>',
+            init_script_extra=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+        page.evaluate("""src => {
+            reader.view.renderer.getContents()[0].doc.getElementById(
+                'single-broken-opening-svg-image'
+            ).setAttribute('href', src);
+        }""", origin + failed_path)
+        self.assertTrue(failed_request.wait(timeout=5), "the broken SVG resource request did not start")
+        self.assertIsNone(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            image.dispatchEvent(new Event('error'));
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image);
+        }"""), "an untrusted synthetic error must not populate SVG readiness")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        failed_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error'
+                && doc.querySelector('[data-mnb-svg-image-failure-recovery]')?.textContent === 'Image unavailable'
+                && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+        page.evaluate("""src => {
+            reader.view.renderer.getContents()[0].doc
+                .getElementById('single-broken-opening-svg-image').setAttribute('href', src);
+        }""", origin + success_path)
+        wait_for_reader(page, "!reader.view.renderer.getContents()[0].doc.querySelector('[data-mnb-svg-image-failure-recovery]')")
+        self.assertTrue(success_request.wait(timeout=5), "the replacement SVG resource request did not start")
+        success_release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('single-broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'loaded'
+                && !doc.querySelector('[data-mnb-svg-image-failure-recovery]');
+        })()""")
 
     def test_delayed_intrinsic_only_image_settles_after_first_display(self):
         image_path = "/fixtures/delayed-intrinsic-image.png"
