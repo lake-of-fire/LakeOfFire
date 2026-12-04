@@ -7,7 +7,7 @@ from io import BytesIO
 from html import escape
 from urllib.parse import quote
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 import json
 import os
 import re
@@ -92,6 +92,20 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/epub+zip')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers(); self.wfile.write(data); return
+        image_fixture = getattr(self.server, 'image_fixtures', {}).get(self.path)
+        if image_fixture is not None:
+            requested, release, status, content_type, data = image_fixture
+            requested.set()
+            if not release.wait(timeout=20):
+                self.send_error(504)
+                return
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+            return
         super().do_GET()
 
 BRIDGE = '''(() => {
