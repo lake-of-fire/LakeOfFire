@@ -1365,34 +1365,68 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
     };
 };
 
+// Page readiness also applies to title pages and illustrations that have no lookup targets.
+// Inspect the displayed chapter's layout only when the visible segment probe is empty.
+const visibleUnsegmentedContentKind = (doc) => {
+    const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
+    const win = doc?.defaultView;
+    if (!root || !win) return null;
+
+    let { visibleBounds } = viewportBoundsForReaderDocument(doc);
+    // A fixed-layout iframe shows a whole scaled page rather than paginator columns.
+    const frame = win.frameElement;
+    if (!visibleBounds && frame?.getRootNode()?.host?.localName === 'foliate-fxl') {
+        visibleBounds = { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight };
+    }
+    if (!visibleBounds) return null;
+
+    const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, clipPath, mask, marker, pattern';
+    const media = 'img, image, video, canvas, object, embed, iframe, use, path, rect, circle, ellipse, line, polygon, polyline';
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            return node.nodeType === Node.ELEMENT_NODE && node.matches(ignored)
+                ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    const range = doc.createRange();
+    let hasPendingVisibleImage = false;
+    for (let node = root; node; node = walker.nextNode()) {
+        const text = node.nodeType === Node.TEXT_NODE;
+        if (text ? !node.data.trim() : !node.matches(media)) continue;
+        if (text) range.selectNodeContents(node);
+        const rects = (text ? range : node).getClientRects();
+        if (!Array.from(rects).some(rect => rectIntersectsBounds(rect, visibleBounds))) continue;
+
+        const element = text ? node.parentElement : node;
+        if (win.getComputedStyle(element).visibility !== 'visible') continue;
+        let ancestor = element;
+        while (ancestor) {
+            const style = win.getComputedStyle(ancestor);
+            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
+            ancestor = ancestor.parentElement;
+        }
+        if (!ancestor) {
+            if (text) return 'text';
+            if (node.localName === 'img' && (!node.complete || node.naturalWidth <= 0)) {
+                hasPendingVisibleImage = true;
+                continue;
+            }
+            return 'media';
+        }
+    }
+    return hasPendingVisibleImage ? 'pending-image' : null;
+};
+
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
     const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
-    if (textState.hasVisibleJapaneseText === true) {
-        return {
-            ...textState,
-            hasVisibleSingleMedia: false,
-            hasRenderableContent: true,
-        };
-    }
-    const body = doc?.body ?? null;
-    let hasVisibleSingleMedia = false;
-    if (body?.classList?.contains?.('reader-is-single-media-element-without-text') === true) {
-        const media = body.querySelector?.('img, svg, image, picture, video, object') ?? null;
-        const rect = media?.getBoundingClientRect?.() ?? null;
-        const style = media && doc?.defaultView?.getComputedStyle
-            ? doc.defaultView.getComputedStyle(media)
-            : null;
-        hasVisibleSingleMedia = !!rect
-            && rect.width > 1
-            && rect.height > 1
-            && style?.display !== 'none'
-            && style?.visibility !== 'hidden'
-            && Number.parseFloat(style?.opacity || '1') > 0.01;
-    }
+    const unsegmentedKind = textState.hasVisibleJapaneseText ? null : visibleUnsegmentedContentKind(doc);
     return {
         ...textState,
-        hasVisibleSingleMedia,
-        hasRenderableContent: textState.hasVisibleJapaneseText === true || hasVisibleSingleMedia,
+        hasPendingVisibleImage: unsegmentedKind === 'pending-image',
+        hasVisibleSingleMedia: unsegmentedKind === 'media'
+            && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
+        hasRenderableContent: textState.hasVisibleJapaneseText
+            || (unsegmentedKind !== null && unsegmentedKind !== 'pending-image'),
     };
 };
 
@@ -11244,6 +11278,23 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
+            for (const image of displayDocument?.querySelectorAll?.('img') || []) {
+                if (image.complete && image.naturalWidth > 0) continue;
+                image.addEventListener('load', () => {
+                    const frameWindow = displayDocument?.defaultView;
+                    frameWindow?.requestAnimationFrame?.(() => {
+                        if (!isCurrentDidDisplay()) return;
+                        const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-loaded');
+                        if (!isCurrentDidDisplay() || settled?.settled !== true) return;
+                        if (document.body?.classList?.contains?.('loading')) {
+                            this.setLoadingIndicator(false, 'didDisplay.visible-image-loaded', { paintCommitted: true });
+                            markReaderRenderReady('didDisplay.visible-image-loaded');
+                        }
+                    });
+                }, { once: true });
+            }
+        }
         // Keep the loading cover up through the first paint opportunity after the
         // final paginator settle. Large books can spend another frame (or several
         // blocked frames) applying the column geometry; clearing synchronously here
