@@ -1321,6 +1321,9 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
     };
 };
 
+const isPendingDisplayImage = image => image.complete !== true
+    || (image.naturalWidth <= 0 && !image.currentSrc);
+
 // Cover illustrations and unsegmented title pages still settle the initial display.
 const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
     const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
@@ -1349,8 +1352,16 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
         const isText = node.nodeType === Node.TEXT_NODE;
         if (isText ? !node.data.trim() : !node.matches(media)) continue;
         if (isText) range.selectNodeContents(node);
-        const rects = (isText ? range : node).getClientRects();
-        if (!Array.from(rects).some(rect => rectIntersectsBounds(rect, visibleBounds))) continue;
+        const rects = Array.from((isText ? range : node).getClientRects());
+        const pendingImage = !isText && node.localName === 'img' && isPendingDisplayImage(node);
+        // Before decoding, an intrinsic-size image may expose only its insertion point.
+        const visibleAnchor = rect => rect.left >= visibleBounds.left && rect.left < visibleBounds.right
+            && rect.top >= visibleBounds.top && rect.top < visibleBounds.bottom;
+        const intersects = rects.some(rect => rectIntersectsBounds(rect, visibleBounds));
+        const hasVisiblePendingAnchor = pendingImage && (
+            rects.some(visibleAnchor) || (!rects.length && visibleAnchor(node.getBoundingClientRect()))
+        );
+        if (!intersects && !hasVisiblePendingAnchor) continue;
 
         const element = isText ? node.parentElement : node;
         if (win.getComputedStyle(element).visibility !== 'visible') continue;
@@ -1362,7 +1373,7 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
         }
         if (ancestor) continue;
         if (isText) return 'text';
-        if (node.localName === 'img' && (!node.complete || node.naturalWidth <= 0)) {
+        if (pendingImage) {
             pendingVisibleImages.push(node);
             continue;
         }
@@ -11242,10 +11253,10 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
-        const revealLoadedImage = () => {
+        const revealSettledImage = () => {
             displayDocument.defaultView?.requestAnimationFrame(() => {
                 if (!isCurrentDidDisplay()) return;
-                const reason = 'didDisplay.visible-image-loaded';
+                const reason = 'didDisplay.visible-image-settled';
                 const settled = this.#settleInitialDisplayFromVisibleContent(reason);
                 if (!isCurrentDidDisplay() || settled?.settled !== true) return;
                 if (document.body?.classList?.contains('loading')) {
@@ -11302,11 +11313,17 @@ class Reader {
         }
         if (!isCurrentDidDisplay()) return;
         for (const image of didDisplayVisibleContentState?.pendingVisibleImages || []) {
-            if (image.complete && image.naturalWidth > 0) {
-                revealLoadedImage();
-            } else {
-                image.addEventListener('load', revealLoadedImage, { once: true });
+            if (!isPendingDisplayImage(image)) {
+                revealSettledImage();
+                continue;
             }
+            const settle = () => {
+                image.removeEventListener('load', settle);
+                image.removeEventListener('error', settle);
+                revealSettledImage();
+            };
+            image.addEventListener('load', settle, { once: true });
+            image.addEventListener('error', settle, { once: true });
         }
         this.hasReachedLoadingDidDisplayBoundary = true;
         try {

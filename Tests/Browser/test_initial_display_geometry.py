@@ -135,6 +135,48 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 && !document.body.classList.contains('loading');
         })()""")
 
+    def test_visible_intrinsic_opening_image_waits_for_size(self):
+        self.assert_opening_image_settles(
+            "intrinsic-image", '<img id="opening-image" alt=""/>',
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg==",
+            expect_decoded=True,
+        )
+
+    def test_visible_failed_opening_image_unblocks_page_turn(self):
+        page = self.assert_opening_image_settles(
+            "failed-image", '<img id="opening-image" alt="Cover illustration unavailable" width="80" height="80"/>',
+            "data:image/png;base64,YmFk", expect_decoded=False,
+        )
+        page.evaluate("reader.view.next(undefined, {allowBookEndcap: false})")
+        wait_for_reader(page, "reader.view.renderer.displayedIndex === 1")
+
+    def assert_opening_image_settles(self, name, markup, source, *, expect_decoded):
+        page = self.open_unsegmented_first_chapter(name, markup)
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        if expect_decoded:
+            self.assertEqual(page.evaluate(
+                "reader.view.renderer.getContents()[0].doc.getElementById('opening-image')"
+                ".getBoundingClientRect().width"
+            ), 0)
+        page.evaluate("""src => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('opening-image').src = src;
+        }""", source)
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.getElementById('opening-image').complete
+                && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+        self.assertEqual(page.evaluate(
+            "reader.view.renderer.getContents()[0].doc.getElementById('opening-image').naturalWidth > 0"
+        ), expect_decoded)
+        return page
+
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)
