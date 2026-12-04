@@ -1322,7 +1322,7 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
 };
 
 // Cover illustrations and unsegmented title pages still settle the initial display.
-const visibleUnsegmentedContentKind = (doc) => {
+const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
     const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
     const win = doc?.defaultView;
     if (!root || !win) return null;
@@ -1360,16 +1360,25 @@ const visibleUnsegmentedContentKind = (doc) => {
             if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
             ancestor = ancestor.parentElement;
         }
-        if (!ancestor) return isText ? 'text' : 'media';
+        if (ancestor) continue;
+        if (isText) return 'text';
+        if (node.localName === 'img' && (!node.complete || node.naturalWidth <= 0)) {
+            pendingVisibleImages.push(node);
+            continue;
+        }
+        return 'media';
     }
     return null;
 };
 
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
     const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
-    const unsegmentedKind = textState.hasVisibleJapaneseText ? null : visibleUnsegmentedContentKind(doc);
+    const pendingVisibleImages = [];
+    const unsegmentedKind = textState.hasVisibleJapaneseText
+        ? null : visibleUnsegmentedContentKind(doc, pendingVisibleImages);
     return {
         ...textState,
+        pendingVisibleImages: unsegmentedKind === null ? pendingVisibleImages : [],
         hasVisibleSingleMedia: unsegmentedKind === 'media'
             && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
         hasRenderableContent: textState.hasVisibleJapaneseText || unsegmentedKind !== null,
@@ -11233,6 +11242,18 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        const revealLoadedImage = () => {
+            displayDocument.defaultView?.requestAnimationFrame(() => {
+                if (!isCurrentDidDisplay()) return;
+                const reason = 'didDisplay.visible-image-loaded';
+                const settled = this.#settleInitialDisplayFromVisibleContent(reason);
+                if (!isCurrentDidDisplay() || settled?.settled !== true) return;
+                if (document.body?.classList?.contains('loading')) {
+                    this.setLoadingIndicator(false, reason, { paintCommitted: true });
+                    markReaderRenderReady(reason);
+                }
+            });
+        };
         // Keep the loading cover up through the first paint opportunity after the
         // final paginator settle. Large books can spend another frame (or several
         // blocked frames) applying the column geometry; clearing synchronously here
@@ -11280,6 +11301,13 @@ class Reader {
             }
         }
         if (!isCurrentDidDisplay()) return;
+        for (const image of didDisplayVisibleContentState?.pendingVisibleImages || []) {
+            if (image.complete && image.naturalWidth > 0) {
+                revealLoadedImage();
+            } else {
+                image.addEventListener('load', revealLoadedImage, { once: true });
+            }
+        }
         this.hasReachedLoadingDidDisplayBoundary = true;
         try {
             const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;

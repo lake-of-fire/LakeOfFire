@@ -90,6 +90,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private let readAloudController: ReaderReadAloudController
     private let readAloudVoiceResolver: (String, String) -> AVSpeechSynthesisVoice?
     private var currentContentKey: String?
+    private var pendingRecordedAudioRestore: (contentKey: String, attemptID: UUID)?
     private var currentContentURL: URL?
     private var ttsUtterances = [ReaderTTSUtterance]()
     private var ttsSentenceIdentifierToIndex = [String: Int]()
@@ -328,15 +329,66 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// Primes controls from the local restore record without requesting autoplay.
+    @MainActor
+    @discardableResult
+    public func prepareInitialRestoreRecordedAudio(
+        contentKey: String,
+        contentURL: URL,
+        audioURLs: [URL],
+        pendingCommitFor attemptID: UUID? = nil
+    ) -> Bool {
+        guard !audioURLs.isEmpty,
+              currentContentKey == nil || currentContentKey == contentKey,
+              !isMediaPlayerPresented || playbackSource == .recordedAudio else {
+            return false
+        }
+        if currentContentKey != contentKey {
+            currentContentKey = contentKey
+            resetPlaybackStateForIncomingContent()
+        }
+        currentContentURL = contentURL
+        if self.audioURLs != audioURLs { self.audioURLs = audioURLs }
+        if !isMediaPlayerPresented {
+            transitionToRecordedAudioPresentation(reason: "initialReaderRestore")
+        }
+        pendingRecordedAudioRestore = attemptID.map { (contentKey, $0) }
+        return true
+    }
+
+    @MainActor
+    public func withdrawPendingRecordedAudioRestore(attemptID: UUID) {
+        guard let pendingRecordedAudioRestore, pendingRecordedAudioRestore.attemptID == attemptID else { return }
+        self.pendingRecordedAudioRestore = nil
+        guard pendingRecordedAudioRestore.contentKey == currentContentKey,
+              playbackSource == .recordedAudio, !isPlaying else { return }
+        currentContentKey = nil
+        currentContentURL = nil
+        closePlaybackPresentation()
+        audioURLs = []
+    }
+
     @MainActor
     public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
         let incomingContentKey = content.compoundKey
+        let restoresCurrentAudio = pendingRecordedAudioRestore?.contentKey == incomingContentKey
+            && currentContentKey == incomingContentKey
+            && currentContentURL?.matchesReaderURL(content.url) == true
+        pendingRecordedAudioRestore = nil
         if currentContentKey != incomingContentKey {
             currentContentKey = incomingContentKey
             resetPlaybackStateForIncomingContent()
         }
         currentContentURL = content.url
         let voiceAudioURLs = content.resolvedVoiceAudioURLs
+        if restoresCurrentAudio {
+            // The committed wrapper can temporarily lack audio metadata.
+            // Preserve both the admitted queue and any open/close choice.
+            if !voiceAudioURLs.isEmpty && voiceAudioURLs != audioURLs {
+                audioURLs = voiceAudioURLs
+            }
+            return
+        }
         if !newState.pageURL.isNativeReaderView, newState.pageURL.host != nil, !newState.pageURL.isFileURL {
             if voiceAudioURLs != audioURLs {
                 audioURLs = voiceAudioURLs

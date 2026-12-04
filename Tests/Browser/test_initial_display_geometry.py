@@ -108,6 +108,33 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
         self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
 
+    def test_delayed_opening_image_keeps_cover_until_it_is_loaded(self):
+        page = self.open_unsegmented_first_chapter(
+            "delayed-image",
+            '<img id="delayed-opening-image" alt="" width="80" height="80"/>',
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        page.evaluate("""src => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('delayed-opening-image').src = src;
+        }""", image_url)
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('delayed-opening-image');
+            return image.complete && image.naturalWidth > 0 && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)

@@ -578,6 +578,32 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertFalse(fixture.readerModeViewModel.isReaderModeLoading)
     }
 
+    func testInitialRestoreKeepsRecordedAudioAndDoesNotReopenADismissedPlayer() async throws {
+        let media = ReaderMediaPlayerViewModel(readAloudController: ReaderReadAloudController())
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/restored-audio"))
+        let audioURL = try XCTUnwrap(URL(string: "https://example.invalid/restored-audio.m4a"))
+        let content = HistoryRecord()
+        content.url = url
+        content.compoundKey = "restored-audio"
+        content.autoOpenMediaPlayer = true
+        var state = WebViewState.empty
+        state.pageURL = url
+
+        XCTAssertTrue(media.prepareInitialRestoreRecordedAudio(
+            contentKey: content.compoundKey, contentURL: url, audioURLs: [audioURL], pendingCommitFor: UUID()
+        ))
+        XCTAssertTrue(media.isMediaPlayerPresented)
+        XCTAssertFalse(media.isPlaying)
+        media.closePlaybackPresentation()
+        try await media.onNavigationCommitted(content: content, newState: state)
+        XCTAssertEqual(media.audioURLs, [audioURL])
+        XCTAssertFalse(media.isMediaPlayerPresented)
+
+        // An ordinary later commit does not inherit the restore marker.
+        try await media.onNavigationCommitted(content: content, newState: state)
+        XCTAssertTrue(media.audioURLs.isEmpty)
+    }
+
     func testCommitRevalidatesCachedSelectionAfterReaderCallback() async throws {
         for change in ["invalidated", "removed", "replacement", "lateFailureReplacement", "binding", "cancelled", "live"] {
             let fixture = makeReaderWebViewHandlerFixture()

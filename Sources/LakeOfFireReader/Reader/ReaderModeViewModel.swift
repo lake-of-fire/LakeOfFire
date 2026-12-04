@@ -1177,6 +1177,15 @@ private func trimmedNonEmptyReadabilityText(_ raw: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed
 }
 
+func rebuildCanonicalStoredReadabilityHTML(html: String, contentURL: URL, storedTitle: String?) -> String? {
+    rebuildCanonicalSnippetReadabilityHTML(
+        html: html,
+        contentURL: contentURL,
+        fallbackTitle: nil,
+        preferredTitle: storedTitle
+    )
+}
+
 func buildSnippetCanonicalReadabilityHTML(
     html: String,
     contentURL: URL,
@@ -1234,8 +1243,9 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     guard let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let extractedTitle = (try? document.getElementById("reader-title")?.text(trimAndNormaliseWhitespace: false))
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let extractedTitle = trimmedNonEmptyReadabilityText(
+        readerHeadingTextWithoutRuby(try? document.getElementById("reader-title"), trimAndNormaliseWhitespace: false)
+    )
     let extractedByline = (try? document.getElementById("reader-byline")?.text(trimAndNormaliseWhitespace: false))
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let extractedPublicationDate = (try? document.getElementById("reader-publication-date")?.text(trimAndNormaliseWhitespace: false))
@@ -1247,8 +1257,10 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     }
 
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(extractedTitle)
+        ?? extractedTitle
         ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby(try? document.getElementsByTag("h1").first()))
+        ?? trimmedNonEmptyReadabilityText(try? document.title())
         ?? ""
     let sanitizedTitle = sanitizeReadabilityFragment(resolvedTitle)
     let sanitizedByline = sanitizeReadabilityFragment(extractedByline ?? "")
@@ -3473,10 +3485,10 @@ public class ReaderModeViewModel: ObservableObject {
             let resolvedReadabilityHTML: String?
             let alreadyCanonical = hasCanonicalReadabilityMarkup(in: html)
             if alreadyCanonical {
-                resolvedReadabilityHTML = rebuildCanonicalSnippetReadabilityHTML(
+                resolvedReadabilityHTML = rebuildCanonicalStoredReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
-                    fallbackTitle: titleFromReadabilityHTML(html)
+                    storedTitle: content.title
                 )
             } else {
                 let publicationDateFallback: String?
