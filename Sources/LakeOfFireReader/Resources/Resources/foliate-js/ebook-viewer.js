@@ -1389,6 +1389,7 @@ const visibleUnsegmentedContentKind = (doc) => {
         },
     });
     const range = doc.createRange();
+    let hasPendingVisibleImage = false;
     for (let node = root; node; node = walker.nextNode()) {
         const text = node.nodeType === Node.TEXT_NODE;
         if (text ? !node.data.trim() : !node.matches(media)) continue;
@@ -1404,9 +1405,16 @@ const visibleUnsegmentedContentKind = (doc) => {
             if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
             ancestor = ancestor.parentElement;
         }
-        if (!ancestor) return text ? 'text' : 'media';
+        if (!ancestor) {
+            if (text) return 'text';
+            if (node.localName === 'img' && (!node.complete || node.naturalWidth <= 0)) {
+                hasPendingVisibleImage = true;
+                continue;
+            }
+            return 'media';
+        }
     }
-    return null;
+    return hasPendingVisibleImage ? 'pending-image' : null;
 };
 
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
@@ -1414,9 +1422,11 @@ const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = n
     const unsegmentedKind = textState.hasVisibleJapaneseText ? null : visibleUnsegmentedContentKind(doc);
     return {
         ...textState,
+        hasPendingVisibleImage: unsegmentedKind === 'pending-image',
         hasVisibleSingleMedia: unsegmentedKind === 'media'
             && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
-        hasRenderableContent: textState.hasVisibleJapaneseText || unsegmentedKind !== null,
+        hasRenderableContent: textState.hasVisibleJapaneseText
+            || (unsegmentedKind !== null && unsegmentedKind !== 'pending-image'),
     };
 };
 
@@ -11268,6 +11278,18 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
+            for (const image of displayDocument?.querySelectorAll?.('img') || []) {
+                if (image.complete && image.naturalWidth > 0) continue;
+                image.addEventListener('load', () => {
+                    const frameWindow = displayDocument?.defaultView;
+                    frameWindow?.requestAnimationFrame?.(() => {
+                        if (!isCurrentDidDisplay()) return;
+                        this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-loaded');
+                    });
+                }, { once: true });
+            }
+        }
         // Keep the loading cover up through the first paint opportunity after the
         // final paginator settle. Large books can spend another frame (or several
         // blocked frames) applying the column geometry; clearing synchronously here
