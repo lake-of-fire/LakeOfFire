@@ -1324,6 +1324,29 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
 const isPendingDisplayImage = image => image.complete !== true
     || (image.naturalWidth <= 0 && !image.currentSrc);
 
+// SVG image geometry is present before its external resource is decoded. Keep the
+// element identity and resolved href together so a stale completion cannot attest a
+// replacement resource on the same page.
+const decodedVisibleSVGImageSources = new WeakMap();
+const visibleSVGImageResourceKey = (image) => {
+    const href = image.getAttribute('href')
+        || image.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+        || image.href?.baseVal
+        || '';
+    if (!href.trim()) return '';
+    try {
+        return new URL(href, image.baseURI).href;
+    } catch {
+        return href;
+    }
+};
+const visibleSVGImageReadiness = (image) => {
+    const resourceKey = visibleSVGImageResourceKey(image);
+    if (!resourceKey) return null;
+    const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
+    return state?.href === resourceKey ? state : null;
+};
+
 // Cover illustrations and unsegmented title pages still settle the initial display.
 const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
     const root = doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
@@ -1374,6 +1397,16 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
         if (ancestor) continue;
         if (isText) return 'text';
         if (pendingImage) {
+            pendingVisibleImages.push(node);
+            continue;
+        }
+        if (node.localName === 'image' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
+            const resourceKey = visibleSVGImageResourceKey(node);
+            const readiness = visibleSVGImageReadiness(node);
+            if (resourceKey && (
+                decodedVisibleSVGImageSources.get(node) === resourceKey
+                || (typeof node.decode !== 'function' && readiness?.status === 'loaded')
+            )) return 'media';
             pendingVisibleImages.push(node);
             continue;
         }
@@ -11253,10 +11286,9 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
-        const revealSettledImage = () => {
+        const revealSettledImage = (reason = 'didDisplay.visible-image-settled') => {
             displayDocument.defaultView?.requestAnimationFrame(() => {
                 if (!isCurrentDidDisplay()) return;
-                const reason = 'didDisplay.visible-image-settled';
                 const settled = this.#settleInitialDisplayFromVisibleContent(reason);
                 if (!isCurrentDidDisplay() || settled?.settled !== true) return;
                 if (document.body?.classList?.contains('loading')) {
@@ -11313,17 +11345,99 @@ class Reader {
         }
         if (!isCurrentDidDisplay()) return;
         for (const image of didDisplayVisibleContentState?.pendingVisibleImages || []) {
-            if (!isPendingDisplayImage(image)) {
-                revealSettledImage();
+            if (image.localName === 'img') {
+                if (!isPendingDisplayImage(image)) {
+                    revealSettledImage();
+                    continue;
+                }
+                const settle = () => {
+                    image.removeEventListener('load', settle);
+                    image.removeEventListener('error', settle);
+                    revealSettledImage();
+                };
+                image.addEventListener('load', settle, { once: true });
+                image.addEventListener('error', settle, { once: true });
                 continue;
             }
-            const settle = () => {
-                image.removeEventListener('load', settle);
-                image.removeEventListener('error', settle);
+            if (image.localName !== 'image' || image.namespaceURI !== 'http://www.w3.org/2000/svg') continue;
+            const expectedResourceKey = visibleSVGImageResourceKey(image);
+            let completionScheduled = false;
+            const revealOwnedSVGResource = (state = null) => {
+                if (completionScheduled) return true;
+                if (!isCurrentDidDisplay()) return false;
+                const currentResourceKey = visibleSVGImageResourceKey(image);
+                if (!currentResourceKey || (expectedResourceKey && currentResourceKey !== expectedResourceKey)) return false;
+                if (state && state.href === currentResourceKey && state.status === 'error') {
+                    completionScheduled = true;
+                    revealSettledImage('didDisplay.visible-svg-image-error');
+                    return true;
+                }
+                if (state && (state.href !== currentResourceKey || state.status !== 'loaded')) return false;
+                completionScheduled = true;
+                decodedVisibleSVGImageSources.set(image, currentResourceKey);
                 revealSettledImage();
+                return true;
             };
-            image.addEventListener('load', settle, { once: true });
-            image.addEventListener('error', settle, { once: true });
+            const readiness = displayDocument.defaultView?.__manabiSVGImageReadiness;
+            const capturedState = readiness?.stateFor?.(image);
+            const currentResourceKey = visibleSVGImageResourceKey(image);
+            if (capturedState?.href === currentResourceKey && capturedState.status === 'error') {
+                revealOwnedSVGResource(capturedState);
+                continue;
+            }
+            if (typeof image.decode === 'function') {
+                if (!expectedResourceKey) {
+                    if (typeof readiness?.observe === 'function') {
+                        const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                        displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                    } else {
+                        const handleDisplayedResource = event => {
+                            if (event.isTrusted !== true) return;
+                            const href = visibleSVGImageResourceKey(image);
+                            if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
+                            image.removeEventListener('load', handleDisplayedResource);
+                            image.removeEventListener('error', handleDisplayedResource);
+                            revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+                        };
+                        image.addEventListener('load', handleDisplayedResource);
+                        image.addEventListener('error', handleDisplayedResource);
+                    }
+                    continue;
+                }
+                try {
+                    Promise.resolve(image.decode()).then(
+                        revealOwnedSVGResource,
+                        () => revealSettledImage('didDisplay.visible-svg-image-error')
+                    );
+                } catch (_error) {
+                    revealSettledImage('didDisplay.visible-svg-image-error');
+                }
+                continue;
+            }
+            if (capturedState?.href === currentResourceKey && capturedState.status === 'loaded') {
+                revealOwnedSVGResource(capturedState);
+                continue;
+            }
+            if (typeof readiness?.observe === 'function') {
+                const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                continue;
+            }
+
+            // Older WebKit versions may not expose SVGImageElement.decode(). Only
+            // the displayed SVG element's own completion event can attest its
+            // request; a second HTML image request can have different credentials,
+            // referrer, or cache outcome and must not release this cover.
+            const handleDisplayedResource = event => {
+                if (event.isTrusted !== true) return;
+                const href = visibleSVGImageResourceKey(image);
+                if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
+                image.removeEventListener('load', handleDisplayedResource);
+                image.removeEventListener('error', handleDisplayedResource);
+                revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+            };
+            image.addEventListener('load', handleDisplayedResource);
+            image.addEventListener('error', handleDisplayedResource);
         }
         this.hasReachedLoadingDidDisplayBoundary = true;
         try {

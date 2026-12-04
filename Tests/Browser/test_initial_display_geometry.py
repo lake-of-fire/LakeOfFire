@@ -1,5 +1,9 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
+import base64
 import unittest
+from threading import Event
+from pathlib import Path
+import textwrap
 import test_book_endcap_shell as shell
 from browser_wait import wait_for_reader
 
@@ -28,7 +32,51 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
-    def open_unsegmented_first_chapter(self, name, markup):
+    def defer_image_response(self, path, status, content_type, body, *, released=False):
+        requested = Event()
+        release = Event()
+        if released:
+            release.set()
+        fixtures = getattr(self.server, "image_fixtures", {})
+        self.server.image_fixtures = fixtures
+        fixtures[path] = (requested, release, status, content_type, body)
+        self.addCleanup(fixtures.pop, path, None)
+        self.addCleanup(release.set)
+        return requested, release
+
+    @staticmethod
+    def no_decode_svg_readiness_init_script():
+        swift_path = shell.ROOT / "Sources/LakeOfFireReader/Reader/ReaderWebMediaBridge.swift"
+        source = swift_path.read_text()
+        marker = "private static let svgImageReadinessScript = #\"\"\"\n"
+        start = source.index(marker) + len(marker)
+        end = source.index("\n    \"\"\"#", start)
+        script = textwrap.dedent(source[start:end])
+        native_route_guard = (
+            "if (url.protocol !== 'ebook:' || url.hostname !== 'ebook' "
+            "|| url.pathname !== '/processed-section') return;"
+        )
+        if native_route_guard not in script:
+            raise AssertionError("SVG bootstrap native-route guard changed")
+        script = script.replace(native_route_guard, "")
+        disable_decode = """(() => {
+            const prototype = globalThis.SVGImageElement?.prototype;
+            if (prototype) Object.defineProperty(prototype, 'decode', { configurable: true, value: undefined });
+        })();"""
+        return disable_decode + script
+
+    def delayed_image_response(self, path, *, status=200, content_type="image/png", body=None, released=False):
+        if body is None:
+            body = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+                "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+            )
+        requested, release = self.defer_image_response(
+            path, status, content_type, body, released=released
+        )
+        return requested, release, f"http://127.0.0.1:{self.server.server_port}{path}"
+
+    def open_unsegmented_first_chapter(self, name, markup, additional_init_script=""):
         def chapter(chapter_name):
             if chapter_name == "two":
                 return shell.prepared_chapter(chapter_name)
@@ -44,7 +92,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.addCleanup(self.server.epub_fixtures.pop, path)
         page = self.browser.new_page(viewport={"width": 390, "height": 844})
         self.addCleanup(page.close)
-        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
+        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE + additional_init_script)
         origin = f"http://127.0.0.1:{self.server.server_port}"
         page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
@@ -176,6 +224,150 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             "reader.view.renderer.getContents()[0].doc.getElementById('opening-image').naturalWidth > 0"
         ), expect_decoded)
         return page
+    def test_delayed_svg_image_keeps_cover_until_decode(self):
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        decode_gate = """(() => {
+            const prototype = globalThis.SVGImageElement?.prototype;
+            if (!prototype) return;
+            const originalDecode = prototype.decode;
+            prototype.decode = function(...args) {
+                if (this.id !== 'delayed-opening-svg-image') {
+                    return typeof originalDecode === 'function'
+                        ? originalDecode.apply(this, args) : Promise.resolve();
+                }
+                const image = this;
+                window.__manabiSVGDecodeStarted = true;
+                if (!window.__manabiSVGDecodePromise) {
+                    window.__manabiSVGDecodePromise = new Promise((resolve, reject) => {
+                        window.__manabiReleaseSVGDecode = () => {
+                            if (typeof originalDecode !== 'function') {
+                                resolve();
+                                return;
+                            }
+                            originalDecode.apply(image, args).then(resolve, reject);
+                        };
+                    });
+                }
+                return window.__manabiSVGDecodePromise;
+            };
+        })();"""
+        markup = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            f'<image id="delayed-opening-svg-image" width="80" height="80" href="{image_url}"/>'
+            '</svg>'
+        )
+        page = self.open_unsegmented_first_chapter(
+            "delayed-svg-image", markup, additional_init_script=decode_gate
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary")
+        wait_for_reader(page, "reader.view.renderer.getContents()[0].doc.defaultView.__manabiSVGDecodeStarted === true")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+
+        page.evaluate("reader.view.renderer.getContents()[0].doc.defaultView.__manabiReleaseSVGDecode()")
+        wait_for_reader(page, """reader.initialDisplaySettled
+            && document.documentElement.dataset.mnbReaderRenderReady === '1'
+            && !document.body.classList.contains('loading')""")
+
+    def test_no_decode_svg_readiness_tracks_delayed_displayed_element(self):
+        requested, release, image_url = self.delayed_image_response('/fixtures/no-decode-delayed.svg.png')
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-delayed-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<image id="delayed-opening-svg-image" width="80" height="80"/>'
+            '</svg>',
+            additional_init_script=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertFalse(page.evaluate('reader.initialDisplaySettled'))
+        page.evaluate("""src => {
+            const image = reader.view.renderer.getContents()[0].doc.getElementById('delayed-opening-svg-image');
+            image.setAttribute('href', src);
+        }""", image_url)
+        self.assertTrue(requested.wait(timeout=5), "the displayed SVG resource request did not start")
+        page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('delayed-opening-svg-image');
+            image.dispatchEvent(new Event('load'));
+        }""")
+        self.assertIsNone(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('delayed-opening-svg-image')
+            );
+        }"""), "an untrusted synthetic load must not populate SVG readiness")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('delayed-opening-svg-image');
+            const state = doc.defaultView.__manabiSVGImageReadiness.stateFor(image);
+            return state?.status === 'loaded' && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+
+    def test_no_decode_svg_readiness_recognizes_cached_displayed_element(self):
+        requested, _release, image_url = self.delayed_image_response(
+            '/fixtures/no-decode-cached.svg.png', released=True
+        )
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-cached-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            f'<image id="cached-opening-svg-image" width="80" height="80" href="{image_url}"/>'
+            '</svg>',
+            additional_init_script=self.no_decode_svg_readiness_init_script(),
+        )
+        self.assertTrue(requested.wait(timeout=5), "the cached SVG resource request did not start")
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('cached-opening-svg-image');
+            const state = doc.defaultView.__manabiSVGImageReadiness.stateFor(image);
+            return state?.status === 'loaded' && reader.initialDisplaySettled
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+                && !document.body.classList.contains('loading');
+        })()""")
+
+    def test_no_decode_broken_svg_stays_fenced_until_visible_text_fallback(self):
+        requested, release, image_url = self.delayed_image_response(
+            '/fixtures/no-decode-broken.svg.png', status=404, body=b'', released=True
+        )
+        page = self.open_unsegmented_first_chapter(
+            "no-decode-broken-svg-image",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<image id="broken-opening-svg-image" width="80" height="80"/>'
+            '</svg><p id="svg-text-fallback" style="display:none">日本語の本文</p>',
+            additional_init_script=self.no_decode_svg_readiness_init_script(),
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        page.evaluate("""src => {
+            const image = reader.view.renderer.getContents()[0].doc.getElementById('broken-opening-svg-image');
+            image.setAttribute('href', src);
+        }""", image_url)
+        self.assertTrue(requested.wait(timeout=5), "the broken SVG resource request did not start")
+        release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('broken-opening-svg-image');
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(image)?.status === 'error';
+        })()""")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+        page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            doc.getElementById('svg-text-fallback').style.display = 'block';
+            reader.settleInitialDisplayFromVisibleContent('test-svg-error-text-fallback');
+        }""")
+        wait_for_reader(page, """reader.initialDisplaySettled
+            && document.documentElement.dataset.mnbReaderRenderReady === '1'
+            && !document.body.classList.contains('loading')""")
 
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
