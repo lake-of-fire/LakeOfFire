@@ -28,7 +28,7 @@ DISPLAY_COMPLETION_BRIDGE = """
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
 
-    def open_unsegmented_first_chapter(self, name, markup):
+    def open_unsegmented_first_chapter(self, name, markup, additional_init_script=""):
         def chapter(chapter_name):
             if chapter_name == "two":
                 return shell.prepared_chapter(chapter_name)
@@ -44,7 +44,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.addCleanup(self.server.epub_fixtures.pop, path)
         page = self.browser.new_page(viewport={"width": 390, "height": 844})
         self.addCleanup(page.close)
-        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE)
+        page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE + additional_init_script)
         origin = f"http://127.0.0.1:{self.server.server_port}"
         page.goto(f"{origin}/load/viewer-assets/foliate-js/ebook-viewer.html")
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
@@ -134,6 +134,56 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
                 && !document.body.classList.contains('loading');
         })()""")
+
+    def test_delayed_svg_image_keeps_cover_until_decode(self):
+        image_url = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
+            "ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=="
+        )
+        decode_gate = """(() => {
+            const prototype = globalThis.SVGImageElement?.prototype;
+            if (!prototype) return;
+            const originalDecode = prototype.decode;
+            prototype.decode = function(...args) {
+                if (this.id !== 'delayed-opening-svg-image') {
+                    return typeof originalDecode === 'function'
+                        ? originalDecode.apply(this, args) : Promise.resolve();
+                }
+                const image = this;
+                window.__manabiSVGDecodeStarted = true;
+                if (!window.__manabiSVGDecodePromise) {
+                    window.__manabiSVGDecodePromise = new Promise((resolve, reject) => {
+                        window.__manabiReleaseSVGDecode = () => {
+                            if (typeof originalDecode !== 'function') {
+                                resolve();
+                                return;
+                            }
+                            originalDecode.apply(image, args).then(resolve, reject);
+                        };
+                    });
+                }
+                return window.__manabiSVGDecodePromise;
+            };
+        })();"""
+        markup = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            f'<image id="delayed-opening-svg-image" width="80" height="80" href="{image_url}"/>'
+            '</svg>'
+        )
+        page = self.open_unsegmented_first_chapter(
+            "delayed-svg-image", markup, additional_init_script=decode_gate
+        )
+        wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary")
+        wait_for_reader(page, "reader.view.renderer.getContents()[0].doc.defaultView.__manabiSVGDecodeStarted === true")
+        self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
+        self.assertFalse(page.evaluate("reader.initialDisplaySettled"))
+        self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
+
+        page.evaluate("reader.view.renderer.getContents()[0].doc.defaultView.__manabiReleaseSVGDecode()")
+        wait_for_reader(page, """reader.initialDisplaySettled
+            && document.documentElement.dataset.mnbReaderRenderReady === '1'
+            && !document.body.classList.contains('loading')""")
 
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
