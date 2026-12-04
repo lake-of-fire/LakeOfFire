@@ -18,8 +18,8 @@ const classStart = source.indexOf('class Reader {')
 const classEnd = source.indexOf('\n}\n', classStart)
 const readerClass = source.slice(classStart, classEnd)
 
-function fixture({ realCoordinator = false, onControl } = {}) {
-    const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = []
+function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false } = {}) {
+    const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = [], fractionSchedulers = []
     const lifecycle = new EventTarget()
     let coordinatorSequence = 0, timerSequence = 0
     const doc = { location: { href: 'ebook://fixture/chapter.xhtml' }, defaultView: {}, body: {} }
@@ -48,7 +48,24 @@ function fixture({ realCoordinator = false, onControl } = {}) {
         refreshCommittedVisibleMarkReadState,
         committedVisibleMarkReadStateIsPresented,
         captureVisibleMarkReadNavigation,
-        debounce: callback => callback,
+        debounce: (callback, delay) => {
+            if (deferFractionNavigation && delay === 250) {
+                const scheduled = (...args) => { scheduled.pending = args }
+                scheduled.pending = null
+                scheduled.cancel = () => { scheduled.pending = null }
+                scheduled.flush = () => {
+                    const args = scheduled.pending
+                    scheduled.pending = null
+                    if (args) callback(...args)
+                }
+                fractionSchedulers.push(scheduled)
+                return scheduled
+            }
+            const scheduled = (...args) => callback(...args)
+            scheduled.cancel = () => {}
+            return scheduled
+        },
+        runWithNavigationIntent: async (_intent, operation) => operation(),
         applyStoredChromeInsets() {},
         NavigationHUD: class { refreshAuxiliaryLayout() {} },
         createNativeMarkReadRequestCoordinator: options => realCoordinator
@@ -130,11 +147,12 @@ function fixture({ realCoordinator = false, onControl } = {}) {
     const reader = new Reader()
     context.reader = reader
     // Startup adapter for the actual shipping native scrub entrypoint.
-    vm.runInContext(source.slice(source.indexOf('window.manabiBeginReaderProgressScrub ='),
-        source.indexOf('\nwindow.manabiEndReaderProgressScrub =')), context)
+    vm.runInContext(source.slice(source.indexOf('const readerProgressScrubDocuments = new WeakMap();'),
+        source.indexOf('\nwindow.manabiTriggerReaderRelocateJump =')), context)
     reader.view = { renderer: { displayedIndex: 0, getContents: () => [{ index: 0, doc }] },
         goRight: async () => { moves.push('right'); return true },
-        goLeft: async () => { moves.push('left'); return true } }
+        goLeft: async () => { moves.push('left'); return true },
+        goToFraction: async fraction => { moves.push(`fraction:${fraction}`); return true } }
     reader.refreshNativeLookupHitTargets = () => {}
     const state = (sentence, isRead = false) => ({ id: 'visible-screen', isRead,
         payload: { stableIdentityVersion: 1, segments: [{ stableSegmentID: `${sentence}-segment`,
@@ -154,7 +172,28 @@ function fixture({ realCoordinator = false, onControl } = {}) {
         reader.testRender('fixture-current-page')
     }
     return { reader, Reader, packets, requests, controls, attributes, seedPage, installPage, visibleRange,
-        context, doc, timers, moves, lifecycle, retireNavigation }
+        context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers }
+}
+
+function installProgressScrubHUD(reader) {
+    const endings = []
+    reader.navHUD = {
+        scrubSession: null,
+        endings,
+        getCurrentLocationDescriptor: () => ({ fraction: 0.2 }),
+        _descriptorFromFraction: fraction => ({ fraction }),
+        beginProgressScrubSession() {
+            this.scrubSession = { active: true }
+        },
+        endProgressScrubSession(descriptor, options) {
+            endings.push({ session: this.scrubSession, descriptor, options })
+            if (this.scrubSession) this.scrubSession.active = false
+            this.scrubSession = null
+        },
+        requestExplicitRelocateHistoryMutation: () => ({ relocationID: 'scrub-release' }),
+        cancelExplicitRelocateHistoryMutation() {},
+    }
+    return reader.navHUD
 }
 
 function bookRuntimeFixture(f) {
@@ -1346,4 +1385,60 @@ test('grabbing native progress scrub without movement revokes old Mark movement 
     const afterBegin = captureVisibleMarkReadNavigation(f.doc)
     assert.equal(f.context.manabiBeginReaderProgressScrub(), true)
     assert.equal(afterBegin(), true, 'A duplicate begin does not become a new navigation intent')
+})
+
+test('a stale scrub owner cannot cancel or end its successor session', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet-old'), true)
+    const oldSession = hud.scrubSession
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet-new'), true)
+    const successor = hud.scrubSession
+    assert.notEqual(successor, oldSession)
+    assert.equal(hud.endings.length, 1)
+    assert.equal(hud.endings[0].options.cancel, true)
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.75, 'sheet-new'), true)
+    const scheduler = f.fractionSchedulers[0]
+    assert.deepEqual(scheduler.pending, [0.75, successor])
+
+    assert.equal(f.context.manabiCancelScheduledReaderFractionGoTo('sheet-old'), false)
+    assert.equal(await f.context.manabiEndReaderProgressScrub(0.8, false, 'sheet-old'), false)
+    assert.equal(hud.scrubSession, successor)
+    assert.equal(successor.active, true)
+    assert.deepEqual(scheduler.pending, [0.75, successor])
+    assert.deepEqual(f.moves, [])
+
+    assert.equal(await f.context.manabiEndReaderProgressScrub(null, true, 'sheet-new'), true)
+    assert.equal(hud.scrubSession, null)
+    assert.equal(scheduler.pending, null)
+})
+
+test('a queued scrub fraction is discarded after its Reader view is replaced', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    const originalView = f.reader.view
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet-owner'), true)
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.8, 'sheet-owner'), true)
+    const scheduler = f.fractionSchedulers[0]
+    assert.deepEqual(scheduler.pending, [0.8, hud.scrubSession])
+
+    f.reader.view = { goToFraction: async fraction => { f.moves.push(`replacement:${fraction}`); return true } }
+    scheduler.flush()
+
+    assert.notEqual(f.reader.view, originalView)
+    assert.deepEqual(f.moves, [])
+    assert.equal(f.context.manabiCancelScheduledReaderFractionGoTo('sheet-owner'), false)
+    assert.equal(await f.context.manabiEndReaderProgressScrub(0.8, false, 'sheet-owner'), false)
+    assert.equal(hud.scrubSession.active, true)
+})
+
+test('legacy tokenless scrub calls continue to work with an unowned session', async () => {
+    const f = fixture()
+    const hud = installProgressScrubHUD(f.reader)
+    assert.equal(f.context.manabiBeginReaderProgressScrub(), true)
+    assert.equal(hud.scrubSession.ownerID, null)
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.5), true)
+    assert.equal(f.context.manabiCancelScheduledReaderFractionGoTo(), true)
+    assert.equal(await f.context.manabiEndReaderProgressScrub(null, true), true)
+    assert.equal(hud.scrubSession, null)
 })
