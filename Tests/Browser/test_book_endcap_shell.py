@@ -7,7 +7,7 @@ from io import BytesIO
 from html import escape
 from urllib.parse import quote
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 import json
 import os
 import re
@@ -86,6 +86,19 @@ class Handler(SimpleHTTPRequestHandler):
             if '..' not in relative.parts: return str(ASSETS / relative)
         return super().translate_path(path)
     def do_GET(self):
+        image_fixture = getattr(self.server, 'image_fixtures', {}).get(self.path)
+        if image_fixture is not None:
+            requested, release, status, content_type, body = image_fixture
+            requested.set()
+            if not release.wait(timeout=10):
+                self.send_error(504)
+                return
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         fixture = getattr(self.server, 'epub_fixtures', {}).get(self.path)
         if self.path == '/fixture.epub' or fixture is not None:
             data = fixture if fixture is not None else make_epub(); self.send_response(200)
