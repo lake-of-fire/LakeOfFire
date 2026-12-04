@@ -11375,8 +11375,16 @@ class Reader {
                         const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
                         displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
                     } else {
-                        image.addEventListener('load', () => revealOwnedSVGResource(), { once: true });
-                        image.addEventListener('error', () => revealLoadedImage('didDisplay.visible-svg-image-error'), { once: true });
+                        const handleDisplayedResource = event => {
+                            if (event.isTrusted !== true) return;
+                            const href = visibleSVGImageResourceKey(image);
+                            if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
+                            image.removeEventListener('load', handleDisplayedResource);
+                            image.removeEventListener('error', handleDisplayedResource);
+                            revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+                        };
+                        image.addEventListener('load', handleDisplayedResource);
+                        image.addEventListener('error', handleDisplayedResource);
                     }
                     continue;
                 }
@@ -11404,8 +11412,16 @@ class Reader {
             // the displayed SVG element's own completion event can attest its
             // request; a second HTML image request can have different credentials,
             // referrer, or cache outcome and must not release this cover.
-            image.addEventListener('load', revealOwnedSVGResource, { once: true });
-            image.addEventListener('error', () => revealLoadedImage('didDisplay.visible-svg-image-error'), { once: true });
+            const handleDisplayedResource = event => {
+                if (event.isTrusted !== true) return;
+                const href = visibleSVGImageResourceKey(image);
+                if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
+                image.removeEventListener('load', handleDisplayedResource);
+                image.removeEventListener('error', handleDisplayedResource);
+                revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+            };
+            image.addEventListener('load', handleDisplayedResource);
+            image.addEventListener('error', handleDisplayedResource);
         }
         this.hasReachedLoadingDidDisplayBoundary = true;
         try {

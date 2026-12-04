@@ -250,6 +250,17 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             image.setAttribute('href', src);
         }""", image_url)
         self.assertTrue(requested.wait(timeout=5), "the displayed SVG resource request did not start")
+        page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.getElementById('delayed-opening-svg-image');
+            image.dispatchEvent(new Event('load'));
+        }""")
+        self.assertIsNone(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.defaultView.__manabiSVGImageReadiness.stateFor(
+                doc.getElementById('delayed-opening-svg-image')
+            );
+        }"""), "an untrusted synthetic load must not populate SVG readiness")
         self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
         release.set()
         wait_for_reader(page, """(() => {

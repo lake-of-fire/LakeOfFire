@@ -417,6 +417,7 @@ public enum ReaderWebMediaBridge {
             return () => callbacks.delete(callback);
         };
         const capture = event => {
+            if (event.isTrusted !== true) return;
             if (processedEvents.has(event)) return;
             processedEvents.add(event);
             const image = event.target;
