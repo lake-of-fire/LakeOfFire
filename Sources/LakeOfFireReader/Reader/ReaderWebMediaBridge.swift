@@ -362,10 +362,83 @@ public enum ReaderWebMediaBridge {
         MainActor.assumeIsolated {
             [
                 WebViewUserScript(source: mediaBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page),
+                WebViewUserScript(source: svgImageReadinessScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page),
                 ReaderYoutubeCaptionsUserScript.userScript,
             ]
         }
     }
+
+    // The EPUB renderer emits its document-load callback after the chapter iframe's
+    // load event, which can follow SVG image completion. Capture the original image
+    // element's event at document start so the first-display probe can distinguish a
+    // cached success from geometry alone without issuing a second resource request.
+    private static let svgImageReadinessScript = #"""
+    (() => {
+        let url;
+        try { url = new URL(window.location.href); } catch { return; }
+        if (url.protocol !== 'ebook:' || url.hostname !== 'ebook' || url.pathname !== '/processed-section') return;
+
+        const svgNamespace = 'http://www.w3.org/2000/svg';
+        const states = new WeakMap();
+        const listeners = new WeakMap();
+        const keyFor = image => {
+            const href = image.getAttribute('href')
+                || image.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+                || image.href?.baseVal
+                || '';
+            if (!href.trim()) return '';
+            try { return new URL(href, document.baseURI).href; }
+            catch { return href; }
+        };
+        const stateFor = image => {
+            if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace) return null;
+            const state = states.get(image);
+            return state && state.href === keyFor(image) ? state : null;
+        };
+        const observe = (image, callback) => {
+            if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || typeof callback !== 'function') {
+                return () => {};
+            }
+            const state = stateFor(image);
+            if (state) {
+                callback(state);
+                return () => {};
+            }
+            let callbacks = listeners.get(image);
+            if (!callbacks) {
+                callbacks = new Set();
+                listeners.set(image, callbacks);
+            }
+            callbacks.add(callback);
+            const current = stateFor(image);
+            if (current) callback(current);
+            return () => callbacks.delete(callback);
+        };
+        const capture = event => {
+            const image = event.target;
+            if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace) return;
+            const href = keyFor(image);
+            if (!href) return;
+            const state = Object.freeze({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+            states.set(image, state);
+            const callbacks = listeners.get(image);
+            let completed = false;
+            for (const callback of callbacks || []) {
+                try {
+                    if (callback(state) === true) completed = true;
+                } catch {}
+            }
+            if (completed) listeners.delete(image);
+        };
+        document.addEventListener('load', capture, true);
+        document.addEventListener('error', capture, true);
+        Object.defineProperty(window, '__manabiSVGImageReadiness', {
+            configurable: false,
+            enumerable: false,
+            value: Object.freeze({ stateFor, observe }),
+        });
+    })();
+    """#
 
     static func decode(message: WebViewMessage) -> ReaderWebMediaBridgeMessage? {
         guard let payload = message.body as? [String: Any] else {

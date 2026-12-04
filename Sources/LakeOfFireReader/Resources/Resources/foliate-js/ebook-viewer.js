@@ -1337,6 +1337,12 @@ const visibleSVGImageResourceKey = (image) => {
         return href;
     }
 };
+const visibleSVGImageReadiness = (image) => {
+    const resourceKey = visibleSVGImageResourceKey(image);
+    if (!resourceKey) return null;
+    const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
+    return state?.href === resourceKey ? state : null;
+};
 
 // Cover illustrations and unsegmented title pages still settle the initial display.
 const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
@@ -1385,7 +1391,11 @@ const visibleUnsegmentedContentKind = (doc, pendingVisibleImages) => {
         }
         if (node.localName === 'image' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
             const resourceKey = visibleSVGImageResourceKey(node);
-            if (resourceKey && decodedVisibleSVGImageSources.get(node) === resourceKey) return 'media';
+            const readiness = visibleSVGImageReadiness(node);
+            if (resourceKey && (
+                decodedVisibleSVGImageSources.get(node) === resourceKey
+                || (typeof node.decode !== 'function' && readiness?.status === 'loaded')
+            )) return 'media';
             pendingVisibleImages.push(node);
             continue;
         }
@@ -11334,17 +11344,42 @@ class Reader {
                 continue;
             }
             if (image.localName !== 'image' || image.namespaceURI !== 'http://www.w3.org/2000/svg') continue;
-            const resourceKey = visibleSVGImageResourceKey(image);
-            if (!resourceKey) continue;
+            const expectedResourceKey = visibleSVGImageResourceKey(image);
             let completionScheduled = false;
-            const revealOwnedSVGResource = () => {
-                if (completionScheduled || !isCurrentDidDisplay()) return;
-                if (visibleSVGImageResourceKey(image) !== resourceKey) return;
+            const revealOwnedSVGResource = (state = null) => {
+                if (completionScheduled) return true;
+                if (!isCurrentDidDisplay()) return false;
+                const currentResourceKey = visibleSVGImageResourceKey(image);
+                if (!currentResourceKey || (expectedResourceKey && currentResourceKey !== expectedResourceKey)) return false;
+                if (state && state.href === currentResourceKey && state.status === 'error') {
+                    completionScheduled = true;
+                    revealLoadedImage('didDisplay.visible-svg-image-error');
+                    return true;
+                }
+                if (state && (state.href !== currentResourceKey || state.status !== 'loaded')) return false;
                 completionScheduled = true;
-                decodedVisibleSVGImageSources.set(image, resourceKey);
+                decodedVisibleSVGImageSources.set(image, currentResourceKey);
                 revealLoadedImage();
+                return true;
             };
+            const readiness = displayDocument.defaultView?.__manabiSVGImageReadiness;
+            const capturedState = readiness?.stateFor?.(image);
+            const currentResourceKey = visibleSVGImageResourceKey(image);
+            if (capturedState?.href === currentResourceKey && capturedState.status === 'error') {
+                revealOwnedSVGResource(capturedState);
+                continue;
+            }
             if (typeof image.decode === 'function') {
+                if (!expectedResourceKey) {
+                    if (typeof readiness?.observe === 'function') {
+                        const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                        displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                    } else {
+                        image.addEventListener('load', () => revealOwnedSVGResource(), { once: true });
+                        image.addEventListener('error', () => revealLoadedImage('didDisplay.visible-svg-image-error'), { once: true });
+                    }
+                    continue;
+                }
                 try {
                     Promise.resolve(image.decode()).then(
                         revealOwnedSVGResource,
@@ -11353,6 +11388,15 @@ class Reader {
                 } catch (_error) {
                     revealLoadedImage('didDisplay.visible-svg-image-error');
                 }
+                continue;
+            }
+            if (capturedState?.href === currentResourceKey && capturedState.status === 'loaded') {
+                revealOwnedSVGResource(capturedState);
+                continue;
+            }
+            if (typeof readiness?.observe === 'function') {
+                const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
                 continue;
             }
 
