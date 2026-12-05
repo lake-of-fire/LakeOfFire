@@ -1489,6 +1489,12 @@
                     pointer-events: none !important;
                     cursor: default !important;
                 }
+                body[data-slide-pages] .side-nav {
+                    touch-action: pan-y pinch-zoom;
+                }
+                body[data-slide-pages] .side-nav .icon {
+                    display: none !important;
+                }
                 body[data-mnb-lookup-popover-presented="true"] #btn-scroll-left,
                 body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right {
                     display: none !important;

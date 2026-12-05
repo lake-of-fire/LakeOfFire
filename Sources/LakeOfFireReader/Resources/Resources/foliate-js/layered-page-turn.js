@@ -190,6 +190,8 @@ export class LayeredPageTurnController {
         this.progress = 0
         this.direction = 1
         this.bind(renderer, this.lifetime.signal)
+        this.sideNavs = new Set(this.env.document?.querySelectorAll?.('.side-nav') ?? [])
+        for (const nav of this.sideNavs) this.bind(nav, this.lifetime.signal)
         renderer.addEventListener('document-committed', () => this.bindDocument(), { signal: this.lifetime.signal })
         // An unclaimed mouse press has no capture. Its release can land on
         // surrounding chrome instead of either reader input surface.
@@ -212,6 +214,10 @@ export class LayeredPageTurnController {
     width() { return Math.max(1, this.renderer.getBoundingClientRect().width) }
     selected() { return !!this.renderer.getContents()[0]?.doc?.getSelection()?.toString() }
     inputControl(target) {
+        if (this.sideNavs.size) {
+            const nav = target?.closest?.('.side-nav')
+            if (nav && this.sideNavs.has(nav)) return false
+        }
         return !!target?.closest?.('button, input, textarea, select, [contenteditable], video, audio')
     }
     capturePointer(target, pointerId) {
@@ -448,7 +454,8 @@ export class LayeredPageTurnController {
                 return null
             })
         }
-        this.prepared?.update(this.progress)
+        if (this.prepared) this.prepared.update(this.progress)
+        else if (this.pending) this.renderer.paintPendingPageTurn?.(direction, this.progress)
     }
     interrupt() {
         this.env.cancelAnimationFrame(this.frame)

@@ -1047,3 +1047,63 @@ test('rubber-band edge turn paints resistance and always snaps back without comm
     assert.equal(f.turns[0].updates.at(-1), 0)
     f.controller.destroy()
 })
+
+test('drags starting on side-nav buttons claim slide turns while taps and other buttons stay untouched', async () => {
+    const f = fixture()
+    const sideNav = Object.assign(new EventTarget(), {
+        closest: selector => selector.includes('.side-nav') || selector.includes('button') ? sideNav : null,
+        setPointerCapture: id => f.captures.add(id),
+        hasPointerCapture: id => f.captures.has(id),
+        releasePointerCapture: id => f.captures.delete(id),
+    })
+    f.env.document.querySelectorAll = selector => selector === '.side-nav' ? [sideNav] : []
+    f.controller.destroy()
+    const controller = new LayeredPageTurnController(f.renderer, f.env)
+    try {
+        // Ordinary button still refuses slide drags.
+        const ordinaryButton = { closest: selector => selector.includes('button') ? ordinaryButton : null }
+        assert.equal(controller.inputControl(ordinaryButton), true)
+        assert.equal(controller.inputControl(sideNav), false)
+
+        // Sub-threshold tap on side-nav does not claim a slide turn.
+        f.pointer('pointerdown', 12, 100, { pointerId: 10 }, sideNav)
+        f.pointer('pointermove', 15, 100, { pointerId: 10 }, sideNav)
+        f.pointer('pointerup', 15, 100, { pointerId: 10 }, sideNav)
+        assert.equal(f.turns.length, 0)
+
+        // Horizontal drag starting on side-nav claims and commits.
+        f.pointer('pointerdown', 780, 100, { pointerId: 11, timeStamp: 100 }, sideNav)
+        f.pointer('pointermove', 200, 100, { pointerId: 11, timeStamp: 160 }, sideNav)
+        await f.flush()
+        f.pointer('pointerup', 200, 100, { pointerId: 11, timeStamp: 165 }, sideNav)
+        await f.flush()
+        await f.frame(220)
+        assert.equal(f.turns.length, 1)
+        assert.equal(f.turns[0].commits.length, 1)
+    } finally {
+        controller.destroy()
+    }
+})
+
+test('pending async preparation paints immediate frame-0 movement before preview resolves', async () => {
+    const f = fixture({ deferred: true })
+    const pendingPaints = []
+    f.renderer.paintPendingPageTurn = (direction, progress) => {
+        pendingPaints.push({ direction, progress })
+        return true
+    }
+    f.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 500, 0, { timeStamp: 120 })
+    f.pointer('pointermove', 380, 0, { timeStamp: 140 })
+    assert.equal(pendingPaints.length, 2)
+    assert.deepEqual(pendingPaints[0], { direction: 1, progress: 0.25 })
+    assert.deepEqual(pendingPaints[1], { direction: 1, progress: 0.4 })
+    f.release()
+    await f.flush()
+    assert.deepEqual(f.turns[0].updates, [0.4])
+    f.pointer('pointerup', 380, 0, { timeStamp: 145 })
+    await f.flush()
+    await f.frame(220)
+    assert.equal(f.turns[0].commits.length, 1)
+    f.controller.destroy()
+})

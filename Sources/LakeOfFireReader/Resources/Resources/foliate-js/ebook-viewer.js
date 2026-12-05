@@ -8386,6 +8386,10 @@ class Reader {
                 message: error?.message || String(error),
                 elapsedMs: safeRound(performanceNowMs() - startedAt, 1),
             });
+            if (document.body?.classList?.contains?.('loading')
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.setLoadingIndicator(false, 'pageTurn.error', { terminal: true });
+            }
             throw error;
         } finally {
             manabiTimelineMeasure('pageTurn.run', startedAt, {
@@ -9227,7 +9231,14 @@ class Reader {
         icon.style.removeProperty('visibility');
         this.#chevronOpacityState[key] = 'hidden';
     }
+    #usesSlidePageTurns() {
+        return this.view?.renderer?.getAttribute?.('page-turn') === 'slide';
+    }
     #fadeSideNavChevronAfterFullOpacity(direction) {
+        if (this.#usesSlidePageTurns()) {
+            this.#resetSideNavChevrons();
+            return;
+        }
         const key = direction === 'left' ? 'l' : 'r';
         const icon = document.querySelector(`#btn-scroll-${direction} .icon`);
         if (!icon) {
@@ -9303,7 +9314,8 @@ class Reader {
         });
     }
     #onMainDocumentTouchStart(event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true)) {
             this.#mainDocumentSwipeState = null;
             return;
         }
@@ -9337,7 +9349,8 @@ class Reader {
         };
     }
     async #onMainDocumentTouchMove(event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true)) {
             return;
         }
         const state = this.#mainDocumentSwipeState;
@@ -9413,7 +9426,8 @@ class Reader {
         });
     }
     #onMainDocumentTouchEnd(_event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true)) {
             this.#mainDocumentSwipeState = null;
             return;
         }
@@ -9531,6 +9545,12 @@ class Reader {
         this.#listen(this.view.renderer, 'pageturnpreviewend', () => {
             this.refreshNativeLookupHitTargets('slide-preview-ended');
         });
+        this.#listen(this.view.renderer, 'pageturnerror', e => {
+            console.error('pageturnerror:', e.detail);
+            manabiTimelineMark('pageTurn.slide.error', {
+                message: e.detail?.message ?? String(e.detail ?? ''),
+            });
+        });
         this.#installVisibleRendererGoToGuard();
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
@@ -9625,7 +9645,7 @@ class Reader {
             if (button?.disabled || compactDisabled) {
                 return;
             }
-            if (side === 'left' || side === 'right') {
+            if (!this.#usesSlidePageTurns() && (side === 'left' || side === 'right')) {
                 this.#fadeSideNavChevronAfterFullOpacity(side);
             }
             await this.#runPageTurn({
@@ -9661,16 +9681,47 @@ class Reader {
             await runSideButtonPageTurn('right', 'goRight', rightSideBtn, 'click');
         });
 
-        // Immediate tap feedback for side-nav chevrons on iOS/touch
+        // Immediate tap feedback for side-nav chevrons on iOS/touch.
+        // In Slide mode, drags starting on the edge strip hand off to
+        // LayeredPageTurnController instead of triggering a side-button tap turn.
         document.querySelectorAll('.side-nav').forEach(nav => {
-            this.#listen(nav, 'touchstart', () => {
-                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
-                nav.classList.add('pressed');
+            let touchOrigin = null;
+            let touchDragged = false;
+            this.#listen(nav, 'touchstart', (event) => {
+                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) {
+                    touchOrigin = null;
+                    touchDragged = false;
+                    return;
+                }
+                const touch = event.touches?.length === 1 ? event.touches[0] : null;
+                touchOrigin = touch ? { x: touch.clientX, y: touch.clientY } : null;
+                touchDragged = event.touches?.length > 1;
+                if (!this.#usesSlidePageTurns()) {
+                    nav.classList.add('pressed');
+                }
+            }, {
+                passive: true
+            });
+            this.#listen(nav, 'touchmove', (event) => {
+                if (!touchOrigin || touchDragged) return;
+                const touch = event.touches?.[0];
+                if (!touch || event.touches.length !== 1
+                    || Math.hypot(touch.clientX - touchOrigin.x, touch.clientY - touchOrigin.y) >= 8) {
+                    touchDragged = true;
+                    nav.classList.remove('pressed');
+                }
             }, {
                 passive: true
             });
             this.#listen(nav, 'touchend', (event) => {
                 nav.classList.remove('pressed');
+                const endTouch = event.changedTouches?.[0];
+                const movedOnEnd = !!(touchOrigin && endTouch
+                    && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 8);
+                const wasDragged = touchDragged || movedOnEnd;
+                touchOrigin = null;
+                touchDragged = false;
+                if (wasDragged || this.view?.renderer?.pageTurnPreviewActive) return;
                 if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
                 const side = nav.id === 'btn-scroll-left' ? 'left' : (nav.id === 'btn-scroll-right' ? 'right' : null);
                 const method = side === 'left' ? 'goLeft' : (side === 'right' ? 'goRight' : null);
@@ -9685,11 +9736,17 @@ class Reader {
             });
             this.#listen(nav, 'touchcancel', () => {
                 nav.classList.remove('pressed');
+                touchOrigin = null;
+                touchDragged = false;
             });
         });
 
         // Side-nav opacity wiring
         this.#listen(this.view, 'sideNavChevronOpacity', e => {
+            if (this.#usesSlidePageTurns()) {
+                this.#resetSideNavChevrons();
+                return;
+            }
             const l = document.querySelector('#btn-scroll-left .icon');
             const r = document.querySelector('#btn-scroll-right .icon');
 
@@ -11350,7 +11407,9 @@ class Reader {
         requestLookupCloseForPageMotion('renderer.goTo', {
             willLoadNewIndex: true,
         });
-        this.setLoadingIndicator(true, 'renderer.goTo');
+        if (this.view?.renderer?.pageTurnPreviewCovering !== true) {
+            this.setLoadingIndicator(true, 'renderer.goTo');
+        }
     }
     async #onDidDisplay({}) {
         if (this.#closed) return;
@@ -12899,7 +12958,12 @@ function applyViewerPageTurnStyle(view, style) {
     view?.renderer?.setPageTurnStyle?.(style);
     // Fixed layout/cache warmers can decline Slide. Only expand paper for a
     // renderer that actually enabled it, including after a new book is opened.
-    view?.toggleAttribute('data-slide-pages', view?.renderer?.getAttribute('page-turn') === 'slide');
+    const slideEnabled = view?.renderer?.getAttribute('page-turn') === 'slide';
+    view?.toggleAttribute('data-slide-pages', slideEnabled);
+    document.body?.toggleAttribute?.('data-slide-pages', slideEnabled);
+    if (slideEnabled) {
+        document.dispatchEvent(new Event('resetSideNavChevrons'));
+    }
 }
 
 window.setEbookViewerPageTurnStyle = (style) => {

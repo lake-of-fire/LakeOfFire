@@ -6682,8 +6682,8 @@ export class Paginator extends HTMLElement {
             this.#slideCache = null
         }
         if (!preview) return sequence
+        preview.covering = false
         for (const property of ['transform', 'z-index', 'will-change']) this.#top.style.removeProperty(property)
-        if (preview.liveVisibility !== undefined) this.#top.style.visibility = preview.liveVisibility
         this.removeAttribute('data-turn-progress')
         preview.abort.abort()
         preview.resolveCancelled?.()
@@ -6705,6 +6705,16 @@ export class Paginator extends HTMLElement {
         return sequence
     }
     get pageTurnPreviewActive() { return this.#slidePreview !== null }
+    get pageTurnPreviewCovering() { return this.#slidePreview?.covering === true }
+    paintPendingPageTurn(direction, progress) {
+        const preview = this.#slidePreview
+        if (this.#destroyed || !preview || preview.ready || direction !== 1) return false
+        const width = this.getBoundingClientRect().width
+        const pose = slideGeometry(progress, direction, this.pageTurnDirection, width)
+        this.#top.style.transform = `translate3d(${pose.currentX}px,0,0)`
+        this.#top.style.zIndex = '2'
+        return true
+    }
     #slidePreviewLayout(view, activeLayout, directionInfo = null, container = null) {
         // Match #beforeRender's media and typography decisions without changing
         // the live paginator's direction, marginals, anchor or metric caches.
@@ -6780,17 +6790,21 @@ export class Paginator extends HTMLElement {
             ...options, navigationSource: options?.navigationSource ?? 'paginator.slide',
             slidePreviewCommit: true,
         })
-        const fallback = (isCurrent = current, cleanUp = cleanup) => ({
-            instant: true,
-            update: () => isCurrent(),
-            cancel: () => cleanUp(),
-            commit: async options => {
-                if (!isCurrent()) return false
-                try {
-                    return await commitTurn(options)
-                } finally { cleanUp(false) }
-            },
-        })
+        const fallback = (isCurrent = current, cleanUp = cleanup) => {
+            this.#top.style.removeProperty('transform')
+            this.#top.style.removeProperty('z-index')
+            return {
+                instant: true,
+                update: () => isCurrent(),
+                cancel: () => cleanUp(),
+                commit: async options => {
+                    if (!isCurrent()) return false
+                    try {
+                        return await commitTurn(options)
+                    } finally { cleanUp(false) }
+                },
+            }
+        }
         try {
             const metrics = await waitForPreview(this.pageMetrics())
             requireCurrent()
@@ -6845,7 +6859,7 @@ export class Paginator extends HTMLElement {
             const reuse = candidateCacheMatches && cached.stylesheetKey === stylesheetKey
             if (reuse) {
                 Object.assign(preview, cached, { abort: preview.abort, resolveCancelled: preview.resolveCancelled })
-                preview.liveVisibility = undefined
+                preview.covering = false
             } else this.#disposeSlideSurface(cached)
             if (!reuse) {
                 const sameSection = index === activeIndex
@@ -6936,9 +6950,10 @@ export class Paginator extends HTMLElement {
             const expanded = view.expandedMetrics
             const pages = Math.round(view.element.getBoundingClientRect()[expanded.side] / expanded.size)
             if (page === -1) page = Math.max(1, pages - 2)
+            const negativeScroll = previewRTL && expanded.scrollProp === 'scrollLeft'
             preview.surfaceState.reposition = () => {
                 if (!current()) return
-                container[expanded.scrollProp] = expanded.size * (previewRTL ? -page : page)
+                container[expanded.scrollProp] = expanded.size * (negativeScroll ? -page : page)
             }
             preview.surfaceState.reposition()
             header.style.visibility = sameSection && !previewVertical && page > 1 ? 'visible' : 'hidden'
@@ -6954,13 +6969,16 @@ export class Paginator extends HTMLElement {
             update(0)
             return { update, cancel: () => cleanup(), commit: async options => {
                 if (!current()) return false
-                // The incoming preview covers the live sheet while its native
-                // transaction measures untransformed geometry and commits.
+                // The opaque incoming preview sheet covers the live sheet at
+                // z-index 3 while the native transaction measures untransformed
+                // geometry and commits. Keep #top visibility intact so WebKit
+                // does not inherit visibility:hidden into the new chapter iframe
+                // during didDisplay renderability checks.
                 update(1)
-                preview.liveVisibility = this.#top.style.visibility
-                this.#top.style.visibility = 'hidden'
+                this.#top.style.zIndex = '1'
                 this.#top.style.removeProperty('transform')
                 sheet.style.zIndex = '3'
+                preview.covering = true
                 try {
                     return await commitTurn(options)
                 } finally {
