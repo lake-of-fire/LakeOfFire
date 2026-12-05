@@ -9535,8 +9535,8 @@ class Reader {
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
-        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc } }) => {
-            this.#prepareDocumentLayout(doc, 'slide-preview');
+        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc, sameSection } }) => {
+            this.#prepareDocumentLayout(doc, 'slide-preview', { skipWhitespaceNormalization: sameSection === true });
         })
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
@@ -11698,7 +11698,7 @@ class Reader {
         this.#applyHideNavigationDueToScrollToBookContent(this.navHUD?.hideNavigationDueToScroll === true, 'reader.didDisplay');
         this.#scheduleInitialPaginatorSettle('did-display');
     }
-    #prepareDocumentLayout(doc, reason) {
+    #prepareDocumentLayout(doc, reason, { skipWhitespaceNormalization = false } = {}) {
         applyLayoutSettingsToEbookDocument(doc);
         applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, reason);
         applyNavigationHiddenStateToEbookDocument(doc, reason);
@@ -11720,7 +11720,7 @@ class Reader {
             window.manabiApplyReaderFontSizeToEbookDocuments?.(reason, doc);
         } catch {
         }
-        if (!isCacheWarmerDocument(doc)) {
+        if (!isCacheWarmerDocument(doc) && !skipWhitespaceNormalization) {
             normalizeManabiSegmentWhitespace(doc);
         }
     }

@@ -341,14 +341,67 @@ export const createPageTurnPreviewSurface = (top, content, head, foot) => {
     return { sheet, container, header, footer, shade, neighborShade }
 }
 
+export const computeSlidePreviewLayout = ({
+    activeLayout,
+    directionInfo,
+    container,
+    cssDefaults,
+    enableColumnizationOptimizations,
+    isSingleMedia,
+    inlineCharacterAdvance,
+    minInlineCharsForMulticolumn,
+}) => {
+    const vertical = !!directionInfo?.vertical
+    const flow = activeLayout.flow
+    const isPaginatedVertical = vertical && flow !== 'scrolled'
+    const rect = container?.getBoundingClientRect?.()
+    const width = rect && rect.width > 0 ? rect.width : activeLayout.width
+    const height = rect && rect.height > 0 ? rect.height : activeLayout.height
+    const topMargin = enableColumnizationOptimizations
+        ? (isPaginatedVertical ? cssDefaults.verticalPaginatedTopMarginPx : cssDefaults.topMarginPx)
+        : activeLayout.topMargin
+    const bottomMargin = enableColumnizationOptimizations
+        ? (isPaginatedVertical ? cssDefaults.verticalPaginatedBottomMarginPx : cssDefaults.bottomMarginPx)
+        : activeLayout.bottomMargin
+    const size = vertical ? height : width
+    const g = cssDefaults.gapPct / 100
+    const rawGap = -g / (g - 1) * size
+    const gap = enableColumnizationOptimizations
+        ? (isPaginatedVertical
+            ? cssDefaults.verticalPaginatedGapPx
+            : Math.max(rawGap, cssDefaults.minGapPx))
+        : activeLayout.gap
+    const baseLayout = { ...activeLayout, width, height, topMargin, bottomMargin, gap }
+    if (isSingleMedia) return { ...baseLayout, divisor: 1, columnWidth: cssDefaults.maxInlineSizePx }
+    const portrait = height > width
+    const maxColumns = portrait
+        ? (vertical ? cssDefaults.maxColumnCount : cssDefaults.maxColumnCountPortrait)
+        : (vertical ? cssDefaults.maxColumnCountPortrait : cssDefaults.maxColumnCount)
+    const forceSpread = maxColumns > 1 && (vertical || width > height)
+    const candidate = Math.max(1, forceSpread ? maxColumns
+        : Math.min(maxColumns, Math.ceil(size / cssDefaults.maxInlineSizePx)))
+    const divisor = candidate > 1 && (size / candidate - gap) / inlineCharacterAdvance < minInlineCharsForMulticolumn
+        ? 1 : candidate
+    return { ...baseLayout, divisor, columnWidth: size / divisor - gap }
+}
+
 export const paintPageTurnPreview = (top, surface, pose, direction) => {
+    const shadow = pose.progress > 0 && pose.progress < 1
+        ? 'drop-shadow(0 0 14px rgba(0, 0, 0, 0.18))'
+        : ''
     top.style.transform = `translate3d(${pose.currentX}px,0,0)`
     surface.sheet.style.transform = `translate3d(${pose.neighborX}px,0,0)`
     top.style.zIndex = direction > 0 ? '2' : '1'
     surface.sheet.style.zIndex = direction > 0 ? '1' : '2'
+    top.style.filter = direction > 0 ? shadow : ''
+    surface.sheet.style.filter = direction < 0 ? shadow : ''
     surface.shade.style.opacity = pose.currentShade
     surface.neighborShade.style.opacity = pose.neighborShade
     // The current page fully covers its neighbor at rest. Hiding the shaded
     // copy avoids an antialiased outline around the rounded corners.
     surface.sheet.style.visibility = pose.progress > 0 ? 'visible' : 'hidden'
+}
+
+export const paintEdgeRubberBand = (top, offsetX) => {
+    top.style.transform = offsetX === 0 ? '' : `translate3d(${offsetX}px,0,0)`
 }

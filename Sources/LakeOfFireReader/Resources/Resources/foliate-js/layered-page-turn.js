@@ -22,6 +22,13 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+export const FLICK_VELOCITY_THRESHOLD = 0.0009
+export const FLICK_MIN_PROGRESS = 0.08
+const FLICK_SAMPLE_WINDOW_MS = 100
+const FLICK_MIN_DT_MS = 8
+const FLICK_MAX_PAUSE_MS = 90
+const MAX_TOUCH_CLAIM_DELAY_MS = 650
+
 export function slideGeometry(value, turn, reading, width) {
     const progress = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
     const extent = Number.isFinite(width) ? Math.max(0, width) : 0
@@ -33,6 +40,30 @@ export function slideGeometry(value, turn, reading, width) {
         currentShade: turn === -1 ? 0.24 * progress : 0,
         neighborShade: turn === 1 ? 0.24 * (1 - progress) : 0,
     }
+}
+
+export function edgeRubberBandOffset(value, turn, reading, width) {
+    const progress = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
+    const extent = Number.isFinite(width) ? Math.max(0, width) : 0
+    const sign = (reading === 'rtl' ? 1 : -1) * (turn === 1 ? 1 : -1)
+    return sign * extent * 0.14 * (1 - Math.exp(-progress * 3))
+}
+
+export function shouldCommitSlideDrag({ progress, velocity = 0 }) {
+    const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0
+    const speed = Number.isFinite(velocity) ? velocity : 0
+    if (speed >= FLICK_VELOCITY_THRESHOLD && clamped >= FLICK_MIN_PROGRESS) return true
+    if (speed <= -FLICK_VELOCITY_THRESHOLD) return false
+    return clamped >= 0.5
+}
+
+export function settleDurationMs(start, end, velocity = 0) {
+    const remaining = Number.isFinite(start) && Number.isFinite(end)
+        ? Math.max(0, Math.min(1, Math.abs(end - start)))
+        : 1
+    const base = 120 + remaining * 100
+    const speedBoost = Number.isFinite(velocity) ? Math.min(60, Math.abs(velocity) * 20000) : 0
+    return Math.round(Math.max(110, Math.min(220, base - speedBoost)))
 }
 
 export function pageTurnDirectionForSpine(bookDirection) {
@@ -207,12 +238,36 @@ export class LayeredPageTurnController {
         const sign = this.renderer.pageTurnDirection === 'rtl' ? 1 : -1
         return pointer.base + sign * (this.point(event).x - pointer.x) / this.width()
     }
+    recordDragSample(pointer, signed, timeStamp) {
+        if (!Number.isFinite(signed) || !Number.isFinite(timeStamp)) return
+        const samples = pointer.samples ?? (pointer.samples = [])
+        samples.push({ signed, time: timeStamp })
+        const cutoff = timeStamp - FLICK_SAMPLE_WINDOW_MS
+        while (samples.length > 2 && samples[0].time < cutoff) samples.shift()
+    }
+    releaseVelocity(pointer, releaseTime) {
+        const samples = pointer.samples
+        if (!samples || samples.length < 2 || !Number.isFinite(releaseTime)) return 0
+        const latest = samples.at(-1)
+        if (releaseTime - latest.time > FLICK_MAX_PAUSE_MS) return 0
+        let earliest = samples[0]
+        for (let i = samples.length - 2; i >= 0; i--) {
+            if (latest.time - samples[i].time >= FLICK_MIN_DT_MS) {
+                earliest = samples[i]
+                break
+            }
+        }
+        const dt = latest.time - earliest.time
+        if (dt < FLICK_MIN_DT_MS || dt > FLICK_SAMPLE_WINDOW_MS * 2) return 0
+        const deltaProgress = (latest.signed - earliest.signed) * this.direction
+        return deltaProgress / dt
+    }
     claimDrag(pointer, point, timeStamp) {
         if (pointer.claimed) return true
         const dx = point.x - pointer.x
         const dy = point.y - pointer.y
         if (Math.hypot(dx, dy) < 8) return false
-        if (timeStamp - pointer.time > 350 || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
+        if (timeStamp - pointer.time > MAX_TOUCH_CLAIM_DELAY_MS || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
             this.pointer = undefined
             return false
         }
@@ -229,6 +284,7 @@ export class LayeredPageTurnController {
         // A fresh tap must still be able to activate its page control. Only
         // interrupt the painted pose when movement establishes a drag.
         pointer.base = this.direction * this.progress
+        pointer.samples = [{ signed: pointer.base, time: pointer.time }]
         this.interrupt()
         pointer.claimed = true
         pointer.awaitDragRelease = guardDragClick(pointer, this.env)
@@ -240,10 +296,10 @@ export class LayeredPageTurnController {
             this.env.__manabiTimelineMark?.('slideDrag.end', { terminal, progress: this.progress, commitRequested })
         }
     }
-    settle(commit) {
+    settle(commit, velocity = 0) {
         // Pointer/wheel listeners have no caller to receive a navigation error.
         // finish publishes it; explicit turn() callers also receive rejection.
-        void this.finish(commit).catch(() => {})
+        void this.finish(commit, {}, velocity).catch(() => {})
     }
     bindDocument() {
         const previousDoc = this.boundDocument
@@ -288,7 +344,9 @@ export class LayeredPageTurnController {
             if (!pointer || pointer.id !== event.pointerId
                 || !this.claimDrag(pointer, this.point(event), event.timeStamp)) return
             event.preventDefault()
-            this.move(this.pointerProgress(pointer, event))
+            const signed = this.pointerProgress(pointer, event)
+            this.recordDragSample(pointer, signed, event.timeStamp)
+            this.move(signed)
         }, { signal, passive: false })
         target.addEventListener('pointerup', event => {
             const pointer = this.pointer
@@ -296,10 +354,16 @@ export class LayeredPageTurnController {
             this.releasePointer()
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
-                this.move(this.pointerProgress(pointer, event))
-                const commit = this.progress >= 0.5
+                const signed = this.pointerProgress(pointer, event)
+                const lastSample = pointer.samples?.at(-1)
+                if (!lastSample || Math.abs(signed - lastSample.signed) > 1e-4) {
+                    this.recordDragSample(pointer, signed, event.timeStamp)
+                }
+                this.move(signed)
+                const velocity = this.releaseVelocity(pointer, event.timeStamp)
+                const commit = shouldCommitSlideDrag({ progress: this.progress, velocity })
                 this.traceTouchDragEnd(pointer, event.type, commit)
-                this.settle(commit)
+                this.settle(commit, velocity)
             }
         }, { signal })
         const cancelOwnedPointer = event => {
@@ -407,7 +471,7 @@ export class LayeredPageTurnController {
             return await this.finish(true, options)
         } finally { this.explicitTurn = false }
     }
-    async finish(commit, options = {}) {
+    async finish(commit, options = {}, velocity = 0) {
         if (this.settling || this.committing) return false
         this.settling = true
         const generation = this.generation
@@ -421,8 +485,12 @@ export class LayeredPageTurnController {
         this.resolvePendingFinish = null
         if (!prepared) { this.cancel(); return false }
         const start = this.progress
-        const end = commit ? 1 : 0
-        const reduced = prepared.instant === true || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches
+        const shouldCommit = commit && prepared.rubberBand !== true
+        const end = shouldCommit ? 1 : 0
+        const duration = settleDurationMs(start, end, velocity)
+        const reduced = prepared.instant === true
+            || (prepared.rubberBand === true && start <= 0.01)
+            || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches
         const started = this.env.performance.now()
         return new Promise((resolve, reject) => {
             this.resolveFinish = resolve
@@ -431,7 +499,7 @@ export class LayeredPageTurnController {
                 let finished = false
                 let commitStarted = false
                 try {
-                    const t = reduced || this.env.document.hidden ? 1 : Math.min(1, (now - started) / 220)
+                    const t = reduced || this.env.document.hidden ? 1 : Math.min(1, (now - started) / duration)
                     this.progress = start + (end - start) * (1 - (1 - t) ** 3)
                     if (prepared.update(this.progress) === false) {
                         finished = true
@@ -439,8 +507,8 @@ export class LayeredPageTurnController {
                     } else if (t < 1) this.frame = this.env.requestAnimationFrame(step)
                     else {
                         finished = true
-                        this.committing = commitStarted = commit
-                        resolve(commit ? await prepared.commit(options) : false)
+                        this.committing = commitStarted = shouldCommit
+                        resolve(shouldCommit ? await prepared.commit(options) : false)
                     }
                 } catch (error) {
                     finished = true

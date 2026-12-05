@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry, wheelPageDistance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/layered-page-turn.js'
+import {
+    edgeRubberBandOffset,
+    LayeredPageTurnController,
+    pageTurnDirectionForSpine,
+    settleDurationMs,
+    shouldCommitSlideDrag,
+    slideGeometry,
+    wheelPageDistance,
+} from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/layered-page-turn.js'
 
 function computedStyle(element) {
     return {
@@ -62,8 +70,10 @@ function fixture({ reduced = false, deferred = false } = {}) {
     }
     function pointer(type, x, y = 0, extra = {}, surface = renderer) {
         const event = new Event(type, { cancelable: true })
+        const { timeStamp, ...rest } = extra
         Object.assign(event, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true,
-            clientX: x, clientY: y, ...extra })
+            clientX: x, clientY: y, ...rest })
+        if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', { value: timeStamp })
         env.document.dispatchEvent(event) // Model the document's capture phase.
         surface.dispatchEvent(event)
         return event
@@ -929,5 +939,74 @@ test('horizontal RTL wheel scrolling honors negative scroll offsets', () => {
     assert.equal(f.wheel(-50, 0, [scroller]).defaultPrevented, false)
     assert.equal(f.wheel(50, 0, [scroller]).defaultPrevented, true)
     assert.equal(f.turns.length, 1)
+    f.controller.destroy()
+})
+
+test('quick short flick commits while held short drag or reverse flick cancels', async () => {
+    assert.equal(shouldCommitSlideDrag({ progress: 0.2, velocity: 0.002 }), true)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.05, velocity: 0.002 }), false)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.65, velocity: -0.002 }), false)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.5, velocity: 0 }), true)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.49, velocity: 0 }), false)
+
+    // Fast 20% flick commits
+    const flick = fixture()
+    flick.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    flick.pointer('pointermove', 520, 0, { timeStamp: 120 })
+    flick.pointer('pointermove', 440, 0, { timeStamp: 145 })
+    await flick.flush()
+    flick.pointer('pointerup', 440, 0, { timeStamp: 150 })
+    await flick.flush()
+    await flick.frame(220)
+    assert.equal(flick.turns[0].commits.length, 1)
+    flick.controller.destroy()
+
+    // Held 20% drag cancels (pause > 90ms zeroes velocity)
+    const held = fixture()
+    held.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    held.pointer('pointermove', 440, 0, { timeStamp: 145 })
+    await held.flush()
+    held.pointer('pointerup', 440, 0, { timeStamp: 300 })
+    await held.flush()
+    await held.frame(220)
+    assert.equal(held.turns[0].commits.length, 0)
+    assert.equal(held.turns[0].updates.at(-1), 0)
+    held.controller.destroy()
+
+    // Drag past 50% then flick back cancels
+    const reverse = fixture()
+    reverse.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    reverse.pointer('pointermove', 150, 0, { timeStamp: 200 })
+    reverse.pointer('pointermove', 260, 0, { timeStamp: 240 })
+    await reverse.flush()
+    reverse.pointer('pointerup', 260, 0, { timeStamp: 245 })
+    await reverse.flush()
+    await reverse.frame(220)
+    assert.equal(reverse.turns[0].commits.length, 0)
+    assert.equal(reverse.turns[0].updates.at(-1), 0)
+    reverse.controller.destroy()
+})
+
+test('rubber-band edge turn paints resistance and always snaps back without committing', async () => {
+    assert.ok(edgeRubberBandOffset(0.5, -1, 'rtl', 400) < 0)
+    assert.ok(Math.abs(edgeRubberBandOffset(1, -1, 'rtl', 400)) < 400 * 0.15)
+    assert.equal(edgeRubberBandOffset(0.5, -1, 'rtl', 400), -edgeRubberBandOffset(0.5, -1, 'ltr', 400))
+    assert.ok(settleDurationMs(0.9, 1, 0) < settleDurationMs(0, 1, 0))
+
+    const f = fixture()
+    const prepare = f.renderer.preparePageTurn
+    f.renderer.preparePageTurn = async direction => {
+        const turn = await prepare(direction)
+        turn.rubberBand = true
+        return turn
+    }
+    f.pointer('pointerdown', 100, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 700, 0, { timeStamp: 160 })
+    await f.flush()
+    f.pointer('pointerup', 700, 0, { timeStamp: 165 })
+    await f.flush()
+    await f.frame(220)
+    assert.equal(f.turns[0].commits.length, 0)
+    assert.equal(f.turns[0].updates.at(-1), 0)
     f.controller.destroy()
 })
