@@ -5,6 +5,7 @@ import {
     LayeredPageTurnController,
     pageTurnDirectionForSpine,
     settleDurationMs,
+    settleProgress,
     shouldCommitSlideDrag,
     slideGeometry,
     wheelPageDistance,
@@ -1106,4 +1107,68 @@ test('pending async preparation paints immediate frame-0 movement before preview
     await f.frame(220)
     assert.equal(f.turns[0].commits.length, 1)
     f.controller.destroy()
+})
+
+test('synchronous preparation paints frame 0 immediately and caches drag layout width', async () => {
+    const f = fixture()
+    let rectCalls = 0
+    f.renderer.getBoundingClientRect = () => {
+        rectCalls += 1
+        return { width: 800 }
+    }
+    const syncTurns = []
+    f.renderer.preparePageTurnSync = direction => {
+        const turn = {
+            direction,
+            isChapterLoading: true,
+            updates: [],
+            commits: [],
+            cancelled: false,
+            update(progress) { if (!this.cancelled) this.updates.push(progress) },
+            commit(options) { this.commits.push(options); return true },
+            cancel() { this.cancelled = true },
+        }
+        syncTurns.push(turn)
+        return turn
+    }
+    f.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 500, 0, { timeStamp: 120 })
+    // Synchronous update arrived before any microtask flush.
+    assert.equal(syncTurns.length, 1)
+    assert.equal(f.turns.length, 0)
+    assert.deepEqual(syncTurns[0].updates, [0.25])
+    const rectCallsAfterClaim = rectCalls
+    f.pointer('pointermove', 380, 0, { timeStamp: 136 })
+    f.pointer('pointermove', 220, 0, { timeStamp: 152 })
+    assert.equal(rectCalls, rectCallsAfterClaim, 'Cached dragWidth avoids getBoundingClientRect per pointermove')
+    assert.deepEqual(syncTurns[0].updates, [0.25, 0.4, 0.6])
+    f.pointer('pointerup', 220, 0, { timeStamp: 158 })
+    await f.flush()
+    await f.frame(220)
+    assert.equal(syncTurns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('settleProgress is monotonic, velocity-aware, and overshoot-free', () => {
+    for (const [start, end, velocity] of [
+        [0.2, 1, 0],
+        [0.2, 1, 0.004],
+        [0.6, 1, -0.001],
+        [0.4, 0, -0.003],
+        [0.4, 0, 0],
+    ]) {
+        assert.equal(settleProgress(0, start, end, velocity, 180), start)
+        assert.equal(settleProgress(1, start, end, velocity, 180), end)
+        let prev = start
+        const increasing = end >= start
+        for (let step = 1; step <= 20; step += 1) {
+            const val = settleProgress(step / 20, start, end, velocity, 180)
+            if (increasing) {
+                assert.ok(val >= prev - 1e-12 && val <= end + 1e-12)
+            } else {
+                assert.ok(val <= prev + 1e-12 && val >= end - 1e-12)
+            }
+            prev = val
+        }
+    }
 })

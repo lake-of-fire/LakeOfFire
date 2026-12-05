@@ -66,6 +66,25 @@ export function settleDurationMs(start, end, velocity = 0) {
     return Math.round(Math.max(110, Math.min(220, base - speedBoost)))
 }
 
+export function settleProgress(t, start, end, velocity = 0, duration = 180) {
+    const clampedT = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 1
+    if (clampedT <= 0) return start
+    if (clampedT >= 1 || start === end) return end
+    const delta = end - start
+    // Monotone cubic Hermite with zero end slope (m1 = 0). Keeping normalized
+    // initial slope s0 in [1.5, 3] guarantees zero overshoot while preserving
+    // release momentum; s0 = 3 reproduces the crisp cubic ease-out 1-(1-t)^3.
+    let s0 = 3
+    if (Number.isFinite(velocity) && velocity !== 0 && Number.isFinite(duration) && duration > 0) {
+        const normalized = (velocity * duration) / delta
+        s0 = normalized > 0 ? Math.max(2, Math.min(3, normalized)) : 1.5
+    }
+    const t2 = clampedT * clampedT
+    const t3 = t2 * clampedT
+    const eased = t3 * (s0 - 2) + t2 * (3 - 2 * s0) + clampedT * s0
+    return start + delta * eased
+}
+
 export function pageTurnDirectionForSpine(bookDirection) {
     return bookDirection === 'rtl' ? 'rtl' : 'ltr'
 }
@@ -241,8 +260,10 @@ export class LayeredPageTurnController {
         return { x: event.clientX + (rect?.left ?? 0), y: event.clientY + (rect?.top ?? 0) }
     }
     pointerProgress(pointer, event) {
-        const sign = this.renderer.pageTurnDirection === 'rtl' ? 1 : -1
-        return pointer.base + sign * (this.point(event).x - pointer.x) / this.width()
+        const reading = pointer.reading ?? this.renderer.pageTurnDirection
+        const width = pointer.dragWidth ?? this.width()
+        const sign = reading === 'rtl' ? 1 : -1
+        return pointer.base + sign * (this.point(event).x - pointer.x) / width
     }
     recordDragSample(pointer, signed, timeStamp) {
         if (!Number.isFinite(signed) || !Number.isFinite(timeStamp)) return
@@ -294,6 +315,8 @@ export class LayeredPageTurnController {
         // A fresh tap must still be able to activate its page control. Only
         // interrupt the painted pose when movement establishes a drag.
         pointer.base = this.direction * this.progress
+        pointer.dragWidth = this.width()
+        pointer.reading = this.renderer.pageTurnDirection
         // Only seed from pointerdown when movement began immediately; a rested
         // thumb starts velocity tracking from its first real move sample.
         pointer.samples = timeStamp - pointer.time <= FLICK_SAMPLE_WINDOW_MS
@@ -440,19 +463,24 @@ export class LayeredPageTurnController {
         this.direction = direction
         this.progress = Math.min(1, Math.abs(signed))
         if (!this.pending && !this.prepared) {
-            const generation = this.generation
-            this.pending = Promise.resolve(this.renderer.preparePageTurn(direction)).then(turn => {
-                if (generation !== this.generation) { turn?.cancel(); return null }
-                this.prepared = turn
-                turn?.update(this.progress)
-                return turn
-            }).catch(error => {
-                if (generation === this.generation) {
-                    this.cancel()
-                    this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
-                }
-                return null
-            })
+            const syncTurn = this.renderer.preparePageTurnSync?.(direction)
+            if (syncTurn) {
+                this.prepared = syncTurn
+            } else {
+                const generation = this.generation
+                this.pending = Promise.resolve(this.renderer.preparePageTurn(direction)).then(turn => {
+                    if (generation !== this.generation) { turn?.cancel(); return null }
+                    this.prepared = turn
+                    turn?.update(this.progress)
+                    return turn
+                }).catch(error => {
+                    if (generation === this.generation) {
+                        this.cancel()
+                        this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
+                    }
+                    return null
+                })
+            }
         }
         if (this.prepared) this.prepared.update(this.progress)
         else if (this.pending) this.renderer.paintPendingPageTurn?.(direction, this.progress)
@@ -517,7 +545,7 @@ export class LayeredPageTurnController {
                 let commitStarted = false
                 try {
                     const t = reduced || this.env.document.hidden ? 1 : Math.min(1, (now - started) / duration)
-                    this.progress = start + (end - start) * (1 - (1 - t) ** 3)
+                    this.progress = settleProgress(t, start, end, velocity, duration)
                     if (prepared.update(this.progress) === false) {
                         finished = true
                         resolve(false)

@@ -22,11 +22,11 @@ import { edgeRubberBandOffset, horizontalWheelPageDelta, LayeredPageTurnControll
 import {
     applySlidePreviewDirection,
     computeSlidePreviewLayout,
+    createPageTurnChapterLoadingSurface,
     createPageTurnPreviewSurface,
     disposePageTurnPreviewSurface,
     paintEdgeRubberBand,
     paintPageTurnPreview,
-    parsePageTurnPreviewDocument,
     preparePageTurnPreviewDocument,
     pageTurnPreviewStylesheetKey,
     supportsPageTurnPreviewDocument,
@@ -59,6 +59,18 @@ const MANABI_ENABLE_PAGINATOR_DIAGNOSTICS = false;
 const MANABI_MAX_SLIDE_PREVIEW_ELEMENTS = 20_000;
 // Optional visual preparation must not hold a page turn behind a stalled asset.
 const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 1200;
+// WebKit does not reliably fire iframe 'error' when a custom URL scheme fails.
+// Allow generous headroom for cold uncached Japanese chapter processing (esp. in Debug).
+const MANABI_VIEW_LOAD_TIMEOUT_MS = 60000;
+const manabiPaginatorTraceLog = (stage, payload = {}) => {
+    if (globalThis.__manabiTimelineTraceAll !== true) return;
+    try {
+        window?.webkit?.messageHandlers?.readerConsoleLog?.postMessage({
+            severity: 'notice',
+            arguments: `# READER paginator-trace stage=${stage} ${JSON.stringify(payload)}`,
+        });
+    } catch (_error) {}
+};
 const MANABI_NEIGHBOR_PREFETCH_DELAY_MS = 0;
 const MANABI_NEIGHBOR_PREFETCH_AFTER_SECTION_DISPLAY_DELAY_MS = 1500;
 const CSS_DEFAULTS = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
@@ -794,6 +806,7 @@ class View {
                 resolve()
             } else {
                 const onLoad = async () => {
+                    clearTimeout(loadTimeout)
                     this.#iframe.removeEventListener('error', onError)
                     this.#loadCleanup = null
                     try {
@@ -1117,6 +1130,7 @@ class View {
                     }
                 }
                 const onError = error => {
+                    clearTimeout(loadTimeout)
                     this.#iframe.removeEventListener('load', onLoad)
                     this.#loadCleanup = null
                     const errorPayload = {
@@ -1128,9 +1142,15 @@ class View {
                     if (logReaderLoad) {
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.iframeError', errorPayload);
                     }
+                    manabiPaginatorTraceLog('view.load.error', errorPayload);
                     reject(error);
                 }
+                const loadTimeout = setTimeout(() => {
+                    onError(new Error('paginatorViewLoadTimeout'))
+                }, MANABI_VIEW_LOAD_TIMEOUT_MS)
+                loadTimeout?.unref?.()
                 this.#loadCleanup = () => {
+                    clearTimeout(loadTimeout)
                     this.#iframe.removeEventListener('load', onLoad)
                     this.#iframe.removeEventListener('error', onError)
                 }
@@ -1832,6 +1852,7 @@ export class Paginator extends HTMLElement {
     #slidePreview = null
     #slideCache = null
     #slideSequence = 0
+    #settledSlideMetrics = null
     #top
     #transitioning = false;
     //    #background
@@ -2061,6 +2082,48 @@ export class Paginator extends HTMLElement {
                 pointer-events: auto;
             }
             #top.mnb-slide-sheet { position: absolute; inset: 0; pointer-events: none; }
+            .mnb-slide-chapter-spinner {
+                position: absolute;
+                inset: calc(-1 * var(--reader-page-bleed-top, 0px)) 0 calc(-1 * var(--reader-page-bleed-bottom, 0px));
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                pointer-events: none;
+                z-index: 1;
+            }
+            .mnb-slide-ispinner {
+                position: relative;
+                width: 20px;
+                height: 20px;
+                contain: strict;
+            }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade {
+                position: absolute;
+                top: 6.5px;
+                left: 8.5px;
+                width: 2.5px;
+                height: 6.5px;
+                background-color: #8e8e93;
+                border-radius: 1.25px;
+                animation-name: mnbSlideSpinnerBlade;
+                animation-duration: 1s;
+                animation-timing-function: linear;
+                animation-iteration-count: infinite;
+                animation-fill-mode: forwards;
+            }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(1) { transform: rotate(45deg) translateY(-6.5px); animation-delay: -1.625s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(2) { transform: rotate(90deg) translateY(-6.5px); animation-delay: -1.5s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(3) { transform: rotate(135deg) translateY(-6.5px); animation-delay: -1.375s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(4) { transform: rotate(180deg) translateY(-6.5px); animation-delay: -1.25s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(5) { transform: rotate(225deg) translateY(-6.5px); animation-delay: -1.125s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(6) { transform: rotate(270deg) translateY(-6.5px); animation-delay: -1s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(7) { transform: rotate(315deg) translateY(-6.5px); animation-delay: -0.875s; }
+            .mnb-slide-ispinner .mnb-slide-ispinner-blade:nth-child(8) { transform: rotate(360deg) translateY(-6.5px); animation-delay: -0.75s; }
+            @keyframes mnbSlideSpinnerBlade {
+                0% { opacity: 0.85; }
+                50% { opacity: 0.25; }
+                100% { opacity: 0; }
+            }
             .mnb-slide-shade {
                 background: black;
                 z-index: 5;
@@ -2258,6 +2321,7 @@ export class Paginator extends HTMLElement {
     open(book, isCacheWarmer = false) {
         this.setPageTurnStyle('instant')
         this.cancelPageTurn()
+        this.#settledSlideMetrics = null
         const previousLifecycleGeneration = this.#lifecycleGeneration
         this.#cancelLifecycleNavigation(
             previousLifecycleGeneration,
@@ -2640,7 +2704,7 @@ export class Paginator extends HTMLElement {
             await this.#scrollToAnchor(this.#anchor)
         }
 
-        if (!this.#isLoading) {
+        if (!this.#isLoading || this.#suspendOnExpandAnchor) {
             return
         }
         this.#setLoading(false, 'expand.onExpand')
@@ -2656,6 +2720,7 @@ export class Paginator extends HTMLElement {
     }
     #invalidatePageMetricsCache() {
         this.#pageMetricsCache = null
+        this.#settledSlideMetrics = null
     }
     #metricsWithStart(metrics, start) {
         if (!metrics || !Number.isFinite(start)) return metrics
@@ -2678,6 +2743,33 @@ export class Paginator extends HTMLElement {
         if (!metrics) return
         this.#cachedStart = metrics.start
         this.#pageMetricsCache = metrics
+        this.#rememberSettledSlideMetrics(metrics)
+    }
+    #rememberSettledSlideMetrics(metrics) {
+        if (
+            this.#isCacheWarmer
+            || !metrics
+            || metrics.scrolled
+            || !Number.isFinite(metrics.size)
+            || metrics.size <= 0
+            || !Number.isFinite(metrics.page)
+            || !Number.isFinite(metrics.pages)
+            || !this.#view?.document
+        ) {
+            return
+        }
+        this.#settledSlideMetrics = {
+            index: metrics.index,
+            doc: this.#view.document,
+            scrolled: false,
+            vertical: metrics.vertical,
+            rtl: metrics.rtl,
+            scrollProp: metrics.scrollProp,
+            start: metrics.start,
+            size: metrics.size,
+            page: metrics.page,
+            pages: metrics.pages,
+        }
     }
     async #rememberExpandedPageMetrics(expandedMetrics) {
         if (!expandedMetrics || !Number.isFinite(expandedMetrics.size) || expandedMetrics.size <= 0) {
@@ -4136,6 +4228,7 @@ export class Paginator extends HTMLElement {
             if (MANABI_ENABLE_PAGE_METRICS_CACHE) {
                 this.#pageMetricsCache = metrics
             }
+            this.#rememberSettledSlideMetrics(metrics)
             if (!this.#isCacheWarmer) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.pageMetrics.compute', this.#layoutMetricDiagnostics(metrics, {
                     cacheHit: false,
@@ -4715,8 +4808,8 @@ export class Paginator extends HTMLElement {
                 const rootRect = this.#view?.document?.documentElement?.getBoundingClientRect?.() ?? null
                 landedPastContent = !!(frameRect && rootRect && frameRect.bottom <= rootRect.top + 1)
             }
-            if (pageCurrent >= pageTotal - 1 || landedPastContent) {
-                const correctedPage = Math.max(1, pageTotal - 2)
+            if (pageCurrent <= 0 || pageCurrent >= pageTotal - 1 || landedPastContent) {
+                const correctedPage = pageCurrent <= 0 ? 1 : Math.max(1, pageTotal - 2)
                 const requireCurrentCorrection = () => {
                     if (!isCurrentCorrection()) {
                         throw new PaginatorDirectNavigationCancelled(
@@ -5144,6 +5237,7 @@ export class Paginator extends HTMLElement {
         )
         requireCurrent()
         this.#suspendOnExpandAnchor = false
+        this.#settledSlideMetrics = null
         this.#setLoading(true, 'display.start')
         const displayStartedAt = manabiPerfNow();
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.start', {
@@ -5373,15 +5467,20 @@ export class Paginator extends HTMLElement {
                     { lifecycleGeneration }
                 )
                 requireCurrent()
-                this.#commitView(view)
                 if (hiddenOldViewForSectionSwap) {
-                    Object.assign(view.element.style, {
-                        position: 'absolute',
-                        inset: '0',
-                        visibility: 'hidden',
-                        pointerEvents: 'none',
-                        zIndex: '-1',
-                    })
+                    // Detach the previous chapter's DOM node before anchoring
+                    // so its stale dimensions/scroll axis do not interfere with
+                    // scrolling the incoming section, while keeping it alive for
+                    // rollback until visibleCommitCompleted.
+                    previousViewForSectionSwap?.element?.remove?.()
+                    if (this.#container) {
+                        this.#container.scrollLeft = 0
+                        this.#container.scrollTop = 0
+                    }
+                    this.#commitView(view)
+                    view.element.style.visibility = 'hidden'
+                } else {
+                    this.#commitView(view)
                 }
                 if (shouldLogReaderLoad) {
                     MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.display.viewLoad.finish', {
@@ -5613,6 +5712,13 @@ export class Paginator extends HTMLElement {
                     })
                 }
                 if (
+                    previousViewForRollback?.element
+                    && !previousViewForRollback.element.isConnected
+                    && this.#container
+                ) {
+                    this.#container.append(previousViewForRollback.element)
+                }
+                if (
                     Number.isInteger(previousIndexForRollback)
                     && this.#index === displayIndex
                 ) {
@@ -5691,11 +5797,14 @@ export class Paginator extends HTMLElement {
             anchorKind,
             select: !!select,
         });
+        let dispatchedGoTo = false
         try {
             this.#requireNavigationCurrent(navigationOwner, lifecycleGeneration)
             if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select) {
                 return false
             }
+            manabiPaginatorTraceLog('goTo.start', { fromIndex: currentIndex, toIndex: index, willLoadNewIndex })
+            dispatchedGoTo = true
             this.dispatchEvent(new CustomEvent('goTo', {
                 detail: {
                     willLoadNewIndex: willLoadNewIndex,
@@ -5848,7 +5957,28 @@ export class Paginator extends HTMLElement {
                     MANABI_NEIGHBOR_PREFETCH_AFTER_SECTION_DISPLAY_DELAY_MS
                 )
             }
+            manabiPaginatorTraceLog('goTo.finish', { fromIndex: currentIndex, toIndex: index, willLoadNewIndex })
             return true
+        } catch (error) {
+            manabiPaginatorTraceLog('goTo.error', {
+                fromIndex: currentIndex,
+                toIndex: index,
+                willLoadNewIndex,
+                reason: error?.reason ?? error?.message ?? String(error),
+            })
+            if (dispatchedGoTo) {
+                this.dispatchEvent(new CustomEvent('goToFailed', {
+                    detail: {
+                        index,
+                        currentIndex,
+                        willLoadNewIndex,
+                        error,
+                        cancelled: error instanceof PaginatorDirectNavigationCancelled,
+                        reason: error?.reason ?? error?.message ?? String(error),
+                    },
+                }))
+            }
+            throw error
         } finally {
             if (shouldLogReaderLoad) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.goTo.finish', {
@@ -6684,12 +6814,14 @@ export class Paginator extends HTMLElement {
         if (!preview) return sequence
         preview.covering = false
         for (const property of ['transform', 'z-index', 'will-change']) this.#top.style.removeProperty(property)
+        preview.sheet?.style?.removeProperty?.('will-change')
         this.removeAttribute('data-turn-progress')
         preview.abort.abort()
         preview.resolveCancelled?.()
         preview.shade?.remove()
         preview.edgeShadow?.remove()
-        const isCleanForCache = keepSurface && preview.ready && !preview.surfaceState.dirty
+        const isCleanForCache = keepSurface && preview.ready && !preview.isChapterLoading
+            && preview.surfaceState && !preview.surfaceState.dirty
             && !preview.observer?.takeRecords().length && !this.#destroyed
         if (isCleanForCache) {
             preview.stylesheetKey ??= preview.activeDocument
@@ -6733,35 +6865,183 @@ export class Paginator extends HTMLElement {
             minInlineCharsForMulticolumn: MANABI_MIN_INLINE_CHARS_FOR_MULTICOLUMN,
         })
     }
-    async #loadSlidePreviewSection(preview, section, waitForPreview, current, requireCurrent) {
-        const src = await waitForPreview(Promise.resolve(section.load()).then(src => {
-            // Own the acquired reference before yielding through Promise.race:
-            // cancellation can run before the awaiting preparation resumes.
-            let released = false
-            const release = () => { if (!released) { released = true; section.unload?.() } }
-            if (!current()) { release(); return null }
-            preview.release = release
-            return src
-        }))
-        requireCurrent()
-        const response = await waitForPreview(fetch(src, { signal: preview.abort.signal }))
-        requireCurrent()
-        if (!response.ok) throw new Error(`pageTurnPreviewHTTP:${response.status}`)
-        const text = await waitForPreview(response.text())
-        requireCurrent()
-        const sourceDoc = parsePageTurnPreviewDocument(text, response.headers.get('content-type'))
-        // DOMParser uses the viewer's URL. The live iframe resolves the first
-        // base href against the final chapter URL, including after redirects.
-        const chapterURL = response.url || src
-        const declaredBase = sourceDoc.querySelector('base[href]')?.getAttribute('href')
-        let baseURL = chapterURL
-        if (declaredBase != null) {
-            try {
-                const url = new URL(declaredBase, chapterURL)
-                if (url.protocol !== 'data:' && url.protocol !== 'javascript:') baseURL = url.href
-            } catch { /* An invalid base leaves the document URL in effect. */ }
+    #buildEdgeRubberBandSlideTurn({ direction, current, cleanup }) {
+        const width = this.getBoundingClientRect().width
+        this.#top.style.willChange = 'transform'
+        return {
+            rubberBand: true,
+            update: progress => {
+                if (!current()) return false
+                paintEdgeRubberBand(this.#top, edgeRubberBandOffset(progress, direction, this.pageTurnDirection, width))
+                this.dataset.turnProgress = String(direction * progress)
+                return true
+            },
+            cancel: () => cleanup(),
+            commit: async () => { cleanup(false); return false },
         }
-        return { sourceDoc, baseURL }
+    }
+    #buildChapterLoadingSlideTurn({ preview, direction, current, cleanup, commitTurn }) {
+        const surface = createPageTurnChapterLoadingSurface(this.#top)
+        Object.assign(preview, surface, { ready: true, isChapterLoading: true, covering: false })
+        const { sheet, shade, edgeShadow } = surface
+        this.#root.append(sheet)
+        this.#top.append(shade)
+        if (edgeShadow) this.#root.append(edgeShadow)
+        this.#top.style.willChange = 'transform'
+        sheet.style.willChange = 'transform'
+        const width = this.getBoundingClientRect().width
+        const update = progress => {
+            if (!current()) return false
+            const reading = this.pageTurnDirection
+            const pose = slideGeometry(progress, direction, reading, width)
+            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
+            this.dataset.turnProgress = String(direction * pose.progress)
+            return true
+        }
+        update(0)
+        return {
+            isChapterLoading: true,
+            update,
+            cancel: () => cleanup(false),
+            commit: async options => {
+                if (!current()) return false
+                update(1)
+                this.#top.style.zIndex = '1'
+                this.#top.style.removeProperty('transform')
+                sheet.style.zIndex = '3'
+                preview.covering = true
+                try {
+                    return await commitTurn(options)
+                } finally {
+                    cleanup(false)
+                }
+            },
+        }
+    }
+    #buildSameSectionSlideTurn({ preview, direction, page, metrics, current, locationIsCurrent, cleanup, commitTurn }) {
+        const { sheet, container, header, footer, shade, edgeShadow, view } = preview
+        this.#top.append(shade)
+        if (edgeShadow) this.#root.append(edgeShadow)
+        this.#top.style.willChange = 'transform'
+        sheet.style.willChange = 'transform'
+        header.replaceChildren(...Array.from(this.#header.childNodes, node => node.cloneNode(true)))
+        footer.replaceChildren(...Array.from(this.#footer.childNodes, node => node.cloneNode(true)))
+        const previewRTL = preview.direction?.rtl ?? metrics.rtl
+        const previewVertical = preview.direction?.vertical ?? this.#vertical
+        const expanded = view.expandedMetrics
+        const pages = Math.round(view.element.getBoundingClientRect()[expanded.side] / expanded.size)
+        let targetPage = page
+        if (targetPage === -1) targetPage = Math.max(1, pages - 2)
+        const negativeScroll = previewRTL && expanded.scrollProp === 'scrollLeft'
+        preview.surfaceState.reposition = () => {
+            if (!current()) return
+            container[expanded.scrollProp] = expanded.size * (negativeScroll ? -targetPage : targetPage)
+        }
+        preview.surfaceState.reposition()
+        header.style.visibility = !previewVertical && targetPage > 1 ? 'visible' : 'hidden'
+        const width = this.getBoundingClientRect().width
+        const update = progress => {
+            if (!current()) return false
+            const reading = this.pageTurnDirection
+            const pose = slideGeometry(progress, direction, reading, width)
+            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
+            this.dataset.turnProgress = String(direction * pose.progress)
+            return true
+        }
+        update(0)
+        return {
+            update,
+            cancel: () => cleanup(),
+            commit: async options => {
+                if (!current()) return false
+                // The opaque incoming preview sheet covers the live sheet at
+                // z-index 3 while the native transaction measures untransformed
+                // geometry and commits. Keep #top visibility intact so WebKit
+                // does not inherit visibility:hidden into the new chapter iframe
+                // during didDisplay renderability checks.
+                update(1)
+                this.#top.style.zIndex = '1'
+                this.#top.style.removeProperty('transform')
+                sheet.style.zIndex = '3'
+                preview.covering = true
+                try {
+                    return await commitTurn(options)
+                } finally {
+                    cleanup(locationIsCurrent())
+                }
+            },
+        }
+    }
+    preparePageTurnSync(direction) {
+        if (direction !== -1 && direction !== 1) return null
+        if (this.#destroyed || this.navigationInFlight || this.scrolled || this.#isLoading
+            || this.bookEndcap?.visible || !this.#view?.document?.body) return null
+        const activeView = this.#view
+        const activeIndex = this.#index
+        const settled = this.#settledSlideMetrics
+        if (!settled
+            || settled.index !== activeIndex
+            || settled.doc !== activeView.document
+            || settled.scrolled !== false
+            || settled.vertical !== this.#vertical
+            || settled.rtl !== this.#rtl
+            || !settled.scrollProp
+            || Math.abs(Math.abs(this.#container?.[settled.scrollProp] ?? 0) - settled.start) >= 1) {
+            return null
+        }
+        let index = activeIndex
+        let page = settled.page + direction
+        if (page < 1 || page > settled.pages - 2) {
+            index = this.#adjacentIndex(direction)
+            page = direction > 0 ? 1 : -1
+        }
+        // End-of-book forward falls through to async preparePageTurn for endcap handoff.
+        if (index == null && direction > 0) return null
+
+        let reusableCache = null
+        if (index === activeIndex) {
+            if (!supportsPageTurnPreviewDocument(activeView.document)) return null
+            const cached = this.#slideCache
+            const layoutKey = JSON.stringify(activeView.layout)
+            const candidateCacheMatches = cached?.activeDocument === activeView.document
+                && cached.index === index && cached.layoutKey === layoutKey
+                && cached.surfaceState && !cached.surfaceState.dirty
+                && !cached.observer?.takeRecords().length
+            if (!candidateCacheMatches) return null
+            const stylesheetKey = pageTurnPreviewStylesheetKey(activeView.document)
+            if (cached.stylesheetKey !== stylesheetKey) return null
+            reusableCache = cached
+        }
+
+        this.cancelPageTurn(true)
+        const sequence = this.#slideSequence
+        const preview = { abort: new AbortController() }
+        this.#slidePreview = preview
+        this.dispatchEvent(new Event('pageturnpreviewstart'))
+        const locationIsCurrent = () => !this.#destroyed && this.#view === activeView && this.#index === activeIndex
+        const current = () => this.#slideSequence === sequence && this.#slidePreview === preview && locationIsCurrent()
+        const cleanup = (keepSurface = true) => { if (this.#slidePreview === preview) this.cancelPageTurn(keepSurface) }
+        const commitTurn = options => this.#turnPage(direction, undefined, {
+            ...options, navigationSource: options?.navigationSource ?? 'paginator.slide',
+            slidePreviewCommit: true,
+        })
+        this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
+            input: 'slide', source: 'paginator.slide',
+        })
+
+        if (index == null) {
+            preview.ready = true
+            return this.#buildEdgeRubberBandSlideTurn({ direction, current, cleanup })
+        }
+        if (index !== activeIndex) {
+            return this.#buildChapterLoadingSlideTurn({ preview, direction, current, cleanup, commitTurn })
+        }
+        this.#slideCache = null
+        Object.assign(preview, reusableCache, { abort: preview.abort, resolveCancelled: preview.resolveCancelled })
+        preview.covering = false
+        return this.#buildSameSectionSlideTurn({
+            preview, direction, page, metrics: settled, current, locationIsCurrent, cleanup, commitTurn,
+        })
     }
     async preparePageTurn(direction) {
         if (direction !== -1 && direction !== 1) return null
@@ -6771,7 +7051,6 @@ export class Paginator extends HTMLElement {
         const sequence = this.#slideSequence
         const activeView = this.#view
         const activeIndex = this.#index
-        const sections = this.sections
         const preview = { abort: new AbortController() }
         const cancelled = new Promise(resolve => { preview.resolveCancelled = resolve })
         let readyTimer
@@ -6827,20 +7106,15 @@ export class Paginator extends HTMLElement {
             // book keeps the instant endcap handoff.
             if (index == null) {
                 if (direction < 0) {
-                    const width = this.getBoundingClientRect().width
-                    return {
-                        rubberBand: true,
-                        update: progress => {
-                            if (!current()) return false
-                            paintEdgeRubberBand(this.#top, edgeRubberBandOffset(progress, direction, this.pageTurnDirection, width))
-                            this.dataset.turnProgress = String(direction * progress)
-                            return true
-                        },
-                        cancel: () => cleanup(),
-                        commit: async () => { cleanup(false); return false },
-                    }
+                    preview.ready = true
+                    return this.#buildEdgeRubberBandSlideTurn({ direction, current, cleanup })
                 }
                 return fallback()
+            }
+            // Cross-chapter turns peek a themed page with a centered progress
+            // spinner and only load the destination chapter after slide commit.
+            if (index !== activeIndex) {
+                return this.#buildChapterLoadingSlideTurn({ preview, direction, current, cleanup, commitTurn })
             }
             // Check before cache reuse too: adopted sheets and canvas pixels
             // can change without notifying the source mutation observer.
@@ -6852,7 +7126,8 @@ export class Paginator extends HTMLElement {
             this.#slideCache = null
             const candidateCacheMatches = cached?.activeDocument === activeView.document
                 && cached.index === index && cached.layoutKey === layoutKey
-                && !cached.surfaceState.dirty && !cached.observer?.takeRecords().length
+                && cached.surfaceState && !cached.surfaceState.dirty
+                && !cached.observer?.takeRecords().length
             const stylesheetKey = candidateCacheMatches
                 ? pageTurnPreviewStylesheetKey(activeView.document)
                 : null
@@ -6862,18 +7137,14 @@ export class Paginator extends HTMLElement {
                 preview.covering = false
             } else this.#disposeSlideSurface(cached)
             if (!reuse) {
-                const sameSection = index === activeIndex
-                const { sourceDoc, baseURL } = sameSection
-                    ? { sourceDoc: activeView.document, baseURL: activeView.document.baseURI }
-                    : await this.#loadSlidePreviewSection(preview, sections[index], waitForPreview, current, requireCurrent)
-                requireCurrent()
-                if (!supportsPageTurnPreviewDocument(sourceDoc)) return fallback()
+                const sourceDoc = activeView.document
+                const baseURL = activeView.document.baseURI
                 if (sourceDoc.getElementsByTagName('*').length > MANABI_MAX_SLIDE_PREVIEW_ELEMENTS) {
                     return fallback()
                 }
                 const surface = createPageTurnPreviewSurface(this.#top, this.#container, this.#header, this.#footer)
                 Object.assign(preview, surface, { index, layoutKey, stylesheetKey: null, activeDocument: activeView.document })
-                const { sheet, container, shade } = surface
+                const { sheet, container } = surface
                 this.#root.append(sheet)
                 const surfaceState = preview.surfaceState = { dirty: false, reposition: null }
                 // Observe before copying; native visual hydration can mutate
@@ -6907,7 +7178,7 @@ export class Paginator extends HTMLElement {
                     // Apply the publication's language and current reader paint
                     // settings without admitting a live document or sidecars.
                     this.dispatchEvent(new CustomEvent('pageturnpreviewload', {
-                        detail: { doc, index, sameSection },
+                        detail: { doc, index, sameSection: true },
                     }))
                     requireCurrent()
                     // Preparation hooks may hold an earlier presentation
@@ -6932,59 +7203,9 @@ export class Paginator extends HTMLElement {
                 requireCurrent()
                 preview.ready = true
             }
-            const { sheet, container, header, footer, shade, edgeShadow, view } = preview
-            this.#top.append(shade)
-            if (edgeShadow) this.#root.append(edgeShadow)
-            const sameSection = index === activeIndex
-            // Marginal labels belong to the active chapter; avoid flashing the
-            // active chapter's title across a cross-chapter slide preview.
-            if (sameSection) {
-                header.replaceChildren(...Array.from(this.#header.childNodes, node => node.cloneNode(true)))
-                footer.replaceChildren(...Array.from(this.#footer.childNodes, node => node.cloneNode(true)))
-            } else {
-                header.replaceChildren()
-                footer.replaceChildren()
-            }
-            const previewRTL = preview.direction?.rtl ?? metrics.rtl
-            const previewVertical = preview.direction?.vertical ?? this.#vertical
-            const expanded = view.expandedMetrics
-            const pages = Math.round(view.element.getBoundingClientRect()[expanded.side] / expanded.size)
-            if (page === -1) page = Math.max(1, pages - 2)
-            const negativeScroll = previewRTL && expanded.scrollProp === 'scrollLeft'
-            preview.surfaceState.reposition = () => {
-                if (!current()) return
-                container[expanded.scrollProp] = expanded.size * (negativeScroll ? -page : page)
-            }
-            preview.surfaceState.reposition()
-            header.style.visibility = sameSection && !previewVertical && page > 1 ? 'visible' : 'hidden'
-            const width = this.getBoundingClientRect().width
-            const update = progress => {
-                if (!current()) return false
-                const reading = this.pageTurnDirection
-                const pose = slideGeometry(progress, direction, reading, width)
-                paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
-                this.dataset.turnProgress = String(direction * pose.progress)
-                return true
-            }
-            update(0)
-            return { update, cancel: () => cleanup(), commit: async options => {
-                if (!current()) return false
-                // The opaque incoming preview sheet covers the live sheet at
-                // z-index 3 while the native transaction measures untransformed
-                // geometry and commits. Keep #top visibility intact so WebKit
-                // does not inherit visibility:hidden into the new chapter iframe
-                // during didDisplay renderability checks.
-                update(1)
-                this.#top.style.zIndex = '1'
-                this.#top.style.removeProperty('transform')
-                sheet.style.zIndex = '3'
-                preview.covering = true
-                try {
-                    return await commitTurn(options)
-                } finally {
-                    cleanup(locationIsCurrent())
-                }
-            } }
+            return this.#buildSameSectionSlideTurn({
+                preview, direction, page, metrics, current, locationIsCurrent, cleanup, commitTurn,
+            })
         } catch (error) {
             if (!current()) return null
             const fallbackSequence = this.cancelPageTurn()
@@ -7091,6 +7312,7 @@ export class Paginator extends HTMLElement {
     destroy() {
         this.setPageTurnStyle('instant')
         this.cancelPageTurn()
+        this.#settledSlideMetrics = null
         if (this.#destroyed) return
         const lifecycleGeneration = this.#lifecycleGeneration
         this.#destroyed = true

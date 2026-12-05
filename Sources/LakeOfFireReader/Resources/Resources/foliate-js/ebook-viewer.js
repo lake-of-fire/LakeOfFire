@@ -1057,18 +1057,45 @@ const computeRawSectionWritingDirectionFromText = async (
     signal = null
 ) => {
     if (signal?.aborted || !text || typeof DOMParser !== 'function') return null;
-    const doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
-    if (!doc?.documentElement || doc.querySelector?.('parsererror')) return null;
+    let doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+    if (!doc?.documentElement || doc.querySelector?.('parsererror')) {
+        doc = new DOMParser().parseFromString(text, 'text/html');
+    }
+    if (!doc?.documentElement) return null;
 
-    const cloneDoc = document.implementation.createHTMLDocument();
-    const clonedHead = doc.head?.cloneNode?.(true) ?? cloneDoc.createElement('head');
-    clonedHead.querySelectorAll?.('script')?.forEach?.(el => el.remove());
     const inlineWritingMode = [
         doc.body?.getAttribute?.('style') ?? '',
         doc.documentElement?.getAttribute?.('style') ?? '',
     ].map(style => style.match(/(?:^|;)\s*(?:-webkit-)?writing-mode\s*:\s*([^;]+)/i)?.[1]
         ?.trim?.().toLowerCase?.()
     ).find(mode => mode === 'vertical-rl' || mode === 'vertical-lr' || mode === 'horizontal-tb') ?? null;
+
+    if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+        return { direction: 'vertical', writingMode: inlineWritingMode };
+    }
+    if (inlineWritingMode === 'horizontal-tb') {
+        return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+    }
+    const explicitDataDir = doc.body?.getAttribute?.('data-mnb-writing-direction')?.trim?.().toLowerCase?.() ?? null;
+    const rootClasses = String(doc.documentElement?.className ?? '').split(/\s+/).filter(Boolean);
+    const bodyClasses = String(doc.body?.className ?? '').split(/\s+/).filter(Boolean);
+    if (
+        explicitDataDir === 'vertical'
+        || rootClasses.includes('vrtl')
+        || bodyClasses.includes('reader-vertical-writing')
+    ) {
+        return { direction: 'vertical', writingMode: 'vertical-rl' };
+    }
+    if (
+        explicitDataDir === 'horizontal'
+        || rootClasses.includes('hltr')
+    ) {
+        return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+    }
+
+    const cloneDoc = document.implementation.createHTMLDocument();
+    const clonedHead = doc.head?.cloneNode?.(true) ?? cloneDoc.createElement('head');
+    clonedHead.querySelectorAll?.('script')?.forEach?.(el => el.remove());
 
     const blobURLs = [];
     let iframe = null;
@@ -1172,7 +1199,7 @@ const computeRawSectionWritingDirection = async (
     sourceURL,
     href,
     loadText = null,
-    cache = createOwnedAsyncCache(),
+    cache = createOwnedAsyncCache({ shouldRemember: value => value != null }),
     isCurrent = () => true
 ) => {
     const cacheKey = `${sourceURL || ''}|${href || ''}`;
@@ -1181,7 +1208,6 @@ const computeRawSectionWritingDirection = async (
             resolve(null);
             return;
         }
-        const iframe = document.createElement('iframe');
         const rawProbeController = typeof AbortController === 'function'
             ? new AbortController()
             : null;
@@ -1194,7 +1220,6 @@ const computeRawSectionWritingDirection = async (
             if (timeout) clearTimeout(timeout);
             signal?.removeEventListener?.('abort', onAbort);
             try { rawProbeController?.abort(); } catch (_error) {}
-            iframe.remove();
             resolve(isCurrent() && !signal?.aborted ? value : null);
         };
         signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -1229,54 +1254,16 @@ const computeRawSectionWritingDirection = async (
             }
             return false;
         };
-        const startURLProbe = () => {
-            if (settled || signal?.aborted || !isCurrent()) {
-                finish(null);
-                return;
-            }
-            iframe.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden;pointer-events:none;';
-            iframe.addEventListener('load', () => {
-                if (signal?.aborted || !isCurrent()) {
-                    finish(null);
-                    return;
-                }
-                try {
-                    const doc = iframe.contentDocument;
-                    const body = doc?.body;
-                    const root = doc?.documentElement;
-                    const bodyStyle = iframe.contentWindow?.getComputedStyle?.(body);
-                    const rootStyle = iframe.contentWindow?.getComputedStyle?.(root);
-                    const writingMode = (
-                        normalizedComputedWritingMode(bodyStyle)
-                        || normalizedComputedWritingMode(rootStyle)
-                        || ''
-                    );
-                    if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') {
-                        finish({ direction: 'vertical', writingMode });
-                        return;
-                    }
-                } catch (_error) {}
-                finish(null);
-            }, { once: true });
-            iframe.addEventListener('error', () => finish(null), { once: true });
-            document.documentElement.appendChild(iframe);
-            try {
-                const sectionURL = new URL(sourceURL);
-                sectionURL.searchParams.set('subpath', href);
-                sectionURL.searchParams.set('directionProbe', '1');
-                iframe.src = sectionURL.toString();
-            } catch (_error) {
-                iframe.src = `${sourceURL}?subpath=${encodeURIComponent(href)}&directionProbe=1`;
-            }
-        };
         void finishWithRawText().then(done => {
-            if (!done) startURLProbe();
+            if (!done) finish(null);
         });
     }));
 };
 
 function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, packageSessionID = null } = {}) {
-    const rawSectionWritingDirectionCache = createOwnedAsyncCache();
+    const rawSectionWritingDirectionCache = createOwnedAsyncCache({
+        shouldRemember: value => value != null,
+    });
     let destroyed = false;
     const isActive = () => !destroyed && isCurrent();
     const replaceURL = async (href, mediaType) => {
@@ -9550,9 +9537,26 @@ class Reader {
             manabiTimelineMark('pageTurn.slide.error', {
                 message: e.detail?.message ?? String(e.detail ?? ''),
             });
+            if (document.body?.classList?.contains?.('loading')
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.setLoadingIndicator(false, 'renderer.pageturnerror', { terminal: true });
+            }
         });
         this.#installVisibleRendererGoToGuard();
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
+        this.#listen(this.view.renderer, 'goToFailed', e => {
+            const detail = e?.detail ?? {};
+            console.error('renderer.goToFailed:', detail.reason ?? detail.error);
+            manabiTimelineMark('renderer.goToFailed', {
+                index: detail.index ?? null,
+                currentIndex: detail.currentIndex ?? null,
+                willLoadNewIndex: detail.willLoadNewIndex === true,
+                reason: detail.reason ?? null,
+            });
+            if (detail.reason !== 'rendererNavigationSuperseded') {
+                this.setLoadingIndicator(false, 'renderer.goToFailed', { terminal: true });
+            }
+        })
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
         this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc, sameSection } }) => {

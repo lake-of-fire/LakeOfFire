@@ -389,6 +389,41 @@ export const createPageTurnPreviewSurface = (top, content, head, foot) => {
     return { sheet, container, header, footer, shade, neighborShade, edgeShadow }
 }
 
+// Cross-chapter turns peek a themed page with a centered spinner instead of
+// preloading and rendering the neighbor chapter's DOM during the swipe.
+export const createPageTurnChapterLoadingSurface = top => {
+    const sheet = top.cloneNode(false)
+    sheet.classList.add('mnb-slide-sheet', 'mnb-slide-chapter-loading')
+    sheet.classList.remove('reader-loading')
+    sheet.style.visibility = 'hidden'
+    sheet.setAttribute('aria-hidden', 'true')
+    sheet.inert = true
+    const paper = document.createElement('div')
+    paper.className = 'mnb-slide-paper'
+    paper.setAttribute('aria-hidden', 'true')
+    const spinnerHost = document.createElement('div')
+    spinnerHost.className = 'mnb-slide-chapter-spinner'
+    spinnerHost.setAttribute('aria-hidden', 'true')
+    const spinner = document.createElement('div')
+    spinner.className = 'mnb-slide-ispinner'
+    for (let i = 0; i < 8; i += 1) {
+        const blade = document.createElement('div')
+        blade.className = 'mnb-slide-ispinner-blade'
+        spinner.append(blade)
+    }
+    spinnerHost.append(spinner)
+    const shade = document.createElement('div')
+    shade.className = 'mnb-slide-shade'
+    shade.style.opacity = '0'
+    const neighborShade = shade.cloneNode()
+    sheet.append(paper, spinnerHost, neighborShade)
+    const edgeShadow = document.createElement('div')
+    edgeShadow.className = 'mnb-slide-edge-shadow'
+    edgeShadow.style.opacity = '0'
+    edgeShadow.setAttribute('aria-hidden', 'true')
+    return { sheet, spinnerHost, shade, neighborShade, edgeShadow }
+}
+
 export const disposePageTurnPreviewSurface = preview => {
     if (!preview) return null
     let cleanupError = null

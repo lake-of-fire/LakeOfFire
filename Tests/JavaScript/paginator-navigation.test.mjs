@@ -2,23 +2,34 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 class FakeClassList {
-    add() {}
-    remove() {}
-    contains() { return false }
-    toggle() {}
+    constructor() { this.names = new Set() }
+    add(...names) { for (const name of names) this.names.add(name) }
+    remove(...names) { for (const name of names) this.names.delete(name) }
+    contains(name) { return this.names.has(name) }
+    toggle(name, force) {
+        const next = force === undefined ? !this.names.has(name) : !!force
+        if (next) this.names.add(name)
+        else this.names.delete(name)
+        return next
+    }
 }
 
 class FakeNode extends EventTarget {
     constructor() {
         super()
         this.listeners = new Map()
-        this.style = { setProperty() {} }
+        this.style = { setProperty() {}, removeProperty() {} }
         this.classList = new FakeClassList()
         this.children = []
         this.dataset = {}
         this.scrollLeft = 0
         this.scrollTop = 0
+        this.attributes = new Map()
     }
+    setAttribute(name, value) { this.attributes.set(name, String(value)) }
+    getAttribute(name) { return this.attributes.get(name) ?? null }
+    removeAttribute(name) { this.attributes.delete(name) }
+    cloneNode() { return new FakeNode() }
 
     addEventListener(type, listener, options) {
         super.addEventListener(type, listener, options)
@@ -342,6 +353,10 @@ test('destroy and reopen own one exact host input lifecycle', () => {
 
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({ dir: 'ltr', sections: [] })
     paginator.pageMetrics = () => { throw new Error('no metrics') }
 
@@ -605,6 +620,10 @@ test('destroying a paginator promptly settles physical navigation suspended in s
 
 test('superseded direct navigation cannot resume mutation-capable scroll work', async () => {
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -660,6 +679,10 @@ test('deferred past-content correction cannot observe a newer same-section navig
     }
 
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -722,6 +745,10 @@ test('an admitted physical turn invalidates an older deferred past-content corre
     }
 
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -766,6 +793,133 @@ test('an admitted physical turn invalidates an older deferred past-content corre
         assert.equal(metricsCalls, 0)
     } finally {
         globalThis.requestAnimationFrame = originalRequestAnimationFrame
+        paginator.destroy()
+    }
+})
+
+test('cross-chapter slide peeks a spinner sheet without loading the neighbor chapter until commit', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const doc0 = makeLayoutDocument()
+    const doc1 = makeLayoutDocument()
+    doc1.location = { href: 'ebook://ebook/processed-section?subpath=chapter2.xhtml' }
+    let loadCount0 = 0
+    let loadCount1 = 0
+    const docs = [doc0, doc1]
+    document.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 1000, left: 0, top: 0 }),
+    })
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set(url) {
+                    node.contentDocument = url.includes('chapter2') ? docs[1] : docs[0]
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'rtl',
+        sections: [
+            {
+                id: 'title.xhtml',
+                linear: 'yes',
+                load: async () => { loadCount0 += 1; return 'ebook://ebook/processed-section?subpath=title.xhtml' },
+                unload() {},
+            },
+            {
+                id: 'chapter2.xhtml',
+                linear: 'yes',
+                load: async () => { loadCount1 += 1; return 'ebook://ebook/processed-section?subpath=chapter2.xhtml' },
+                unload() {},
+            },
+        ],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        assert.equal(loadCount0, 1)
+        assert.equal(loadCount1, 0)
+
+        // Synchronous preparation immediately produces the cross-chapter spinner sheet without touching sections[1].load().
+        const syncTurn = paginator.preparePageTurnSync(1)
+        assert.ok(syncTurn, 'Expected synchronous cross-chapter spinner sheet preparation')
+        assert.equal(syncTurn.isChapterLoading, true)
+        assert.equal(loadCount1, 0, 'Cross-chapter peek must not preload destination chapter')
+        assert.equal(paginator.pageTurnPreviewActive, true)
+        assert.equal(paginator.pageTurnPreviewCovering, false)
+        const spinnerSheet = paginator.shadowRoot.children.find(node =>
+            node.classList.contains('mnb-slide-chapter-loading')
+        )
+        assert.ok(spinnerSheet, 'Expected mnb-slide-chapter-loading sheet in shadow root')
+        assert.equal(
+            spinnerSheet.children.some(child => child.className === 'mnb-slide-chapter-spinner'),
+            true
+        )
+
+        // Cancelling the swipe cleans up without ever loading section 1.
+        syncTurn.update(0.4)
+        syncTurn.cancel()
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(loadCount1, 0)
+
+        // Committing covers #top with the spinner sheet, loads section 1, and removes the sheet after display.
+        const turn = await paginator.preparePageTurn(1)
+        assert.equal(turn.isChapterLoading, true)
+        assert.equal(loadCount1, 0)
+        let coveringDuringGoTo = false
+        paginator.addEventListener('goTo', () => {
+            coveringDuringGoTo = paginator.pageTurnPreviewCovering
+        }, { once: true })
+        const moved = await turn.commit({ allowBookEndcap: false })
+        assert.equal(moved, true)
+        assert.equal(coveringDuringGoTo, true, 'Spinner sheet should cover #top during cross-chapter goTo')
+        assert.equal(loadCount1, 1)
+        assert.equal(paginator.displayedIndex, 1)
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(paginator.pageTurnPreviewCovering, false)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('goTo emits goToFailed when section load rejects after dispatching goTo', async () => {
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'broken.xhtml',
+                linear: 'yes',
+                load: async () => { throw new Error('chapterLoadBoom') },
+                unload() {},
+            },
+        ],
+    })
+    const events = []
+    paginator.addEventListener('goTo', () => events.push('goTo'))
+    paginator.addEventListener('goToFailed', e => events.push(`goToFailed:${e.detail.reason}`))
+    try {
+        await assert.rejects(
+            paginator.goTo({ index: 0, anchor: 0 }),
+            /chapterLoadBoom/
+        )
+        assert.deepEqual(events, ['goTo', 'goToFailed:chapterLoadBoom'])
+    } finally {
         paginator.destroy()
     }
 })
