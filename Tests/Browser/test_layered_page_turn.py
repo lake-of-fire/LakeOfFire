@@ -1676,7 +1676,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertTrue(page.evaluate('commitResult'))
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
 
-    def test_mixed_writing_mode_fallback_releases_its_preview_after_commit(self):
+    def test_mixed_writing_mode_slide_preview_paints_and_releases_after_commit(self):
         page = self.open_reader()
         page.evaluate("""async () => {
             const section=paginator.sections[1];
@@ -1690,12 +1690,16 @@ class LayeredPageTurnTests(unittest.TestCase):
         }""")
         self.prepare(page)
         result = page.evaluate("""async () => ({
+            instant:!!turn.instant,
             painted:paginator.hasAttribute('data-turn-progress'),
+            previewVertical:paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet')?.classList.contains('vertical') === true,
             moved:await turn.commit({allowBookEndcap:false}),
             active:paginator.pageTurnPreviewActive,index:paginator.displayedIndex,
             frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length
         })""")
-        self.assertFalse(result['painted'])
+        self.assertFalse(result['instant'])
+        self.assertTrue(result['painted'])
+        self.assertTrue(result['previewVertical'])
         self.assertTrue(result['moved'])
         self.assertFalse(result['active'])
         self.assertEqual(result['index'], 1)

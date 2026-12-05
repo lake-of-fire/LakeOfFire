@@ -54,7 +54,7 @@ const MANABI_ENABLE_PAGINATOR_DIAGNOSTICS = false;
 // in roughly 100ms; keep this conservative until physical-device qualification.
 const MANABI_MAX_SLIDE_PREVIEW_ELEMENTS = 20_000;
 // Optional visual preparation must not hold a page turn behind a stalled asset.
-const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 500;
+const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 1200;
 const MANABI_NEIGHBOR_PREFETCH_DELAY_MS = 0;
 const MANABI_NEIGHBOR_PREFETCH_AFTER_SECTION_DISPLAY_DELAY_MS = 1500;
 const CSS_DEFAULTS = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
@@ -6691,26 +6691,46 @@ export class Paginator extends HTMLElement {
         return sequence
     }
     get pageTurnPreviewActive() { return this.#slidePreview !== null }
-    #slidePreviewLayout(view, activeLayout) {
+    #slidePreviewLayout(view, activeLayout, directionInfo = null, container = null) {
         // Match #beforeRender's media and typography decisions without changing
         // the live paginator's direction, marginals, anchor or metric caches.
+        const vertical = directionInfo?.vertical ?? this.#vertical
+        const flow = activeLayout.flow
+        const isPaginatedVertical = vertical && flow !== 'scrolled'
+        const rect = container?.getBoundingClientRect?.()
+        const width = rect && rect.width > 0 ? rect.width : activeLayout.width
+        const height = rect && rect.height > 0 ? rect.height : activeLayout.height
+        const topMargin = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
+            ? (isPaginatedVertical ? CSS_DEFAULTS.verticalPaginatedTopMarginPx : CSS_DEFAULTS.topMarginPx)
+            : activeLayout.topMargin
+        const bottomMargin = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
+            ? (isPaginatedVertical ? CSS_DEFAULTS.verticalPaginatedBottomMarginPx : CSS_DEFAULTS.bottomMarginPx)
+            : activeLayout.bottomMargin
+        const size = vertical ? height : width
+        const g = CSS_DEFAULTS.gapPct / 100
+        const rawGap = -g / (g - 1) * size
+        const gap = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
+            ? (isPaginatedVertical
+                ? CSS_DEFAULTS.verticalPaginatedGapPx
+                : Math.max(rawGap, CSS_DEFAULTS.minGapPx))
+            : activeLayout.gap
+        view.document?.documentElement?.style?.setProperty('--_max-inline-size', CSS_DEFAULTS.maxInlineSizePx)
+        const baseLayout = { ...activeLayout, width, height, topMargin, bottomMargin, gap }
         const singleMedia = MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION
             && this.#isSingleMediaElementWithoutText(view)
         view.document.body.classList.toggle('reader-is-single-media-element-without-text', singleMedia)
-        if (singleMedia) return { ...activeLayout, divisor: 1, columnWidth: CSS_DEFAULTS.maxInlineSizePx }
-        const { width, height, gap } = activeLayout
-        const size = this.#vertical ? height : width
+        if (singleMedia) return { ...baseLayout, divisor: 1, columnWidth: CSS_DEFAULTS.maxInlineSizePx }
         const portrait = height > width
         const maxColumns = portrait
-            ? (this.#vertical ? CSS_DEFAULTS.maxColumnCount : CSS_DEFAULTS.maxColumnCountPortrait)
-            : (this.#vertical ? CSS_DEFAULTS.maxColumnCountPortrait : CSS_DEFAULTS.maxColumnCount)
-        const forceSpread = maxColumns > 1 && (this.#vertical || width > height)
+            ? (vertical ? CSS_DEFAULTS.maxColumnCount : CSS_DEFAULTS.maxColumnCountPortrait)
+            : (vertical ? CSS_DEFAULTS.maxColumnCountPortrait : CSS_DEFAULTS.maxColumnCount)
+        const forceSpread = maxColumns > 1 && (vertical || width > height)
         const candidate = Math.max(1, forceSpread ? maxColumns
             : Math.min(maxColumns, Math.ceil(size / CSS_DEFAULTS.maxInlineSizePx)))
         const advance = this.#typographyMetrics(view).inlineCharacterAdvance
         const divisor = candidate > 1 && (size / candidate - gap) / advance < MANABI_MIN_INLINE_CHARS_FOR_MULTICOLUMN
             ? 1 : candidate
-        return { ...activeLayout, divisor, columnWidth: size / divisor - gap }
+        return { ...baseLayout, divisor, columnWidth: size / divisor - gap }
     }
     async #loadSlidePreviewSection(preview, section, waitForPreview, current, requireCurrent) {
         const src = await waitForPreview(Promise.resolve(section.load()).then(src => {
@@ -6798,7 +6818,7 @@ export class Paginator extends HTMLElement {
                 input: 'slide', source: 'paginator.slide',
             })
             // Terminal edges (including the endcap) retain the existing no-move
-            // result. A mixed-writing-mode seam uses the same single-turn path.
+            // result.
             if (index == null) return fallback()
             // Check before cache reuse too: adopted sheets and canvas pixels
             // can change without notifying the source mutation observer.
@@ -6817,7 +6837,6 @@ export class Paginator extends HTMLElement {
                 Object.assign(preview, cached, { abort: preview.abort, resolveCancelled: preview.resolveCancelled })
                 preview.liveVisibility = undefined
             } else this.#disposeSlideSurface(cached)
-            let compatible = true
             if (!reuse) {
                 const { sourceDoc, baseURL } = index === activeIndex
                     ? { sourceDoc: activeView.document, baseURL: activeView.document.baseURI }
@@ -6869,13 +6888,23 @@ export class Paginator extends HTMLElement {
                     synchronizePageTurnPreviewTheme(document, doc)
                 }, directionInfo => {
                     requireCurrent()
-                    compatible = directionInfo.vertical === this.#vertical
-                        && directionInfo.verticalRTL === this.#verticalRTL
-                        && directionInfo.rtl === this.#rtl
-                    return this.#slidePreviewLayout(view, activeView.layout)
+                    const previewDirection = {
+                        vertical: !!directionInfo.vertical,
+                        verticalRTL: !!directionInfo.verticalRTL,
+                        rtl: !!directionInfo.rtl,
+                    }
+                    preview.direction = previewDirection
+                    sheet.classList.toggle('vertical', previewDirection.vertical)
+                    manabiPreparePaginatorLayoutMeasurement({
+                        top: sheet,
+                        vertical: previewDirection.vertical,
+                        flow: activeView.layout.flow,
+                        enableColumnizationOptimizations: MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS,
+                    })
+                    sheet.setAttribute('dir', previewDirection.rtl ? 'rtl' : 'ltr')
+                    return this.#slidePreviewLayout(view, activeView.layout, previewDirection, container)
                 }))
                 if (!current()) return null
-                if (!compatible) { view.destroy(); sheet.remove(); shade.remove(); return fallback() }
                 await waitForPreview(Promise.all([
                     view.document.fonts?.ready,
                     ...Array.from(view.document.images, image => image.decode?.().catch(() => {})),
@@ -6890,15 +6919,17 @@ export class Paginator extends HTMLElement {
             // Marginal labels can change while the chapter remains the same.
             header.replaceChildren(...Array.from(this.#header.childNodes, node => node.cloneNode(true)))
             footer.replaceChildren(...Array.from(this.#footer.childNodes, node => node.cloneNode(true)))
+            const previewRTL = preview.direction?.rtl ?? metrics.rtl
+            const previewVertical = preview.direction?.vertical ?? this.#vertical
             const expanded = view.expandedMetrics
             const pages = Math.round(view.element.getBoundingClientRect()[expanded.side] / expanded.size)
             if (page === -1) page = Math.max(1, pages - 2)
             preview.surfaceState.reposition = () => {
                 if (!current()) return
-                container[expanded.scrollProp] = expanded.size * (metrics.rtl ? -page : page)
+                container[expanded.scrollProp] = expanded.size * (previewRTL ? -page : page)
             }
             preview.surfaceState.reposition()
-            header.style.visibility = page > 1 ? 'visible' : 'hidden'
+            header.style.visibility = !previewVertical && page > 1 ? 'visible' : 'hidden'
             const width = this.getBoundingClientRect().width
             const update = progress => {
                 if (!current()) return false
