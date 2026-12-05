@@ -985,6 +985,43 @@ test('quick short flick commits while held short drag or reverse flick cancels',
     assert.equal(reverse.turns[0].commits.length, 0)
     assert.equal(reverse.turns[0].updates.at(-1), 0)
     reverse.controller.destroy()
+
+    // Resting thumb for 400ms before a crisp flick still commits
+    const rested = fixture()
+    rested.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    rested.pointer('pointermove', 540, 0, { timeStamp: 500 })
+    rested.pointer('pointermove', 440, 0, { timeStamp: 540 })
+    await rested.flush()
+    rested.pointer('pointerup', 440, 0, { timeStamp: 545 })
+    await rested.flush()
+    await rested.frame(220)
+    assert.equal(rested.turns[0].commits.length, 1)
+    rested.controller.destroy()
+
+    // 120Hz flick with a slower final 8ms lift-off frame still commits over the window
+    const highRefresh = fixture()
+    highRefresh.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    highRefresh.pointer('pointermove', 560, 0, { timeStamp: 108 })
+    highRefresh.pointer('pointermove', 500, 0, { timeStamp: 116 })
+    highRefresh.pointer('pointermove', 440, 0, { timeStamp: 124 })
+    highRefresh.pointer('pointermove', 438, 0, { timeStamp: 132 })
+    await highRefresh.flush()
+    highRefresh.pointer('pointerup', 438, 0, { timeStamp: 136 })
+    await highRefresh.flush()
+    await highRefresh.frame(220)
+    assert.equal(highRefresh.turns[0].commits.length, 1)
+    highRefresh.controller.destroy()
+
+    // Held drag with 1px lift-off jitter after a 150ms pause still cancels
+    const jitteredHold = fixture()
+    jitteredHold.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    jitteredHold.pointer('pointermove', 440, 0, { timeStamp: 140 })
+    await jitteredHold.flush()
+    jitteredHold.pointer('pointerup', 439, 0, { timeStamp: 290 })
+    await jitteredHold.flush()
+    await jitteredHold.frame(220)
+    assert.equal(jitteredHold.turns[0].commits.length, 0)
+    jitteredHold.controller.destroy()
 })
 
 test('rubber-band edge turn paints resistance and always snaps back without committing', async () => {

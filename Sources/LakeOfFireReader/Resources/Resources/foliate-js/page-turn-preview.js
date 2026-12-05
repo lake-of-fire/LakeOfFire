@@ -58,11 +58,55 @@ const snapshotStylesheet = (sheet, ancestors = new Set()) => {
 }
 
 // DOM mutation observation does not see CSSOM edits, media or disabled changes.
-// Keep those live paint inputs in the cache identity as well as copying them.
-export const pageTurnPreviewStylesheetKey = doc => JSON.stringify(stylesheetNodes(doc).map(node => [
-    !!(node.disabled || node.sheet?.disabled),
-    snapshotStylesheet(node.sheet) ?? (node.localName === 'style' ? node.textContent : null),
-]))
+// Hash those live paint inputs in a single streaming pass to avoid allocating
+// large intermediate JSON strings on chapters with big EPUB stylesheets.
+export const pageTurnPreviewStylesheetKey = doc => {
+    let h1 = 0x811c9dc5
+    let h2 = 0x01000193
+    let count = 0
+    const mix = text => {
+        const str = String(text ?? '')
+        count += str.length + 1
+        for (let i = 0; i < str.length; i++) {
+            const c = str.charCodeAt(i)
+            h1 = Math.imul(h1 ^ c, 0x01000193)
+            h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x85ebca6b)
+        }
+        h1 = Math.imul(h1 ^ 0x1f, 0x01000193)
+        h2 = Math.imul(h2 ^ 0x1f, 0x85ebca6b)
+    }
+    const hashSheet = (sheet, ancestors = new Set()) => {
+        if (!sheet) { mix('null'); return }
+        mix(sheet.disabled ? '1' : '0')
+        mix(sheet.media?.mediaText ?? '')
+        if (ancestors.has(sheet)) { mix('cycle'); return }
+        ancestors.add(sheet)
+        try {
+            const rules = sheet.cssRules
+            mix(String(rules.length))
+            for (let i = 0; i < rules.length; i++) {
+                const rule = rules[i]
+                if (unsupportedImport(rule)) continue
+                mix(rule.cssText)
+                if (rule.type === CSSRule.IMPORT_RULE) {
+                    hashSheet(rule.styleSheet, ancestors)
+                }
+            }
+        } catch (error) {
+            if (error.name !== 'SecurityError') throw error
+            mix('opaque')
+        } finally { ancestors.delete(sheet) }
+    }
+    const nodes = stylesheetNodes(doc)
+    mix(String(nodes.length))
+    for (const node of nodes) {
+        mix(node.disabled || node.sheet?.disabled ? '1' : '0')
+        if (node.sheet) hashSheet(node.sheet)
+        else if (node.localName === 'style') mix(node.textContent)
+        else mix(node.getAttribute('href') ?? '')
+    }
+    return `${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}:${count}`
+}
 
 const copyStylesheetState = (source, root) => {
     const copies = stylesheetNodes(root)
@@ -338,7 +382,48 @@ export const createPageTurnPreviewSurface = (top, content, head, foot) => {
     shade.style.opacity = '0'
     const neighborShade = shade.cloneNode()
     sheet.append(neighborShade)
-    return { sheet, container, header, footer, shade, neighborShade }
+    const edgeShadow = document.createElement('div')
+    edgeShadow.className = 'mnb-slide-edge-shadow'
+    edgeShadow.style.opacity = '0'
+    edgeShadow.setAttribute('aria-hidden', 'true')
+    return { sheet, container, header, footer, shade, neighborShade, edgeShadow }
+}
+
+export const disposePageTurnPreviewSurface = preview => {
+    if (!preview) return null
+    let cleanupError = null
+    for (const dispose of [
+        () => preview.observer?.disconnect(),
+        () => preview.view?.destroy(),
+        () => preview.sheet?.remove(),
+        () => preview.shade?.remove(),
+        () => preview.edgeShadow?.remove(),
+        () => preview.release?.(),
+    ]) {
+        try { dispose() } catch (error) { cleanupError ??= error }
+    }
+    return cleanupError
+}
+
+export const applySlidePreviewDirection = (sheet, directionInfo, {
+    flow,
+    enableColumnizationOptimizations,
+    prepareLayoutMeasurement,
+}) => {
+    const previewDirection = {
+        vertical: !!directionInfo?.vertical,
+        verticalRTL: !!directionInfo?.verticalRTL,
+        rtl: !!directionInfo?.rtl,
+    }
+    sheet.classList.toggle('vertical', previewDirection.vertical)
+    prepareLayoutMeasurement({
+        top: sheet,
+        vertical: previewDirection.vertical,
+        flow,
+        enableColumnizationOptimizations,
+    })
+    sheet.setAttribute('dir', previewDirection.rtl ? 'rtl' : 'ltr')
+    return previewDirection
 }
 
 export const computeSlidePreviewLayout = ({
@@ -385,21 +470,32 @@ export const computeSlidePreviewLayout = ({
     return { ...baseLayout, divisor, columnWidth: size / divisor - gap }
 }
 
-export const paintPageTurnPreview = (top, surface, pose, direction) => {
-    const shadow = pose.progress > 0 && pose.progress < 1
-        ? 'drop-shadow(0 0 14px rgba(0, 0, 0, 0.18))'
-        : ''
+const EDGE_SHADOW_WIDTH_PX = 20
+
+export const paintPageTurnPreview = (top, surface, pose, direction, reading = 'ltr', width = 0) => {
     top.style.transform = `translate3d(${pose.currentX}px,0,0)`
     surface.sheet.style.transform = `translate3d(${pose.neighborX}px,0,0)`
     top.style.zIndex = direction > 0 ? '2' : '1'
     surface.sheet.style.zIndex = direction > 0 ? '1' : '2'
-    top.style.filter = direction > 0 ? shadow : ''
-    surface.sheet.style.filter = direction < 0 ? shadow : ''
     surface.shade.style.opacity = pose.currentShade
     surface.neighborShade.style.opacity = pose.neighborShade
     // The current page fully covers its neighbor at rest. Hiding the shaded
     // copy avoids an antialiased outline around the rounded corners.
     surface.sheet.style.visibility = pose.progress > 0 ? 'visible' : 'hidden'
+    if (surface.edgeShadow) {
+        const visible = pose.progress > 0 && pose.progress < 1 && width > 0
+        if (visible) {
+            const topSheetX = direction > 0 ? pose.currentX : pose.neighborX
+            const rtl = reading === 'rtl'
+            const edgeX = rtl ? topSheetX - EDGE_SHADOW_WIDTH_PX : topSheetX + width
+            const fade = Math.min(1, pose.progress * 10, (1 - pose.progress) * 10)
+            surface.edgeShadow.dataset.side = rtl ? 'left' : 'right'
+            surface.edgeShadow.style.transform = `translate3d(${edgeX}px,0,0)`
+            surface.edgeShadow.style.opacity = String(fade)
+        } else {
+            surface.edgeShadow.style.opacity = '0'
+        }
+    }
 }
 
 export const paintEdgeRubberBand = (top, offsetX) => {

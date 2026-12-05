@@ -250,13 +250,17 @@ export class LayeredPageTurnController {
         if (!samples || samples.length < 2 || !Number.isFinite(releaseTime)) return 0
         const latest = samples.at(-1)
         if (releaseTime - latest.time > FLICK_MAX_PAUSE_MS) return 0
-        let earliest = samples[0]
-        for (let i = samples.length - 2; i >= 0; i--) {
-            if (latest.time - samples[i].time >= FLICK_MIN_DT_MS) {
-                earliest = samples[i]
-                break
-            }
+        const cutoff = releaseTime - FLICK_SAMPLE_WINDOW_MS
+        const trailingSign = Math.sign(latest.signed - samples[samples.length - 2].signed)
+        let startIdx = samples.length - 2
+        while (startIdx > 0 && samples[startIdx - 1].time >= cutoff) {
+            const stepSign = Math.sign(samples[startIdx].signed - samples[startIdx - 1].signed)
+            // Stop at a direction reversal so a forward drag followed by a
+            // reverse flick does not average out the reversal.
+            if (trailingSign !== 0 && stepSign !== 0 && stepSign !== trailingSign) break
+            startIdx--
         }
+        const earliest = samples[startIdx]
         const dt = latest.time - earliest.time
         if (dt < FLICK_MIN_DT_MS || dt > FLICK_SAMPLE_WINDOW_MS * 2) return 0
         const deltaProgress = (latest.signed - earliest.signed) * this.direction
@@ -284,7 +288,11 @@ export class LayeredPageTurnController {
         // A fresh tap must still be able to activate its page control. Only
         // interrupt the painted pose when movement establishes a drag.
         pointer.base = this.direction * this.progress
-        pointer.samples = [{ signed: pointer.base, time: pointer.time }]
+        // Only seed from pointerdown when movement began immediately; a rested
+        // thumb starts velocity tracking from its first real move sample.
+        pointer.samples = timeStamp - pointer.time <= FLICK_SAMPLE_WINDOW_MS
+            ? [{ signed: pointer.base, time: pointer.time }]
+            : []
         this.interrupt()
         pointer.claimed = true
         pointer.awaitDragRelease = guardDragClick(pointer, this.env)
@@ -354,9 +362,11 @@ export class LayeredPageTurnController {
             this.releasePointer()
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
+                // Ignore sub-2px lift-off jitter so a paused finger does not
+                // defeat the pause guard.
                 const signed = this.pointerProgress(pointer, event)
                 const lastSample = pointer.samples?.at(-1)
-                if (!lastSample || Math.abs(signed - lastSample.signed) > 1e-4) {
+                if (!lastSample || Math.abs(signed - lastSample.signed) > 0.005) {
                     this.recordDragSample(pointer, signed, event.timeStamp)
                 }
                 this.move(signed)

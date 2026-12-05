@@ -20,8 +20,10 @@ import {
 } from './paginator-decisions.js'
 import { edgeRubberBandOffset, horizontalWheelPageDelta, LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry } from './layered-page-turn.js'
 import {
+    applySlidePreviewDirection,
     computeSlidePreviewLayout,
     createPageTurnPreviewSurface,
+    disposePageTurnPreviewSurface,
     paintEdgeRubberBand,
     paintPageTurnPreview,
     parsePageTurnPreviewDocument,
@@ -2062,6 +2064,20 @@ export class Paginator extends HTMLElement {
             .mnb-slide-shade {
                 background: black;
                 z-index: 5;
+            }
+            .mnb-slide-edge-shadow {
+                position: absolute;
+                top: calc(-1 * var(--reader-page-bleed-top, 0px));
+                bottom: calc(-1 * var(--reader-page-bleed-bottom, 0px));
+                left: 0;
+                width: 20px;
+                pointer-events: none;
+                z-index: 3;
+                will-change: transform, opacity;
+                background: linear-gradient(to right, rgba(0, 0, 0, 0.16), rgba(0, 0, 0, 0.05) 45%, transparent);
+            }
+            .mnb-slide-edge-shadow[data-side="left"] {
+                background: linear-gradient(to left, rgba(0, 0, 0, 0.16), rgba(0, 0, 0, 0.05) 45%, transparent);
             }
             #top.reader-loading {
                 pointer-events: none;
@@ -6654,17 +6670,7 @@ export class Paginator extends HTMLElement {
         this.cancelPageTurn()
     }
     #disposeSlideSurface(preview) {
-        if (!preview) return
-        let cleanupError = null
-        for (const dispose of [
-            () => preview.observer?.disconnect(),
-            () => preview.view?.destroy(),
-            () => preview.sheet?.remove(),
-            () => preview.shade?.remove(),
-            () => preview.release?.(),
-        ]) {
-            try { dispose() } catch (error) { cleanupError ??= error }
-        }
+        const cleanupError = disposePageTurnPreviewSurface(preview)
         if (cleanupError) this.dispatchEvent(new CustomEvent('pageturnerror', { detail: cleanupError }))
     }
     cancelPageTurn(keepSurface = false) {
@@ -6676,13 +6682,16 @@ export class Paginator extends HTMLElement {
             this.#slideCache = null
         }
         if (!preview) return sequence
-        for (const property of ['transform', 'z-index', 'will-change', 'filter']) this.#top.style.removeProperty(property)
+        for (const property of ['transform', 'z-index', 'will-change']) this.#top.style.removeProperty(property)
         if (preview.liveVisibility !== undefined) this.#top.style.visibility = preview.liveVisibility
         this.removeAttribute('data-turn-progress')
         preview.abort.abort()
         preview.resolveCancelled?.()
         preview.shade?.remove()
-        if (keepSurface && preview.ready && !preview.surfaceState.dirty && !this.#destroyed) {
+        preview.edgeShadow?.remove()
+        const isCleanForCache = keepSurface && preview.ready && !preview.surfaceState.dirty
+            && !preview.observer?.takeRecords().length && !this.#destroyed
+        if (isCleanForCache) {
             preview.stylesheetKey ??= preview.activeDocument
                 ? pageTurnPreviewStylesheetKey(preview.activeDocument)
                 : null
@@ -6690,7 +6699,6 @@ export class Paginator extends HTMLElement {
             this.#slideCache = preview
             preview.sheet.style.visibility = 'hidden'
             preview.sheet.style.removeProperty('transform')
-            preview.sheet.style.removeProperty('filter')
             preview.surfaceState.reposition = null
         } else this.#disposeSlideSurface(preview)
         this.dispatchEvent(new Event('pageturnpreviewend'))
@@ -6893,21 +6901,12 @@ export class Paginator extends HTMLElement {
                     synchronizePageTurnPreviewTheme(document, doc)
                 }, directionInfo => {
                     requireCurrent()
-                    const previewDirection = {
-                        vertical: !!directionInfo.vertical,
-                        verticalRTL: !!directionInfo.verticalRTL,
-                        rtl: !!directionInfo.rtl,
-                    }
-                    preview.direction = previewDirection
-                    sheet.classList.toggle('vertical', previewDirection.vertical)
-                    manabiPreparePaginatorLayoutMeasurement({
-                        top: sheet,
-                        vertical: previewDirection.vertical,
+                    preview.direction = applySlidePreviewDirection(sheet, directionInfo, {
                         flow: activeView.layout.flow,
                         enableColumnizationOptimizations: MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS,
+                        prepareLayoutMeasurement: manabiPreparePaginatorLayoutMeasurement,
                     })
-                    sheet.setAttribute('dir', previewDirection.rtl ? 'rtl' : 'ltr')
-                    return this.#slidePreviewLayout(view, activeView.layout, previewDirection, container)
+                    return this.#slidePreviewLayout(view, activeView.layout, preview.direction, container)
                 }))
                 if (!current()) return null
                 await waitForPreview(Promise.all([
@@ -6919,11 +6918,19 @@ export class Paginator extends HTMLElement {
                 requireCurrent()
                 preview.ready = true
             }
-            const { sheet, container, header, footer, shade, view } = preview
+            const { sheet, container, header, footer, shade, edgeShadow, view } = preview
             this.#top.append(shade)
-            // Marginal labels can change while the chapter remains the same.
-            header.replaceChildren(...Array.from(this.#header.childNodes, node => node.cloneNode(true)))
-            footer.replaceChildren(...Array.from(this.#footer.childNodes, node => node.cloneNode(true)))
+            if (edgeShadow) this.#root.append(edgeShadow)
+            const sameSection = index === activeIndex
+            // Marginal labels belong to the active chapter; avoid flashing the
+            // active chapter's title across a cross-chapter slide preview.
+            if (sameSection) {
+                header.replaceChildren(...Array.from(this.#header.childNodes, node => node.cloneNode(true)))
+                footer.replaceChildren(...Array.from(this.#footer.childNodes, node => node.cloneNode(true)))
+            } else {
+                header.replaceChildren()
+                footer.replaceChildren()
+            }
             const previewRTL = preview.direction?.rtl ?? metrics.rtl
             const previewVertical = preview.direction?.vertical ?? this.#vertical
             const expanded = view.expandedMetrics
@@ -6934,12 +6941,13 @@ export class Paginator extends HTMLElement {
                 container[expanded.scrollProp] = expanded.size * (previewRTL ? -page : page)
             }
             preview.surfaceState.reposition()
-            header.style.visibility = !previewVertical && page > 1 ? 'visible' : 'hidden'
+            header.style.visibility = sameSection && !previewVertical && page > 1 ? 'visible' : 'hidden'
             const width = this.getBoundingClientRect().width
             const update = progress => {
                 if (!current()) return false
-                const pose = slideGeometry(progress, direction, this.pageTurnDirection, width)
-                paintPageTurnPreview(this.#top, preview, pose, direction)
+                const reading = this.pageTurnDirection
+                const pose = slideGeometry(progress, direction, reading, width)
+                paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
                 this.dataset.turnProgress = String(direction * pose.progress)
                 return true
             }
