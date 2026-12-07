@@ -278,6 +278,7 @@ export class FixedLayout extends HTMLElement {
     async #createFrame({ index, src }, container, transaction) {
         this.#requireCurrentNavigation(transaction)
         const element = document.createElement('div')
+        element.style.position = 'relative'
         const iframe = document.createElement('iframe')
         element.append(iframe)
         Object.assign(iframe.style, {
@@ -624,7 +625,11 @@ export class FixedLayout extends HTMLElement {
         if (typeof relocationID === 'string' && relocationID.length > 0) {
             detail.relocationID = relocationID
         }
+        const container = this.#activeContainer
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
+        if (this.#activeContainer === container && this.index === detail.index && !this.#destroyed) {
+            this.dispatchEvent(new CustomEvent('didDisplay'))
+        }
     }
     getSpreadOf(section) {
         const spreads = this.#spreads

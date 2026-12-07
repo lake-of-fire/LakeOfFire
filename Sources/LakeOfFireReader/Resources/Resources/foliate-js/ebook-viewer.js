@@ -1437,7 +1437,10 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
     const image = failure?.image;
     const href = failure?.href || visibleImageFailureResourceKey(image);
     const kind = failure?.kind || (image?.localName === 'img' ? 'html' : 'svg');
-    if (!doc?.body || !image || image.ownerDocument !== doc || !image.isConnected || !href
+    // XML SVG documents have no HTML body. Use the displayed page's frame wrapper.
+    const frame = doc?.defaultView?.frameElement;
+    const parent = doc?.body ?? (frame?.getRootNode()?.host?.localName === 'foliate-fxl' ? frame.parentElement : null);
+    if (!parent || !image || image.ownerDocument !== doc || !image.isConnected || !href
         || visibleImageFailureResourceKey(image) !== href) return false;
     const displayKey = svgImageFailureDisplayKey(reader, doc);
     const existing = svgImageFailureRecoveryByDocument.get(doc);
@@ -1445,14 +1448,14 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
         && existing?.image === image && existing.href === href && existing.status?.isConnected) return false;
     removeSVGImageFailureRecovery(doc);
 
-    const status = doc.createElement('div');
+    const status = parent.ownerDocument.createElement('div');
     status.setAttribute(imageFailureRecoveryAttribute, '');
     if (kind === 'svg') status.setAttribute(svgImageFailureRecoveryAttribute, '');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     status.textContent = 'Image unavailable';
     Object.assign(status.style, {
-        position: 'fixed', inset: '0', zIndex: '2147483646', display: 'flex',
+        position: doc.body ? 'fixed' : 'absolute', inset: '0', zIndex: '2147483646', display: 'flex',
         alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box',
         padding: '24px', background: 'var(--theme-background-color, Canvas)',
         color: 'var(--theme-text-color, CanvasText)', font: '16px system-ui, sans-serif',
@@ -1478,7 +1481,7 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
         ? { attributes: true, attributeFilter: ['src', 'srcset'] }
         : { attributes: true });
     svgImageFailureRecoveryByDocument.set(doc, record);
-    doc.body.append(status);
+    parent.append(status);
     doc.defaultView?.addEventListener?.('pagehide', () => removeSVGImageFailureRecovery(doc, record), { once: true });
     return true;
 };
