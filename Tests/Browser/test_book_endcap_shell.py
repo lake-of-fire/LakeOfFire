@@ -336,6 +336,57 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(result['writingMode'], 'horizontal-tb')
         self.assertEqual(result['breakBefore'], 'always')
 
+    def test_saved_text_cfis_survive_wrapping_a_mixed_content_chapter(self):
+        def chapter(name):
+            return prepared_chapter(name).replace('\n<p>', '<div id="reader-content">\nOpening text. '
+                '<section id="chapter" data-mnb-legacy-cfi-root="true"><p>').replace(
+                '</p>', '</p></section> Closing credits.</div>')
+
+        self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
+        path = '/saved-mixed-content-cfis.epub'
+        self.server.epub_fixtures[path] = make_epub(chapter)
+        self.addCleanup(self.server.epub_fixtures.pop, path)
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        page.add_init_script(BRIDGE)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('(path) => loadEBook({url:location.origin+path, layoutMode:"paginated"})', path)
+        wait_for_reader(page, 'reader?.initialDisplaySettled === true')
+        result = page.evaluate("""() => {
+            const view = reader.view
+            const doc = view.renderer.getContents()[0].doc
+            const previous = doc.cloneNode(true)
+            const wrapper = previous.getElementById('reader-content')
+            const formerRoot = previous.getElementById('chapter')
+            wrapper.replaceWith(...wrapper.childNodes)
+            formerRoot.id = 'reader-content'
+            formerRoot.removeAttribute('data-mnb-legacy-cfi-root')
+            const texts = (doc, root) => [root.previousSibling, doc.querySelector('m-t').firstChild, root.nextSibling]
+            const current = texts(doc, doc.getElementById('chapter'))
+            const old = texts(previous, formerRoot)
+            const resolve = (source, nodes, target) => {
+                const range = source.createRange()
+                range.setStart(nodes[0], 1)
+                range.setEnd(nodes[1], 3)
+                const cfi = view.getCFI(0, range)
+                return view.resolveCFI(cfi).anchor(target)
+            }
+            const checks = []
+            for (const [source, nodes] of [[previous, old], [doc, current]]) {
+                for (const [a, b] of [[0, 0], [1, 1], [2, 2], [0, 2]]) {
+                    const restored = resolve(source, [nodes[a], nodes[b]], doc)
+                    checks.push(restored.startContainer === current[a] && restored.startOffset === 1
+                        && restored.endContainer === current[b] && restored.endOffset === 3)
+                }
+            }
+            const unmarked = doc.cloneNode(true)
+            unmarked.getElementById('chapter').removeAttribute('data-mnb-legacy-cfi-root')
+            const ordinary = resolve(previous, [old[1], old[1]], unmarked)
+            return {checks, unmarkedUsesOrdinaryPath: ordinary.startContainer !== unmarked.querySelector('m-t').firstChild}
+        }""")
+        self.assertEqual(result, {'checks': [True] * 8, 'unmarkedUsesOrdinaryPath': True})
+
     def test_search_cfis_target_processed_structure_from_raw_archive(self):
         processed = {f'OPS/{name}.xhtml': prepared_chapter(name) for name in ['one', 'two']}
         def raw_chapter(name):

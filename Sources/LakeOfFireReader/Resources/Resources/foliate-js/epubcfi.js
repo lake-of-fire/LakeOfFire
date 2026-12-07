@@ -302,12 +302,51 @@ export const fromRange = range => {
         return buildRange([start], [end])
         }
 
+const isTextPoint = point => point?.node && isTextNode(point.node)
+    && Number.isInteger(point.offset) && point.offset >= 0 && point.offset <= point.node.length
+
+const isLegacyTextPath = parts => {
+    const last = parts[parts.length - 1]
+    return Number.isInteger(last?.offset) && last.index % 2 === 1
+        && (parts.length === 2 || (parts[1]?.index === 2 && parts[1]?.id === 'reader-content'))
+}
+
+const legacyTextPoint = (originalRoot, parts) => {
+    // A mixed-content body used to expose its sole element directly as #reader-content.
+    // Its original text siblings and descendants now live one level deeper.
+    const bodyText = parts.length === 2
+    const suffix = parts.slice(bodyText ? 1 : 2)
+    const point = partsToNode(bodyText ? originalRoot.parentElement : originalRoot, suffix)
+    if (!isTextPoint(point)) return
+    const actual = nodeToParts(point.node, point.offset).slice(-suffix.length)
+    if (suffix.every((part, i) => part.index === actual[i]?.index && (!part.id || part.id === actual[i].id))
+        && actual[actual.length - 1].offset === parts[parts.length - 1].offset) return point
+}
+
+const resolvedTextPoints = (paths, resolve) => {
+    try {
+        const points = paths.map(resolve)
+        if (points.every(isTextPoint)) return points
+    } catch { /* Either path can be absent from this rendering. */ }
+}
+
+const readerTextPoints = (root, paths) => {
+    if (!paths.every(isLegacyTextPath)) return
+    const current = resolvedTextPoints(paths, parts => partsToNode(root, parts))
+    // Old and new paths can be identical. Prefer a still-valid current range.
+    if (current) return current
+    const originalRoot = root.querySelector(
+        'body > :is(#reader-content, [data-mnb-reader-content-root]) > [data-mnb-legacy-cfi-root]')
+    if (!originalRoot) return
+    const body = nodeToParts(originalRoot.parentElement.parentElement)[0]
+    if (paths.every(([part]) => part.index === body.index && (!part.id || part.id === body.id)))
+        return resolvedTextPoints(paths, parts => legacyTextPoint(originalRoot, parts))
+}
+
 export const toRange = (doc, parts) => {
-    const startParts = collapse(parts)
-    const endParts = collapse(parts, true)
     const root = doc.documentElement
-    const start = partsToNode(root, startParts[0])
-    const end = partsToNode(root, endParts[0])
+    const paths = [collapse(parts)[0], collapse(parts, true)[0]]
+    const [start, end] = readerTextPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
     const range = doc.createRange()
     if (start.before) range.setStartBefore(start.node)
         else if (start.after) range.setStartAfter(start.node)
