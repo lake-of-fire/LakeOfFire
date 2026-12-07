@@ -193,8 +193,8 @@ const isElementNode = ({ nodeType }) => nodeType === 1
 // regardless of the actual structure in the document;
 // so multiple text nodes need to be combined, and nonexistent ones counted;
 // see "Step Reference to Child Element or Character Data (/)" in EPUB CFI spec
-const indexChildNodes = node => {
-    const nodes = Array.from(node.childNodes)
+const indexChildNodes = (node, childNodes = node.childNodes) => {
+    const nodes = Array.from(childNodes)
     // "content other than element and character data is ignored"
     .filter(node =>
             (isTextNode(node) || (isElementNode(node) && node.localName?.toLowerCase() !== 'reader-sentinel')))
@@ -246,7 +246,10 @@ const partsToNode = (node, parts) => {
         if (newNode === 'after') return { node, after: true }
         node = newNode
     }
-    const { offset } = parts[parts.length - 1]
+    return pointInChunk(node, parts[parts.length - 1].offset)
+}
+
+const pointInChunk = (node, offset) => {
     if (!Array.isArray(node)) return { node, offset }
     // get underlying text node and offset from the chunk
     let sum = 0
@@ -305,48 +308,64 @@ export const fromRange = range => {
 const isTextPoint = point => point?.node && isTextNode(point.node)
     && Number.isInteger(point.offset) && point.offset >= 0 && point.offset <= point.node.length
 
-const isLegacyTextPath = parts => {
+const isLegacyChapterPath = parts => parts[1]?.index === 2 && parts[1]?.id === 'reader-content'
+const isTextPath = parts => {
     const last = parts[parts.length - 1]
     return Number.isInteger(last?.offset) && last.index % 2 === 1
-        && (parts.length === 2 || (parts[1]?.index === 2 && parts[1]?.id === 'reader-content'))
 }
 
-const legacyTextPoint = (originalRoot, parts) => {
-    // A mixed-content body used to expose its sole element directly as #reader-content.
-    // Its original text siblings and descendants now live one level deeper.
-    const bodyText = parts.length === 2
-    const suffix = parts.slice(bodyText ? 1 : 2)
-    const point = partsToNode(bodyText ? originalRoot.parentElement : originalRoot, suffix)
-    if (!isTextPoint(point)) return
-    const actual = nodeToParts(point.node, point.offset).slice(-suffix.length)
-    if (suffix.every((part, i) => part.index === actual[i]?.index && (!part.id || part.id === actual[i].id))
-        && actual[actual.length - 1].offset === parts[parts.length - 1].offset) return point
+const legacyPoint = (originalRoot, wrapper, unwrappedFragment, path) => {
+    const inChapter = isLegacyChapterPath(path)
+    if (!inChapter && originalRoot === wrapper) return
+    let node = inChapter ? originalRoot : wrapper
+    const suffix = path.slice(inChapter ? 2 : 1)
+    for (const { index, id } of suffix) {
+        if (!node?.childNodes?.length) return
+        // The old processor unwrapped the publisher's nested #reader-content.
+        const children = unwrappedFragment?.parentElement === node
+            ? Array.from(node.childNodes).flatMap(child => child === unwrappedFragment ? Array.from(child.childNodes) : [child])
+            : node.childNodes
+        node = indexChildNodes(node, children)[index]
+        if (!node || (id && id !== node.id)) return
+    }
+    const point = pointInChunk(node, path[path.length - 1].offset ?? 0)
+    if (isTextPath(path) ? isTextPoint(point) : point?.node?.nodeType === 1) return point
 }
 
-const resolvedTextPoints = (paths, resolve) => {
+const readerLocationPoints = (root, paths) => {
+    if (!paths.every(path => isLegacyChapterPath(path) || (path.length === 2 && isTextPath(path)))) return
+    if (paths.some(path => path.some(part => part.text || part.side || part.temporal != null || part.spatial))) return
+    const doc = root.ownerDocument
+    const namedRoot = doc.getElementById('reader-content')
+    if (!namedRoot) return
+    const wrapper = namedRoot.parentElement === doc.body
+        ? namedRoot : namedRoot.closest('body > [data-mnb-reader-content-root]')
+    if (!wrapper) return
+    const hasPublisherFragment = wrapper !== namedRoot
+    if (!hasPublisherFragment || !paths.some(isLegacyChapterPath)) {
+        if (!paths.every(isTextPath)) return
+        try {
+            const current = paths.map(path => partsToNode(root, path))
+            // Old and new text paths can be identical. Keep a still-valid current range.
+            if (current.every(isTextPoint)) return current
+        } catch { /* The older path can be absent from this rendering. */ }
+    }
+    const displaced = wrapper.querySelector(':scope > [data-mnb-legacy-cfi-root]')
+    if (!displaced && !hasPublisherFragment) return
+    const originalRoot = displaced ?? wrapper
+    const unwrappedFragment = hasPublisherFragment && namedRoot !== originalRoot ? namedRoot : null
     try {
-        const points = paths.map(resolve)
-        if (points.every(isTextPoint)) return points
-    } catch { /* Either path can be absent from this rendering. */ }
-}
-
-const readerTextPoints = (root, paths) => {
-    if (!paths.every(isLegacyTextPath)) return
-    const current = resolvedTextPoints(paths, parts => partsToNode(root, parts))
-    // Old and new paths can be identical. Prefer a still-valid current range.
-    if (current) return current
-    const originalRoot = root.querySelector(
-        'body > :is(#reader-content, [data-mnb-reader-content-root]) > [data-mnb-legacy-cfi-root]')
-    if (!originalRoot) return
-    const body = nodeToParts(originalRoot.parentElement.parentElement)[0]
-    if (paths.every(([part]) => part.index === body.index && (!part.id || part.id === body.id)))
-        return resolvedTextPoints(paths, parts => legacyTextPoint(originalRoot, parts))
+        const body = nodeToParts(doc.body)[0]
+        if (!paths.every(([part]) => part.index === body.index && (!part.id || part.id === body.id))) return
+        const points = paths.map(path => legacyPoint(originalRoot, wrapper, unwrappedFragment, path))
+        if (points.every(Boolean)) return points
+    } catch { /* Changed chapter content may no longer contain the original position. */ }
 }
 
 export const toRange = (doc, parts) => {
     const root = doc.documentElement
     const paths = [collapse(parts)[0], collapse(parts, true)[0]]
-    const [start, end] = readerTextPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
+    const [start, end] = readerLocationPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
     const range = doc.createRange()
     if (start.before) range.setStartBefore(start.node)
         else if (start.after) range.setStartAfter(start.node)

@@ -387,6 +387,51 @@ class BookEndcapShellTests(unittest.TestCase):
         }""")
         self.assertEqual(result, {'checks': [True] * 8, 'unmarkedUsesOrdinaryPath': True})
 
+    def test_saved_cfi_in_preserved_publisher_fragment_restores_through_native_bridge(self):
+        def chapter(name):
+            return prepared_chapter(name).replace('<p>', '<section id="chapter" data-mnb-reader-content-root="true">'
+                '<p>Before.</p><main id="reader-content"><p>').replace('</p>\n<script', '</p></main></section>\n<script')
+
+        self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
+        path = '/saved-publisher-fragment.epub'
+        self.server.epub_fixtures[path] = make_epub(chapter)
+        self.addCleanup(self.server.epub_fixtures.pop, path)
+        page = self.browser.new_page()
+        self.addCleanup(page.close)
+        page.add_init_script(BRIDGE)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('(path) => loadEBook({url:location.origin+path, layoutMode:"paginated"})', path)
+        wait_for_reader(page, 'reader?.initialDisplaySettled === true')
+        actual = page.evaluate("""async () => {
+            const view = reader.view
+            const previous = await view.book.sections[1].createDocument()
+            const section = previous.getElementById('chapter')
+            const fragment = previous.getElementById('reader-content')
+            fragment.replaceWith(...fragment.childNodes)
+            section.id = 'reader-content'
+            const saved = node => {
+                const range = previous.createRange()
+                range.setStart(node, 0)
+                range.collapse(true)
+                return view.getCFI(1, range)
+            }
+            const savedRoot = saved(section)
+            const savedText = saved(previous.querySelector('m-t').firstChild)
+            await loadLastPosition({cfi:savedText, stateSettleTimeoutMs:1500})
+            const doc = view.renderer.getContents().find(content => content.index === 1).doc
+            const position = view.resolveCFI(savedText).anchor(doc)
+            const root = view.resolveCFI(savedRoot).anchor(doc)
+            const target = doc.getElementById('reader-content')
+            const fragmentLink = view.resolveNavigation('OPS/two.xhtml#reader-content').anchor(doc)
+            return {state:window.__manabiInitialRestoreResult.terminalState,
+                text:position.startContainer === target.querySelector('m-t').firstChild,
+                offset:position.startOffset, collapsed:position.collapsed,
+                root:root.startContainer === doc.getElementById('chapter'), fragment:fragmentLink === target}
+        }""")
+        self.assertEqual(actual, {'state': 'satisfied', 'text': True, 'offset': 0, 'collapsed': True,
+                                  'root': True, 'fragment': True})
+
     def test_search_cfis_target_processed_structure_from_raw_archive(self):
         processed = {f'OPS/{name}.xhtml': prepared_chapter(name) for name in ['one', 'two']}
         def raw_chapter(name):
