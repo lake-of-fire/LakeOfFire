@@ -93,15 +93,19 @@ final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
 
         let record = HistoryRecord()
         record.url = url
-        record.title = ""
-        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
-            html: storedHTML,
-            contentURL: url,
-            content: record
-        ))
-        let document = try SwiftSoup.parse(rebuilt)
+        let savedListTitle = try XCTUnwrap(readerArticleTitleEvidence(from: storedHTML)?.replacement(for: ""))
+        XCTAssertNotEqual(savedListTitle, title)
+        for recordTitle in ["", savedListTitle] {
+            record.title = recordTitle
+            let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+                html: storedHTML,
+                contentURL: url,
+                content: record
+            ))
+            let document = try SwiftSoup.parse(rebuilt)
 
-        XCTAssertEqual(try document.getElementById("reader-title")?.text(), title)
+            XCTAssertEqual(try document.getElementById("reader-title")?.text(), title)
+        }
     }
 
     func testCanonicalStoredReadabilityPrefersMeaningfulRecordTitleToHTMLHeading() throws {

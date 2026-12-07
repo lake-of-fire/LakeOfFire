@@ -1350,10 +1350,13 @@ private func rebuildCanonicalSnippetReadabilityHTML(
         return nil
     }
 
-    // A requested title wins, then the saved record title. Use saved HTML
-    // headings and document metadata when the record has no meaningful title.
+    // Reader can persist a shortened list title from the full page heading.
+    // Expand that exact generated value while preserving a distinct saved title.
+    let savedTitle = trimmedNonEmptyReadabilityText(fallbackTitle)
+    let savedDisplayTitle = savedTitle == normalisedReadabilityTitle(extractedTitle)
+        ? extractedTitle : savedTitle
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? savedDisplayTitle
         ?? extractedTitle
         ?? {
             let alternateHeadingTitle = trimmedNonEmptyReadabilityText(
