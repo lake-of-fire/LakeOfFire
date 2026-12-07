@@ -63,12 +63,13 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         return requested, release
 
     def open_unsegmented_first_chapter(
-        self, name, markup, before_first_display=None, init_script_extra="", *, wrap_chapter=True
+        self, name, markup, before_first_display=None, init_script_extra="", *, wrap_chapter=True, second_markup=None
     ):
         def chapter(chapter_name):
-            if chapter_name == "two":
+            if chapter_name == "two" and second_markup is None:
                 return shell.prepared_chapter(chapter_name)
-            body = f'<div id="opening-chapter">{markup}</div>' if wrap_chapter else markup
+            content = second_markup if chapter_name == "two" else markup
+            body = f'<div id="opening-chapter">{content}</div>' if wrap_chapter else content
             return (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<html xmlns="http://www.w3.org/1999/xhtml">'
@@ -489,6 +490,34 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             && reader.view.renderer.getContents()[0].doc.body.textContent.includes('two')
             && !reader.view.renderer.getContents()[0].doc
                 .querySelector('[data-mnb-image-failure-recovery]')""")
+
+    def test_late_image_errors_on_second_chapter_wait_for_page_owned_recovery(self):
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        paths = ["/fixtures/later-first.png", "/fixtures/later-second.png"]
+        responses = [self.defer_image_response(path, 404, "image/png", b"") for path in paths]
+        images = "".join(f'<img loading="lazy" src="{origin}{path}" alt=""/>' for path in paths)
+        page = self.open_unsegmented_first_chapter("later-image-failures", "<p>Opening text</p>", second_markup=images)
+        wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
+        page.evaluate("void reader.view.renderer.goTo({index: 1, anchor: () => 0})")
+        wait_for_reader(page, """reader.view.renderer.displayedIndex === 1 && reader.hasReachedLoadingDidDisplayBoundary
+            && document.body.classList.contains('loading')""")
+        for requested, _ in responses:
+            self.assertTrue(requested.wait(timeout=5))
+        responses[0][1].set()
+        wait_for_reader(page, "reader.view.renderer.getContents()[0].doc.querySelector('img').complete")
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+
+        responses[1][1].set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return !document.body.classList.contains('loading')
+                && doc.querySelector('[data-mnb-image-failure-recovery]')?.textContent === 'Image unavailable';
+        })()""", timeout=5000)
+        page.evaluate("reader.view.renderer.goTo({index: 0, anchor: () => 0})")
+        wait_for_reader(page, """reader.view.renderer.displayedIndex === 0
+            && reader.view.renderer.getContents()[0].doc.body.textContent.includes('Opening text')
+            && !document.body.classList.contains('loading')""")
 
     def test_failed_picture_source_without_img_src_shows_recovery(self):
         image_path = '/fixtures/picture-source-missing.png'

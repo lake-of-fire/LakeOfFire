@@ -11173,6 +11173,9 @@ class Reader {
                 reason: 'already-settled',
             };
         }
+        return this.#settleDisplayFromVisibleContent(reason);
+    }
+    #settleDisplayFromVisibleContent(reason) {
         const renderer = this.view?.renderer ?? null;
         const activeContents = activeRendererContentsForLookup(renderer);
         let observedSegmentCount = 0;
@@ -11461,21 +11464,22 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
-        const settleAfterHTMLImage = () => {
+        const settleAfterImage = (reason) => {
             let recoveryPaintFrameScheduled = false;
             const settleAtFrame = () => {
-                if (!isCurrentDidDisplay()) return;
-                const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
+                if (!isCurrentDidDisplay() || !this.loadingPaintPending) return;
+                // Book-opening completion persists across chapters. Only content
+                // painted by this display can release its loading cover.
+                const settled = this.#settleDisplayFromVisibleContent(reason);
                 if (!isCurrentDidDisplay()) return;
                 if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
                     recoveryPaintFrameScheduled = true;
                     displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
                     return;
                 }
-                if (settled?.settled !== true) return;
-                if (document.body?.classList?.contains?.('loading')) {
-                    this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
-                    markReaderRenderReady('didDisplay.visible-image-settled');
+                if (settled?.settled === true && document.body?.classList?.contains?.('loading')) {
+                    this.setLoadingIndicator(false, reason, { paintCommitted: true });
+                    markReaderRenderReady(reason);
                 }
             };
             displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
@@ -11488,39 +11492,20 @@ class Reader {
                 const onImageSettled = () => {
                     image.removeEventListener('load', onImageSettled);
                     image.removeEventListener('error', onImageSettled);
-                    settleAfterHTMLImage();
+                    settleAfterImage('didDisplay.visible-image-settled');
                 };
                 image.addEventListener('load', onImageSettled, { once: true });
                 image.addEventListener('error', onImageSettled, { once: true });
             }
         } else if (didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
             && didDisplayVisibleContentState.hasVisibleRecovery !== true) {
-            settleAfterHTMLImage();
+            settleAfterImage('didDisplay.visible-image-settled');
         }
         if (didDisplayVisibleContentState?.hasPendingVisibleSVGImage === true) {
             for (const image of didDisplayVisibleContentState.visibleSVGImagesToObserve || []) {
                 let expectedResourceKey = visibleSVGImageResourceKey(image);
                 const readiness = displayDocument.defaultView?.__manabiSVGImageReadiness;
                 let completionScheduled = false;
-                const settleAfterSVGImage = (reason = 'didDisplay.visible-svg-image-settled') => {
-                    let recoveryPaintFrameScheduled = false;
-                    const settleAtFrame = () => {
-                        if (!isCurrentDidDisplay()) return;
-                        const settled = this.#settleInitialDisplayFromVisibleContent(reason);
-                        if (!isCurrentDidDisplay()) return;
-                        if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
-                            recoveryPaintFrameScheduled = true;
-                            displayDocument.defaultView?.requestAnimationFrame?.(settleAtFrame);
-                            return;
-                        }
-                        if (settled?.settled !== true) return;
-                        if (document.body?.classList?.contains?.('loading')) {
-                            this.setLoadingIndicator(false, reason, { paintCommitted: true });
-                            markReaderRenderReady(reason);
-                        }
-                    };
-                    displayDocument.defaultView?.requestAnimationFrame?.(settleAtFrame);
-                };
                 const revealOwnedSVGResource = (state = null) => {
                     if (completionScheduled) return true;
                     if (!isCurrentDidDisplay()) return false;
@@ -11529,13 +11514,13 @@ class Reader {
                         return false;
                     }
                     if (state && state.href === currentResourceKey && state.status === 'error') {
-                        settleAfterSVGImage('didDisplay.visible-svg-image-error');
+                        settleAfterImage('didDisplay.visible-svg-image-error');
                         return false;
                     }
                     if (state && (state.href !== currentResourceKey || state.status !== 'loaded')) return false;
                     completionScheduled = true;
                     decodedVisibleSVGImageSources.set(image, currentResourceKey);
-                    settleAfterSVGImage();
+                    settleAfterImage('didDisplay.visible-svg-image-settled');
                     return true;
                 };
                 const didDisplayRecoveryKey = svgImageFailureDisplayKey(this, displayDocument);
