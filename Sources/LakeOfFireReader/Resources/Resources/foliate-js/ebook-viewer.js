@@ -1504,7 +1504,8 @@ const visibleUnsegmentedContentKind = (
     const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, clipPath, mask, marker, pattern'
         + ', [data-mnb-image-failure-recovery], [data-mnb-svg-image-failure-recovery]';
     const media = 'img, image, video, canvas, object, embed, iframe, use, path, rect, circle, ellipse, line, polygon, polyline';
-    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    const nodeTypes = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION
+    const walker = doc.createTreeWalker(root, nodeTypes, {
         acceptNode(node) {
             return node.nodeType === Node.ELEMENT_NODE && node.matches(ignored)
                 ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
@@ -1516,7 +1517,7 @@ const visibleUnsegmentedContentKind = (
     let hasVisibleHTMLImageFallback = false;
     let hasPendingVisibleSVGImage = false;
     for (let node = root; node; node = walker.nextNode()) {
-        const text = node.nodeType === Node.TEXT_NODE;
+        const text = node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE
         if (text ? !node.data.trim() : !node.matches(media)) continue;
         if (text) range.selectNodeContents(node);
         const rects = (text ? range : node).getClientRects();
