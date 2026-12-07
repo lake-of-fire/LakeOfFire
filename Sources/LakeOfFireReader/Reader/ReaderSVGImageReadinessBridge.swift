@@ -72,6 +72,9 @@ enum ReaderSVGImageReadinessBridge {
             if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || observedImages.has(image)) return;
             observedImages.add(image);
             observedHrefs.set(image, keyFor(image));
+            // An attributeFilter would exclude namespaced XLink hrefs. Limit
+            // unfiltered attribute observation to SVG images in this document.
+            mutationObserver.observe(image, { attributes: true });
             image.addEventListener('load', capture);
             image.addEventListener('error', capture);
         };
@@ -96,9 +99,7 @@ enum ReaderSVGImageReadinessBridge {
                 for (const node of record.addedNodes) observeSubtree(node);
             }
         });
-        mutationObserver.observe(document, {
-            childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'xlink:href'],
-        });
+        mutationObserver.observe(document, { childList: true, subtree: true });
         observeSubtree(document);
         document.addEventListener('load', capture, true);
         document.addEventListener('error', capture, true);

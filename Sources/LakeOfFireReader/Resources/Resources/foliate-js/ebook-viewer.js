@@ -1387,6 +1387,8 @@ const visibleSVGImageReadiness = (image) => {
     const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
     return state?.href === resourceKey ? state : null;
 };
+const hasHTMLImageSource = (image) => !!image.currentSrc
+    || image.hasAttribute('src') || image.hasAttribute('srcset');
 const visibleHTMLImageResourceKey = (image) => JSON.stringify({
     currentSrc: image?.currentSrc || '',
     src: image?.getAttribute?.('src') || '',
@@ -1407,6 +1409,7 @@ const removeSVGImageFailureRecovery = (doc, expectedRecord = null) => {
     const record = svgImageFailureRecoveryByDocument.get(doc);
     if (!record || (expectedRecord && record !== expectedRecord)) return false;
     record.observer?.disconnect();
+    if (record.onImageLoad) record.image.removeEventListener('load', record.onImageLoad);
     record.status?.remove();
     svgImageFailureRecoveryByDocument.delete(doc);
     return true;
@@ -1455,17 +1458,25 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
         color: 'var(--theme-text-color, CanvasText)', font: '16px system-ui, sans-serif',
         textAlign: 'center', pointerEvents: 'none',
     });
-    const record = { reader, displayKey, image, href, status, observer: null };
+    const record = { reader, displayKey, image, href, status, observer: null, onImageLoad: null };
+    if (kind === 'html') {
+        // A picture can select a new source without changing any attribute
+        // on its img. The successful load belongs to this exact recovery.
+        record.onImageLoad = () => {
+            if (image.naturalWidth > 0) removeSVGImageFailureRecovery(doc, record);
+        };
+        image.addEventListener('load', record.onImageLoad);
+    }
     const observer = new MutationObserver(() => {
         if (image.ownerDocument !== doc || !image.isConnected || visibleImageFailureResourceKey(image) !== href) {
             removeSVGImageFailureRecovery(doc, record);
         }
     });
     record.observer = observer;
-    observer.observe(image, {
-        attributes: true,
-        attributeFilter: kind === 'html' ? ['src', 'srcset'] : ['href', 'xlink:href'],
-    });
+    // MutationObserver attribute filters exclude namespaced XLink hrefs.
+    observer.observe(image, kind === 'html'
+        ? { attributes: true, attributeFilter: ['src', 'srcset'] }
+        : { attributes: true });
     svgImageFailureRecoveryByDocument.set(doc, record);
     doc.body.append(status);
     doc.defaultView?.addEventListener?.('pagehide', () => removeSVGImageFailureRecovery(doc, record), { once: true });
@@ -1511,7 +1522,7 @@ const visibleUnsegmentedContentKind = (
         const rects = (text ? range : node).getClientRects();
         const visibleRects = Array.from(rects);
         const isImage = !text && node.localName === 'img';
-        const imageHasSource = isImage && (node.hasAttribute('src') || node.hasAttribute('srcset'));
+        const imageHasSource = isImage && hasHTMLImageSource(node);
         const pendingImage = isImage
             && (node.complete !== true || (node.naturalWidth <= 0 && !imageHasSource));
         const failedImage = isImage && imageHasSource
@@ -11472,7 +11483,7 @@ class Reader {
         if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
                 if (image.complete && (
-                    image.naturalWidth > 0 || image.hasAttribute('src') || image.hasAttribute('srcset')
+                    image.naturalWidth > 0 || hasHTMLImageSource(image)
                 )) continue;
                 const onImageSettled = () => {
                     image.removeEventListener('load', onImageSettled);
@@ -11543,7 +11554,7 @@ class Reader {
                         displayDocument, this, image, previousResourceKey, didDisplayRecoveryKey
                     );
                 });
-                hrefObserver.observe(image, { attributes: true, attributeFilter: ['href', 'xlink:href'] });
+                hrefObserver.observe(image, { attributes: true });
                 displayDocument.defaultView?.addEventListener?.('pagehide', () => hrefObserver.disconnect(), { once: true });
                 const capturedState = readiness?.stateFor?.(image);
                 const currentResourceKey = visibleSVGImageResourceKey(image);

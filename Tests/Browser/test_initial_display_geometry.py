@@ -490,7 +490,50 @@ class InitialDisplayGeometryTests(unittest.TestCase):
             && !reader.view.renderer.getContents()[0].doc
                 .querySelector('[data-mnb-image-failure-recovery]')""")
 
+    def test_failed_picture_source_without_img_src_shows_recovery(self):
+        image_path = '/fixtures/picture-source-missing.png'
+        requested, release = self.defer_image_response(image_path, 404, 'image/png', b'')
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        page = self.open_unsegmented_first_chapter(
+            'failed-picture-source',
+            '<picture><source/><img alt=""/></picture>',
+            before_first_display=lambda page: page.evaluate("""url => {
+                reader.view.renderer.getContents()[0].doc.querySelector('picture source').srcset = url;
+            }""", origin + image_path),
+        )
+        self.assertTrue(requested.wait(timeout=5))
+        wait_for_reader(page, 'reader.hasReachedLoadingDidDisplayBoundary === true')
+        self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
+        release.set()
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            const image = doc.querySelector('picture img');
+            return image.complete && image.naturalWidth === 0 && !!image.currentSrc
+                && doc.querySelector('[data-mnb-image-failure-recovery]')?.textContent === 'Image unavailable'
+                && reader.initialDisplaySettled && !document.body.classList.contains('loading');
+        })()""", timeout=5000)
+
+        replacement = (
+            'data:image/png;base64,'
+            'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/'
+            'ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg=='
+        )
+        page.evaluate("""url => {
+            reader.view.renderer.getContents()[0].doc.querySelector('picture source').srcset = url;
+        }""", replacement)
+        wait_for_reader(page, """(() => {
+            const doc = reader.view.renderer.getContents()[0].doc;
+            return doc.querySelector('picture img').naturalWidth > 0
+                && !doc.querySelector('[data-mnb-image-failure-recovery]');
+        })()""", timeout=5000)
+
     def test_no_decode_single_broken_svg_releases_after_trusted_error(self):
+        self.assert_no_decode_svg_recovers_after_replacement(namespace=None)
+
+    def test_no_decode_svg_recovers_after_xlink_replacement(self):
+        self.assert_no_decode_svg_recovers_after_replacement(namespace="http://www.w3.org/1999/xlink")
+
+    def assert_no_decode_svg_recovers_after_replacement(self, namespace):
         failed_path = "/fixtures/no-decode-single-broken.svg.png"
         success_path = "/fixtures/no-decode-replacement.svg.png"
         failed_request, failed_release = self.defer_image_response(failed_path, 404, "image/png", b"")
@@ -512,11 +555,11 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         wait_for_reader(page, "reader.hasReachedLoadingDidDisplayBoundary === true")
         self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
         self.assertNotEqual(page.evaluate("document.documentElement.dataset.mnbReaderRenderReady"), "1")
-        page.evaluate("""src => {
-            reader.view.renderer.getContents()[0].doc.getElementById(
-                'single-broken-opening-svg-image'
-            ).setAttribute('href', src);
-        }""", origin + failed_path)
+        set_image_href = """([src, namespace]) => {
+            const image = reader.view.renderer.getContents()[0].doc.getElementById('single-broken-opening-svg-image');
+            image.setAttributeNS(namespace, namespace ? 'xlink:href' : 'href', src);
+        }"""
+        page.evaluate(set_image_href, [origin + failed_path, namespace])
         self.assertTrue(failed_request.wait(timeout=5), "the broken SVG resource request did not start")
         self.assertIsNone(page.evaluate("""() => {
             const doc = reader.view.renderer.getContents()[0].doc;
@@ -535,10 +578,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
                 && !document.body.classList.contains('loading');
         })()""")
-        page.evaluate("""src => {
-            reader.view.renderer.getContents()[0].doc
-                .getElementById('single-broken-opening-svg-image').setAttribute('href', src);
-        }""", origin + success_path)
+        page.evaluate(set_image_href, [origin + success_path, namespace])
         wait_for_reader(page, "!reader.view.renderer.getContents()[0].doc.querySelector('[data-mnb-svg-image-failure-recovery]')")
         self.assertTrue(success_request.wait(timeout=5), "the replacement SVG resource request did not start")
         success_release.set()
