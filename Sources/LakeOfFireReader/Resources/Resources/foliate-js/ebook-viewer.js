@@ -11595,18 +11595,22 @@ class Reader {
                     displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
                     continue;
                 }
+                const cleanupDisplayedResourceListeners = () => {
+                    image.removeEventListener('load', handleDisplayedResource);
+                    image.removeEventListener('error', handleDisplayedResource);
+                };
                 const handleDisplayedResource = (event) => {
                     if (event.isTrusted !== true) return;
                     const href = visibleSVGImageResourceKey(image);
                     if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
                     const settled = revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
-                    if (settled && event.type === 'load') {
-                        image.removeEventListener('load', handleDisplayedResource);
-                        image.removeEventListener('error', handleDisplayedResource);
+                    if (settled) {
+                        cleanupDisplayedResourceListeners();
                     }
                 };
                 image.addEventListener('load', handleDisplayedResource);
                 image.addEventListener('error', handleDisplayedResource);
+                displayDocument.defaultView?.addEventListener?.('pagehide', cleanupDisplayedResourceListeners, { once: true });
             }
         }
         // Keep the loading cover up through the first paint opportunity after the
