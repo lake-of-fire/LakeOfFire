@@ -59,6 +59,20 @@ final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
         XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Actual article title")
     }
 
+    func testCanonicalStoredReadabilityUsesFirstNonemptyArticleHeadingBeforeDocumentTitle() throws {
+        let record = HistoryRecord()
+        record.url = try XCTUnwrap(URL(string: "https://example.com/heading-fallback"))
+        record.title = ""
+        let html = """
+        <html><head><title>Publisher</title></head><body class="readability-mode">
+          <h1 id="reader-title"></h1>
+          <div id="reader-content"><h1> </h1><h1><ruby>漢字<rt>かんじ</rt></ruby></h1><p>本文</p></div>
+        </body></html>
+        """
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(html: html, contentURL: record.url, content: record))
+        XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), "漢字")
+    }
+
     func testCanonicalStoredReadabilityDoesNotFoldRubyReadingIntoTitle() throws {
         let url = try XCTUnwrap(URL(string: "https://example.com/ruby-reader-title"))
         let storedHTML = """
@@ -70,15 +84,17 @@ final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
 
         let record = HistoryRecord()
         record.url = url
-        record.title = ""
-        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
-            html: storedHTML,
-            contentURL: url,
-            content: record
-        ))
-        let document = try SwiftSoup.parse(rebuilt)
-
-        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "漢字")
+        let legacyTitle = try XCTUnwrap(readerArticleTitleEvidence(from: storedHTML)?.legacyFlattenedTitle)
+        for (savedTitle, expected) in [("", "漢字"), (legacyTitle, "漢字"), ("自分の見出し", "自分の見出し")] {
+            record.title = savedTitle
+            let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+                html: storedHTML,
+                contentURL: url,
+                content: record
+            ))
+            let document = try SwiftSoup.parse(rebuilt)
+            XCTAssertEqual(try document.getElementById("reader-title")?.text(), expected)
+        }
     }
 
     func testCanonicalStoredReadabilityPreservesLongPreparedHeading() throws {
