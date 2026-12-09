@@ -1425,8 +1425,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
 
     @MainActor
     private func handleSpeechSynthesizerDidPause(key: ObjectIdentifier) {
-        guard ttsUtteranceObjectIdentifierToIndex[key] != nil,
-              readAloudAudioSessionLease == nil || readAloudController.isPaused else { return }
+        guard ttsUtteranceObjectIdentifierToIndex[key] != nil else { return }
         isPlaying = false
         mediaDebugPrint("# READALOUD ai.delegate.didPause")
     }

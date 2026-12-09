@@ -220,6 +220,8 @@ func applyAdaptiveReaderWidth(
         if requestGeometryBake {
             await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluateJavaScript)
         }
+    } catch is CancellationError {
+        return
     } catch {
         print("Adaptive reader width update failed: \(error)")
     }
@@ -361,6 +363,8 @@ func applyReaderFontSize(
         )
         await requestReaderTypographyPaginationRefresh(reason: reason, evaluateJavaScript: evaluateJavaScript)
         await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluateJavaScript)
+    } catch is CancellationError {
+        return
     } catch {
         print("Font size update failed: \(error)")
     }
@@ -478,6 +482,8 @@ func applyReaderTheme(
             """,
             true
         )
+    } catch is CancellationError {
+        return
     } catch {
         print("Reader theme update failed: \(error)")
     }

@@ -223,6 +223,9 @@ public class ReaderContent: ObservableObject {
     private func receiveNativeContentTarget(_ url: URL) {
         let resolvedURL = ReaderContentLoader.getContentURL(fromLoaderURL: url) ?? url
         guard !ignoresTransientBlank(resolvedURL) else { return }
+        if let content, content.isInvalidated || content.isDeleted {
+            cachedContentLifetime?.withdraw()
+        }
         guard nativeContentURL?.matchesReaderURL(resolvedURL) != true
             || !nativeContentLifetime.permitsCommit() else { return }
         nativeContentLifetime.withdraw()

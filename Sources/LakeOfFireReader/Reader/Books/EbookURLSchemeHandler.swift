@@ -246,6 +246,7 @@ actor EBookSectionProcessingDeduper {
 
     private struct InFlightOperation {
         let id: UInt64
+        var isSpeculative: Bool
         var producer: Task<Void, Never>?
         var waiters: [UInt64: Waiter]
     }
@@ -310,6 +311,7 @@ actor EBookSectionProcessingDeduper {
 
     func process(
         key: EBookSectionProcessingRequestKey,
+        isSpeculative: Bool = false,
         operation: @Sendable @escaping () async throws -> EbookProcessedSectionPayload
     ) async throws -> (payload: EbookProcessedSectionPayload, didCoalesce: Bool) {
         try Task.checkCancellation()
@@ -319,15 +321,50 @@ actor EBookSectionProcessingDeduper {
         let operationID: UInt64
         let didCoalesce: Bool
 
-        if let existingOperation = inFlightOperationByKey[key] {
+        if var existingOperation = inFlightOperationByKey[key] {
+            if !isSpeculative && existingOperation.isSpeculative {
+                existingOperation.isSpeculative = false
+                inFlightOperationByKey[key] = existingOperation
+            }
             operationID = existingOperation.id
             didCoalesce = true
         } else {
+            if isSpeculative {
+                let hasAuthoritativeInFlight = inFlightOperationByKey.contains { existingKey, op in
+                    !op.isSpeculative
+                        && existingKey.contentURLString == key.contentURLString
+                        && existingKey.location == key.location
+                }
+                if hasAuthoritativeInFlight {
+                    throw CancellationError()
+                }
+            } else {
+                // Cancel any mismatched speculative prewarm for the same section
+                // so it cannot race with the authoritative WebKit request over
+                // foreground runtime publication and trigger retry ping-pong.
+                let staleSpeculativeKeys = inFlightOperationByKey.compactMap { existingKey, op in
+                    (op.isSpeculative
+                        && existingKey != key
+                        && existingKey.contentURLString == key.contentURLString
+                        && existingKey.location == key.location)
+                        ? existingKey
+                        : nil
+                }
+                for staleKey in staleSpeculativeKeys {
+                    if let staleOperation = inFlightOperationByKey.removeValue(forKey: staleKey) {
+                        for waiter in staleOperation.waiters.values {
+                            waiter.continuation.resume(returning: .cancelled)
+                        }
+                        staleOperation.producer?.cancel()
+                    }
+                }
+            }
             nextOperationID &+= 1
             operationID = nextOperationID
             didCoalesce = false
             inFlightOperationByKey[key] = InFlightOperation(
                 id: operationID,
+                isSpeculative: isSpeculative,
                 producer: nil,
                 waiters: [:]
             )
@@ -803,9 +840,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func processSectionForRequest(
         key: EBookSectionProcessingRequestKey,
+        isSpeculative: Bool = false,
         operation: @Sendable @escaping () async throws -> EbookProcessedSectionPayload
     ) async throws -> (payload: EbookProcessedSectionPayload, didCoalesce: Bool) {
-        try await sectionProcessingDeduper.process(key: key, operation: operation)
+        try await sectionProcessingDeduper.process(
+            key: key,
+            isSpeculative: isSpeculative,
+            operation: operation
+        )
     }
 
     @discardableResult
@@ -1546,7 +1588,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 #endif
                         let sourceText = ReaderPackageEntrySource.decodeText(sourceData)
                         _ = try await self.processSectionForRequest(
-                            key: processRequestKey
+                            key: processRequestKey,
+                            isSpeculative: true
                         ) {
                             let runProcessing: @Sendable () async throws -> EbookProcessedSectionPayload = {
                                 let processingActor = EBookProcessingActor(
@@ -1638,8 +1681,20 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     nonisolated static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {
-        // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`
         let trimmed = cfi.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Synthetic Manabi restore locator: `mnb-loc-v1:<sectionIndex>:<localSectionIndex>:<rendererTotal>`
+        if trimmed.hasPrefix("mnb-loc-v1:") {
+            let payload = trimmed.dropFirst("mnb-loc-v1:".count)
+            let parts = payload.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                  let sectionIndex = Int(parts[0]), sectionIndex >= 0,
+                  let localIndex = Int(parts[1]), localIndex >= 0,
+                  let rendererTotal = Int(parts[2]), rendererTotal >= 1 else {
+                return nil
+            }
+            return sectionIndex
+        }
+        // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`
         var cursor: String.Index
         if trimmed.hasPrefix("epubcfi(/6/") {
             cursor = trimmed.index(trimmed.startIndex, offsetBy: "epubcfi(/6/".count)

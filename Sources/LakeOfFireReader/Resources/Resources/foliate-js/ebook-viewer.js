@@ -5263,6 +5263,9 @@ const visibleTrackingSignatureForResult = (doc, visibleSegmentsResult, extraPart
         `trackingEnabled=${trackingEnabledForSignature}`,
         `highlightsEnabled=${doc?.body?.dataset?.mnbTrackingHighlightsEnabled || ''}`,
         `learningVisibility=${doc?.body?.dataset?.mnbLearningStatusVisibility || ''}`,
+        `colorScheme=${doc?.body?.dataset?.mnbColorScheme || doc?.documentElement?.dataset?.mnbColorScheme || ''}`,
+        `subscriptionActive=${doc?.body?.dataset?.mnbSubscriptionIsActive || ''}`,
+        `subscriptionPreview=${doc?.body?.dataset?.mnbEbookSubscriptionPreviewPage || ''}`,
         `statusFilter=${doc?.body?.dataset?.mnbStatusFilter || ''}`,
         `showFamiliar=${doc?.body?.dataset?.mnbShowFamiliar || ''}`,
         `showKnown=${doc?.body?.dataset?.mnbShowKnown || ''}`,
@@ -6026,6 +6029,7 @@ class Reader {
     #snapshotPeekSavedState = null;
     #snapshotPeekSavedTransitionSuppressed = null;
     #deferredTrackingStatusRefreshReason = null;
+    #deferredNativeLookupHitTargetRefreshReason = null;
     #pendingNativeSlideRelocatePaintPromise = null;
     #pageLifetime = {};
     #successfulBookReadPublication = null;
@@ -9080,7 +9084,10 @@ class Reader {
     }
     #postVisiblePageLookupTargets(doc, result, reason = 'unspecified', shouldPost = true) {
         if (!shouldPost) return null;
-        if (this.view?.renderer?.pageTurnPreviewActive || this.view?.renderer?.snapshotPeekActive) return null;
+        if (this.view?.renderer?.pageTurnPreviewActive || this.view?.renderer?.snapshotPeekActive) {
+            this.#deferredNativeLookupHitTargetRefreshReason = String(reason || 'unspecified');
+            return null;
+        }
         // A delayed callback must never publish after its iframe stops being
         // the renderer's committed displayed document.
         if (getCurrentRendererDocument(this.view?.renderer, doc) !== doc) return null;
@@ -9390,6 +9397,10 @@ class Reader {
             : null;
     }
     #shouldDeferNativeLookupHitTargetRefresh(reason = 'unspecified') {
+        if (this.view?.renderer?.pageTurnPreviewActive === true
+            || this.view?.renderer?.snapshotPeekActive === true) {
+            return true;
+        }
         if (reason === 'manual') {
             return false;
         }
@@ -9446,19 +9457,29 @@ class Reader {
         const docs = this.view?.renderer?.getContents?.()
             ?.map((content) => content?.doc)
             ?.filter(isDocumentLike) || [];
+        let changed = false;
         for (const doc of docs) {
             const body = doc.body;
             if (!body) continue;
             const isSubscribed = body.getAttribute('data-mnb-subscription-is-active') === 'true'
                 || body.getAttribute('data-manabi-subscription-is-active') === 'true';
             const previewValue = !isSubscribed && isFirstPageInSection ? 'true' : 'false';
+            let docChanged = false;
             if (body.getAttribute('data-mnb-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-mnb-ebook-subscription-preview-page', previewValue);
+                docChanged = true;
             }
             if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
+                docChanged = true;
+            }
+            if (docChanged) {
+                changed = true;
+                doc.manabi_lastVisibleTrackingStatusHydrationSignature = null;
+                doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
         }
+        return changed;
     }
     #nativeSlideThemeBackground() {
         try {
@@ -9867,6 +9888,13 @@ class Reader {
                 void Promise.resolve(
                     globalThis.manabiRefreshVisibleTrackingStatuses?.(deferredTrackingRefreshReason)
                 ).catch(() => {});
+            }
+            const deferredLookupRefreshReason = this.#deferredNativeLookupHitTargetRefreshReason;
+            if (deferredLookupRefreshReason && !this.#closed) {
+                this.#deferredNativeLookupHitTargetRefreshReason = null;
+                this.refreshNativeLookupHitTargets(`deferred:${deferredLookupRefreshReason}`);
+            } else if (!this.#closed) {
+                this.#flushPendingNativeLookupHitTargetRefresh('snapshot-peek-ended');
             }
         }
         return { ok: true };
@@ -10415,6 +10443,10 @@ class Reader {
                     this.setLoadingIndicator(true, 'renderer.slideCoverReleasedWhileLoading');
                 }
             }
+            if (!rendererNavigationInFlight(this.view?.renderer)) {
+                postNativeLookupPageTurnDisplayReady('slide-preview-ended');
+            }
+            this.#deferredNativeLookupHitTargetRefreshReason = null;
             this.refreshNativeLookupHitTargets('slide-preview-ended');
         });
         this.#listen(this.view.renderer, 'pageturnerror', e => {
@@ -13356,6 +13388,18 @@ class Reader {
         this.#publishCurrentContentPage(
             `relocate:${reason ?? 'unknown'}`
         );
+        // Update subscription preview-page state synchronously BEFORE hydrating
+        // visible tracking statuses so turning off page 1 never paints page 2
+        // with stale preview-page highlights from page 1.
+        const earlySlideMetrics = this.view?.renderer?.settledSlideMetricsSnapshot ?? null;
+        const earlyRendererPage = Number.isFinite(earlySlideMetrics?.page)
+            ? Math.round(earlySlideMetrics.page)
+            : (Number.isFinite(this.view?.renderer?.page) ? Math.round(this.view.renderer.page) : null);
+        if (earlyRendererPage != null && earlyRendererPage >= 1) {
+            this.#updateEbookSubscriptionPreviewPageState({
+                localSectionIndex: earlyRendererPage - 1,
+            });
+        }
         let relocatedVisibleSegmentsResult = null;
         const collectRelocatedVisibleTargets = ({
             collectionMode = null,
@@ -13594,7 +13638,8 @@ class Reader {
             const previousTransitionSuppressed = typeof preRefresh?.previousTransitionSuppressed === 'boolean'
                 ? preRefresh.previousTransitionSuppressed
                 : null;
-            const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null;
+            const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null
+                || !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount);
             collectRelocatedVisibleTargets({
                 postLookupTargets: needsDeferredLookupTargetPost,
                 hydrateStatuses: true,
@@ -13676,7 +13721,8 @@ class Reader {
                         reason: `relocate.${reason ?? 'unknown'}`,
                     })
                     : null;
-                const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null;
+                const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null
+                    || !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount);
                 collectRelocatedVisibleTargets({
                     // Reuse the immediate geometry/identity post when it succeeded. If it could
                     // not collect a document, this deferred pass remains responsible for posting.
@@ -13831,12 +13877,17 @@ class Reader {
             localSectionIndex,
             rendererTotal,
         });
-        this.#updateEbookSubscriptionPreviewPageState({
+        const didUpdateSubscriptionPreviewPage = this.#updateEbookSubscriptionPreviewPageState({
             sectionIndex,
             localSectionIndex,
             rendererTotal,
             reason,
         });
+        if (didUpdateSubscriptionPreviewPage && isCurrentRelocate()) {
+            void Promise.resolve(
+                globalThis.manabiRefreshVisibleTrackingStatuses?.('subscription-preview-page-changed')
+            ).catch(() => {});
+        }
         const shouldPreferSyntheticRestoreLocator = !!syntheticRestoreLocator
             && this.view?.renderer?.localName === 'foliate-paginator'
             && (

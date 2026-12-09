@@ -1756,3 +1756,188 @@ test('document-committed mid-drag cancels active claimed turn instead of strandi
     assert.equal(f.controller.progress, 0, 'document swap mid-drag must reset progress to 0')
     f.controller.destroy()
 })
+
+test('rapid horizontal swipe started during in-flight commit preserves anchor and claims immediately when commit ends', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    const preparedTurns = []
+    renderer.preparePageTurnSync = () => {
+        const turn = {
+            nativeManaged: true,
+            cancelled: false,
+            preempted: 0,
+            update() { return true },
+            preemptNativeSettle() { this.preempted += 1 },
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // First swipe enters native committing phase.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 })
+    pointer('pointerup', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 30 })
+    await flush()
+    preparedTurns[0].finishArgs.onCommitStart()
+    assert.equal(controller.committing, true)
+
+    // User immediately starts a second horizontal swipe while commit is still finishing.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 40 })
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 60 })
+    assert.equal(controller.pointer?.claimed, false)
+    assert.equal(controller.pointer?.x, 700, 'deferred commit wait must preserve touch-down x anchor')
+
+    // Commit finishes; deferred continuous swipe must auto-claim immediately when
+    // finish() resolves without needing another move or lifting the finger.
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+    assert.equal(controller.committing, false)
+    assert.equal(controller.pointer?.claimed, true, 'continuous swipe must auto-claim immediately after commit ends')
+    assert.equal(preparedTurns.length, 2, 'new turn must start immediately when commit finishes')
+    assert.ok(controller.progress > 0.05, `expected non-zero progress from preserved anchor, got ${controller.progress}`)
+    controller.destroy()
+})
+
+test('fast horizontal flick released during in-flight commit queues and runs once commit completes', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    const preparedTurns = []
+    renderer.preparePageTurnSync = () => {
+        const turn = {
+            nativeManaged: true,
+            cancelled: false,
+            preempted: 0,
+            update() { return true },
+            preemptNativeSettle() { this.preempted += 1 },
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // First swipe enters native committing phase.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 })
+    pointer('pointerup', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 30 })
+    await flush()
+    preparedTurns[0].finishArgs.onCommitStart()
+    assert.equal(controller.committing, true)
+
+    // User executes and lifts a fast second swipe while commit is still finishing.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 40 })
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 55 })
+    pointer('pointerup', 580, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 70 })
+    assert.equal(preparedTurns.length, 1)
+
+    // Once commit finishes, the queued flick must immediately start the next turn.
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+    assert.equal(preparedTurns.length, 2, 'queued fast flick during commit must trigger next page turn')
+    controller.destroy()
+})
+
+test('rapid swipe started before commit scrolls iframe refreshes frameLeft0 instead of flipping direction backwards', async () => {
+    const { doc, controller, renderer, pointer, flush } = fixture()
+    let frameLeft = 0
+    const frameElement = {
+        getBoundingClientRect() {
+            return { left: frameLeft, top: 0, width: 800, height: 1000 }
+        },
+    }
+    doc.defaultView = { frameElement }
+    doc.ownerDocument = doc
+
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            cancelled: false,
+            update() { return true },
+            preemptNativeSettle() {},
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Swipe #1 enters committing phase on Page 1 (frameLeft = 0).
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 }, doc)
+    pointer('pointermove', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 }, doc)
+    pointer('pointerup', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 30 }, doc)
+    await flush()
+    preparedTurns[0].finishArgs.onCommitStart()
+
+    // User puts finger down for Swipe #2 at screenX = 700 BEFORE Swipe #1 scrolls container.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 40 }, doc)
+    pointer('pointermove', 650, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 50 }, doc)
+
+    // Swipe #1 commits and scrolls the paginator container left by 800px (frameLeft: 0 -> -800).
+    // Now screenX = 600 corresponds to iframe local clientX = 600 - (-800) = 1400!
+    frameLeft = -800
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+
+    assert.equal(preparedTurns.length, 2)
+    assert.equal(preparedTurns[1].direction, 1, 'Swipe #2 must preserve forward direction (+1)')
+
+    // Next move at screenX = 540 -> iframe clientX = 540 - (-800) = 1340.
+    // Stale frameLeft0 = 0 would compute x = 1340 (dx = +640, WRONG direction -1!).
+    pointer('pointermove', 1340, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 70 }, doc)
+    assert.equal(preparedTurns.length, 2, 'must not cancel/reverse Swipe #2 after container scroll')
+    assert.equal(controller.direction, 1)
+    assert.ok(controller.progress > 0.15, `expected forward progress > 0.15, got ${controller.progress}`)
+    controller.destroy()
+})
+
+test('swipe started during snapshotPeekActive defers and auto-claims cleanly on snapshotpeekend', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    renderer.snapshotPeekActive = true
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        if (renderer.snapshotPeekActive) return null
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(() => {}) },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 })
+    assert.equal(controller.pointer?.claimed, false)
+    assert.equal(preparedTurns.length, 0)
+
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].direction, 1)
+    controller.destroy()
+})

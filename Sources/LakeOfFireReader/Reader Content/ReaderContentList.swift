@@ -1980,7 +1980,7 @@ public extension ReaderContentList where SupplementarySections == EmptyView {
 }
 
 public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
-    @ObservedObject private var viewModel = ReaderContentListViewModel<C>()
+    @ObservedObject private var viewModel: ReaderContentListViewModel<C>
     @Binding var entrySelection: String?
     var contentSortAscending = false
     let includeSource: Bool
@@ -2033,7 +2033,7 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
         onContentSelected: ((C) -> Void)? = nil,
         onContentAppear: ((C) -> Void)? = nil
     ) {
-        self.viewModel = viewModel
+        _viewModel = ObservedObject(wrappedValue: viewModel)
         _entrySelection = entrySelection
         self.contentSortAscending = contentSortAscending
         self.includeSource = includeSource
