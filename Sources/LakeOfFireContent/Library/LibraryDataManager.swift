@@ -120,16 +120,15 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     @Persisted public var modifiedAt = Date()
     @Persisted public var isDeleted = false
     
-    public lazy var systemScripts: [WebViewUserScript] = {
-        return [
+    public static var defaultSystemScripts: [WebViewUserScript] {
+        [
             Readability.shared.userScript,
             ReadabilityImagesUserScript.shared.userScript,
-//            ReaderConsoleLogsUserScript.shared.userScript,
-//            ManabiReaderUserScript().userScript,
-//            YoutubeAdBlockUserScript.userScript,
-//            YoutubeAdSkipUserScript.userScript,
-//            YoutubeCaptionsUserScript.userScript,
         ]
+    }
+
+    public lazy var systemScripts: [WebViewUserScript] = {
+        return Self.defaultSystemScripts
     }()
     
     public var needsSyncToAppServer: Bool {
@@ -171,8 +170,10 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     }
     
     public func getCategories(includingDeleted: Bool = false) -> [FeedCategory]? {
-        guard let realm else {
-            print("Warning: Unexpectedly unmanaged object")
+        guard !isInvalidated, let realm else {
+            if !isInvalidated {
+                print("Warning: Unexpectedly unmanaged object")
+            }
             return nil
         }
         let categories = categoryIDs.compactMap { realm.object(ofType: FeedCategory.self, forPrimaryKey: $0) }
@@ -183,8 +184,10 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     }
     
     public func getUserScripts() -> [UserScript]? {
-        guard let realm else {
-            print("Warning: Unexpectedly unmanaged object")
+        guard !isInvalidated, let realm else {
+            if !isInvalidated {
+                print("Warning: Unexpectedly unmanaged object")
+            }
             return nil
         }
         return userScriptIDs.compactMap { realm.object(ofType: UserScript.self, forPrimaryKey: $0) } .filter { !$0.isDeleted }
@@ -588,6 +591,11 @@ public class LibraryDataManager: NSObject {
     }
 
     /// Allows explicit operations without subscribing to process-global services.
+    /// Optional startup gate installed by the host app so automatic OPML
+    /// imports wait until initial CloudKit dataset admission has settled on a
+    /// fresh device (preventing false dataset conflicts from default OPML rows).
+    nonisolated(unsafe) public static var waitForStartupWriteAdmission: (@Sendable () async -> Void)?
+
     public init(observesChanges: Bool) {
         super.init()
         guard observesChanges else { return }
@@ -607,6 +615,10 @@ public class LibraryDataManager: NSObject {
                             //                        if (download.finishedDownloadingDuringCurrentLaunchAt == nil && (download.lastDownloaded ?? Date.distantPast) > libraryConfiguration?.opmlLastImportedAt ?? Date.distantPast) || ((download.finishedDownloadingDuringCurrentLaunchAt ?? .distantPast) > (download.finishedLoadingDuringCurrentLaunchAt ?? .distantPast)) {
                             // ^ Re-enable reloading on every launch:
                             if download.finishedLoadingDuringCurrentLaunchAt == nil || (download.finishedDownloadingDuringCurrentLaunchAt ?? .distantPast) > (download.finishedLoadingDuringCurrentLaunchAt ?? .distantPast) {
+                                if let gate = LibraryDataManager.waitForStartupWriteAdmission {
+                                    await gate()
+                                    try Task.checkCancellation()
+                                }
                                 do {
                                     try await self?.importOPML(download: download)
                                 } catch {

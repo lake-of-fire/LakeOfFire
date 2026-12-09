@@ -21,7 +21,7 @@ public class FeedCategory: Object, UnownedSyncableObject, ObjectKeyIdentifiable,
     @Persisted public var isArchived = false
     
     @Persisted public var explicitlyModifiedAt: Date?
-    @Persisted public var createdAt: Date
+    @Persisted public var createdAt = Date()
     @Persisted public var modifiedAt = Date()
     @Persisted public var isDeleted = false
     //    @Persisted(originProperty: "category") public var feeds: LinkingObjects<Feed>
@@ -1407,6 +1407,7 @@ fileprivate func parseManabiAtomCollections(from data: Data) -> [ParsedFeedEntry
     return parserDelegate.collections
 }
 
+fileprivate let feedHTTPDateFormatterLock = NSLock()
 fileprivate let feedHTTPDateFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1415,15 +1416,31 @@ fileprivate let feedHTTPDateFormatter: DateFormatter = {
     return formatter
 }()
 
+fileprivate func formatFeedHTTPDate(_ date: Date) -> String {
+    feedHTTPDateFormatterLock.lock()
+    defer { feedHTTPDateFormatterLock.unlock() }
+    return feedHTTPDateFormatter.string(from: date)
+}
+
+fileprivate func parseFeedHTTPDate(_ string: String) -> Date? {
+    feedHTTPDateFormatterLock.lock()
+    defer { feedHTTPDateFormatterLock.unlock() }
+    return feedHTTPDateFormatter.date(from: string)
+}
+
+fileprivate let sharedFeedURLSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    return URLSession(configuration: configuration)
+}()
+
 var makeFeedSessionOverrideForTesting: (() -> URLSession)?
 
 fileprivate func makeFeedSession() -> URLSession {
     if let makeFeedSessionOverrideForTesting {
         return makeFeedSessionOverrideForTesting()
     }
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-    return URLSession(configuration: configuration)
+    return sharedFeedURLSession
 }
 
 fileprivate func makeFeedRequest(
@@ -1443,7 +1460,7 @@ fileprivate func makeFeedRequest(
     }
     if let lastFetchedModifiedAt {
         request.setValue(
-            feedHTTPDateFormatter.string(from: lastFetchedModifiedAt),
+            formatFeedHTTPDate(lastFetchedModifiedAt),
             forHTTPHeaderField: "If-Modified-Since"
         )
     }
@@ -1457,7 +1474,7 @@ fileprivate func feedFetchMetadata(from response: URLResponse) -> FeedFetchMetad
     let etag = httpResponse.value(forHTTPHeaderField: "Etag")
         ?? httpResponse.value(forHTTPHeaderField: "ETag")
     let lastModifiedAt = httpResponse.value(forHTTPHeaderField: "Last-Modified")
-        .flatMap { feedHTTPDateFormatter.date(from: $0) }
+        .flatMap { parseFeedHTTPDate($0) }
     return FeedFetchMetadata(etag: etag, lastModifiedAt: lastModifiedAt)
 }
 
@@ -2198,6 +2215,9 @@ public extension Feed {
             }
             let parser = FeedKit.FeedParser(data: rssData)
             let atomDocumentData = rssData
+            let feedIDString = id.uuidString
+            let feedTitleSnapshot = title
+            let feedRSSURLString = requestedRSSURL.absoluteString
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation({ (continuation: CheckedContinuation<(), Error>) in
                 parser.parseAsync { parserResult in
@@ -2208,7 +2228,7 @@ public extension Feed {
                             guard let items = rssFeed.items else {
                                 if shouldLogNiponica {
                                     logNiponica(
-                                        "stage=feed.fetch.parserError feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=rss reason=nilItems"
+                                        "stage=feed.fetch.parserError feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=rss reason=nilItems"
                                     )
                                 }
                                 continuation.resume(throwing: FeedError.parserFailed)
@@ -2216,7 +2236,7 @@ public extension Feed {
                             }
                             if shouldLogNiponica {
                                 logNiponica(
-                                    "stage=feed.fetch.parsed feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=rss items=\(items.count)"
+                                    "stage=feed.fetch.parsed feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=rss items=\(items.count)"
                                 )
                             }
                             let snapshots = items.reversed().compactMap(RSSFeedEntrySnapshot.init(item:))
@@ -2247,14 +2267,14 @@ public extension Feed {
                                     )
                                     if shouldLogNiponica {
                                         logNiponica(
-                                            "stage=feed.fetch.persisted feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=rss items=\(itemCount)"
+                                            "stage=feed.fetch.persisted feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=rss items=\(itemCount)"
                                         )
                                     }
                                     continuation.resume(returning: ())
                                 } catch {
                                     if shouldLogNiponica {
                                         logNiponica(
-                                            "stage=feed.fetch.error feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) phase=persist feedType=rss error=\(String(describing: error)) localized=\(error.localizedDescription)"
+                                            "stage=feed.fetch.error feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) phase=persist feedType=rss error=\(String(describing: error)) localized=\(error.localizedDescription)"
                                         )
                                     }
                                     continuation.resume(throwing: error)
@@ -2265,7 +2285,7 @@ public extension Feed {
                             guard let items = atomFeed.entries else {
                                 if shouldLogNiponica {
                                     logNiponica(
-                                        "stage=feed.fetch.parserError feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=atom reason=nilEntries collections=\(atomCollections.count)"
+                                        "stage=feed.fetch.parserError feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=atom reason=nilEntries collections=\(atomCollections.count)"
                                     )
                                 }
                                 continuation.resume(throwing: FeedError.parserFailed)
@@ -2273,7 +2293,7 @@ public extension Feed {
                             }
                             if shouldLogNiponica {
                                 logNiponica(
-                                    "stage=feed.fetch.parsed feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)"
+                                    "stage=feed.fetch.parsed feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)"
                                 )
                             }
                             Task { @MainActor in
@@ -2304,14 +2324,14 @@ public extension Feed {
                                     )
                                     if shouldLogNiponica {
                                         logNiponica(
-                                            "stage=feed.fetch.persisted feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)"
+                                            "stage=feed.fetch.persisted feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)"
                                         )
                                     }
                                     continuation.resume(returning: ())
                                 } catch {
                                     if shouldLogNiponica {
                                         logNiponica(
-                                            "stage=feed.fetch.error feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) phase=persist feedType=atom error=\(String(describing: error)) localized=\(error.localizedDescription)"
+                                            "stage=feed.fetch.error feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) phase=persist feedType=atom error=\(String(describing: error)) localized=\(error.localizedDescription)"
                                         )
                                     }
                                     continuation.resume(throwing: error)
@@ -2321,7 +2341,7 @@ public extension Feed {
                         case .json:
                             if shouldLogNiponica {
                                 logNiponica(
-                                    "stage=feed.fetch.parserError feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=json reason=unsupported"
+                                    "stage=feed.fetch.parserError feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=json reason=unsupported"
                                 )
                             }
                             continuation.resume(throwing: FeedError.parserFailed)
@@ -2330,7 +2350,7 @@ public extension Feed {
                     case .failure(let error):
                         if shouldLogNiponica {
                             logNiponica(
-                                "stage=feed.fetch.parserError feedID=\(self.id.uuidString) title=\(self.title) rssURL=\(self.rssUrl.absoluteString) feedType=unknown reason=parseFailure error=\(String(describing: error))"
+                                "stage=feed.fetch.parserError feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=unknown reason=parseFailure error=\(String(describing: error))"
                             )
                         }
                         continuation.resume(throwing: FeedError.parserFailed)

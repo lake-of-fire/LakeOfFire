@@ -6,6 +6,7 @@
         <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0, initial-scale=1.0">
             <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob:; font-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' blob: 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' blob: data: *; frame-src ebook: blob: data:; object-src ebook: blob: data:; form-action 'none';" />
             <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-viewer.js" />
+            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-segment-sidecar-runtime.js" />
             <link rel="modulepreload" href="/load/viewer-assets/foliate-js/view.js" />
             <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ui/tree.js" />
             <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-viewer-nav.js" />
@@ -118,7 +119,7 @@
                     --nav-left-aux-inset: 0px;
                     --nav-right-aux-inset: 0px;
                     --nav-side-cluster-gap: 8px;
-                    --mnb-ebook-top-gutter-height: 28px;
+                    --mnb-ebook-top-gutter-height: 34px;
                     --mnb-native-top-label-height: 12px;
                     --mnb-read-marker-top-gap: 2px;
                     --mnb-read-marker-top-offset: calc(
@@ -1489,6 +1490,12 @@
                     pointer-events: none !important;
                     cursor: default !important;
                 }
+                body[data-slide-pages] .side-nav {
+                    touch-action: pan-y pinch-zoom;
+                }
+                body[data-slide-pages] .side-nav .icon {
+                    display: none !important;
+                }
                 body[data-mnb-lookup-popover-presented="true"] #btn-scroll-left,
                 body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right {
                     display: none !important;
@@ -1583,15 +1590,26 @@
                     height: 100%;
                 }
                 
-                /* Slide only the paper through chrome/safe areas; the inset
-                   text viewport keeps the same pagination and lookup geometry. */
-                #reader-stage:has(> foliate-view[data-slide-pages]) {
+                /* Slide only the paper through chrome/safe areas in JS fallback
+                   mode (when the native iOS overlay is absent). On iOS with
+                   native slide (`data-native-slide`), lock html/body overflow
+                   so WKWebView's scrollView never scrolls or jiggles vertically. */
+                html:has(foliate-view[data-native-slide]),
+                body:has(foliate-view[data-native-slide]) {
+                    overflow: hidden;
+                }
+                html:has(foliate-view[data-slide-pages]:not([data-native-slide])),
+                body:has(foliate-view[data-slide-pages]:not([data-native-slide])) {
+                    overflow-x: clip;
+                    overflow-y: visible;
+                }
+                #reader-stage:has(> foliate-view[data-slide-pages]:not([data-native-slide])) {
                     overflow: visible;
                 }
-                #reader-stage > foliate-view[data-slide-pages] {
+                #reader-stage > foliate-view[data-slide-pages]:not([data-native-slide]) {
                     overflow: visible !important;
-                    --reader-page-bleed-top: calc(var(--mnb-reader-stage-top-inset, 0px) + var(--mnb-ebook-top-gutter-height, 28px));
-                    --reader-page-bleed-bottom: var(--mnb-reader-stage-bottom-inset, 0px);
+                    --reader-page-bleed-top: calc(var(--mnb-webview-obscured-top-inset, 0px) + var(--mnb-reader-stage-top-inset, 0px) + var(--mnb-ebook-top-gutter-height, 34px));
+                    --reader-page-bleed-bottom: calc(var(--mnb-webview-obscured-bottom-inset, 0px) + var(--mnb-reader-stage-bottom-inset, 0px));
                 }
 
                 /* View Transitions */

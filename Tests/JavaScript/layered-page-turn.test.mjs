@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry, wheelPageDistance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/layered-page-turn.js'
+import {
+    edgeRubberBandOffset,
+    isNearBlackPaperLuma,
+    LayeredPageTurnController,
+    pageTurnDirectionForSpine,
+    paperLiftStrength,
+    parseCSSColorLuma,
+    settleDurationMs,
+    settleProgress,
+    shouldCommitSlideDrag,
+    slideGeometry,
+    wheelPageDistance,
+} from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/layered-page-turn.js'
+import {
+    canBufferPageTurnPreviewMutation,
+    syncPageTurnPreviewSegmentMutations,
+} from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-preview.js'
 
 function computedStyle(element) {
     return {
@@ -49,7 +65,7 @@ function fixture({ reduced = false, deferred = false } = {}) {
     })
     const controller = new LayeredPageTurnController(renderer, env)
     async function flush() { for (let i = 0; i < 8; i++) await Promise.resolve() }
-    async function frame(ms = 220) {
+    async function frame(ms = 600) {
         now += ms
         const work = [...frames.values()]
         frames.clear()
@@ -62,8 +78,10 @@ function fixture({ reduced = false, deferred = false } = {}) {
     }
     function pointer(type, x, y = 0, extra = {}, surface = renderer) {
         const event = new Event(type, { cancelable: true })
+        const { timeStamp, ...rest } = extra
         Object.assign(event, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true,
-            clientX: x, clientY: y, ...extra })
+            clientX: x, clientY: y, ...rest })
+        if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', { value: timeStamp })
         env.document.dispatchEvent(event) // Model the document's capture phase.
         surface.dispatchEvent(event)
         return event
@@ -225,18 +243,34 @@ test('a second touch cancels only the owned drag and a fresh touch can turn', as
 test('forward and backward sheet poses mirror for RTL at quarter, half and three-quarter displacement', () => {
     for (const progress of [0, .25, .5, .75, 1]) {
         for (const direction of [-1, 1]) {
-            const ltr = slideGeometry(progress, direction, 'ltr', 800)
-            const rtl = slideGeometry(progress, direction, 'rtl', 800)
+            const ltr = slideGeometry(progress, direction, 'ltr', 800, 0.125)
+            const rtl = slideGeometry(progress, direction, 'rtl', 800, 0.125)
             assert.equal(rtl.currentX, -ltr.currentX)
             assert.equal(rtl.neighborX, -ltr.neighborX)
-            assert.equal(ltr.currentShade, direction < 0 ? .24 * progress : 0)
-            assert.equal(ltr.neighborShade, direction > 0 ? .24 * (1 - progress) : 0)
+            assert.ok(Math.abs(ltr.currentShade - (direction < 0 ? 0.35 * progress : 0)) < 1e-12)
+            assert.ok(Math.abs(ltr.neighborShade - (direction > 0 ? 0.35 * (1 - progress) : 0)) < 1e-12)
+            assert.ok(Math.abs(ltr.currentLift - 0.125 * progress) < 1e-12)
+            assert.equal(ltr.neighborLift, 0)
         }
     }
-    assert.equal(slideGeometry(.5, 1, 'ltr', 800).neighborX, 60)
-    assert.equal(slideGeometry(.5, -1, 'ltr', 800).currentX, 60)
+    assert.ok(Math.abs(slideGeometry(.5, 1, 'ltr', 800).neighborX - 140) < 1e-9)
+    assert.ok(Math.abs(slideGeometry(.5, -1, 'ltr', 800).currentX - 140) < 1e-9)
     assert.equal(slideGeometry(NaN, 1, 'ltr', 800).progress, 0)
     assert.equal(slideGeometry(2, 1, 'ltr', 800).progress, 1)
+
+    // Paper luminance lift adapts across Pure Black, Charcoal, Sepia, and White themes.
+    assert.equal(parseCSSColorLuma('#000000'), 0)
+    assert.equal(paperLiftStrength(parseCSSColorLuma('#000000')), 0.125)
+    assert.equal(isNearBlackPaperLuma(parseCSSColorLuma('#000000')), true)
+    const charcoalLuma = parseCSSColorLuma('#1c1c1e')
+    assert.ok(charcoalLuma > 0.08 && charcoalLuma < 0.22)
+    const charcoalLift = paperLiftStrength(charcoalLuma)
+    assert.ok(charcoalLift > 0.05 && charcoalLift < 0.125)
+    assert.equal(isNearBlackPaperLuma(charcoalLuma), false)
+    assert.equal(paperLiftStrength(parseCSSColorLuma('#f8f1e3')), 0)
+    assert.equal(paperLiftStrength(parseCSSColorLuma('#ffffff')), 0)
+    assert.equal(parseCSSColorLuma('transparent'), null)
+    assert.equal(parseCSSColorLuma('rgba(0, 0, 0, 0)'), null)
 })
 
 test('sheet direction follows book spine direction for both vertical writing modes', () => {
@@ -929,5 +963,796 @@ test('horizontal RTL wheel scrolling honors negative scroll offsets', () => {
     assert.equal(f.wheel(-50, 0, [scroller]).defaultPrevented, false)
     assert.equal(f.wheel(50, 0, [scroller]).defaultPrevented, true)
     assert.equal(f.turns.length, 1)
+    f.controller.destroy()
+})
+
+test('quick short flick commits while held short drag or reverse flick cancels', async () => {
+    assert.equal(shouldCommitSlideDrag({ progress: 0.2, velocity: 0.002 }), true)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.05, velocity: 0.002 }), false)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.65, velocity: -0.002 }), false)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.5, velocity: 0 }), true)
+    assert.equal(shouldCommitSlideDrag({ progress: 0.49, velocity: 0 }), false)
+
+    // Fast 20% flick commits
+    const flick = fixture()
+    flick.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    flick.pointer('pointermove', 520, 0, { timeStamp: 120 })
+    flick.pointer('pointermove', 440, 0, { timeStamp: 145 })
+    await flick.flush()
+    flick.pointer('pointerup', 440, 0, { timeStamp: 150 })
+    await flick.flush()
+    await flick.frame(600)
+    assert.equal(flick.turns[0].commits.length, 1)
+    flick.controller.destroy()
+
+    // Held 20% drag cancels (pause > 90ms zeroes velocity)
+    const held = fixture()
+    held.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    held.pointer('pointermove', 440, 0, { timeStamp: 145 })
+    await held.flush()
+    held.pointer('pointerup', 440, 0, { timeStamp: 300 })
+    await held.flush()
+    await held.frame(600)
+    assert.equal(held.turns[0].commits.length, 0)
+    assert.equal(held.turns[0].updates.at(-1), 0)
+    held.controller.destroy()
+
+    // Drag past 50% then flick back cancels
+    const reverse = fixture()
+    reverse.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    reverse.pointer('pointermove', 150, 0, { timeStamp: 200 })
+    reverse.pointer('pointermove', 260, 0, { timeStamp: 240 })
+    await reverse.flush()
+    reverse.pointer('pointerup', 260, 0, { timeStamp: 245 })
+    await reverse.flush()
+    await reverse.frame(600)
+    assert.equal(reverse.turns[0].commits.length, 0)
+    assert.equal(reverse.turns[0].updates.at(-1), 0)
+    reverse.controller.destroy()
+
+    // Resting thumb for 400ms before a crisp flick still commits
+    const rested = fixture()
+    rested.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    rested.pointer('pointermove', 540, 0, { timeStamp: 500 })
+    rested.pointer('pointermove', 440, 0, { timeStamp: 540 })
+    await rested.flush()
+    rested.pointer('pointerup', 440, 0, { timeStamp: 545 })
+    await rested.flush()
+    await rested.frame(600)
+    assert.equal(rested.turns[0].commits.length, 1)
+    rested.controller.destroy()
+
+    // 120Hz flick with a slower final 8ms lift-off frame still commits over the window
+    const highRefresh = fixture()
+    highRefresh.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    highRefresh.pointer('pointermove', 560, 0, { timeStamp: 108 })
+    highRefresh.pointer('pointermove', 500, 0, { timeStamp: 116 })
+    highRefresh.pointer('pointermove', 440, 0, { timeStamp: 124 })
+    highRefresh.pointer('pointermove', 438, 0, { timeStamp: 132 })
+    await highRefresh.flush()
+    highRefresh.pointer('pointerup', 438, 0, { timeStamp: 136 })
+    await highRefresh.flush()
+    await highRefresh.frame(600)
+    assert.equal(highRefresh.turns[0].commits.length, 1)
+    highRefresh.controller.destroy()
+
+    // Held drag with 1px lift-off jitter after a 150ms pause still cancels
+    const jitteredHold = fixture()
+    jitteredHold.pointer('pointerdown', 600, 0, { timeStamp: 100 })
+    jitteredHold.pointer('pointermove', 440, 0, { timeStamp: 140 })
+    await jitteredHold.flush()
+    jitteredHold.pointer('pointerup', 439, 0, { timeStamp: 290 })
+    await jitteredHold.flush()
+    await jitteredHold.frame(600)
+    assert.equal(jitteredHold.turns[0].commits.length, 0)
+    jitteredHold.controller.destroy()
+})
+
+test('rubber-band edge turn paints resistance and always snaps back without committing', async () => {
+    assert.ok(edgeRubberBandOffset(0.5, -1, 'rtl', 400) < 0)
+    assert.ok(Math.abs(edgeRubberBandOffset(1, -1, 'rtl', 400)) < 400 * 0.15)
+    assert.equal(edgeRubberBandOffset(0.5, -1, 'rtl', 400), -edgeRubberBandOffset(0.5, -1, 'ltr', 400))
+    assert.ok(settleDurationMs(0.9, 1, 0) < settleDurationMs(0, 1, 0))
+
+    const f = fixture()
+    const prepare = f.renderer.preparePageTurn
+    f.renderer.preparePageTurn = async direction => {
+        const turn = await prepare(direction)
+        turn.rubberBand = true
+        return turn
+    }
+    f.pointer('pointerdown', 100, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 700, 0, { timeStamp: 160 })
+    await f.flush()
+    f.pointer('pointerup', 700, 0, { timeStamp: 165 })
+    await f.flush()
+    await f.frame(600)
+    assert.equal(f.turns[0].commits.length, 0)
+    assert.equal(f.turns[0].updates.at(-1), 0)
+    f.controller.destroy()
+})
+
+test('drags starting on side-nav buttons claim slide turns while taps and other buttons stay untouched', async () => {
+    const f = fixture()
+    const sideNav = Object.assign(new EventTarget(), {
+        closest: selector => selector.includes('.side-nav') || selector.includes('button') ? sideNav : null,
+        setPointerCapture: id => f.captures.add(id),
+        hasPointerCapture: id => f.captures.has(id),
+        releasePointerCapture: id => f.captures.delete(id),
+    })
+    f.env.document.querySelectorAll = selector => selector === '.side-nav' ? [sideNav] : []
+    f.controller.destroy()
+    const controller = new LayeredPageTurnController(f.renderer, f.env)
+    try {
+        // Ordinary button still refuses slide drags.
+        const ordinaryButton = { closest: selector => selector.includes('button') ? ordinaryButton : null }
+        assert.equal(controller.inputControl(ordinaryButton), true)
+        assert.equal(controller.inputControl(sideNav), false)
+
+        // Sub-threshold tap on side-nav does not claim a slide turn.
+        f.pointer('pointerdown', 12, 100, { pointerId: 10 }, sideNav)
+        f.pointer('pointermove', 15, 100, { pointerId: 10 }, sideNav)
+        f.pointer('pointerup', 15, 100, { pointerId: 10 }, sideNav)
+        assert.equal(f.turns.length, 0)
+
+        // Horizontal drag starting on side-nav claims and commits.
+        f.pointer('pointerdown', 780, 100, { pointerId: 11, timeStamp: 100 }, sideNav)
+        f.pointer('pointermove', 200, 100, { pointerId: 11, timeStamp: 160 }, sideNav)
+        await f.flush()
+        f.pointer('pointerup', 200, 100, { pointerId: 11, timeStamp: 165 }, sideNav)
+        await f.flush()
+        await f.frame(600)
+        assert.equal(f.turns.length, 1)
+        assert.equal(f.turns[0].commits.length, 1)
+    } finally {
+        controller.destroy()
+    }
+})
+
+test('pending async preparation paints immediate frame-0 movement before preview resolves', async () => {
+    const f = fixture({ deferred: true })
+    const pendingPaints = []
+    f.renderer.paintPendingPageTurn = (direction, progress) => {
+        pendingPaints.push({ direction, progress })
+        return true
+    }
+    f.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 500, 0, { timeStamp: 120 })
+    f.pointer('pointermove', 380, 0, { timeStamp: 140 })
+    assert.equal(pendingPaints.length, 2)
+    assert.deepEqual(pendingPaints[0], { direction: 1, progress: 0.25 })
+    assert.deepEqual(pendingPaints[1], { direction: 1, progress: 0.4 })
+    f.release()
+    await f.flush()
+    assert.deepEqual(f.turns[0].updates, [0.4])
+    f.pointer('pointerup', 380, 0, { timeStamp: 145 })
+    await f.flush()
+    await f.frame(600)
+    assert.equal(f.turns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('synchronous preparation paints frame 0 immediately and caches drag layout width', async () => {
+    const f = fixture()
+    let rectCalls = 0
+    f.renderer.getBoundingClientRect = () => {
+        rectCalls += 1
+        return { width: 800 }
+    }
+    const syncTurns = []
+    f.renderer.preparePageTurnSync = direction => {
+        const turn = {
+            direction,
+            isChapterLoading: true,
+            updates: [],
+            commits: [],
+            cancelled: false,
+            update(progress) { if (!this.cancelled) this.updates.push(progress) },
+            commit(options) { this.commits.push(options); return true },
+            cancel() { this.cancelled = true },
+        }
+        syncTurns.push(turn)
+        return turn
+    }
+    f.pointer('pointerdown', 700, 0, { timeStamp: 100 })
+    f.pointer('pointermove', 500, 0, { timeStamp: 120 })
+    // Synchronous update arrived before any microtask flush.
+    assert.equal(syncTurns.length, 1)
+    assert.equal(f.turns.length, 0)
+    assert.deepEqual(syncTurns[0].updates, [0.25])
+    const rectCallsAfterClaim = rectCalls
+    f.pointer('pointermove', 380, 0, { timeStamp: 136 })
+    f.pointer('pointermove', 220, 0, { timeStamp: 152 })
+    assert.equal(rectCalls, rectCallsAfterClaim, 'Cached dragWidth avoids getBoundingClientRect per pointermove')
+    assert.deepEqual(syncTurns[0].updates, [0.25, 0.4, 0.6])
+    f.pointer('pointerup', 220, 0, { timeStamp: 158 })
+    await f.flush()
+    await f.frame(600)
+    assert.equal(syncTurns[0].commits.length, 1)
+    f.controller.destroy()
+})
+
+test('settleProgress is monotonic, continuous across zero velocity, overshoot-free, and matches critically damped spring timing', () => {
+    // Full programmatic turn settles in ~513ms (omega=18, epsilon=0.001), crossing 50% near 93ms and 90% near 216ms.
+    const fullDuration = settleDurationMs(0, 1, 0)
+    assert.ok(fullDuration >= 505 && fullDuration <= 520, `Expected ~513ms full settle, got ${fullDuration}`)
+    const at93ms = settleProgress(93 / fullDuration, 0, 1, null, fullDuration)
+    const at216ms = settleProgress(216 / fullDuration, 0, 1, null, fullDuration)
+    assert.ok(Math.abs(at93ms - 0.5) < 0.015, `Expected ~0.50 at 93ms, got ${at93ms}`)
+    assert.ok(Math.abs(at216ms - 0.9) < 0.015, `Expected ~0.90 at 216ms, got ${at216ms}`)
+
+    for (const [start, end, velocity] of [
+        [0.2, 1, null],
+        [0.2, 1, 0],
+        [0.2, 1, 0.004],
+        [0.2, 1, 0.025],
+        [0.6, 1, -0.001],
+        [0.4, 0, -0.003],
+        [0.4, 0, 0],
+        [0.4, 0, null],
+    ]) {
+        const dur = settleDurationMs(start, end, velocity ?? 0)
+        assert.equal(settleProgress(0, start, end, velocity, dur), start)
+        assert.equal(settleProgress(1, start, end, velocity, dur), end)
+        let prev = start
+        const increasing = end >= start
+        for (let step = 1; step <= 20; step += 1) {
+            const val = settleProgress(step / 20, start, end, velocity, dur)
+            if (increasing) {
+                assert.ok(val >= prev - 1e-12 && val <= end + 1e-12)
+            } else {
+                assert.ok(val <= prev + 1e-12 && val >= end - 1e-12)
+            }
+            prev = val
+        }
+    }
+    // Pointer releases are continuous through velocity = 0 without a jump.
+    const neg = settleProgress(0.25, 0.3, 1, -0.0001, 480)
+    const zero = settleProgress(0.25, 0.3, 1, 0, 480)
+    const pos = settleProgress(0.25, 0.3, 1, 0.0001, 480)
+    assert.ok(Math.abs(zero - neg) < 0.01, `Discontinuity below 0: neg=${neg} zero=${zero}`)
+    assert.ok(Math.abs(pos - zero) < 0.01, `Discontinuity above 0: zero=${zero} pos=${pos}`)
+})
+
+test('preemptSettle finishes an in-flight settling animation on the next frame for snappy rapid flips', async () => {
+    const f = fixture()
+    const first = f.controller.turn(1)
+    await f.flush()
+    await f.frame(100)
+    assert.equal(f.turns[0].commits.length, 0)
+    assert.equal(f.controller.preemptSettle(), true)
+    await f.frame(16)
+    assert.equal(await first, true)
+    assert.equal(f.turns[0].commits.length, 1)
+    assert.equal(f.turns[0].updates.at(-1), 1)
+    f.controller.destroy()
+})
+
+test('trackpad wheel ignores inertia during a native committed settle but resets a native cancelled settle', async () => {
+    const f = fixture()
+    const nativeTurns = []
+    f.renderer.cancelPageTurn = () => { nativeTurns.at(-1)?.cancel() }
+    f.renderer.preparePageTurnSync = direction => {
+        let resolveFinish
+        const turn = {
+            direction,
+            nativeManaged: true,
+            updates: [],
+            finishes: [],
+            cancelled: false,
+            update(progress) { this.updates.push(progress); return true },
+            awaitNativeFinish(args) {
+                this.finishes.push(args)
+                return new Promise(resolve => { resolveFinish = resolve })
+            },
+            resolveNative: value => resolveFinish?.(value),
+            cancel() { this.cancelled = true; resolveFinish?.(false) },
+        }
+        nativeTurns.push(turn)
+        return turn
+    }
+
+    // 1. Committed native settle ignores trailing trackpad inertia wheel events.
+    f.wheel(-500, 0) // delta = +500 / 800 = 0.625 (>= 0.5 -> commit)
+    const finishPromise = f.controller.finish(true, {}, 0)
+    await f.flush()
+    assert.equal(nativeTurns.length, 1)
+    const updatesBeforeInertia = nativeTurns[0].updates.length
+    f.wheel(-80, 0)
+    assert.equal(nativeTurns.length, 1)
+    assert.equal(nativeTurns[0].cancelled, false)
+    assert.equal(nativeTurns[0].updates.length, updatesBeforeInertia)
+    nativeTurns[0].resolveNative(true)
+    await finishPromise
+    await f.flush()
+
+    // 2. Cancelled native settle (settling back to 0) resets cleanly when a new wheel swipe starts.
+    f.wheel(-200, 0) // progress = 0.25 (< 0.5 -> cancel)
+    const cancelPromise = f.controller.finish(false, {}, 0)
+    await f.flush()
+    assert.equal(nativeTurns.length, 2)
+    f.wheel(-120, 0)
+    await f.flush()
+    assert.equal(nativeTurns[1].cancelled, true)
+    assert.equal(nativeTurns.length, 3)
+    await cancelPromise
+
+    // 3. Reaching full wheel travel (progress >= 1) settles immediately without waiting for inertia debounce.
+    f.wheel(-800, 0)
+    await f.flush()
+    assert.equal(nativeTurns[2].finishes.length, 1)
+    assert.equal(nativeTurns[2].finishes[0].commit, true)
+    // Trailing inertia events after full-travel commit are ignored while settling.
+    f.wheel(-200, 0)
+    assert.equal(nativeTurns.length, 3)
+    nativeTurns[2].resolveNative(true)
+    await f.flush()
+    f.controller.destroy()
+})
+
+test('syncPageTurnPreviewSegmentMutations mirrors tracking segment style/class without dirtying cache', () => {
+    const makeEl = (tag, id = '') => {
+        const attrs = new Map()
+        return {
+            localName: tag,
+            id,
+            style: { getPropertyValue: () => '', setProperty: () => {} },
+            getAttribute: name => attrs.get(name) ?? null,
+            setAttribute: (name, value) => attrs.set(name, String(value)),
+            removeAttribute: name => attrs.delete(name),
+        }
+    }
+    const viewerDoc = { documentElement: makeEl('html'), body: makeEl('body') }
+    const srcSeg = makeEl('m-m', 'seg-1')
+    srcSeg.setAttribute('style', 'background-image: linear-gradient(blue, blue);')
+    srcSeg.setAttribute('class', 'mnb-fam')
+    const dstSeg = makeEl('m-m', 'seg-1')
+    const previewDoc = {
+        documentElement: makeEl('html'),
+        body: makeEl('body'),
+        getElementById: id => (id === 'seg-1' ? dstSeg : null),
+    }
+
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'attributes', target: srcSeg, attributeName: 'style' },
+        { type: 'attributes', target: srcSeg, attributeName: 'class' },
+    ], viewerDoc, previewDoc), true)
+    assert.equal(dstSeg.getAttribute('style'), 'background-image: linear-gradient(blue, blue);')
+    assert.equal(dstSeg.getAttribute('class'), 'mnb-fam')
+
+    // Removing style attribute clears mirror style too.
+    srcSeg.removeAttribute('style')
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'attributes', target: srcSeg, attributeName: 'style' },
+    ], viewerDoc, previewDoc), true)
+    assert.equal(dstSeg.getAttribute('style'), null)
+
+    // Viewer theme attribute mutation stays clean and syncs preview body.
+    viewerDoc.body.setAttribute('data-mnb-light-theme', 'beige')
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'attributes', target: viewerDoc.body, attributeName: 'data-mnb-light-theme' },
+    ], viewerDoc, previewDoc), true)
+    assert.equal(previewDoc.body.getAttribute('data-mnb-light-theme'), 'beige')
+
+    // Source body transient tracking flag is ignored and enabled flag is mirrored.
+    const sourceDoc = { documentElement: makeEl('html'), body: makeEl('body') }
+    sourceDoc.body.setAttribute('data-mnb-tracking-status-applying', 'true')
+    sourceDoc.body.setAttribute('data-mnb-tracking-enabled', 'true')
+    const applyingRec = { type: 'attributes', target: sourceDoc.body, attributeName: 'data-mnb-tracking-status-applying' }
+    const enabledRec = { type: 'attributes', target: sourceDoc.body, attributeName: 'data-mnb-tracking-enabled' }
+    assert.equal(canBufferPageTurnPreviewMutation(applyingRec, viewerDoc, sourceDoc), true)
+    assert.equal(canBufferPageTurnPreviewMutation(enabledRec, viewerDoc, sourceDoc), true)
+    assert.equal(syncPageTurnPreviewSegmentMutations([applyingRec, enabledRec], viewerDoc, previewDoc, sourceDoc), true)
+    assert.equal(previewDoc.body.getAttribute('data-mnb-tracking-status-applying'), null)
+    assert.equal(previewDoc.body.getAttribute('data-mnb-tracking-enabled'), 'true')
+
+    // Subscription preview & theme/popover attrs mirror; presentation state signature/reason are ignored.
+    sourceDoc.body.setAttribute('data-mnb-ebook-subscription-preview-page', 'true')
+    sourceDoc.body.setAttribute('data-manabi-ebook-subscription-preview-page', 'false')
+    sourceDoc.body.setAttribute('data-manabi-light-theme', 'beige')
+    sourceDoc.body.setAttribute('data-mnb-lookup-popover-presented', 'true')
+    sourceDoc.body.setAttribute('data-mnb-reader-presentation-state-signature', '{"sig":1}')
+    sourceDoc.body.setAttribute('data-mnb-reader-presentation-state-reason', 'didDisplay')
+    const extraRecs = [
+        'data-mnb-ebook-subscription-preview-page',
+        'data-manabi-ebook-subscription-preview-page',
+        'data-manabi-light-theme',
+        'data-mnb-lookup-popover-presented',
+        'data-mnb-reader-presentation-state-signature',
+        'data-mnb-reader-presentation-state-reason',
+    ].map(attributeName => ({ type: 'attributes', target: sourceDoc.body, attributeName }))
+    for (const rec of extraRecs) {
+        assert.equal(canBufferPageTurnPreviewMutation(rec, viewerDoc, sourceDoc), true)
+    }
+    assert.equal(syncPageTurnPreviewSegmentMutations(extraRecs, viewerDoc, previewDoc, sourceDoc), true)
+    assert.equal(previewDoc.body.getAttribute('data-mnb-ebook-subscription-preview-page'), 'true')
+    assert.equal(previewDoc.body.getAttribute('data-manabi-ebook-subscription-preview-page'), 'false')
+    assert.equal(previewDoc.body.getAttribute('data-manabi-light-theme'), 'beige')
+    assert.equal(previewDoc.body.getAttribute('data-mnb-lookup-popover-presented'), 'true')
+    assert.equal(previewDoc.body.getAttribute('data-mnb-reader-presentation-state-signature'), null)
+    assert.equal(previewDoc.body.getAttribute('data-mnb-reader-presentation-state-reason'), null)
+
+    // Non-segment / structural / unknown-id mutations return false to mark cache dirty.
+    assert.equal(canBufferPageTurnPreviewMutation({ type: 'childList', target: srcSeg }, viewerDoc, sourceDoc), false)
+    assert.equal(canBufferPageTurnPreviewMutation({ type: 'attributes', target: sourceDoc.body, attributeName: 'class' }, viewerDoc, sourceDoc), false)
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'childList', target: srcSeg },
+    ], viewerDoc, previewDoc, sourceDoc), false)
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'attributes', target: sourceDoc.body, attributeName: 'class' },
+    ], viewerDoc, previewDoc, sourceDoc), false)
+    assert.equal(syncPageTurnPreviewSegmentMutations([
+        { type: 'attributes', target: makeEl('m-m', 'missing'), attributeName: 'style' },
+    ], viewerDoc, previewDoc, sourceDoc), false)
+})
+
+test('LayeredPageTurnController caches frame rect on pointerdown and avoids per-move layout reads', async () => {
+    const { doc, renderer, controller, pointer, flush } = fixture()
+    let frameRectReads = 0
+    const frameElement = {
+        getBoundingClientRect() {
+            frameRectReads += 1
+            return { left: 24, top: 48, width: 800, height: 1000 }
+        },
+    }
+    doc.defaultView = { frameElement }
+    doc.ownerDocument = doc
+
+    pointer('pointerdown', 600, 200, { timeStamp: 10 }, doc)
+    assert.equal(frameRectReads, 1)
+    pointer('pointermove', 580, 200, { timeStamp: 20 }, doc)
+    pointer('pointermove', 500, 200, { timeStamp: 30 }, doc)
+    pointer('pointermove', 420, 200, { timeStamp: 40 }, doc)
+    pointer('pointerup', 420, 200, { timeStamp: 50 }, doc)
+    await flush()
+    assert.equal(frameRectReads, 1, 'Expected frame.getBoundingClientRect() to be read only once on pointerdown')
+    controller.destroy()
+})
+
+test('LayeredPageTurnController hands native-managed touch drags to awaitNativeFinish and ignores lostpointercapture', async () => {
+    const { renderer, controller, pointer, flush } = fixture()
+    let resolveNativeFinish = null
+    const finishCalls = []
+    const updateCalls = []
+    let cancelCount = 0
+    renderer.preparePageTurnSync = (direction, meta) => ({
+        nativeManaged: true,
+        direction,
+        meta,
+        update(progress, updateMeta) {
+            updateCalls.push({ progress, isTouch: updateMeta?.isTouch })
+            return true
+        },
+        awaitNativeFinish(args) {
+            finishCalls.push(args)
+            return new Promise(resolve => { resolveNativeFinish = resolve })
+        },
+        cancel() {
+            cancelCount += 1
+        },
+    })
+
+    pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 580, 200, { pointerType: 'touch', timeStamp: 16 })
+    // Spurious WebKit lostpointercapture must not cancel a native-owned touch drag.
+    pointer('lostpointercapture', 580, 200, { pointerType: 'touch', timeStamp: 20 })
+    assert.equal(cancelCount, 0)
+    pointer('pointermove', 400, 200, { pointerType: 'touch', timeStamp: 32 })
+    assert.ok(updateCalls.length >= 1)
+    assert.ok(updateCalls.every(call => call.isTouch === true))
+
+    pointer('pointerup', 380, 200, { pointerType: 'touch', timeStamp: 48 })
+    await flush()
+    assert.equal(finishCalls.length, 1)
+    assert.equal(finishCalls[0].fromTouch, true)
+    assert.equal(cancelCount, 0)
+
+    resolveNativeFinish(true)
+    await flush()
+
+    // pointercancel during an active native touch drag forwards force: true without leaking internal option keys.
+    pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 100 })
+    pointer('pointermove', 560, 200, { pointerType: 'touch', timeStamp: 116 })
+    pointer('pointercancel', 560, 200, { pointerType: 'touch', timeStamp: 124 })
+    await flush()
+    assert.equal(finishCalls.length, 2)
+    assert.equal(finishCalls[1].commit, false)
+    assert.equal(finishCalls[1].fromTouch, true)
+    assert.equal(finishCalls[1].force, true)
+    assert.deepEqual(finishCalls[1].options, {})
+    resolveNativeFinish(false)
+    await flush()
+    controller.destroy()
+})
+
+test('LayeredPageTurnController reverses mid-drag touch nativeManaged turn across origin', async () => {
+    const { renderer, controller, pointer, flush } = fixture()
+    const preparedTurns = []
+    renderer.cancelPageTurn = () => {
+        const active = preparedTurns.at(-1)
+        if (active && !active.cancelled) active.cancel()
+    }
+    renderer.preparePageTurnSync = (direction, meta) => {
+        const turn = {
+            nativeManaged: true,
+            seq: preparedTurns.length + 1,
+            direction,
+            meta,
+            updates: [],
+            cancelled: false,
+            resolveFinish: null,
+            update(progress, updateMeta) {
+                if (!this.cancelled) this.updates.push({ progress, isTouch: updateMeta?.isTouch })
+                return true
+            },
+            awaitNativeFinish() {
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Width is 800; LTR: moving left is +direction (+1), moving right is -direction (-1).
+    pointer('pointerdown', 400, 200, { pointerType: 'touch', timeStamp: 0 })
+    // +0.05 forward
+    pointer('pointermove', 360, 200, { pointerType: 'touch', timeStamp: 16 })
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].direction, 1)
+    assert.equal(preparedTurns[0].cancelled, false)
+
+    // Reverse across 0 to -0.4 without lifting finger
+    pointer('pointermove', 720, 200, { pointerType: 'touch', timeStamp: 32 })
+    assert.equal(preparedTurns[0].cancelled, true, 'First native sequence must cancel on direction reversal')
+    assert.equal(preparedTurns.length, 2, 'Second native sequence must prepare in reversed direction')
+    assert.equal(preparedTurns[1].direction, -1)
+    assert.equal(preparedTurns[1].updates.at(-1).progress, 0.4)
+    assert.equal(controller.progress, 0.4)
+
+    pointer('pointerup', 720, 200, { pointerType: 'touch', timeStamp: 48 })
+    await flush()
+    preparedTurns[1].resolveFinish?.(true)
+    await flush()
+    controller.destroy()
+})
+
+test('LayeredPageTurnController allows fresh drag or turn during uncommitted nativeManaged snap-back', async () => {
+    const { renderer, controller, pointer, flush } = fixture()
+    const preparedTurns = []
+    renderer.cancelPageTurn = () => {
+        const active = preparedTurns.at(-1)
+        if (active && !active.cancelled) active.cancel()
+    }
+    renderer.preparePageTurnSync = (direction, meta) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            meta,
+            cancelled: false,
+            finishArgs: null,
+            resolveFinish: null,
+            update() { return true },
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Short drag that snaps back (commit: false): committing must stay false while settling.
+    pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 540, 200, { pointerType: 'touch', timeStamp: 40 })
+    pointer('pointerup', 540, 200, { pointerType: 'touch', timeStamp: 200 })
+    await flush()
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].finishArgs.commit, false)
+    assert.equal(controller.settling, true)
+    assert.equal(controller.committing, false)
+
+    // Fresh explicit turn during snap-back cancels turn 1 and starts turn 2 cleanly.
+    const nextTurnPromise = controller.turn(1)
+    await flush()
+    assert.equal(preparedTurns[0].cancelled, true)
+    assert.equal(preparedTurns.length, 2)
+    assert.equal(controller.committing, false)
+
+    // Once native invokes onCommitStart, committing flips true and settling clears.
+    preparedTurns[1].finishArgs.onCommitStart()
+    assert.equal(controller.committing, true)
+    assert.equal(controller.settling, false)
+
+    preparedTurns[1].resolveFinish(true)
+    assert.equal(await nextTurnPromise, true)
+    assert.equal(controller.committing, false)
+    controller.destroy()
+})
+
+test('touch drag during native settlingCommit preempts and defers instead of cancelling committed turn', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    const preparedTurns = []
+    renderer.cancelPageTurn = () => {
+        const active = preparedTurns.at(-1)
+        if (active && !active.cancelled) active.cancel()
+    }
+    renderer.preparePageTurnSync = () => {
+        const turn = {
+            nativeManaged: true,
+            cancelled: false,
+            preempted: 0,
+            update() { return true },
+            preemptNativeSettle() { this.preempted += 1 },
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {
+                this.cancelled = true
+                this.resolveFinish?.(false)
+            },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Long drag that commits (commit: true): native settles toward commit while IPC is in flight.
+    pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 200, 200, { pointerType: 'touch', timeStamp: 40 })
+    pointer('pointerup', 200, 200, { pointerType: 'touch', timeStamp: 100 })
+    await flush()
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].finishArgs.commit, true)
+    assert.equal(controller.settling, true)
+    assert.equal(controller.settlingCommit, true)
+    assert.equal(controller.committing, false)
+
+    // User immediately starts a second drag before onCommitStart IPC lands.
+    pointer('pointerdown', 500, 200, { pointerType: 'touch', timeStamp: 110, pointerId: 2 })
+    pointer('pointermove', 450, 200, { pointerType: 'touch', timeStamp: 120, pointerId: 2 })
+    assert.equal(preparedTurns[0].cancelled, false, 'Must not cancel an already-committing native turn')
+    assert.equal(preparedTurns[0].preempted, 1, 'Should preempt native settle animation')
+    assert.equal(preparedTurns.length, 1, 'Must defer claiming until commit finishes')
+
+    preparedTurns[0].finishArgs.onCommitStart()
+    assert.equal(controller.phase, 'committing')
+    assert.equal(controller.committing, true)
+    assert.equal(controller.settling, false)
+    assert.equal(controller.settlingCommit, false)
+    // Calling interrupt() during an active commit must never clear the committing phase.
+    controller.interrupt()
+    assert.equal(controller.phase, 'committing')
+    assert.equal(controller.committing, true)
+
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+    assert.equal(controller.phase, 'idle')
+    assert.equal(controller.committing, false)
+    controller.destroy()
+})
+
+test('cancel() during an active commit unwedges phase to idle on completion and committed turns pass cancelPageTurn(false)', async () => {
+    // 1. Native-managed commit cancelled mid-flight (e.g. blur/resize) must not wedge _phase at 'committing'.
+    const native = fixture()
+    const cancelPageTurnArgs = []
+    native.renderer.cancelPageTurn = (visualReset) => { cancelPageTurnArgs.push(visualReset) }
+    const nativeTurns = []
+    native.renderer.preparePageTurnSync = () => {
+        const turn = {
+            nativeManaged: true,
+            update() { return true },
+            preemptNativeSettle() {},
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {},
+        }
+        nativeTurns.push(turn)
+        return turn
+    }
+    native.pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 })
+    native.pointer('pointermove', 200, 200, { pointerType: 'touch', timeStamp: 40 })
+    native.pointer('pointerup', 200, 200, { pointerType: 'touch', timeStamp: 100 })
+    await native.flush()
+    nativeTurns[0].finishArgs.onCommitStart()
+    assert.equal(native.controller.phase, 'committing')
+    // Simulate mid-commit cancel() incrementing generation before awaitNativeFinish resolves.
+    native.controller.cancel()
+    assert.deepEqual(cancelPageTurnArgs, [false], 'cancelPageTurn during active commit must pass false')
+    nativeTurns[0].resolveFinish(true)
+    await native.flush()
+    assert.equal(native.controller.phase, 'idle', 'phase must unwind to idle even after generation changed mid-commit')
+    assert.equal(native.controller.committing, false)
+    // Subsequent drag must claim normally.
+    native.pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 200, pointerId: 2 })
+    native.pointer('pointermove', 200, 200, { pointerType: 'touch', timeStamp: 240, pointerId: 2 })
+    assert.equal(nativeTurns.length, 2, 'subsequent turn must not be wedged')
+    native.controller.destroy()
+
+    // 2. Normal JS-RAF committed turn passes cancelPageTurn(false), not true, and mid-commit cancel() also unwinds.
+    const raf = fixture()
+    const rafCancelArgs = []
+    const origCancel = raf.renderer.cancelPageTurn.bind(raf.renderer)
+    raf.renderer.cancelPageTurn = (visualReset) => {
+        rafCancelArgs.push(visualReset)
+        return origCancel(visualReset)
+    }
+    let resolveCommit
+    const origPrepare = raf.renderer.preparePageTurn.bind(raf.renderer)
+    raf.renderer.preparePageTurn = async direction => {
+        const turn = await origPrepare(direction)
+        turn.instant = true
+        turn.commit = () => new Promise(resolve => { resolveCommit = resolve })
+        return turn
+    }
+    const turnPromise = raf.controller.turn(1)
+    await raf.flush()
+    const framePromise = raf.frame(0)
+    await raf.flush()
+    assert.equal(raf.controller.phase, 'committing')
+    resolveCommit(true)
+    await framePromise
+    assert.equal(await turnPromise, true)
+    assert.equal(raf.controller.phase, 'idle')
+    assert.deepEqual(rafCancelArgs, [false], 'committed RAF turn must call cancelPageTurn(false)')
+    raf.controller.destroy()
+})
+
+test('stale prepared turn retry preserves drag progress and falls back to async preparePageTurn', async () => {
+    const f = fixture()
+    const seenRetryProgress = []
+    let prepareCount = 0
+    const origPrepare = f.renderer.preparePageTurn.bind(f.renderer)
+    f.renderer.preparePageTurn = async (direction, meta) => {
+        prepareCount += 1
+        seenRetryProgress.push(meta?.progress ?? 0)
+        const turn = await origPrepare(direction)
+        if (prepareCount === 1) {
+            const origUpdate = turn.update.bind(turn)
+            let calls = 0
+            turn.update = (progress, opts) => {
+                calls += 1
+                if (calls >= 2) return false
+                return origUpdate(progress, opts)
+            }
+        }
+        return turn
+    }
+    f.pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 })
+    f.pointer('pointermove', 350, 200, { pointerType: 'touch', timeStamp: 20 })
+    await f.flush()
+    assert.equal(prepareCount, 1)
+    // Next move hits stale update() === false at > 50% progress; must preserve progress and retry.
+    f.pointer('pointermove', 150, 200, { pointerType: 'touch', timeStamp: 40 })
+    assert.ok(f.controller.progress > 0.5, `expected preserved progress > 0.5, got ${f.controller.progress}`)
+    await f.flush()
+    assert.equal(prepareCount, 2, 'stale prepared turn must trigger retry preparation')
+    assert.ok(seenRetryProgress[1] > 0.5, `retry preparation must receive preserved progress, got ${seenRetryProgress[1]}`)
+    f.controller.destroy()
+})
+
+test('document-committed mid-drag cancels active claimed turn instead of stranding prepared state', async () => {
+    const f = fixture()
+    f.pointer('pointerdown', 600, 200, { pointerType: 'touch', timeStamp: 0 }, f.doc)
+    f.pointer('pointermove', 300, 200, { pointerType: 'touch', timeStamp: 20 }, f.doc)
+    await f.flush()
+    assert.ok(f.controller.prepared, 'expected active prepared turn mid-drag')
+    assert.ok(f.controller.progress > 0)
+
+    const replacementDoc = new EventTarget()
+    replacementDoc.documentElement = { style: { touchAction: '' } }
+    f.commitDocument(replacementDoc)
+
+    assert.equal(f.controller.prepared, null, 'document swap mid-drag must cancel active prepared turn')
+    assert.equal(f.controller.progress, 0, 'document swap mid-drag must reset progress to 0')
     f.controller.destroy()
 })

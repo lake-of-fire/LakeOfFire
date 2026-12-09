@@ -607,9 +607,10 @@ export class FixedLayout extends HTMLElement {
     }
     get index() {
         const spread = this.#spreads[this.#index]
-        const section = spread?.center ?? (this.#side === 'left'
+        if (!spread) return -1
+        const section = spread.center ?? (this.#side === 'left'
             ? spread.left ?? spread.right : spread.right ?? spread.left)
-        return this.book.sections.indexOf(section)
+        return this.book?.sections?.indexOf(section) ?? -1
     }
     get currentIndex() {
         return this.index

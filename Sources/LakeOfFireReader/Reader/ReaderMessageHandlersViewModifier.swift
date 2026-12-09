@@ -462,7 +462,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     }
                     return
                 }
-                let currentContentURL = readerContent.content?.url
+                let currentContentURL = readerContent.cachedContentURL
                 let currentContentOwnsCompletedRender = currentContentURL.map { contentURL in
                     self.readerContent.pageURL.matchesReaderURL(contentURL)
                         && self.readerModeViewModel.lastRenderedURL?.matchesReaderURL(contentURL) == true
@@ -622,8 +622,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             || reason == "documentScrollUpFromObservedBottom" || reason == "documentTouchScrollSettled",
                           let messageURL = request.url ?? request.mainDocumentURL,
                           urlsMatchWithoutHash(messageURL, readerContent.pageURL)
-                            || urlsMatchWithoutHash(messageURL, readerContent.cachedContentURL)
-                            || urlsMatchWithoutHash(messageURL, readerContent.content?.url) else {
+                            || urlsMatchWithoutHash(messageURL, readerContent.cachedContentURL) else {
                         return
                     }
                     let change = ReaderNavigationVisibilityChange(
@@ -1025,9 +1024,12 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                           ),
                           let _ = try await contentForWindowURL(windowURL, source: "rssURLs"),
                           documentIsStillCurrent(windowURL) else { return }
-                    let pairs = result.rssURLs.prefix(10)
-                    let urls = pairs.compactMap { $0.first }.compactMap { URL(string: $0) }
-                    let titles = pairs.map { $0.last ?? $0.first ?? "" }
+                    let validPairs: [(url: URL, title: String)] = result.rssURLs.prefix(10).compactMap { pair in
+                        guard let rawURL = pair.first, let url = URL(string: rawURL) else { return nil }
+                        return (url: url, title: pair.last ?? rawURL)
+                    }
+                    let urls = validPairs.map(\.url)
+                    let titles = validPairs.map(\.title)
                     guard documentIsStillCurrent(windowURL) else { return }
                     try await ReaderContentLoader.updateContent(url: windowURL) { object in
                         let existingURLs = Array(object.rssURLs)
@@ -1128,6 +1130,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 let attempts = ebookInitializationAttempts
                 let attempt = attempts.begin()
                 defer { attempts.finish(attempt) }
+                var initialSectionPrewarmTask: Task<Void, Never>? = nil
+                var didFinishInitializationSuccessfully = false
+                defer {
+                    if !didFinishInitializationSuccessfully {
+                        initialSectionPrewarmTask?.cancel()
+                    }
+                }
                 do {
                     try await ReaderEBookInitialization.perform(
                         receiptBinding: receiptBinding,
@@ -1154,6 +1163,20 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                 }
                         },
                         publish: { bindingToken, preparedOpen, initialRestore in
+                            if let packageSessionID = preparedOpen?.packageSessionID,
+                               let prewarmer = self.readerModeViewModel.ebookInitialSectionPrewarmer {
+                                initialSectionPrewarmTask = prewarmer(
+                                    loaderURL,
+                                    packageSessionID,
+                                    initialRestore
+                                )
+                            } else {
+#if DEBUG
+                                if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                                    print("[COLD-PERF] prewarm.initialSection.skip reason=\(preparedOpen?.packageSessionID == nil ? "noSessionID" : "noPrewarmer")")
+                                }
+#endif
+                            }
                             let defaults = UserDefaults.standard
                             let readerFontSize = defaults.object(forKey: "readerFontSize") as? Double ?? 16
                             let rawWritingDirection = defaults.string(
@@ -1199,6 +1222,11 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             }
                         },
                         didFinish: { preparedOpen, outcome in
+                            if case .success = outcome {
+                                didFinishInitializationSuccessfully = true
+                            } else {
+                                initialSectionPrewarmTask?.cancel()
+                            }
                             preparedOpen?.finishInitialization(outcome)
                         }
                     )
@@ -1215,30 +1243,6 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 guard let self else { return }
                 guard let result = FractionalCompletionMessage(fromMessage: message) else { return }
                 handleNavigationVisibility(for: result)
-            }),
-            ("videoStatus", { @MainActor [weak self] message in
-                guard let self else { return }
-                do {
-                    guard let result = VideoStatusMessage(fromMessage: message) else { return }
-                    guard let windowURL = result.windowURL,
-                          let pageURL = result.pageURL,
-                          ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-                            claimedURL: windowURL,
-                            frameMainDocumentURL: message.mainDocumentURL,
-                            frameRequestURL: message.requestURL,
-                            currentPageURL: readerViewModel.state.pageURL,
-                            requiresMainFrame: false,
-                            isMainFrame: message.isMainFrame
-                          ),
-                          ReaderDocumentMutationAdmission.acceptsFrameTarget(
-                            claimedFrameURL: pageURL,
-                            frameRequestURL: message.frameInfo.request.url
-                          ),
-                          documentIsStillCurrent(windowURL) else { return }
-                    _ = try await MediaStatus.getOrCreate(url: pageURL)
-                } catch {
-                    print(error)
-                }
             })
         ])
         .requiringTrustedUserAction("showOriginal")
@@ -1595,10 +1599,36 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
         ))
     }
 
+    private struct UpdateIdentity: Equatable {
+        let forceReaderModeWhenAvailable: Bool
+        let scriptCallerID: ObjectIdentifier
+        let readerViewModelID: ObjectIdentifier
+        let readerModeViewModelID: ObjectIdentifier
+        let readerContentID: ObjectIdentifier
+        let navigatorID: ObjectIdentifier
+        let colorScheme: ColorScheme
+    }
+
     var body: some View {
+        let _ = {
+            readerMessageHandlers.hideNavigationDueToScroll = hideNavigationDueToScroll
+            readerMessageHandlers.showOriginalWillBeginHandler = showOriginalWillBeginHandler
+            readerMessageHandlers.navigationVisibilityWillChangeHandler = navigationVisibilityWillChangeHandler
+            readerMessageHandlers.ebookOpeningPreparer = ebookOpeningPreparer
+            readerMessageHandlers.colorScheme = colorScheme
+        }()
+        let updateIdentity = UpdateIdentity(
+            forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
+            scriptCallerID: ObjectIdentifier(scriptCaller),
+            readerViewModelID: ObjectIdentifier(readerViewModel),
+            readerModeViewModelID: ObjectIdentifier(readerModeViewModel),
+            readerContentID: ObjectIdentifier(readerContent),
+            navigatorID: ObjectIdentifier(navigator),
+            colorScheme: colorScheme
+        )
         content
             .environment(\.webViewMessageHandlers, readerMessageHandlers.webViewMessageHandlers + webViewMessageHandlers)
-            .task { @MainActor in
+            .task(id: updateIdentity) { @MainActor in
                 readerMessageHandlers.update(
                     forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
                     scriptCaller: scriptCaller,
@@ -1615,9 +1645,6 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
             }
             .task(id: hideNavigationDueToScroll.wrappedValue) {
                 await pushHideNavigationStateToWebView(reason: "binding", force: false)
-            }
-            .task(id: colorScheme) { @MainActor in
-                readerMessageHandlers.colorScheme = colorScheme
             }
             .task(id: readerContent.pageURL) {
                 await pushHideNavigationStateToWebView(reason: "pageURL", force: true)

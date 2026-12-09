@@ -37,6 +37,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeOverlaySource: String = ""
     @Published public private(set) var ebookNativeOverlayRelocateBackEnabled: Bool = false
     @Published public private(set) var ebookNativeOverlayRelocateForwardEnabled: Bool = false
+    @Published public private(set) var ebookNativeOverlayCanGoLeft: Bool = false
+    @Published public private(set) var ebookNativeOverlayCanGoRight: Bool = false
     @Published public private(set) var ebookNativeOverlayCurrentPageNumber: Int?
     @Published public private(set) var ebookNativeOverlayTotalPages: Int?
     @Published public private(set) var ebookNativeMarkReadAvailable: Bool = false
@@ -98,7 +100,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
         pagesLeftLabel: String,
         source: String,
         relocateBackEnabled: Bool,
-        relocateForwardEnabled: Bool
+        relocateForwardEnabled: Bool,
+        canGoLeft: Bool = false,
+        canGoRight: Bool = false
     ) {
         if ebookNativeOverlayPercentLabel != percentLabel {
             ebookNativeOverlayPercentLabel = percentLabel
@@ -126,6 +130,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
         }
         if ebookNativeOverlayRelocateForwardEnabled != relocateForwardEnabled {
             ebookNativeOverlayRelocateForwardEnabled = relocateForwardEnabled
+        }
+        if ebookNativeOverlayCanGoLeft != canGoLeft {
+            ebookNativeOverlayCanGoLeft = canGoLeft
+        }
+        if ebookNativeOverlayCanGoRight != canGoRight {
+            ebookNativeOverlayCanGoRight = canGoRight
         }
     }
 
@@ -187,7 +197,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
         systemScripts: [WebViewUserScript]
     ) {
         super.init()
-        webViewSystemScripts = systemScripts
+        let defaultSystemScripts = systemScripts + LibraryConfiguration.defaultSystemScripts
+        webViewSystemScripts = defaultSystemScripts
         
         Task { @RealmBackgroundActor [weak self, realmConfiguration] in
             guard let self = self else { return }
@@ -200,8 +211,29 @@ public class ReaderViewModel: NSObject, ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: readerViewModelQueue)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @RealmBackgroundActor [weak self] in
-                        let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
-                        let ref = ThreadSafeReference(to: libraryConfiguration)
+                        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+                        let existingConfiguration = realm.objects(LibraryConfiguration.self)
+                            .where { !$0.isDeleted }
+                            .sorted { lhs, rhs in
+                                if lhs.createdAt != rhs.createdAt {
+                                    return lhs.createdAt < rhs.createdAt
+                                }
+                                return lhs.id.uuidString < rhs.id.uuidString
+                            }
+                            .first
+                        guard let existingConfiguration else {
+                            await { @MainActor [weak self] in
+                                guard let self else { return }
+                                if self.webViewSystemScripts != defaultSystemScripts {
+                                    self.webViewSystemScripts = defaultSystemScripts
+                                }
+                                if !(self.webViewUserScripts ?? []).isEmpty {
+                                    self.webViewUserScripts = []
+                                }
+                            }()
+                            return
+                        }
+                        let ref = ThreadSafeReference(to: existingConfiguration)
                         try await { @MainActor [weak self] in
                             let realm = try await Realm.open(configuration: realmConfiguration)
                             guard let libraryConfiguration = realm.resolve(ref) else { return }
@@ -236,8 +268,26 @@ public class ReaderViewModel: NSObject, ObservableObject {
     
     @RealmBackgroundActor
     private func updateScripts(realmConfiguration: Realm.Configuration) async throws {
-        let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
-        let ref = ThreadSafeReference(to: libraryConfiguration)
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+        let existingConfiguration = realm.objects(LibraryConfiguration.self)
+            .where { !$0.isDeleted }
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt < rhs.createdAt
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+            .first
+        guard let existingConfiguration else {
+            await { @MainActor [weak self] in
+                guard let self else { return }
+                if !(self.webViewUserScripts ?? []).isEmpty {
+                    self.webViewUserScripts = []
+                }
+            }()
+            return
+        }
+        let ref = ThreadSafeReference(to: existingConfiguration)
         try await { @MainActor [weak self] in
             let realm = try await Realm.open(configuration: realmConfiguration)
             guard let scripts = realm.resolve(ref)?.getActiveWebViewUserScripts() else { return }
@@ -329,14 +379,11 @@ public class ReaderViewModel: NSObject, ObservableObject {
             if content.url.absoluteString == state.pageURL.absoluteString, !state.isLoading && !state.isProvisionallyNavigating {
                 try await scriptCaller.evaluateJavaScript(
                     """
-                    (function() {
-                        if (document.body?.classList.contains('readability-mode')) {
-                            const title = arguments.title
-                            if (typeof title === 'string' && document.title !== title) {
-                                document.title = title
-                            }
+                    if (document.body?.classList.contains('readability-mode')) {
+                        if (typeof title === 'string' && document.title !== title) {
+                            document.title = title
                         }
-                    })()
+                    }
                     """,
                     arguments: ["title": content.title],
                     requiring: binding
@@ -383,7 +430,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
             let existingTitle = content.title
                 .replacingOccurrences(of: String("\u{fffc}"), with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !finalTitle.isEmpty, existingTitle != finalTitle || content.author != author ?? "" {
+            let resolvedAuthor = author ?? content.author
+            if !finalTitle.isEmpty, existingTitle != finalTitle || content.author != resolvedAuthor {
                 if let expectedDocumentURL,
                    !urlsMatchWithoutHash(expectedDocumentURL, state.pageURL) {
                     return
@@ -391,7 +439,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
                 try await content.asyncWrite { _, content in
                     guard !Task.isCancelled else { return }
                     content.title = finalTitle
-                    content.author = author ?? ""
+                    if let author {
+                        content.author = author
+                    }
                     content.refreshChangeMetadata(explicitlyModified: true)
                 }
                 try await refreshTitleInWebView(content: content)

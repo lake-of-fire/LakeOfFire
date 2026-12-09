@@ -483,7 +483,7 @@ public class ReaderContent: ObservableObject {
                     try Task.checkCancellation()
                     guard handoff?.permitsCapture != false else { throw CancellationError() }
                 }
-                if let currentContent = content, !currentContent.isInvalidated,
+                if let currentContent = validCachedContent,
                    matchesResolvedContentURL(currentContent.url, resolvedContentURL: resolvedContentURL),
                    pageURL != displayURL {
                     pageURL = displayURL
@@ -501,7 +501,7 @@ public class ReaderContent: ObservableObject {
         // Reopening the already displayed content is not a new selection.
         // Keep completed readers valid, but still retire any unrelated task.
         if handoff?.isPending != true, loadingTask == nil, selectionLifetime.permitsCommit(),
-           let existingContent = content, !existingContent.isInvalidated,
+           let existingContent = validCachedContent,
            matchesResolvedContentURL(existingContent.url, resolvedContentURL: resolvedContentURL),
            matchesResolvedContentURL(pageURL, resolvedContentURL: displayURL) {
             if pageURL != displayURL {
@@ -557,7 +557,7 @@ public class ReaderContent: ObservableObject {
             }
             try validatePublication()
 
-            if let existingContent = content, !existingContent.isInvalidated,
+            if let existingContent = validCachedContent,
                matchesResolvedContentURL(existingContent.url, resolvedContentURL: resolvedContentURL) {
                 let pageAlreadyMatchesDisplay = matchesResolvedContentURL(
                     pageURL, resolvedContentURL: displayURL

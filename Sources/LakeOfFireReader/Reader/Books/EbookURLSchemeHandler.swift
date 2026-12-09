@@ -362,6 +362,14 @@ actor EBookSectionProcessingDeduper {
                     continuation.resume(returning: .cancelled)
                     return
                 }
+                guard !Task.isCancelled else {
+                    if currentOperation.waiters.isEmpty {
+                        inFlightOperationByKey.removeValue(forKey: key)
+                        currentOperation.producer?.cancel()
+                    }
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
                 currentOperation.waiters[waiterID] = Waiter(
                     continuation: continuation,
                     didCoalesce: didCoalesce
@@ -662,6 +670,7 @@ public typealias EbookHTMLProcessor = @Sendable (String, Bool) async -> String
 public typealias EbookTextProcessor = @Sendable (URL, String, String, String?, Bool, EbookReadabilityContentProcessor?, EbookHTMLDocumentProcessor?, EbookHTMLBytesProcessor?, EbookHTMLProcessor?) async throws -> EbookProcessedSectionPayload
 public typealias EbookProcessedTextCacheReader = @Sendable (URL, String, String) async throws -> EbookProcessedSectionPayload?
 public typealias EbookProcessedTextCacheWriter = @Sendable (URL, String, String, EbookProcessedSectionPayload) async -> Void
+public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () async throws -> EbookProcessedSectionPayload) async throws -> EbookProcessedSectionPayload
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
@@ -760,6 +769,7 @@ private enum EbookResolvedPackageSource: Sendable {
 public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     nonisolated(unsafe) var ebookProcessedTextCacheReader: EbookProcessedTextCacheReader?
     nonisolated(unsafe) var ebookProcessedTextCacheWriter: EbookProcessedTextCacheWriter?
+    nonisolated(unsafe) var ebookForegroundSectionGate: EbookForegroundSectionGate?
     nonisolated(unsafe) var ebookTextProcessor: EbookTextProcessor?
     nonisolated(unsafe) var ebookProcessingVariantProvider: EbookProcessingVariantProvider?
     nonisolated(unsafe) var ebookSectionPresentationProvider: EbookSectionPresentationProvider?
@@ -780,7 +790,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private let schemeTaskCompletionOwnership = URLSchemeTaskCompletionOwnership()
     private let sectionProcessingDeduper = EBookSectionProcessingDeduper()
-    @EbookURLSchemeActor private var activePackageURL: URL?
+    private let activePackageURLLock = NSLock()
+    nonisolated(unsafe) private var activePackageURL: URL?
     
     enum CustomSchemeHandlerError: Error {
         case fileNotFound
@@ -887,6 +898,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let ebookProcessedTextCacheReader = self.ebookProcessedTextCacheReader
         let ebookProcessedTextCacheWriter = self.ebookProcessedTextCacheWriter
+        let ebookForegroundSectionGate = self.ebookForegroundSectionGate
         let ebookTextProcessor = self.ebookTextProcessor
         let ebookProcessingVariantProvider = self.ebookProcessingVariantProvider
         let ebookSectionPresentationProvider = self.ebookSectionPresentationProvider
@@ -898,7 +910,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let sharedFontCSSBase64Provider = self.sharedFontCSSBase64Provider
 
         
-        let workTask = Task.detached(priority: ebookURLSchemeTaskPriority(for: url)) { @EbookURLSchemeActor [weak self] in
+        let workTask = Task.detached(priority: ebookURLSchemeTaskPriority(for: url)) { [weak self] in
             guard let self else { return }
             guard !Task.isCancelled else { return }
             if let requestedPackageURL = ebookValidatedSourceURL(
@@ -912,7 +924,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     || mainDocumentPackageURL == requestedPackageURL {
                     // This handler belongs to one WebView. Only a top-level
                     // package navigation may replace its package binding.
-                    self.activePackageURL = requestedPackageURL
+                    self.setActivePackageURL(requestedPackageURL)
                 }
             }
             if let packageRead, packageRead.lease == nil,
@@ -942,7 +954,10 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 let requestStartedAt = Date()
                 do {
                     try Task.checkCancellation()
-                    let processingVariant = await ebookProcessingVariantProvider?()
+                    async let processingVariantTask = ebookProcessingVariantProvider?()
+                    async let cachedSourceTask = capturedRead.source(readerFileManager: readerFileManager)
+                    let processingVariant = await processingVariantTask
+                    let cachedSource = try await cachedSourceTask
                     try Task.checkCancellation()
                     let processingSource = capturedRead.lease.map { lease in
                         EbookPackageProcessingSource(lease: lease) {
@@ -954,8 +969,6 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     let isDirectSectionLoad = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                         .queryItems?
                         .contains(where: { $0.name == "direct" && $0.value == "1" }) == true
-                    guard let capturedRead = packageRead else { throw CustomSchemeHandlerError.fileNotFound }
-                    let cachedSource = try await capturedRead.source(readerFileManager: readerFileManager)
                     try Task.checkCancellation()
                     let sourceReadyElapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
                     let sourceData = try cachedSource.readEntry(subpath: sectionHref)
@@ -991,26 +1004,32 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                             let processedResult = try await self.processSectionForRequest(
                                 key: processRequestKey
                             ) {
-                                let processingActor = EBookProcessingActor(
-                                    ebookProcessedTextCacheWriter: ebookProcessedTextCacheWriter.map { writer in
-                                        { contentURL, location, fingerprint, payload in
-                                            do { try capturedRead.validate() } catch { return }
-                                            await writer(contentURL, location, fingerprint, payload)
-                                        }
-                                    },
-                                    ebookTextProcessor: ebookTextProcessor,
-                                    processReadabilityContent: processReadabilityContent,
-                                    processHTMLDocument: processHTMLDocument,
-                                    processHTMLBytes: processHTMLBytes,
-                                    processHTML: processHTML
-                                )
-                                return try await processingActor.process(
-                                    contentURL: mainDocumentURL,
-                                    location: sectionHref,
-                                    text: sourceText,
-                                    contentFingerprint: processRequestKey.textFingerprint,
-                                    isCacheWarmer: false
-                                )
+                                let runProcessing: @Sendable () async throws -> EbookProcessedSectionPayload = {
+                                    let processingActor = EBookProcessingActor(
+                                        ebookProcessedTextCacheWriter: ebookProcessedTextCacheWriter.map { writer in
+                                            { contentURL, location, fingerprint, payload in
+                                                do { try capturedRead.validate() } catch { return }
+                                                await writer(contentURL, location, fingerprint, payload)
+                                            }
+                                        },
+                                        ebookTextProcessor: ebookTextProcessor,
+                                        processReadabilityContent: processReadabilityContent,
+                                        processHTMLDocument: processHTMLDocument,
+                                        processHTMLBytes: processHTMLBytes,
+                                        processHTML: processHTML
+                                    )
+                                    return try await processingActor.process(
+                                        contentURL: mainDocumentURL,
+                                        location: sectionHref,
+                                        text: sourceText,
+                                        contentFingerprint: processRequestKey.textFingerprint,
+                                        isCacheWarmer: false
+                                    )
+                                }
+                                if let ebookForegroundSectionGate {
+                                    return try await ebookForegroundSectionGate(runProcessing)
+                                }
+                                return try await runProcessing()
                             }
                             processedPayload = processedResult.payload
                             didCoalesce = processedResult.didCoalesce
@@ -1084,6 +1103,11 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     )
                     let responseEncodeElapsedMs = Int(Date().timeIntervalSince(responseDecorationStartedAt) * 1000)
                     let responseReadyElapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
+#if DEBUG
+                    if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                        print("[COLD-PERF] scheme.section subpath=\(sectionHref) direct=\(isDirectSectionLoad) cache=\(cacheOutcome) srcReady=\(sourceReadyElapsedMs)ms srcRead=\(sourceReadElapsedMs)ms cacheProbe=\(cacheProbeElapsedMs)ms proc=\(processingElapsedMs)ms sidecar=\(sidecarPublishElapsedMs)ms encode=\(responseEncodeElapsedMs)ms total=\(responseReadyElapsedMs)ms srcBytes=\(sourceData.count) respBytes=\(responseData.count)")
+                    }
+#endif
                     let response = HTTPURLResponse(
                         url: url,
                         statusCode: 200,
@@ -1124,11 +1148,21 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
             } else if url.path == "/entries" {
                 do {
+#if DEBUG
+                    let coldTraceEntries = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+                    let tEntriesStart = coldTraceEntries ? CFAbsoluteTimeGetCurrent() : 0
+#endif
                     guard let capturedRead = packageRead else { throw CustomSchemeHandlerError.fileNotFound }
                     let cachedSource = try await capturedRead.source(readerFileManager: readerFileManager)
                     let responseBody = EBookEntriesResponse(entries: cachedSource.entries,
                         packageDocumentPath: packageRead?.lease?.package.fingerprint.packageDocumentPath)
                     let data = try JSONEncoder().encode(responseBody)
+#if DEBUG
+                    if coldTraceEntries {
+                        let ms = Int(((CFAbsoluteTimeGetCurrent() - tEntriesStart) * 1000).rounded())
+                        print("[COLD-PERF] scheme.entries count=\(cachedSource.entries.count) ms=\(ms)")
+                    }
+#endif
                     let response = ebookHTTPResponse(
                         url: url,
                         mimeType: "application/json",
@@ -1226,27 +1260,36 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
             } else if url.pathComponents.starts(with: ["/", "load"]) {
                 // Bundle file.
-                if let fileUrl = Self.bundleURLFromWebURL(url),
-                   let mimeType = Self.mimeType(ofFileAtUrl: fileUrl),
-                   let data = try? await EbookViewerAssetCache.shared.data(for: fileUrl) {
-                    guard !Task.isCancelled else { return }
-                    let response = ebookHTTPResponse(
-                        url: url,
-                        mimeType: mimeType,
-                        byteCount: data.count,
-                        textEncodingName: mimeType.hasPrefix("text/") ? "utf-8" : nil,
-                        // Bundle asset URLs are not revisioned across app
-                        // updates, so browser persistence must be disabled.
-                        additionalHeaderFields: ebookViewerAssetCacheHeaderFields()
-                    )
-                    await { @MainActor in
-                        self.finishActiveTask(
-                            urlSchemeTask,
-                            requiring: packageRead,
-                            response: response,
-                            data: data
+                if url.path.hasPrefix("/load/viewer-assets/") {
+                    if let fileUrl = Self.bundleURLFromWebURL(url),
+                       let mimeType = Self.mimeType(ofFileAtUrl: fileUrl),
+                       let data = try? await EbookViewerAssetCache.shared.data(for: fileUrl) {
+                        guard !Task.isCancelled else { return }
+                        let response = ebookHTTPResponse(
+                            url: url,
+                            mimeType: mimeType,
+                            byteCount: data.count,
+                            textEncodingName: mimeType.hasPrefix("text/") ? "utf-8" : nil,
+                            // Bundle asset URLs are not revisioned across app
+                            // updates, so browser persistence must be disabled.
+                            additionalHeaderFields: ebookViewerAssetCacheHeaderFields()
                         )
-                    }()
+                        await { @MainActor in
+                            self.finishActiveTask(
+                                urlSchemeTask,
+                                requiring: packageRead,
+                                response: response,
+                                data: data
+                            )
+                        }()
+                    } else {
+                        await { @MainActor in
+                            self.failActiveTask(
+                                urlSchemeTask,
+                                error: CustomSchemeHandlerError.fileNotFound
+                            )
+                        }()
+                    }
                 } else if let viewerHtmlPath = Self.viewerHTMLPath() {
                     // File viewer bundle file.
                         do {
@@ -1376,20 +1419,442 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             sourceURL: sourceURL, sessionID: sessionID, generationID: generationID))
     }
 
-    @EbookURLSchemeActor
+    private func setActivePackageURL(_ url: URL) {
+        activePackageURLLock.lock()
+        activePackageURL = url
+        activePackageURLLock.unlock()
+    }
+
     private func validatedMainDocumentURL(
         for request: URLRequest,
         readerFileManager: ReaderFileManager
     ) -> URL? {
+        activePackageURLLock.lock()
+        let currentActivePackageURL = activePackageURL
+        activePackageURLLock.unlock()
         return ebookAuthorizedMainDocumentURL(
             for: request,
-            activePackageURL: activePackageURL,
+            activePackageURL: currentActivePackageURL,
             readerFileManager: readerFileManager
         )
     }
     
     nonisolated private static func mimeType(ofFileAtUrl url: URL) -> String? {
         return UTType(filenameExtension: url.lakePathExtension)?.preferredMIMEType ?? "application/octet-stream"
+    }
+
+    /// Speculatively starts processing the initial EPUB spine section right after
+    /// `restore` completes (before `loadViewerScript` + JS `reader.open` + iframe
+    /// mount) through the exact same `sectionProcessingDeduper` used by WebKit's
+    /// `/processed-section` handler. When WebKit's request arrives ~350ms later,
+    /// it coalesces onto the already-running operation (`final-miss-coalesced`) or
+    /// hits the cache directly (`final-direct-hit`).
+    @MainActor
+    func startInitialSectionPrewarm(
+        loaderURL: URL,
+        packageSessionID: String,
+        initialRestore: ReaderContentEbookInitialRestore?
+    ) -> Task<Void, Never>? {
+        guard let ebookTextProcessor = self.ebookTextProcessor,
+              let readerFileManager = self.readerFileManager else {
+#if DEBUG
+            if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                print("[COLD-PERF] prewarm.initialSection.skip reason=missingDeps proc=\(self.ebookTextProcessor != nil) fm=\(self.readerFileManager != nil)")
+            }
+#endif
+            return nil
+        }
+        let capturedRead: EbookCapturedPackageRead
+        do {
+            capturedRead = EbookCapturedPackageRead(
+                access: try packageSessionBinding.capture(
+                    sourceURL: loaderURL,
+                    sessionID: packageSessionID,
+                    generationID: nil
+                )
+            )
+        } catch {
+#if DEBUG
+            if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                print("[COLD-PERF] prewarm.initialSection.skip reason=captureError err=\(error)")
+            }
+#endif
+            return nil
+        }
+        let ebookProcessingVariantProvider = self.ebookProcessingVariantProvider
+        let ebookProcessedTextCacheReader = self.ebookProcessedTextCacheReader
+        let ebookProcessedTextCacheWriter = self.ebookProcessedTextCacheWriter
+        let ebookForegroundSectionGate = self.ebookForegroundSectionGate
+        let processReadabilityContent = self.processReadabilityContent
+        let processHTMLDocument = self.processHTMLDocument
+        let processHTMLBytes = self.processHTMLBytes
+        let processHTML = self.processHTML
+        return Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            do {
+                try Task.checkCancellation()
+                async let processingVariantTask = ebookProcessingVariantProvider?()
+                async let cachedSourceTask = capturedRead.source(readerFileManager: readerFileManager)
+                let processingVariant = await processingVariantTask
+                let cachedSource = try await cachedSourceTask
+                try Task.checkCancellation()
+                guard let packageDocumentPath = capturedRead.lease?.package.fingerprint.packageDocumentPath,
+                      let sectionHref = Self.resolveInitialSectionSubpath(
+                        in: cachedSource,
+                        packageDocumentPath: packageDocumentPath,
+                        initialRestore: initialRestore
+                      ) else {
+#if DEBUG
+                    if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                        let opfStr = capturedRead.lease?.package.fingerprint.packageDocumentPath ?? "nil"
+                        let cfiStr = initialRestore?.cfi ?? "nil"
+                        let fracStr = initialRestore?.fractionalCompletion.map { "\($0)" } ?? "nil"
+                        print("[COLD-PERF] prewarm.initialSection.skip reason=noSectionHref opf=\(opfStr) cfi=\(cfiStr) frac=\(fracStr)")
+                    }
+#endif
+                    return
+                }
+                let processingSource = capturedRead.lease.map { lease in
+                    EbookPackageProcessingSource(lease: lease) {
+                        try capturedRead.validate()
+                    }
+                }
+                let mainDocumentURL = capturedRead.sourceURL
+                try await EbookPackageProcessingContext.$source.withValue(processingSource) {
+                    try await EbookProcessingVariantContext.$current.withValue(processingVariant) {
+                        try Task.checkCancellation()
+                        let sourceData = try cachedSource.readEntry(subpath: sectionHref)
+                        try Task.checkCancellation()
+                        let processRequestKey = EBookSectionProcessingRequestKey(
+                            contentURL: mainDocumentURL,
+                            location: sectionHref,
+                            contentData: sourceData,
+                            processingVariant: processingVariant ?? .unspecified,
+                            packageSessionID: capturedRead.lease?.id
+                        )
+                        let cacheProbe = try await probeEbookProcessedSectionCache(
+                            reader: ebookProcessedTextCacheReader,
+                            contentURL: mainDocumentURL,
+                            location: sectionHref,
+                            contentFingerprint: processRequestKey.textFingerprint
+                        )
+                        guard cacheProbe.payload == nil else { return }
+#if DEBUG
+                        if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                            print("[COLD-PERF] prewarm.initialSection.start subpath=\(sectionHref) bytes=\(sourceData.count)")
+                        }
+#endif
+                        let sourceText = ReaderPackageEntrySource.decodeText(sourceData)
+                        _ = try await self.processSectionForRequest(
+                            key: processRequestKey
+                        ) {
+                            let runProcessing: @Sendable () async throws -> EbookProcessedSectionPayload = {
+                                let processingActor = EBookProcessingActor(
+                                    ebookProcessedTextCacheWriter: ebookProcessedTextCacheWriter.map { writer in
+                                        { contentURL, location, fingerprint, payload in
+                                            do { try capturedRead.validate() } catch { return }
+                                            await writer(contentURL, location, fingerprint, payload)
+                                        }
+                                    },
+                                    ebookTextProcessor: ebookTextProcessor,
+                                    processReadabilityContent: processReadabilityContent,
+                                    processHTMLDocument: processHTMLDocument,
+                                    processHTMLBytes: processHTMLBytes,
+                                    processHTML: processHTML
+                                )
+                                return try await processingActor.process(
+                                    contentURL: mainDocumentURL,
+                                    location: sectionHref,
+                                    text: sourceText,
+                                    contentFingerprint: processRequestKey.textFingerprint,
+                                    isCacheWarmer: false
+                                )
+                            }
+                            if let ebookForegroundSectionGate {
+                                return try await ebookForegroundSectionGate(runProcessing)
+                            }
+                            return try await runProcessing()
+                        }
+                    }
+                }
+            } catch {
+#if DEBUG
+                if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                    print("[COLD-PERF] prewarm.initialSection.err \(error)")
+                }
+#endif
+                // Speculative prewarm errors/cancellations are non-fatal; WebKit's
+                // real `/processed-section` request remains authoritative.
+            }
+        }
+    }
+
+    nonisolated private static func resolveInitialSectionSubpath(
+        in source: EbookResolvedPackageSource,
+        packageDocumentPath: String,
+        initialRestore: ReaderContentEbookInitialRestore?
+    ) -> String? {
+        let targetSpineIndex: Int?
+        if let initialRestore {
+            let trimmedCFI = initialRestore.cfi.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCFI.isEmpty {
+                guard let parsedIndex = parseSpineIndex(fromEPUBCFI: trimmedCFI) else {
+                    return nil
+                }
+                targetSpineIndex = parsedIndex
+            } else if let fraction = initialRestore.fractionalCompletion, fraction > 0 {
+                // Fraction-only restore without a CFI depends on layout/size weights;
+                // let foliate-js resolve the target spine section accurately.
+                return nil
+            } else {
+                targetSpineIndex = nil
+            }
+        } else {
+            targetSpineIndex = nil
+        }
+
+        guard let opfData = try? source.readEntry(subpath: packageDocumentPath),
+              let opfText = String(data: opfData, encoding: .utf8) else {
+            return nil
+        }
+        guard let (manifestHrefByID, spineItems) = parseOPFManifestAndSpine(opfText),
+              !spineItems.isEmpty else {
+            return nil
+        }
+        let chosenIDRef: String
+        if let targetSpineIndex {
+            guard spineItems.indices.contains(targetSpineIndex) else { return nil }
+            chosenIDRef = spineItems[targetSpineIndex].idref
+        } else if let firstLinear = spineItems.first(where: { $0.isLinear }) {
+            chosenIDRef = firstLinear.idref
+        } else {
+            chosenIDRef = spineItems[0].idref
+        }
+        guard let rawHref = manifestHrefByID[chosenIDRef], !rawHref.isEmpty else {
+            return nil
+        }
+        let resolved = resolveOPFRelativeHref(rawHref, relativeTo: packageDocumentPath)
+        return resolved.isEmpty ? nil : resolved
+    }
+
+    nonisolated static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {
+        // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`
+        let trimmed = cfi.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cursor: String.Index
+        if trimmed.hasPrefix("epubcfi(/6/") {
+            cursor = trimmed.index(trimmed.startIndex, offsetBy: "epubcfi(/6/".count)
+        } else if trimmed.hasPrefix("/6/") {
+            cursor = trimmed.index(trimmed.startIndex, offsetBy: "/6/".count)
+        } else {
+            return nil
+        }
+        var stepValue = 0
+        var digitCount = 0
+        while cursor < trimmed.endIndex {
+            let ch = trimmed[cursor]
+            guard let ascii = ch.asciiValue, ascii >= 0x30, ascii <= 0x39 else { break }
+            stepValue = stepValue * 10 + Int(ascii - 0x30)
+            digitCount += 1
+            if digitCount > 7 { return nil }
+            cursor = trimmed.index(after: cursor)
+        }
+        guard digitCount > 0, stepValue >= 2, stepValue % 2 == 0 else { return nil }
+        return (stepValue / 2) - 1
+    }
+
+    nonisolated static func parseOPFManifestAndSpine(
+        _ opf: String
+    ) -> (manifestHrefByID: [String: String], spineItems: [(idref: String, isLinear: Bool)])? {
+        var manifest = [String: String]()
+        var spine = [(idref: String, isLinear: Bool)]()
+        var inManifest = false
+        var inSpine = false
+        let bytes = Array(opf.utf8)
+        let count = bytes.count
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return (manifest, spine) }
+            var i = 0
+            while i < count {
+                guard base[i] == 0x3C else { i &+= 1; continue } // '<'
+                switch UTF8MarkupScanner.skipXMLComment(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (manifest, spine)
+                case .notPresent:
+                    break
+                }
+                switch UTF8MarkupScanner.skipCDATA(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (manifest, spine)
+                case .notPresent:
+                    break
+                }
+                switch UTF8MarkupScanner.skipProcessingInstruction(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (manifest, spine)
+                case .notPresent:
+                    break
+                }
+                guard let tagEnd = UTF8MarkupScanner.scanTagEnd(
+                    in: base, count: count, from: i &+ 1, failOnUnquotedLessThan: false
+                ) else { break }
+                var nameStart = i &+ 1
+                let isClosing = nameStart < tagEnd && base[nameStart] == 0x2F // '/'
+                if isClosing { nameStart &+= 1 }
+                let isSelfClosing = !isClosing && tagEnd > nameStart && base[tagEnd &- 1] == 0x2F
+                var nameEnd = nameStart
+                while nameEnd < tagEnd {
+                    let b = base[nameEnd]
+                    if UTF8MarkupScanner.isHTMLWhitespace(b) || b == 0x2F { break }
+                    nameEnd &+= 1
+                }
+                // Strip optional XML namespace prefix (e.g., `opf:manifest` -> `manifest`).
+                var localNameStart = nameStart
+                var scan = nameStart
+                while scan < nameEnd {
+                    if base[scan] == 0x3A { localNameStart = scan &+ 1 } // ':'
+                    scan &+= 1
+                }
+                let tagName = String(decoding: bytes[localNameStart..<nameEnd], as: UTF8.self).lowercased()
+                if tagName == "manifest" {
+                    if !isSelfClosing {
+                        inManifest = !isClosing
+                    }
+                } else if tagName == "spine" {
+                    if isSelfClosing || isClosing {
+                        inSpine = false
+                        break
+                    }
+                    inSpine = true
+                } else if !isClosing && inManifest && tagName == "item" {
+                    if let id = extractXMLAttribute("id", in: bytes, from: nameEnd, to: tagEnd),
+                       let href = extractXMLAttribute("href", in: bytes, from: nameEnd, to: tagEnd) {
+                        manifest[id] = href
+                    }
+                } else if !isClosing && inSpine && tagName == "itemref" {
+                    if let idref = extractXMLAttribute("idref", in: bytes, from: nameEnd, to: tagEnd) {
+                        let linear = extractXMLAttribute("linear", in: bytes, from: nameEnd, to: tagEnd)?.lowercased()
+                        spine.append((idref: idref, isLinear: linear != "no"))
+                    }
+                }
+                i = tagEnd &+ 1
+            }
+            return (manifest, spine)
+        }
+    }
+
+    nonisolated private static func extractXMLAttribute(
+        _ name: String,
+        in bytes: [UInt8],
+        from start: Int,
+        to end: Int
+    ) -> String? {
+        let needle = Array(name.utf8)
+        let needleCount = needle.count
+        var cursor = start
+        while cursor < end {
+            while cursor < end && (UTF8MarkupScanner.isHTMLWhitespace(bytes[cursor]) || bytes[cursor] == 0x2F) {
+                cursor &+= 1
+            }
+            if cursor >= end { break }
+            let attrNameStart = cursor
+            while cursor < end && bytes[cursor] != 0x3D && !UTF8MarkupScanner.isHTMLWhitespace(bytes[cursor]) && bytes[cursor] != 0x2F {
+                cursor &+= 1
+            }
+            let attrNameLen = cursor - attrNameStart
+            while cursor < end && UTF8MarkupScanner.isHTMLWhitespace(bytes[cursor]) {
+                cursor &+= 1
+            }
+            guard cursor < end, bytes[cursor] == 0x3D else { continue }
+            cursor &+= 1
+            while cursor < end && UTF8MarkupScanner.isHTMLWhitespace(bytes[cursor]) {
+                cursor &+= 1
+            }
+            guard cursor < end, bytes[cursor] == 0x22 || bytes[cursor] == 0x27 else { continue }
+            let quote = bytes[cursor]
+            cursor &+= 1
+            let valStart = cursor
+            while cursor < end && bytes[cursor] != quote { cursor &+= 1 }
+            let valEnd = cursor
+            if cursor < end { cursor &+= 1 }
+            if attrNameLen == needleCount {
+                var matched = true
+                for k in 0..<needleCount {
+                    if UTF8MarkupScanner.lowerASCII(bytes[attrNameStart &+ k]) != needle[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    return decodeXMLAttributeValue(bytes[valStart..<valEnd])
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func decodeXMLAttributeValue(_ slice: ArraySlice<UInt8>) -> String {
+        guard slice.contains(0x26) else { // '&'
+            return String(decoding: slice, as: UTF8.self)
+        }
+        var output = [UInt8]()
+        output.reserveCapacity(slice.count)
+        slice.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            let count = buf.count
+            var i = 0
+            while i < count {
+                if base[i] == 0x26,
+                   let nextIndex = UTF8MarkupScanner.decodeEntityUTF8(
+                       in: base,
+                       count: count,
+                       from: i,
+                       includeNBSP: false,
+                       rejectC1Controls: false,
+                       stopOnLessThan: false,
+                       appendByte: { output.append($0) }
+                   ) {
+                    i = nextIndex
+                    continue
+                }
+                output.append(base[i])
+                i &+= 1
+            }
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    nonisolated private static func resolveOPFRelativeHref(
+        _ rawHref: String,
+        relativeTo packageDocumentPath: String
+    ) -> String {
+        let strippedFragment = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawHref
+        let decoded = strippedFragment.removingPercentEncoding ?? strippedFragment
+        let baseDir: String
+        if let lastSlash = packageDocumentPath.lastIndex(of: "/") {
+            baseDir = String(packageDocumentPath[...lastSlash])
+        } else {
+            baseDir = ""
+        }
+        let combined = baseDir.isEmpty ? decoded : baseDir + decoded
+        var parts = [Substring]()
+        for component in combined.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else {
+                parts.append(component)
+            }
+        }
+        return parts.joined(separator: "/")
     }
 }
 

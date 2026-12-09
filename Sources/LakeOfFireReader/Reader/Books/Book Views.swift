@@ -372,13 +372,30 @@ struct BookListRow: View {
 
     @MainActor
     private func refreshDownloadable(_ download: Downloadable) async {
-        guard !download.isActive, !download.isFailed else {
+        guard !download.isActive else {
             if currentDownload === download { verifiedDownload = nil }
             return
         }
-        let ready = await ReaderFileManager.isDownloadReadyForImport(download)
+        let ready = download.isFailed ? false : await ReaderFileManager.isDownloadReadyForImport(download)
         guard !Task.isCancelled, currentDownload === download, !download.isActive else { return }
         verifiedDownload = ready ? download : nil
+
+        // When a transfer fails, a verified copy on the other drive can still open.
+        guard download.isFailed, let replacement = try? await resolveDownload() else { return }
+        let candidate = downloadController.downloadable(for: replacement.id) ?? replacement
+        guard await Self.isVerifiedDownloadReplacement(candidate, for: download),
+              !Task.isCancelled, currentDownload === download, download.isFailed, !download.isActive,
+              (downloadController.downloadable(for: replacement.id) ?? replacement) === candidate,
+              !candidate.isActive, !candidate.isFailed else { return }
+        descriptor = replacement
+        verifiedDownload = candidate
+        errorMessage = nil
+    }
+
+    @MainActor
+    static func isVerifiedDownloadReplacement(_ candidate: Downloadable, for failed: Downloadable) async -> Bool {
+        guard candidate.id != failed.id, !candidate.isActive else { return false }
+        return await ReaderFileManager.isDownloadReadyForImport(candidate)
     }
 
     @MainActor

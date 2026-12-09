@@ -61,11 +61,24 @@ class ContentCategoryButtonsViewModel: ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.5), scheduler: libraryDataQueue)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @RealmBackgroundActor [weak self] in
-                        let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
-                        let libraryConfigurationID = libraryConfiguration.id
+                        let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+                        let existingConfiguration = bgRealm.objects(LibraryConfiguration.self)
+                            .where { !$0.isDeleted }
+                            .sorted { lhs, rhs in
+                                if lhs.createdAt != rhs.createdAt {
+                                    return lhs.createdAt < rhs.createdAt
+                                }
+                                return lhs.id.uuidString < rhs.id.uuidString
+                            }
+                            .first
+                        let libraryConfigurationID = existingConfiguration?.id
                         
                         try await { @MainActor [weak self] in
                             guard let self else { return }
+                            guard let libraryConfigurationID else {
+                                self.libraryConfiguration = nil
+                                return
+                            }
                             let realm = try await Realm.open(configuration: realmConfiguration)
                             self.libraryConfiguration = realm.object(ofType: LibraryConfiguration.self, forPrimaryKey: libraryConfigurationID)
                         }()
@@ -106,31 +119,35 @@ public struct ContentCategoryButtons: View {
     }
     
     public var body: some View {
-        if let categories = viewModel.libraryConfiguration?.getActiveCategories() {
-            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 8) {
+        let categories: [FeedCategory] = {
+            if let libraryConfiguration = viewModel.libraryConfiguration, !libraryConfiguration.isInvalidated {
+                return libraryConfiguration.getActiveCategories() ?? []
+            }
+            return []
+        }()
+        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 8) {
 #if DEBUG
-                MangaCategoryButton(
-                    categorySelection: $categorySelection,
-//                    font: font,
-                    isCompact: isCompact
-                )
+            MangaCategoryButton(
+                categorySelection: $categorySelection,
+//                font: font,
+                isCompact: isCompact
+            )
 #endif
-                
-                BooksCategoryButton(
+            
+            BooksCategoryButton(
+                categorySelection: $categorySelection,
+//                font: font,
+                isCompact: isCompact
+            )
+            
+            ForEach(categories) { category in
+                FeedCategoryButton(
+                    category: category,
+                    feedSelection: $feedSelection,
                     categorySelection: $categorySelection,
 //                    font: font,
                     isCompact: isCompact
                 )
-                
-                ForEach(categories) { category in
-                    FeedCategoryButton(
-                        category: category,
-                        feedSelection: $feedSelection,
-                        categorySelection: $categorySelection,
-//                        font: font,
-                        isCompact: isCompact
-                    )
-                }
             }
         }
     }

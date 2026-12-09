@@ -90,6 +90,24 @@ class LayeredPageTurnTests(unittest.TestCase):
         page.evaluate('async direction => { window.turn = await paginator.preparePageTurn(direction); return !!turn; }', direction)
         self.assertTrue(page.evaluate('!!turn'))
 
+    def make_multipage_current_section(self, page):
+        metrics = page.evaluate("""async () => {
+            const doc = paginator.getContents()[0].doc;
+            const second = doc.createElement('p');
+            second.style.breakBefore = 'page';
+            second.style.pageBreakBefore = 'always';
+            const token = doc.createElement('m-t');
+            token.textContent = 'Page 2';
+            second.append(token);
+            doc.body.append(second);
+            await paginator.render();
+            await paginator.goTo({index: 0, anchor: () => 0});
+            commits = [];
+            relocations = [];
+            return await paginator.pageMetrics();
+        }""")
+        self.assertGreaterEqual(metrics['pages'], 4, f'Expected multipage section 0, got {metrics}')
+
     def set_inset_reader_layout(self, page):
         # Model a stable inset text viewport without enabling the retired JS
         # chrome-inset bridge. Relocation must not reset this fixture layout.
@@ -104,6 +122,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         for rtl in [False, True]:
             with self.subTest(rtl=rtl):
                 page = self.open_reader(rtl)
+                self.make_multipage_current_section(page)
                 page.evaluate('setEbookViewerPageTurnStyle("slide")')
                 self.prepare(page)
                 page.evaluate('turn.update(.4)')
@@ -149,6 +168,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             with self.subTest(rtl=rtl):
                 page = self.open_reader(rtl, presentation={'colorScheme': 'dark'} if rtl else None, page_turn='instant')
                 self.set_inset_reader_layout(page)
+                self.make_multipage_current_section(page)
                 page.evaluate("""async () => {
                     window.sampleFrameLayout = iframe => {
                         const doc = iframe.contentDocument;
@@ -244,6 +264,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         page = self.open_reader(presentation={
             'colorScheme': 'light', 'lightModeTheme': 'white', 'darkModeTheme': 'black',
         })
+        self.make_multipage_current_section(page)
         theme_css = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
         page.add_style_tag(path=str(theme_css))
         page.evaluate("""async css => {
@@ -386,6 +407,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         for rtl in [False, True]:
             with self.subTest(rtl=rtl):
                 page = self.open_reader(rtl)
+                self.make_multipage_current_section(page)
                 self.prepare(page)
                 width = page.evaluate('paginator.getBoundingClientRect().width')
                 self.assertEqual(page.evaluate("""() => {
@@ -409,8 +431,8 @@ class LayeredPageTurnTests(unittest.TestCase):
                     }""", progress)
                     sign = 1 if rtl else -1
                     self.assertAlmostEqual(pose['current'], sign * width * progress, delta=.1)
-                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .15 * (1-progress), delta=.1)
-                    self.assertAlmostEqual(pose['shade'], .24 * (1-progress), delta=.001)
+                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .35 * (1-progress), delta=.1)
+                    self.assertAlmostEqual(pose['shade'], .35 * (1-progress), delta=.001)
                     self.assertTrue(pose['inert'])
                     self.assertEqual(pose['sandbox'], 'allow-same-origin')
                     self.assertTrue(pose['sameDocument'])
@@ -427,6 +449,7 @@ class LayeredPageTurnTests(unittest.TestCase):
 
     def test_preview_reuses_one_inert_surface_and_retires_stale_visuals(self):
         page = self.open_reader()
+        self.make_multipage_current_section(page)
         self.prepare(page)
         page.evaluate("""() => {
             window.firstPreview = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe').contentDocument;
@@ -452,33 +475,95 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate('paginatorRoots.get(paginator).querySelectorAll("iframe").length'), 1)
         self.assertEqual(page.evaluate('commits.length + relocations.length'), 0)
 
-    def test_adjacent_preview_uses_the_chapter_base_for_relative_stylesheets(self):
-        page = self.open_reader()
-        chapter = page.evaluate("""async () => {
-            const section = paginator.sections[1];
-            const url = await section.load();
-            try { return await (await fetch(url)).text(); }
-            finally { section.unload(); }
-        }""")
-        chapter = chapter.replace('<head>', '<head><base href="../art/"/>'
-            '<link rel="stylesheet" href="palette.css"/>', 1)
-        page.route('**/publication/text/chapter.xhtml', lambda route: route.fulfill(
-            content_type='application/xhtml+xml', body=chapter))
-        page.route('**/publication/art/palette.css', lambda route: route.fulfill(
-            content_type='text/css', body=':root { --chapter-accent: indigo; }'))
-        result = page.evaluate("""async () => {
-            const section = paginator.sections[1];
-            section.load = async () => location.origin + '/publication/text/chapter.xhtml';
-            section.unload = () => {};
-            const turn = await paginator.preparePageTurn(1);
-            const accent = doc => doc.defaultView.getComputedStyle(doc.documentElement)
-                .getPropertyValue('--chapter-accent').trim();
-            const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe');
-            const preview = sheet ? accent(sheet.contentDocument) : null;
-            turn.cancel();
-            return {preview, index:paginator.displayedIndex, commits};
-        }""")
-        self.assertEqual(result, {'preview': 'indigo', 'index': 0, 'commits': []})
+    def test_cross_chapter_slide_shows_spinner_sheet_without_preloading_neighbor(self):
+        for rtl in [False, True]:
+            with self.subTest(rtl=rtl):
+                page = self.open_reader(rtl)
+                width = page.evaluate('paginator.getBoundingClientRect().width')
+                page.evaluate("""() => {
+                    const section = paginator.sections[1];
+                    const originalLoad = section.load.bind(section);
+                    window.neighborLoads = 0;
+                    window.holdNeighborLoad = false;
+                    window.releaseNeighborLoad = null;
+                    section.load = async () => {
+                        window.neighborLoads++;
+                        if (window.holdNeighborLoad) {
+                            await new Promise(resolve => { window.releaseNeighborLoad = resolve; });
+                        }
+                        return await originalLoad();
+                    };
+                }""")
+                self.prepare(page)
+                for progress in [.25, .5, .75]:
+                    pose = page.evaluate("""progress => {
+                        turn.update(progress);
+                        const root = paginatorRoots.get(paginator);
+                        const sheet = root.querySelector('.mnb-slide-sheet');
+                        const top = root.querySelector('#top:not(.mnb-slide-sheet)');
+                        return {
+                            isChapterLoading: turn.isChapterLoading === true,
+                            hasChapterLoadingClass: sheet?.classList.contains('mnb-slide-chapter-loading') === true,
+                            hasSpinner: !!sheet?.querySelector('.mnb-slide-chapter-spinner'),
+                            bladeCount: sheet?.querySelectorAll('.mnb-slide-ispinner-blade').length ?? 0,
+                            current: new DOMMatrix(getComputedStyle(top).transform).m41,
+                            neighbor: new DOMMatrix(getComputedStyle(sheet).transform).m41,
+                            shade: Number(getComputedStyle(sheet.querySelector('.mnb-slide-shade')).opacity),
+                            inert: sheet.inert,
+                            frameCount: root.querySelectorAll('iframe').length,
+                            neighborLoads: window.neighborLoads,
+                            index: paginator.displayedIndex,
+                            commits: commits.length,
+                            relocations: relocations.length,
+                        };
+                    }""", progress)
+                    sign = 1 if rtl else -1
+                    self.assertTrue(pose['isChapterLoading'])
+                    self.assertTrue(pose['hasChapterLoadingClass'])
+                    self.assertTrue(pose['hasSpinner'])
+                    self.assertEqual(pose['bladeCount'], 8)
+                    self.assertAlmostEqual(pose['current'], sign * width * progress, delta=.1)
+                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .35 * (1 - progress), delta=.1)
+                    self.assertAlmostEqual(pose['shade'], .35 * (1 - progress), delta=.001)
+                    self.assertTrue(pose['inert'])
+                    self.assertEqual(pose['frameCount'], 1)
+                    self.assertEqual(pose['neighborLoads'], 0)
+                    self.assertEqual((pose['index'], pose['commits'], pose['relocations']), (0, 0, 0))
+                page.evaluate('turn.cancel()')
+                self.assertEqual(page.evaluate('window.neighborLoads'), 0)
+                self.assertFalse(page.evaluate('paginator.pageTurnPreviewActive'))
+                self.assertIsNone(page.evaluate('paginatorRoots.get(paginator).querySelector(".mnb-slide-sheet")'))
+
+                page.evaluate('window.holdNeighborLoad = true')
+                self.prepare(page)
+                page.evaluate('window.pendingCommit = turn.commit({allowBookEndcap:false})')
+                wait_for_reader(page, 'typeof window.releaseNeighborLoad === "function"')
+                in_flight = page.evaluate("""() => {
+                    const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet.mnb-slide-chapter-loading');
+                    return {
+                        covering: paginator.pageTurnPreviewCovering,
+                        zIndex: sheet?.style.zIndex ?? null,
+                        neighborLoads: window.neighborLoads,
+                    };
+                }""")
+                self.assertEqual(in_flight, {'covering': True, 'zIndex': '3', 'neighborLoads': 1})
+                committed = page.evaluate("""async () => {
+                    window.releaseNeighborLoad();
+                    const moved = await window.pendingCommit;
+                    return {
+                        moved,
+                        index: paginator.displayedIndex,
+                        commits,
+                        active: paginator.pageTurnPreviewActive,
+                        covering: paginator.pageTurnPreviewCovering,
+                        sheetExists: !!paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet'),
+                        frames: paginatorRoots.get(paginator).querySelectorAll('iframe').length,
+                    };
+                }""")
+                self.assertEqual(committed, {
+                    'moved': True, 'index': 1, 'commits': [1],
+                    'active': False, 'covering': False, 'sheetExists': False, 'frames': 1,
+                })
 
     def test_incoming_preview_matches_committed_text_geometry(self):
         scenarios = [
@@ -491,15 +576,19 @@ class LayeredPageTurnTests(unittest.TestCase):
             with self.subTest(media_type=media_type, doctype=doctype, presentation=presentation):
                 page = self.open_reader(presentation=presentation)
                 page.evaluate("""async ({mediaType,doctype}) => {
-                    const section=paginator.sections[1];
+                    const section=paginator.sections[0];
                     const src=await section.load();
                     const html=await (await fetch(src)).text();
                     section.unload();
+                    const multipage = html.replace('</body>', '<p style="break-before:page;page-break-before:always"><m-t>Second</m-t></p></body>');
                     window.geometryFixtureURL=URL.createObjectURL(new Blob([
-                        doctype+html.replace(/<!doctype[^>]*>/i,'')
+                        doctype+multipage.replace(/<!doctype[^>]*>/i,'')
                     ],{type:mediaType}));
                     section.load=async()=>geometryFixtureURL;
                     section.unload=()=>{};
+                    await paginator.goTo({index:1,anchor:()=>0});
+                    await paginator.goTo({index:0,anchor:()=>0});
+                    commits=[]; relocations=[];
                 }""", {'mediaType': media_type, 'doctype': doctype})
                 self.prepare(page)
                 result = page.evaluate("""async () => {
@@ -530,25 +619,26 @@ class LayeredPageTurnTests(unittest.TestCase):
 
     def test_preview_scripts_and_inline_handlers_never_execute(self):
         page = self.open_reader()
-        page.evaluate("""async () => {
-            const section = paginator.sections[1];
-            const src = await section.load();
-            const html = await (await fetch(src)).text();
-            section.unload();
-            const hostile = html.replace('</head>', '<script>parent.previewScriptExecuted=true</script></head>')
-                .replace('<body ', '<body onload="parent.previewHandlerExecuted=true" ');
-            window.hostileURL = URL.createObjectURL(new Blob([hostile], {type:'text/html'}));
-            section.load = async () => hostileURL;
-            section.unload = () => {};
+        self.make_multipage_current_section(page)
+        page.evaluate("""() => {
+            const doc = paginator.getContents()[0].doc;
+            const parsed = new DOMParser().parseFromString(
+                '<!doctype html><html><head><script>parent.previewScriptExecuted=true</script></head></html>',
+                'text/html'
+            );
+            doc.head.append(doc.importNode(parsed.querySelector('script'), true));
+            doc.body.setAttribute('onload', 'parent.previewHandlerExecuted=true');
         }""")
         self.prepare(page)
-        page.evaluate("""() => {
+        script_count = page.evaluate("""() => {
             const doc = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe').contentDocument;
             doc.body.dispatchEvent(new Event('load'));
+            const count = doc.querySelectorAll('script').length;
             turn.cancel();
+            return count;
         }""")
+        self.assertEqual(script_count, 0)
         self.assertFalse(page.evaluate('!!window.previewScriptExecuted || !!window.previewHandlerExecuted'))
-        page.evaluate('paginator.destroy(); URL.revokeObjectURL(hostileURL)')
 
     def test_source_mutation_during_preparation_is_not_cached_for_the_next_drag(self):
         page = self.open_long_reader()
@@ -623,7 +713,7 @@ class LayeredPageTurnTests(unittest.TestCase):
                 return doc.getSelection().toString();
             };
             window.selectedDuringPreparation=[];
-            paginator.addEventListener('pageturnpreviewload', () => {
+            paginator.addEventListener('pageturnpreviewstart', () => {
                 selectedDuringPreparation.push(paginator.getContents()[0].doc.getSelection().toString());
             });
         }""")
@@ -672,31 +762,38 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual((result['index'], result['commits'], result['relocations']), (0, [], []))
 
     def test_large_chapter_uses_one_instant_turn_without_allocating_a_preview(self):
-        page = self.open_reader()
+        page = self.open_long_reader()
         result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section = paginator.sections[1];
-            const src = await section.load();
-            const html = await (await fetch(src)).text();
-            section.unload();
-            const large = html.replace('</body>', '<div hidden>' + '<span></span>'.repeat(21000) + '</div></body>');
-            const url = URL.createObjectURL(new Blob([large], {type:'text/html'}));
-            section.load = async () => url;
-            section.unload = () => {};
-            try {
-                const turn = await paginator.preparePageTurn(1);
-                const before = {painted:paginator.hasAttribute('data-turn-progress'),
-                    frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length,
-                    sameDocument:paginator.getContents()[0].doc===originalDocument};
-                const moved = await turn.commit({allowBookEndcap:false});
-                return {before,moved,index:paginator.displayedIndex,commits,
-                    frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length};
-            } finally { paginator.destroy(); URL.revokeObjectURL(url); }
+            const paginator = view.renderer;
+            paginator.setPageTurnStyle('slide');
+            const originalDocument = paginator.getContents()[0].doc;
+            const beforeMetrics = await paginator.pageMetrics();
+            const hidden = originalDocument.createElement('div');
+            hidden.hidden = true;
+            hidden.innerHTML = '<span></span>'.repeat(21000);
+            originalDocument.body.append(hidden);
+            const turn = await paginator.preparePageTurn(1);
+            const before = {
+                instant: turn?.instant === true,
+                painted: paginator.hasAttribute('data-turn-progress'),
+                frames: paginatorRoots.get(paginator).querySelectorAll('iframe').length,
+                sameDocument: paginator.getContents()[0].doc === originalDocument,
+            };
+            const moved = await turn.commit({allowBookEndcap:false});
+            const afterMetrics = await paginator.pageMetrics();
+            return {
+                before,
+                moved,
+                beforePage: beforeMetrics.page,
+                afterPage: afterMetrics.page,
+                sameDocument: paginator.getContents()[0].doc === originalDocument,
+                frames: paginatorRoots.get(paginator).querySelectorAll('iframe').length,
+            };
         }""")
-        self.assertEqual(result['before'], {'painted': False, 'frames': 1, 'sameDocument': True})
+        self.assertEqual(result['before'], {'instant': True, 'painted': False, 'frames': 1, 'sameDocument': True})
         self.assertTrue(result['moved'])
-        self.assertEqual(result['index'], 1)
-        self.assertEqual(result['commits'], [1])
+        self.assertTrue(result['sameDocument'])
+        self.assertEqual(result['afterPage'], result['beforePage'] + 1)
         self.assertEqual(result['frames'], 1)
 
     def test_normal_open_slides_and_saved_instant_uses_the_same_navigation(self):
@@ -887,7 +984,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             return {shade:Number(getComputedStyle(root.querySelector('#top:not(.mnb-slide-sheet) > .mnb-slide-shade')).opacity),
                 previousOnTop:Number(root.querySelector('.mnb-slide-sheet').style.zIndex)};
         }""")
-        self.assertAlmostEqual(pose['shade'], .12, delta=.001)
+        self.assertAlmostEqual(pose['shade'], .175, delta=.001)
         self.assertEqual(pose['previousOnTop'], 2)
         page.evaluate('turn.cancel()')
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
@@ -1129,201 +1226,48 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate('paginator.getAttribute("page-turn")'), 'instant')
         self.assertEqual(page.evaluate('paginatorRoots.get(paginator).querySelectorAll("iframe").length'), 1)
 
-    def test_destroy_releases_a_late_neighbor_without_publishing(self):
+    def test_cross_chapter_commit_failure_cleans_up_spinner_sheet(self):
         page = self.open_reader()
         result = page.evaluate("""async () => {
             setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const load=section.load.bind(section), unload=section.unload.bind(section);
-            let release, loads=0, unloads=0;
-            section.load=async () => { const src=await load(); loads++; await new Promise(r=>release=r); return src; };
-            section.unload=() => { unloads++; return unload(); };
-            const pending=paginator.preparePageTurn(1);
-            while (!release) await new Promise(requestAnimationFrame);
-            paginator.destroy(); release();
-            const result=await pending;
-            return {result,loads,unloads,commits:commits.length,relocations:relocations.length};
-        }""")
-        self.assertIsNone(result['result'])
-        self.assertEqual(result['loads'], 1)
-        self.assertEqual(result['unloads'], 1)
-        self.assertEqual(result['commits'], 0)
-        self.assertEqual(result['relocations'], 0)
-
-    def test_timed_out_neighbor_releases_late_reference_without_cancelling_new_turn(self):
-        page = self.open_reader()
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const load=section.load.bind(section), unload=section.unload.bind(section);
-            let release, loads=0, unloads=0;
-            section.load=async () => { const src=await load(); loads++; await new Promise(r=>release=r); return src; };
-            section.unload=() => { unloads++; return unload(); };
-            const obsolete=await paginator.preparePageTurn(1);
-            const replacement=await paginator.preparePageTurn(-1);
-            release();
-            await new Promise(requestAnimationFrame);
-            const result={instant:obsolete.instant,loads,unloads,
-                moved:await obsolete.commit({allowBookEndcap:false}),
-                active:paginator.pageTurnPreviewActive,index:paginator.displayedIndex,commits};
-            replacement.cancel();
-            return result;
-        }""")
-        self.assertTrue(result['instant'])
-        self.assertEqual(result['loads'], 1)
-        self.assertEqual(result['unloads'], 1)
-        self.assertFalse(result['moved'])
-        self.assertTrue(result['active'])
-        self.assertEqual(result['index'], 0)
-        self.assertEqual(result['commits'], [])
-
-    def test_cancel_after_neighbor_load_resolves_releases_its_reference(self):
-        page = self.open_reader()
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const load=section.load.bind(section), unload=section.unload.bind(section);
-            let release, loads=0, unloads=0;
-            section.load=() => new Promise(resolve => {
-                load().then(src => {
-                    loads++;
-                    release=() => resolve(src);
-                });
-            });
-            section.unload=() => { unloads++; return unload(); };
-            const pending=paginator.preparePageTurn(1);
-            while (!release) await new Promise(requestAnimationFrame);
-            // Cancel after the load callback has acquired its reference but
-            // before the async preparation resumes from Promise.race.
-            release();
-            queueMicrotask(() => paginator.cancelPageTurn());
-            const turn=await pending;
-            return {turn,loads,unloads,active:paginator.pageTurnPreviewActive,
-                index:paginator.displayedIndex,commits,relocations};
-        }""")
-        self.assertIsNone(result['turn'])
-        self.assertEqual(result['loads'], 1)
-        self.assertEqual(result['unloads'], 1)
-        self.assertFalse(result['active'])
-        self.assertEqual(result['index'], 0)
-        self.assertEqual(result['commits'], [])
-        self.assertEqual(result['relocations'], [])
-
-    def test_stalled_preview_stylesheet_falls_back_and_late_load_cannot_publish(self):
-        page = self.open_reader()
-        held_requests = []
-        page.route('**/stalled-slide-preview.css', lambda route: held_requests.append(route))
-        page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            window.normalSectionLoad=section.load;
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const withCSS=html.replace('</head>', '<link rel="stylesheet" href="'+location.origin+'/stalled-slide-preview.css"></head>');
-            window.stalledPreviewURL=URL.createObjectURL(new Blob([withCSS],{type:'text/html'}));
-            section.load=async()=>stalledPreviewURL;
-            // The injected URL is test-owned, not a section resource reference.
-            window.normalSectionUnload=section.unload;
-            section.unload=()=>{};
-            window.turn=await paginator.preparePageTurn(1);
-            section.load=normalSectionLoad; section.unload=normalSectionUnload;
-        }""")
-        self.assertTrue(held_requests, 'Expected the actual preview stylesheet request to stall')
-        self.assertTrue(page.evaluate('turn.instant && !paginator.pageTurnPreviewActive'))
-        for route in held_requests:
-            route.fulfill(status=200, content_type='text/css', body='body { color: red; }')
-        result = page.evaluate("""async () => {
-            await new Promise(requestAnimationFrame);
-            const moved=await turn.commit({allowBookEndcap:false});
-            URL.revokeObjectURL(stalledPreviewURL);
-            return {moved,index:paginator.displayedIndex,commits,
-                frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length};
-        }""")
-        self.assertTrue(result['moved'])
-        self.assertEqual(result['index'], 1)
-        self.assertEqual(result['commits'], [1])
-        self.assertEqual(result['frames'], 1)
-
-    def test_stalled_inline_import_falls_back_without_publishing_an_unstyled_preview(self):
-        page = self.open_reader()
-        held_requests = []
-        page.route('**/inline-preview.css', lambda route: held_requests.append(route))
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const style='<style>@import url("'+location.origin+'/inline-preview.css");</style>';
-            const url=URL.createObjectURL(new Blob([html.replace('</head>',style+'</head>')],{type:'text/html'}));
-            const load=section.load, unload=section.unload;
-            section.load=async()=>url; section.unload=()=>{};
-            let hooks=0;
-            const hook=()=>hooks++;
-            paginator.addEventListener('pageturnpreviewload',hook);
+            const section = paginator.sections[1];
+            const originalLoad = section.load;
+            section.load = async () => { throw new Error('Chapter load failed'); };
+            let failedEventReason = null;
+            paginator.addEventListener('goToFailed', e => { failedEventReason = e.detail?.reason ?? null; });
+            const turn = await paginator.preparePageTurn(1);
+            turn.update(1);
+            let commitError = null;
             try {
-                window.turn=await paginator.preparePageTurn(1);
-                return {instant:turn.instant===true,active:paginator.pageTurnPreviewActive,hooks,
-                    index:paginator.displayedIndex,commits:commits.length};
+                await turn.commit({allowBookEndcap:false});
+            } catch (error) {
+                commitError = error?.message ?? String(error);
             } finally {
-                paginator.removeEventListener('pageturnpreviewload',hook);
-                section.load=load; section.unload=unload;
-                URL.revokeObjectURL(url);
+                section.load = originalLoad;
             }
+            const root = paginatorRoots.get(paginator);
+            const top = root.querySelector('#top:not(.mnb-slide-sheet)');
+            return {
+                commitError,
+                failedEventReason,
+                active: paginator.pageTurnPreviewActive,
+                covering: paginator.pageTurnPreviewCovering,
+                sheetExists: !!root.querySelector('.mnb-slide-sheet'),
+                transform: top.style.transform,
+                zIndex: top.style.zIndex,
+                index: paginator.displayedIndex,
+                frames: root.querySelectorAll('iframe').length,
+            };
         }""")
-        self.assertTrue(held_requests, 'Expected the inline stylesheet import request to stall')
-        for route in held_requests:
-            route.fulfill(status=200, content_type='text/css', body='body { font-size: 40px !important; }')
-        self.assertEqual(result, {'instant': True, 'active': False, 'hooks': 0, 'index': 0, 'commits': 0})
-        self.assertTrue(page.evaluate('turn.commit({allowBookEndcap:false})'))
-        self.assertEqual(page.evaluate('commits'), [1])
-
-    def test_inline_import_is_ready_before_preview_paint_hooks(self):
-        page = self.open_reader()
-        held_requests = []
-        released = False
-        css = ':root { --fixture-import-ready: loaded; }'
-
-        def serve_import(route):
-            if released:
-                # Direction measurement can load the same publication CSS in
-                # a separate document. Only the initial readiness is held.
-                route.fulfill(status=200, content_type='text/css', body=css)
-            else:
-                held_requests.append(route)
-
-        page.route('**/loaded-inline-preview.css', serve_import)
-        page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const style='<style>@import url("'+location.origin+'/loaded-inline-preview.css");</style>';
-            window.inlinePreviewURL=URL.createObjectURL(new Blob([html.replace('</head>',style+'</head>')],{type:'text/html'}));
-            section.load=async()=>inlinePreviewURL; section.unload=()=>{};
-            window.importPaint=null;
-            paginator.addEventListener('pageturnpreviewload', ({detail:{doc}}) => {
-                importPaint=getComputedStyle(doc.documentElement).getPropertyValue('--fixture-import-ready').trim();
-            });
-            window.inlineTurn=null;
-            window.inlinePreparation=paginator.preparePageTurn(1).then(turn=>inlineTurn=turn);
-        }""")
-        wait_for_reader(page, 'paginatorRoots.get(paginator).querySelector(".mnb-slide-sheet iframe")?.contentDocument?.querySelector("style")')
-        before_import = page.evaluate('importPaint')
-        released = True
-        for route in held_requests:
-            route.fulfill(status=200, content_type='text/css', body=css)
-        result = page.evaluate("""async () => {
-            const turn=await inlinePreparation;
-            const result={paint:importPaint,instant:turn.instant===true};
-            turn.cancel(); paginator.destroy(); URL.revokeObjectURL(inlinePreviewURL);
-            return result;
-        }""")
-        self.assertTrue(held_requests, 'Expected the inline import request before releasing its response')
-        self.assertIsNone(before_import, 'Paint hooks must wait for imported publication CSS')
-        self.assertEqual(result, {'paint': 'loaded', 'instant': False})
+        self.assertEqual(result['commitError'], 'Chapter load failed')
+        self.assertEqual(result['failedEventReason'], 'Chapter load failed')
+        self.assertFalse(result['active'])
+        self.assertFalse(result['covering'])
+        self.assertFalse(result['sheetExists'])
+        self.assertEqual(result['transform'], '')
+        self.assertEqual(result['zIndex'], '')
+        self.assertEqual(result['index'], 0)
+        self.assertEqual(result['frames'], 1)
 
     def test_paint_hook_cssom_import_waits_even_when_inline_text_is_unchanged(self):
         page = self.open_reader()
@@ -1360,163 +1304,22 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertFalse(before, 'A CSSOM import inserted by a paint hook is a new resource despite unchanged textContent')
         self.assertEqual(result, {'ready': True, 'applied': 'yes'})
 
-    def test_conditional_import_waits_only_when_its_supports_condition_is_true(self):
-        for condition, supported in [
-            ('display: manabi-unavailable', False),
-            ('display: block', True),
-            ('selector(:is(*))', True),
-            ('not (display: block)', False),
-        ]:
-            with self.subTest(condition=condition):
-                page = self.open_reader()
-                held_requests = []
-                page.route('**/conditional-preview.css', lambda route: held_requests.append(route))
-                result = page.evaluate("""async condition => {
-                    setEbookViewerPageTurnStyle('slide');
-                    const section=paginator.sections[1];
-                    const src=await section.load();
-                    const html=await (await fetch(src)).text();
-                    section.unload();
-                    const style='<style>@import url("'+location.origin+'/conditional-preview.css") supports('+condition+');</style>';
-                    const url=URL.createObjectURL(new Blob([html.replace('</head>',style+'</head>')],{type:'text/html'}));
-                    const load=section.load, unload=section.unload;
-                    section.load=async()=>url; section.unload=()=>{};
-                    let hooks=0;
-                    const hook=()=>hooks++;
-                    paginator.addEventListener('pageturnpreviewload',hook);
-                    try {
-                        const turn=await paginator.preparePageTurn(1);
-                        const result={instant:turn.instant===true,active:paginator.pageTurnPreviewActive,hooks,
-                            index:paginator.displayedIndex,commits:commits.length};
-                        turn.cancel(); paginator.cancelPageTurn();
-                        return result;
-                    } finally {
-                        paginator.removeEventListener('pageturnpreviewload',hook);
-                        section.load=load; section.unload=unload;
-                        URL.revokeObjectURL(url);
-                    }
-                }""", condition)
-                for route in held_requests:
-                    route.fulfill(status=200, content_type='text/css', body='body { font-size: 40px !important; }')
-                self.assertEqual(result, {'instant': supported, 'active': not supported,
-                                         'hooks': 0 if supported else 1, 'index': 0, 'commits': 0})
-                if supported:
-                    self.assertTrue(held_requests)
-
-    def test_timed_out_direction_measurement_releases_its_hidden_iframe(self):
-        page = self.open_reader()
-        requests = []
-        held_requests = []
-
-        def serve_import(route):
-            requests.append(route.request.url)
-            if len(requests) == 1:
-                route.fulfill(status=200, content_type='text/css', body='body { color: inherit; }')
-            else:
-                # Initial publication CSS is ready. Hold the copy requested by
-                # Foliate's hidden writing-direction measurement document.
-                held_requests.append(route)
-
-        page.route('**/direction-measurement.css', serve_import)
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text(); section.unload();
-            const style='<style>@import url("'+location.origin+'/direction-measurement.css");</style>';
-            const url=URL.createObjectURL(new Blob([html.replace('</head>',style+'</head>')],{type:'text/html'}));
-            const load=section.load,unload=section.unload;
-            section.load=async()=>url; section.unload=()=>{};
-            try { window.measurementTurn=await paginator.preparePageTurn(1); }
-            finally { section.load=load;section.unload=unload;URL.revokeObjectURL(url); }
-            await new Promise(requestAnimationFrame);
-            return {instant:measurementTurn.instant===true,active:paginator.pageTurnPreviewActive,
-                hiddenFrames:document.documentElement.querySelectorAll(':scope > iframe').length,
-                index:paginator.displayedIndex,commits:commits.length};
-        }""")
-        for route in held_requests:
-            route.fulfill(status=200, content_type='text/css', body='body { color: inherit; }')
-        self.assertTrue(held_requests, 'Expected a stalled writing-direction measurement request')
-        self.assertEqual(result, {'instant': True, 'active': False, 'hiddenFrames': 0, 'index': 0, 'commits': 0})
-        self.assertTrue(page.evaluate('measurementTurn.commit({allowBookEndcap:false})'))
-        self.assertEqual(page.evaluate('commits'), [1])
-
-    def test_disabled_preview_stylesheet_does_not_force_an_instant_turn(self):
-        page = self.open_reader()
-        held_requests = []
-        page.route('**/disabled-preview.css', lambda route: held_requests.append(route))
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const withCSS=html.replace('</head>', '<link rel="stylesheet" disabled href="'+location.origin+'/disabled-preview.css"></head>');
-            window.disabledPreviewURL=URL.createObjectURL(new Blob([withCSS],{type:'text/html'}));
-            section.load=async()=>disabledPreviewURL;
-            section.unload=()=>{};
-            window.turn=await paginator.preparePageTurn(1);
-            turn.update(.5);
-            return {instant:turn.instant===true,painted:paginator.hasAttribute('data-turn-progress'),
-                index:paginator.displayedIndex,commits,relocations};
-        }""")
-        for route in held_requests:
-            route.fulfill(status=200, content_type='text/css', body='body { color: red; }')
-        page.evaluate('turn.cancel(); paginator.destroy(); URL.revokeObjectURL(disabledPreviewURL)')
-        self.assertFalse(result['instant'])
-        self.assertTrue(result['painted'])
-        self.assertEqual(result['index'], 0)
-        self.assertEqual(result['commits'], [])
-        self.assertEqual(result['relocations'], [])
-
-    def test_empty_stylesheet_placeholders_do_not_force_instant_turn(self):
-        page = self.open_reader()
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const placeholders='<link rel="stylesheet"><link rel="stylesheet" href=""><link rel="stylesheet" href="   ">'
-                +'<style type="text/plain">Non-CSS publication placeholder</style>';
-            const url=URL.createObjectURL(new Blob([html.replace('</head>',placeholders+'</head>')],{type:'text/html'}));
-            section.load=async()=>url;
-            section.unload=()=>{};
-            try {
-                const turn=await paginator.preparePageTurn(1);
-                const instant=turn?.instant===true;
-                turn?.update(.4);
-                const previewDocument=paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe')?.contentDocument;
-                const before={instant,painted:paginator.hasAttribute('data-turn-progress'),
-                    placeholders:previewDocument?.querySelectorAll('link[rel="stylesheet"]').length??0,
-                    index:paginator.displayedIndex,commits:commits.length};
-                const moved=await turn.commit({allowBookEndcap:false});
-                return {before,moved,index:paginator.displayedIndex,commits};
-            } finally { URL.revokeObjectURL(url); }
-        }""")
-        self.assertFalse(result['before']['instant'])
-        self.assertTrue(result['before']['painted'])
-        self.assertGreaterEqual(result['before']['placeholders'], 3)
-        self.assertEqual((result['before']['index'], result['before']['commits']), (0, 0))
-        self.assertTrue(result['moved'])
-        self.assertEqual(result['index'], 1)
-        self.assertEqual(result['commits'], [1])
-
     def test_retargeted_reader_font_stylesheet_is_not_treated_as_already_loaded(self):
-        page = self.open_reader()
+        page = self.open_long_reader()
         held_requests = []
         page.route('**/preview-old-font.css', lambda route: route.fulfill(status=200, content_type='text/css', body='body { color: black; }'))
         page.route('**/preview-new-font.css', lambda route: held_requests.append(route))
         result = page.evaluate("""async () => {
-            const {copyCustomReaderFontStyleToDocument}=await import('./ebook-font-forwarding.js');
-            const section=paginator.sections[1];
-            const src=await section.load();
-            const html=await (await fetch(src)).text();
-            section.unload();
-            const oldLink='<link id="mnb-custom-fonts-inline" rel="stylesheet" href="'+location.origin+'/preview-old-font.css">';
-            const url=URL.createObjectURL(new Blob([html.replace('</head>',oldLink+'</head>')],{type:'text/html'}));
-            const originalLoad=section.load, originalUnload=section.unload;
-            section.load=async()=>url; section.unload=()=>{};
+            const paginator = view.renderer;
+            const {copyCustomReaderFontStyleToDocument}=await import('/load/viewer-assets/foliate-js/ebook-font-forwarding.js');
+            const doc = paginator.getContents()[0].doc;
+            const oldLink = doc.createElement('link');
+            oldLink.id = 'mnb-custom-fonts-inline';
+            oldLink.rel = 'stylesheet';
+            oldLink.href = location.origin + '/preview-old-font.css';
+            await new Promise((resolve, reject) => {
+                oldLink.onload = resolve; oldLink.onerror = reject; doc.head.append(oldLink);
+            });
             const source=document.createElement('link');
             source.rel='stylesheet'; source.href=location.origin+'/preview-new-font.css';
             let retargeted=false, hookEntered=false;
@@ -1527,15 +1330,14 @@ class LayeredPageTurnTests(unittest.TestCase):
                 retargeted=copyCustomReaderFontStyleToDocument(source,doc,'preview-font-test');
             };
             paginator.addEventListener('pageturnpreviewload',forward);
-            setEbookViewerPageTurnStyle('slide');
+            paginator.setPageTurnStyle('slide');
             try {
+                const before = await paginator.pageMetrics();
                 window.turn=await paginator.preparePageTurn(1);
                 return {retargeted,hookEntered,errors,instant:turn?.instant===true,active:paginator.pageTurnPreviewActive,
-                    index:paginator.displayedIndex,commits:commits.length};
+                    beforePage:before.page};
             } finally {
                 paginator.removeEventListener('pageturnpreviewload',forward);
-                section.load=originalLoad; section.unload=originalUnload;
-                URL.revokeObjectURL(url);
             }
         }""")
         self.assertTrue(result['retargeted'], result)
@@ -1544,98 +1346,64 @@ class LayeredPageTurnTests(unittest.TestCase):
             route.fulfill(status=200, content_type='text/css', body='body { color: red; }')
         self.assertTrue(result['instant'], 'An old link load cannot authorize painting with its new font sheet pending')
         self.assertFalse(result['active'])
-        self.assertEqual((result['index'], result['commits']), (0, 0))
         self.assertTrue(page.evaluate('turn.commit({allowBookEndcap:false})'))
-        self.assertEqual(page.evaluate('commits'), [1])
+        self.assertEqual(page.evaluate('async () => (await view.renderer.pageMetrics()).page'), result['beforePage'] + 1)
 
-    def test_preview_failure_falls_back_to_normal_navigation(self):
-        page = self.open_reader()
+    def test_same_section_preview_failure_falls_back_and_isolates_generations(self):
+        page = self.open_long_reader()
         result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const errors=[];
-            paginator.addEventListener('pageturnerror',e=>errors.push(e.detail.message));
-            const fetch=window.fetch;
-            window.fetch=() => Promise.reject(new Error('Preview transport failed'));
-            let turn;
-            try { turn=await paginator.preparePageTurn(1); }
-            finally { window.fetch=fetch; }
-            const before={index:paginator.displayedIndex,active:paginator.pageTurnPreviewActive,
-                sameDocument:paginator.getContents()[0].doc===originalDocument};
-            const moved=await turn.commit({allowBookEndcap:false});
-            return {before,moved,index:paginator.displayedIndex,errors,commits,
-                active:paginator.pageTurnPreviewActive,
-                frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length};
+            const paginator = view.renderer;
+            paginator.setPageTurnStyle('slide');
+            const doc = paginator.getContents()[0].doc;
+            const originalGetElements = doc.getElementsByTagName.bind(doc);
+            const before = await paginator.pageMetrics();
+            const errors = [];
+            paginator.addEventListener('pageturnerror', e => errors.push(e.detail?.message));
+            const failNextElementCount = () => {
+                doc.getElementsByTagName = tag => {
+                    doc.getElementsByTagName = originalGetElements;
+                    if (tag === '*') throw new Error('Same-section preview clone failed');
+                    return originalGetElements(tag);
+                };
+            };
+            try {
+                failNextElementCount();
+                const cancelledTurn = await paginator.preparePageTurn(1);
+                const fallbackInstant = cancelledTurn?.instant === true;
+                cancelledTurn.cancel();
+                const movedAfterCancel = await cancelledTurn.commit({allowBookEndcap:false});
+
+                let replacement;
+                paginator.addEventListener('pageturnerror', () => {
+                    replacement = paginator.preparePageTurn(1);
+                }, { once: true });
+                failNextElementCount();
+                const obsolete = await paginator.preparePageTurn(1);
+                const current = await replacement;
+                const movedObsolete = await obsolete.commit({allowBookEndcap:false});
+                const movedCurrent = await current.commit({allowBookEndcap:false});
+                const after = await paginator.pageMetrics();
+                return {
+                    fallbackInstant,
+                    movedAfterCancel,
+                    movedObsolete,
+                    movedCurrent,
+                    errors,
+                    beforePage: before.page,
+                    afterPage: after.page,
+                    active: paginator.pageTurnPreviewActive,
+                };
+            } finally {
+                doc.getElementsByTagName = originalGetElements;
+            }
         }""")
-        self.assertEqual(result['before'], {'index': 0, 'active': False, 'sameDocument': True})
-        self.assertTrue(result['moved'])
-        self.assertEqual(result['index'], 1)
-        self.assertEqual(result['commits'], [1])
-        self.assertEqual(result['errors'], ['Preview transport failed'])
+        self.assertTrue(result['fallbackInstant'])
+        self.assertFalse(result['movedAfterCancel'])
+        self.assertFalse(result['movedObsolete'])
+        self.assertTrue(result['movedCurrent'])
+        self.assertEqual(result['errors'], ['Same-section preview clone failed', 'Same-section preview clone failed'])
+        self.assertEqual(result['afterPage'], result['beforePage'] + 1)
         self.assertFalse(result['active'])
-        self.assertEqual(result['frames'], 1)
-
-    def test_cancelled_fallback_cannot_turn_later(self):
-        page = self.open_reader()
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            const fetch=window.fetch;
-            window.fetch=() => Promise.reject(new Error('Preview transport failed'));
-            let turn;
-            try { turn=await paginator.preparePageTurn(1); }
-            finally { window.fetch=fetch; }
-            turn.cancel();
-            return {moved:await turn.commit(),index:paginator.displayedIndex,commits,relocations};
-        }""")
-        self.assertFalse(result['moved'])
-        self.assertEqual(result['index'], 0)
-        self.assertEqual(result['commits'], [])
-        self.assertEqual(result['relocations'], [])
-
-    def test_failed_preview_cannot_acquire_a_newer_gestures_generation(self):
-        page = self.open_reader()
-        result = page.evaluate("""async () => {
-            setEbookViewerPageTurnStyle('slide');
-            let replacement;
-            paginator.addEventListener('pageturnerror',()=> {
-                replacement=paginator.preparePageTurn(-1);
-            },{once:true});
-            const fetch=window.fetch;
-            window.fetch=()=>Promise.reject(new Error('Preview transport failed'));
-            let obsolete;
-            try { obsolete=await paginator.preparePageTurn(1); }
-            finally { window.fetch=fetch; }
-            const current=await replacement;
-            const result={moved:await obsolete.commit({allowBookEndcap:false}),
-                index:paginator.displayedIndex,active:paginator.pageTurnPreviewActive,commits};
-            current.cancel();
-            return result;
-        }""")
-        self.assertFalse(result['moved'])
-        self.assertEqual(result['index'], 0)
-        self.assertTrue(result['active'])
-        self.assertEqual(result['commits'], [])
-
-    def test_cleanup_restores_the_sheet_even_when_source_unload_throws(self):
-        page = self.open_reader()
-        self.prepare(page)
-        result = page.evaluate("""() => {
-            const errors=[];
-            paginator.addEventListener('pageturnerror',e=>errors.push(e.detail.message));
-            const section=paginator.sections[1], unload=section.unload;
-            section.unload=function() { unload.call(this); throw new Error('Source unload failed'); };
-            try { turn.update(.7); turn.cancel(); paginator.cancelPageTurn(); }
-            finally { section.unload=unload; }
-            const root=paginatorRoots.get(paginator), top=root.querySelector('#top');
-            return {errors,active:paginator.pageTurnPreviewActive,
-                transform:top.style.transform,visibility:top.style.visibility,
-                frames:root.querySelectorAll('iframe').length,index:paginator.displayedIndex};
-        }""")
-        self.assertEqual(result['errors'], ['Source unload failed'])
-        self.assertFalse(result['active'])
-        self.assertEqual(result['transform'], '')
-        self.assertNotEqual(result['visibility'], 'hidden')
-        self.assertEqual(result['frames'], 1)
-        self.assertEqual(result['index'], 0)
 
     def test_terminal_turn_releases_preview_without_moving(self):
         page = self.open_reader()
@@ -1676,7 +1444,7 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertTrue(page.evaluate('commitResult'))
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
 
-    def test_mixed_writing_mode_fallback_releases_its_preview_after_commit(self):
+    def test_mixed_writing_mode_slide_preview_paints_and_releases_after_commit(self):
         page = self.open_reader()
         page.evaluate("""async () => {
             const section=paginator.sections[1];
@@ -1689,17 +1457,34 @@ class LayeredPageTurnTests(unittest.TestCase):
             section.unload=()=>{};
         }""")
         self.prepare(page)
-        result = page.evaluate("""async () => ({
-            painted:paginator.hasAttribute('data-turn-progress'),
-            moved:await turn.commit({allowBookEndcap:false}),
-            active:paginator.pageTurnPreviewActive,index:paginator.displayedIndex,
-            frames:paginatorRoots.get(paginator).querySelectorAll('iframe').length
-        })""")
-        self.assertFalse(result['painted'])
+        result = page.evaluate("""async () => {
+            const root = paginatorRoots.get(paginator);
+            const sheet = root.querySelector('.mnb-slide-sheet');
+            const isChapterLoading = turn.isChapterLoading === true
+                && sheet?.classList.contains('mnb-slide-chapter-loading') === true
+                && !!sheet?.querySelector('.mnb-slide-chapter-spinner');
+            const painted = paginator.hasAttribute('data-turn-progress');
+            const moved = await turn.commit({allowBookEndcap:false});
+            const committedDoc = paginator.getContents()[0]?.doc;
+            return {
+                instant: !!turn.instant,
+                painted,
+                isChapterLoading,
+                moved,
+                active: paginator.pageTurnPreviewActive,
+                index: paginator.displayedIndex,
+                frames: root.querySelectorAll('iframe').length,
+                committedWritingMode: committedDoc ? getComputedStyle(committedDoc.body).writingMode : null,
+            };
+        }""")
+        self.assertFalse(result['instant'])
+        self.assertTrue(result['painted'])
+        self.assertTrue(result['isChapterLoading'])
         self.assertTrue(result['moved'])
         self.assertFalse(result['active'])
         self.assertEqual(result['index'], 1)
         self.assertEqual(result['frames'], 1)
+        self.assertEqual(result['committedWritingMode'], 'vertical-rl')
 
     def open_long_reader(self, vertical=False, *, direction='ltr', vertical_lr=False):
         page = self.new_reader_page()

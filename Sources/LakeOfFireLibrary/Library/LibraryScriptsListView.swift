@@ -255,7 +255,9 @@ struct LibraryScriptsListView: View {
         let displayedEditableScriptIDs = Set(userScripts.filter(\.isUserEditable).map(\.id))
         ScrollViewReader { scrollProxy in
             List(selection: $selectedScript) {
-                ForEach(userScripts) { script in
+                ForEach(Array(userScripts.enumerated()), id: \.element.id) { index, script in
+                    let previousEditableIndex = userScripts[..<index].lastIndex(where: \.isUserEditable)
+                    let nextEditableIndex = userScripts[(index + 1)...].firstIndex(where: \.isUserEditable)
                     VStack(alignment: .leading) {
                         Group {
                             if script.title.isEmpty {
@@ -287,7 +289,48 @@ struct LibraryScriptsListView: View {
                     //                    .listRowSeparator(.hidden)
                     .deleteDisabled(!script.isUserEditable)
                     .moveDisabled(!script.isUserEditable)
-                    //                    .id("library-sidebar-\(script.id.uuidString)")
+                    .id("library-sidebar-\(script.id.uuidString)")
+#if os(macOS)
+                    .contextMenu {
+                        if script.isUserEditable {
+                            if let previousEditableIndex {
+                                Button {
+                                    _ = viewModel.moveScripts(
+                                        fromOffsets: IndexSet(integer: index),
+                                        toOffset: previousEditableIndex,
+                                        displayedScriptIDs: displayedScriptIDs,
+                                        displayedEditableScriptIDs: displayedEditableScriptIDs
+                                    )
+                                } label: {
+                                    Label("Move Up", systemImage: "arrow.up")
+                                }
+                            }
+                            if let nextEditableIndex {
+                                Button {
+                                    _ = viewModel.moveScripts(
+                                        fromOffsets: IndexSet(integer: index),
+                                        toOffset: nextEditableIndex + 1,
+                                        displayedScriptIDs: displayedScriptIDs,
+                                        displayedEditableScriptIDs: displayedEditableScriptIDs
+                                    )
+                                } label: {
+                                    Label("Move Down", systemImage: "arrow.down")
+                                }
+                            }
+                            if previousEditableIndex != nil || nextEditableIndex != nil {
+                                Divider()
+                            }
+                            Button(role: .destructive) {
+                                _ = viewModel.deleteScript(
+                                    at: IndexSet(integer: index),
+                                    displayedScriptIDs: displayedScriptIDs
+                                )
+                            } label: {
+                                Label(script.isArchived ? "Delete" : "Disable", systemImage: "trash")
+                            }
+                        }
+                    }
+#endif
                 }
 //                .onMove(perform: $libraryConfiguration.userScripts.move)
                 .onMove {

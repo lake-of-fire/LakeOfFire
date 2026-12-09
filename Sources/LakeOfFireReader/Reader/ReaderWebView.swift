@@ -547,6 +547,7 @@ public struct ReaderWebView: View {
 
     private var ebookSchemeBindingState: String {
         [
+            "handler=\(ObjectIdentifier(ebookURLSchemeHandler))",
             "dependencyRevision=\(readerModeViewModel.processingDependencyRevision)",
             readerModeViewModel.ebookProcessedTextCacheReader != nil ? "cacheReader=1" : "cacheReader=0",
             readerModeViewModel.ebookProcessedTextCacheWriter != nil ? "cacheWriter=1" : "cacheWriter=0",
@@ -615,6 +616,31 @@ public struct ReaderWebView: View {
         return handler
     }
 
+    @MainActor
+    private func bindEBookURLSchemeHandler(_ ebookURLSchemeHandler: EbookURLSchemeHandler) {
+        navigator.shouldLoadFallbackOnAttach = false
+        navigator.attachFallbackDelayNanoseconds = 700_000_000
+        ebookURLSchemeHandler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
+        ebookURLSchemeHandler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
+        ebookURLSchemeHandler.ebookForegroundSectionGate = readerModeViewModel.ebookForegroundSectionGate
+        ebookURLSchemeHandler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
+        ebookURLSchemeHandler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
+        ebookURLSchemeHandler.ebookTextProcessor = ebookTextProcessor
+        ebookURLSchemeHandler.processReadabilityContent = readerModeViewModel.processReadabilityContent
+        ebookURLSchemeHandler.processHTMLDocument = readerModeViewModel.processHTMLDocument
+        ebookURLSchemeHandler.processHTMLBytes = readerModeViewModel.processHTMLBytes
+        ebookURLSchemeHandler.processHTML = readerModeViewModel.processHTML
+        ebookURLSchemeHandler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
+        ebookURLSchemeHandler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
+        readerModeViewModel.ebookInitialSectionPrewarmer = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID, initialRestore in
+            ebookURLSchemeHandler?.startInitialSectionPrewarm(
+                loaderURL: loaderURL,
+                packageSessionID: packageSessionID,
+                initialRestore: initialRestore
+            )
+        }
+    }
+
     
     public var body: some View {
         let handler = makeHandler()
@@ -647,20 +673,11 @@ public struct ReaderWebView: View {
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
             callbackRelay: callbackRelay
         )
+        .onAppear {
+            bindEBookURLSchemeHandler(ebookURLSchemeHandler)
+        }
         .task(id: ebookSchemeBindingState) { @MainActor in
-            navigator.shouldLoadFallbackOnAttach = false
-            navigator.attachFallbackDelayNanoseconds = 700_000_000
-            ebookURLSchemeHandler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
-            ebookURLSchemeHandler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
-            ebookURLSchemeHandler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
-            ebookURLSchemeHandler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
-            ebookURLSchemeHandler.ebookTextProcessor = ebookTextProcessor
-            ebookURLSchemeHandler.processReadabilityContent = readerModeViewModel.processReadabilityContent
-            ebookURLSchemeHandler.processHTMLDocument = readerModeViewModel.processHTMLDocument
-            ebookURLSchemeHandler.processHTMLBytes = readerModeViewModel.processHTMLBytes
-            ebookURLSchemeHandler.processHTML = readerModeViewModel.processHTML
-            ebookURLSchemeHandler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
-            ebookURLSchemeHandler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
+            bindEBookURLSchemeHandler(ebookURLSchemeHandler)
         }
         .readerFileManagerSetup { readerFileManager in
             readerFileURLSchemeHandler.readerFileManager = readerFileManager
@@ -710,6 +727,7 @@ fileprivate struct ReaderWebViewInternal: View {
     let callbackRelay: ReaderWebViewCallbackRelay
 
     @State private var internalURLSchemeHandler = InternalURLSchemeHandler()
+    @State private var containerCornerRadii: EBookSlideCornerRadii?
 #if os(iOS)
     @StateObject private var webViewPrewarmer = WebViewPrewarmer(
         warmUpCount: 1,
@@ -720,6 +738,9 @@ fileprivate struct ReaderWebViewInternal: View {
     
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
+#if os(iOS)
+    @Environment(\.layoutDirection) private var layoutDirection
+#endif
 
     private var canvasBackgroundColor: Color {
         readerThemeBackgroundColor(
@@ -771,16 +792,22 @@ fileprivate struct ReaderWebViewInternal: View {
             hasReaderRenderReady: state.hasReaderRenderReady
         )
         let readerAppearance: DarkModeSetting = colorScheme == .dark ? .darkModeOverride : .alwaysLightMode
+#if os(iOS)
+        let nativeLookupHitTestingEnabled = state.pageURL.isEBookURL
+#else
+        let nativeLookupHitTestingEnabled = false
+#endif
         WebView(
             config: WebViewConfig(
                 dataDetectorsEnabled: false,
+                isScrollEnabled: !state.pageURL.isEBookURL,
                 isOpaque: !usesThemedCanvas,
                 backgroundColor: canvasBackgroundColor,
                 usesSampledPageTopColorForUnderPageBackground: true,
                 usesConfiguredBackgroundForReaderDocuments: true,
                 adjustsScrollViewContentInsetsForSafeArea: false,
                 hidesTopScrollEdgeEffect: hidesTopScrollEdgeEffect,
-                nativeLookupHitTestingEnabled: state.pageURL.isEBookURL,
+                nativeLookupHitTestingEnabled: nativeLookupHitTestingEnabled,
                 userScripts: userScripts,
                 darkModeSetting: usesThemedCanvas ? readerAppearance : .system),
             navigator: navigator,
@@ -788,6 +815,7 @@ fileprivate struct ReaderWebViewInternal: View {
             scriptCaller: scriptCaller,
             blockedHosts: blockedHosts,
             obscuredInsets: resolvedObscuredInsets,
+            containerCornerRadii: containerCornerRadii,
             bounces: bounces,
             schemeHandlers: [
                 (internalURLSchemeHandler, "internal"),
@@ -825,9 +853,44 @@ fileprivate struct ReaderWebViewInternal: View {
             webViewPrewarmer: webViewPrewarmer
         )
         .background(usesThemedCanvas ? canvasBackgroundColor : .clear)
+#if os(iOS)
+        .modifier(ReaderSlideContainerCornerRadiiModifier(
+            isRightToLeft: layoutDirection == .rightToLeft,
+            cornerRadii: $containerCornerRadii
+        ))
+#endif
         .onAppear {
         }
         .onDisappear {
         }
     }
 }
+
+#if os(iOS)
+private struct ReaderSlideContainerCornerRadiiModifier: ViewModifier {
+    let isRightToLeft: Bool
+    @Binding var cornerRadii: EBookSlideCornerRadii?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, *) {
+            let isRTL = isRightToLeft
+            content.onGeometryChange(for: EBookSlideCornerRadii?.self) { proxy in
+                guard let radii = proxy.concentricCornerRadii else { return nil }
+                return EBookSlideCornerRadii(
+                    topLeading: radii.topLeading,
+                    topTrailing: radii.topTrailing,
+                    bottomLeading: radii.bottomLeading,
+                    bottomTrailing: radii.bottomTrailing,
+                    isRightToLeft: isRTL
+                )
+            } action: { newValue in
+                if cornerRadii != newValue {
+                    cornerRadii = newValue
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif

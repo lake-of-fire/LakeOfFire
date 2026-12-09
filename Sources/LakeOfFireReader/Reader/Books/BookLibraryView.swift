@@ -36,8 +36,14 @@ struct BookLibrarySheetsModifier: ViewModifier {
                     NavigationStack {
                         OPDSCatalogsView()
                     }
+#if os(macOS)
+                    .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
+#endif
                     .sheet(isPresented: $bookLibraryModalsModel.showingAddCatalog) {
                         AddCatalogView()
+#if os(macOS)
+                            .frame(minWidth: 380, idealWidth: 420, minHeight: 240, idealHeight: 280)
+#endif
                     }
                 }
             }
@@ -472,10 +478,28 @@ public class BookLibraryViewModel: ObservableObject {
                 return
             }
 
-            if let activeID = self.activeOpenPublicationID,
-               self.editorsPicks.first(where: { $0.id == activeID })
-                    != publications.first(where: { $0.id == activeID }) {
-                self.cancelOpenSelection(for: activeID)
+            if let activeID = self.activeOpenPublicationID {
+                let previous = self.editorsPicks.first(where: { $0.id == activeID })
+                let exactMatch = publications.first(where: { $0.id == activeID })
+                let contentMatch: Publication? = {
+                    guard let previous, exactMatch == nil else { return nil }
+                    return publications.first(where: {
+                        $0.title == previous.title
+                            && $0.author == previous.author
+                            && $0.publicationDate == previous.publicationDate
+                            && $0.coverURL == previous.coverURL
+                            && $0.downloadURL == previous.downloadURL
+                            && $0.summary == previous.summary
+                            && $0.downloadMediaType == previous.downloadMediaType
+                    })
+                }()
+                if let exactMatch, exactMatch == previous {
+                    // Unchanged publication with identical ID.
+                } else if let contentMatch {
+                    self.activeOpenPublicationID = contentMatch.id
+                } else {
+                    self.cancelOpenSelection(for: activeID)
+                }
             }
             self.editorsPicks = publications
             self.errorMessage = errorMessage.map { _ in

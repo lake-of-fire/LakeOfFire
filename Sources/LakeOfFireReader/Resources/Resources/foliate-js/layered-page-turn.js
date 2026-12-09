@@ -22,17 +22,171 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
-export function slideGeometry(value, turn, reading, width) {
+export const FLICK_VELOCITY_THRESHOLD = 0.0009
+export const FLICK_MIN_PROGRESS = 0.08
+export const SLIDE_PARALLAX_RATIO = 0.35
+export const SLIDE_UNDER_SHADE_MAX = 0.35
+export const SLIDE_OUTGOING_LIFT_MAX = 0.125
+export const SLIDE_SPRING_OMEGA = 18.0
+export const SLIDE_SPRING_SETTLE_EPSILON = 0.001
+const SLIDE_SPRING_MAX_DURATION_SEC = 0.65
+const FLICK_SAMPLE_WINDOW_MS = 100
+const FLICK_MIN_DT_MS = 8
+const FLICK_MAX_PAUSE_MS = 90
+const MAX_TOUCH_CLAIM_DELAY_MS = 650
+
+export function parseCSSColorLuma(css) {
+    if (typeof css !== 'string') return null
+    const raw = css.trim().toLowerCase()
+    if (!raw || raw === 'transparent' || raw === 'clear') return null
+    let r = null, g = null, b = null, a = 1
+    if (raw.startsWith('#')) {
+        const hex = raw.slice(1)
+        if (/^[0-9a-f]{3}$/.test(hex) || /^[0-9a-f]{4}$/.test(hex)) {
+            r = parseInt(hex[0] + hex[0], 16) / 255
+            g = parseInt(hex[1] + hex[1], 16) / 255
+            b = parseInt(hex[2] + hex[2], 16) / 255
+            if (hex.length === 4) a = parseInt(hex[3] + hex[3], 16) / 255
+        } else if (/^[0-9a-f]{6}$/.test(hex) || /^[0-9a-f]{8}$/.test(hex)) {
+            r = parseInt(hex.slice(0, 2), 16) / 255
+            g = parseInt(hex.slice(2, 4), 16) / 255
+            b = parseInt(hex.slice(4, 6), 16) / 255
+            if (hex.length === 8) a = parseInt(hex.slice(6, 8), 16) / 255
+        }
+    } else if (raw.startsWith('rgb(') || raw.startsWith('rgba(')) {
+        const inner = raw.slice(raw.indexOf('(') + 1, raw.lastIndexOf(')'))
+        const parts = inner.replace(/\//g, ' ').split(/[\s,]+/).filter(Boolean)
+        if (parts.length >= 3) {
+            const parseChan = s => s.endsWith('%') ? parseFloat(s) / 100 : parseFloat(s) / 255
+            r = parseChan(parts[0])
+            g = parseChan(parts[1])
+            b = parseChan(parts[2])
+            if (parts.length >= 4) {
+                a = parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3])
+            }
+        }
+    } else if (raw.startsWith('color(') && raw.endsWith(')')) {
+        const inner = raw.slice(6, -1).trim()
+        const slashParts = inner.split('/')
+        const tokens = slashParts[0].trim().split(/\s+/).filter(Boolean)
+        if (tokens.length >= 4 && (tokens[0] === 'srgb' || tokens[0] === 'display-p3')) {
+            const parseUnit = s => s.endsWith('%') ? parseFloat(s) / 100 : parseFloat(s)
+            r = parseUnit(tokens[1])
+            g = parseUnit(tokens[2])
+            b = parseUnit(tokens[3])
+            if (slashParts.length > 1) {
+                const alphaStr = slashParts[1].trim()
+                a = alphaStr.endsWith('%') ? parseFloat(alphaStr) / 100 : parseFloat(alphaStr)
+            }
+        }
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a) || a <= 0.01) {
+        return null
+    }
+    const cr = Math.max(0, Math.min(1, r))
+    const cg = Math.max(0, Math.min(1, g))
+    const cb = Math.max(0, Math.min(1, b))
+    return 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+}
+
+export function paperLiftStrength(luma) {
+    if (!Number.isFinite(luma)) return 0
+    if (luma <= 0.06) return SLIDE_OUTGOING_LIFT_MAX
+    if (luma >= 0.22) return 0
+    return SLIDE_OUTGOING_LIFT_MAX * ((0.22 - luma) / (0.22 - 0.06))
+}
+
+export function isNearBlackPaperLuma(luma) {
+    return Number.isFinite(luma) && luma < 0.08
+}
+
+export function slideGeometry(value, turn, reading, width, paperLiftMax = 0) {
     const progress = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
     const extent = Number.isFinite(width) ? Math.max(0, width) : 0
     const sign = reading === 'rtl' ? 1 : -1
+    const liftMax = Number.isFinite(paperLiftMax)
+        ? Math.max(0, Math.min(SLIDE_OUTGOING_LIFT_MAX, paperLiftMax))
+        : 0
     return {
         progress,
-        currentX: sign * extent * (turn === 1 ? progress : -0.15 * progress),
-        neighborX: sign * extent * (turn === 1 ? -0.15 * (1 - progress) : 1 - progress),
-        currentShade: turn === -1 ? 0.24 * progress : 0,
-        neighborShade: turn === 1 ? 0.24 * (1 - progress) : 0,
+        currentX: sign * extent * (turn === 1 ? progress : -SLIDE_PARALLAX_RATIO * progress),
+        neighborX: sign * extent * (turn === 1 ? -SLIDE_PARALLAX_RATIO * (1 - progress) : 1 - progress),
+        currentShade: turn === -1 ? SLIDE_UNDER_SHADE_MAX * progress : 0,
+        neighborShade: turn === 1 ? SLIDE_UNDER_SHADE_MAX * (1 - progress) : 0,
+        currentLift: liftMax * progress,
+        neighborLift: 0,
     }
+}
+
+export function edgeRubberBandOffset(value, turn, reading, width) {
+    const progress = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
+    const extent = Number.isFinite(width) ? Math.max(0, width) : 0
+    const sign = (reading === 'rtl' ? 1 : -1) * (turn === 1 ? 1 : -1)
+    return sign * extent * 0.14 * (1 - Math.exp(-progress * 3))
+}
+
+export function shouldCommitSlideDrag({ progress, velocity = 0 }) {
+    const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0
+    const speed = Number.isFinite(velocity) ? velocity : 0
+    if (speed >= FLICK_VELOCITY_THRESHOLD && clamped >= FLICK_MIN_PROGRESS) return true
+    if (speed <= -FLICK_VELOCITY_THRESHOLD) return false
+    return clamped >= 0.5
+}
+
+function clampedSpringInitialVelocitySec(delta, velocityPerMs) {
+    if (!Number.isFinite(delta) || delta === 0) return 0
+    if (velocityPerMs === null || velocityPerMs === undefined || !Number.isFinite(velocityPerMs)) return 0
+    const v0 = velocityPerMs * 1000
+    const limit = SLIDE_SPRING_OMEGA * delta
+    return delta > 0
+        ? Math.max(0, Math.min(limit, v0))
+        : Math.max(limit, Math.min(0, v0))
+}
+
+function springDisplacementRemaining(tauSec, absDelta, absV0) {
+    return (absDelta + (SLIDE_SPRING_OMEGA * absDelta - absV0) * tauSec) * Math.exp(-SLIDE_SPRING_OMEGA * tauSec)
+}
+
+export function settleDurationMs(start, end, velocity = 0) {
+    const delta = Number.isFinite(start) && Number.isFinite(end) ? end - start : 1
+    const absDelta = Math.min(1, Math.abs(delta))
+    if (absDelta <= SLIDE_SPRING_SETTLE_EPSILON) return 0
+    const absV0 = Math.abs(clampedSpringInitialVelocitySec(delta, velocity))
+    let lo = 0
+    let hi = SLIDE_SPRING_MAX_DURATION_SEC
+    if (springDisplacementRemaining(hi, absDelta, absV0) > SLIDE_SPRING_SETTLE_EPSILON) {
+        return Math.round(hi * 1000)
+    }
+    for (let i = 0; i < 20; i += 1) {
+        const mid = 0.5 * (lo + hi)
+        if (springDisplacementRemaining(mid, absDelta, absV0) > SLIDE_SPRING_SETTLE_EPSILON) {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return Math.round(hi * 1000)
+}
+
+export function settleProgress(t, start, end, velocity = null, duration = null) {
+    const clampedT = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 1
+    if (clampedT <= 0) return start
+    if (clampedT >= 1 || start === end) return end
+    const delta = end - start
+    const durationMs = Number.isFinite(duration) && duration > 0
+        ? duration
+        : settleDurationMs(start, end, velocity)
+    if (durationMs <= 0) return end
+    const totalSec = durationMs / 1000
+    const v0 = clampedSpringInitialVelocitySec(delta, velocity)
+    const coeffB = SLIDE_SPRING_OMEGA * delta - v0
+    const evalRaw = tau => end - (delta + coeffB * tau) * Math.exp(-SLIDE_SPRING_OMEGA * tau)
+    const endRaw = evalRaw(totalSec)
+    const span = endRaw - start
+    if (Math.abs(span) <= 1e-12) return end
+    const raw = evalRaw(clampedT * totalSec)
+    const normalized = (raw - start) / span
+    return start + delta * Math.max(0, Math.min(1, normalized))
 }
 
 export function pageTurnDirectionForSpine(bookDirection) {
@@ -158,7 +312,10 @@ export class LayeredPageTurnController {
         this.generation = 0
         this.progress = 0
         this.direction = 1
+        this._phase = 'idle'
         this.bind(renderer, this.lifetime.signal)
+        this.sideNavs = new Set(this.env.document?.querySelectorAll?.('.side-nav') ?? [])
+        for (const nav of this.sideNavs) this.bind(nav, this.lifetime.signal)
         renderer.addEventListener('document-committed', () => this.bindDocument(), { signal: this.lifetime.signal })
         // An unclaimed mouse press has no capture. Its release can land on
         // surrounding chrome instead of either reader input surface.
@@ -181,6 +338,10 @@ export class LayeredPageTurnController {
     width() { return Math.max(1, this.renderer.getBoundingClientRect().width) }
     selected() { return !!this.renderer.getContents()[0]?.doc?.getSelection()?.toString() }
     inputControl(target) {
+        if (this.sideNavs.size) {
+            const nav = target?.closest?.('.side-nav')
+            if (nav && this.sideNavs.has(nav)) return false
+        }
         return !!target?.closest?.('button, input, textarea, select, [contenteditable], video, audio')
     }
     capturePointer(target, pointerId) {
@@ -198,21 +359,55 @@ export class LayeredPageTurnController {
             }
         } catch (_error) {}
     }
-    point(event) {
-        const frame = event.target?.ownerDocument?.defaultView?.frameElement
+    point(event, pointer = null) {
+        const frame = event.target?.ownerDocument?.defaultView?.frameElement ?? null
+        if (frame && pointer && pointer.frame === frame) {
+            const translateX = Number(this.renderer?.currentSlideTopTranslateX) || 0
+            return { x: event.clientX + pointer.frameLeft0 + translateX, y: event.clientY + pointer.frameTop0 }
+        }
         const rect = frame?.getBoundingClientRect()
         return { x: event.clientX + (rect?.left ?? 0), y: event.clientY + (rect?.top ?? 0) }
     }
     pointerProgress(pointer, event) {
-        const sign = this.renderer.pageTurnDirection === 'rtl' ? 1 : -1
-        return pointer.base + sign * (this.point(event).x - pointer.x) / this.width()
+        const reading = pointer.reading ?? this.renderer.pageTurnDirection
+        const width = pointer.dragWidth ?? this.width()
+        const sign = reading === 'rtl' ? 1 : -1
+        return pointer.base + sign * (this.point(event, pointer).x - pointer.x) / width
+    }
+    recordDragSample(pointer, signed, timeStamp) {
+        if (!Number.isFinite(signed) || !Number.isFinite(timeStamp)) return
+        const samples = pointer.samples ?? (pointer.samples = [])
+        samples.push({ signed, time: timeStamp })
+        const cutoff = timeStamp - FLICK_SAMPLE_WINDOW_MS
+        while (samples.length > 2 && samples[0].time < cutoff) samples.shift()
+    }
+    releaseVelocity(pointer, releaseTime) {
+        const samples = pointer.samples
+        if (!samples || samples.length < 2 || !Number.isFinite(releaseTime)) return 0
+        const latest = samples.at(-1)
+        if (releaseTime - latest.time > FLICK_MAX_PAUSE_MS) return 0
+        const cutoff = releaseTime - FLICK_SAMPLE_WINDOW_MS
+        const trailingSign = Math.sign(latest.signed - samples[samples.length - 2].signed)
+        let startIdx = samples.length - 2
+        while (startIdx > 0 && samples[startIdx - 1].time >= cutoff) {
+            const stepSign = Math.sign(samples[startIdx].signed - samples[startIdx - 1].signed)
+            // Stop at a direction reversal so a forward drag followed by a
+            // reverse flick does not average out the reversal.
+            if (trailingSign !== 0 && stepSign !== 0 && stepSign !== trailingSign) break
+            startIdx--
+        }
+        const earliest = samples[startIdx]
+        const dt = latest.time - earliest.time
+        if (dt < FLICK_MIN_DT_MS || dt > FLICK_SAMPLE_WINDOW_MS * 2) return 0
+        const deltaProgress = (latest.signed - earliest.signed) * this.direction
+        return deltaProgress / dt
     }
     claimDrag(pointer, point, timeStamp) {
         if (pointer.claimed) return true
         const dx = point.x - pointer.x
         const dy = point.y - pointer.y
         if (Math.hypot(dx, dy) < 8) return false
-        if (timeStamp - pointer.time > 350 || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
+        if (timeStamp - pointer.time > MAX_TOUCH_CLAIM_DELAY_MS || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
             this.pointer = undefined
             return false
         }
@@ -223,13 +418,41 @@ export class LayeredPageTurnController {
             return false
         }
         if (this.committing || this.renderer.navigationInFlight) {
-            this.releasePointer()
+            // Defer claiming until the in-flight commit finishes instead of dropping
+            // the active touch (which would force the user to lift and swipe again).
+            pointer.x = point.x
+            pointer.y = point.y
+            pointer.time = timeStamp
             return false
         }
         // A fresh tap must still be able to activate its page control. Only
         // interrupt the painted pose when movement establishes a drag.
-        pointer.base = this.direction * this.progress
-        this.interrupt()
+        if (this.prepared?.nativeManaged === true && this.settling) {
+            if (this.settlingCommit) {
+                // Native settle is committing: preempt animation if still running and
+                // defer claiming until the commit finishes instead of cancelling it.
+                this.preemptSettleNow?.()
+                pointer.x = point.x
+                pointer.y = point.y
+                pointer.time = timeStamp
+                return false
+            }
+            // Native settle is bouncing back to 0 without streaming progress back to JS;
+            // reset the stale native turn so a rapid reversal starts cleanly from 0.
+            this.interrupt()
+            this.resetTurn()
+            pointer.base = 0
+        } else {
+            pointer.base = this.direction * this.progress
+            this.interrupt()
+        }
+        pointer.dragWidth = this.width()
+        pointer.reading = this.renderer.pageTurnDirection
+        // Only seed from pointerdown when movement began immediately; a rested
+        // thumb starts velocity tracking from its first real move sample.
+        pointer.samples = timeStamp - pointer.time <= FLICK_SAMPLE_WINDOW_MS
+            ? [{ signed: pointer.base, time: pointer.time }]
+            : []
         pointer.claimed = true
         pointer.awaitDragRelease = guardDragClick(pointer, this.env)
         this.capturePointer(pointer.target, pointer.id)
@@ -240,10 +463,10 @@ export class LayeredPageTurnController {
             this.env.__manabiTimelineMark?.('slideDrag.end', { terminal, progress: this.progress, commitRequested })
         }
     }
-    settle(commit) {
+    settle(commit, velocity = 0, options = {}) {
         // Pointer/wheel listeners have no caller to receive a navigation error.
         // finish publishes it; explicit turn() callers also receive rejection.
-        void this.finish(commit).catch(() => {})
+        void this.finish(commit, options, velocity).catch(() => {})
     }
     bindDocument() {
         const previousDoc = this.boundDocument
@@ -251,7 +474,10 @@ export class LayeredPageTurnController {
         if (doc === previousDoc) return
         this.documentEvents?.abort()
         this.documentEvents = new AbortController()
-        if (previousDoc !== doc && this.pointer?.surface === previousDoc) this.releasePointer()
+        if (previousDoc && previousDoc !== doc && this.pointer?.surface === previousDoc) {
+            if (this.pointer.claimed) this.cancel()
+            else this.releasePointer()
+        }
         this.boundDocument = doc
         if (doc) {
             const previous = doc.documentElement.style.touchAction
@@ -273,22 +499,30 @@ export class LayeredPageTurnController {
                 return
             }
             if (!event.isPrimary) return
-            if (event.button !== 0 || this.explicitTurn || this.committing || this.renderer.scrolled || this.renderer.navigationInFlight
+            if (event.button !== 0 || this.explicitTurn || this.renderer.scrolled
                 || this.inputControl(event.target) || this.selected()
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             // Mouse text drags remain native; margins can turn the page.
             if (event.pointerType === 'mouse' && target.nodeType === 9) return
-            const point = this.point(event)
+            const frame = event.target?.ownerDocument?.defaultView?.frameElement ?? null
+            const frameRect = frame?.getBoundingClientRect?.()
+            const translateX = Number(this.renderer?.currentSlideTopTranslateX) || 0
+            const frameLeft0 = (frameRect?.left ?? 0) - translateX
+            const frameTop0 = frameRect?.top ?? 0
+            const point = { x: event.clientX + (frameRect?.left ?? 0), y: event.clientY + (frameRect?.top ?? 0) }
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp,
                 claimed: false, target: event.target, type: event.pointerType, surface: target,
+                frame, frameLeft0, frameTop0,
                 scrollPath: event.pointerType === 'touch' && target.nodeType === 9 ? event.composedPath() : null }
         }, { signal })
         target.addEventListener('pointermove', event => {
             const pointer = this.pointer
             if (!pointer || pointer.id !== event.pointerId
-                || !this.claimDrag(pointer, this.point(event), event.timeStamp)) return
+                || !this.claimDrag(pointer, this.point(event, pointer), event.timeStamp)) return
             event.preventDefault()
-            this.move(this.pointerProgress(pointer, event))
+            const signed = this.pointerProgress(pointer, event)
+            this.recordDragSample(pointer, signed, event.timeStamp)
+            this.move(signed, { isTouch: pointer.type === 'touch' })
         }, { signal, passive: false })
         target.addEventListener('pointerup', event => {
             const pointer = this.pointer
@@ -296,15 +530,32 @@ export class LayeredPageTurnController {
             this.releasePointer()
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
-                this.move(this.pointerProgress(pointer, event))
-                const commit = this.progress >= 0.5
+                // Ignore sub-2px lift-off jitter so a paused finger does not
+                // defeat the pause guard.
+                const signed = this.pointerProgress(pointer, event)
+                const lastSample = pointer.samples?.at(-1)
+                if (!lastSample || Math.abs(signed - lastSample.signed) > 0.005) {
+                    this.recordDragSample(pointer, signed, event.timeStamp)
+                }
+                const isTouch = pointer.type === 'touch'
+                this.move(signed, { isTouch })
+                const velocity = this.releaseVelocity(pointer, event.timeStamp)
+                const commit = shouldCommitSlideDrag({ progress: this.progress, velocity })
                 this.traceTouchDragEnd(pointer, event.type, commit)
-                this.settle(commit)
+                this.settle(commit, velocity, isTouch ? { __fromTouch: true } : {})
             }
         }, { signal })
         const cancelOwnedPointer = event => {
             const pointer = this.pointer
             if (pointer?.id !== event.pointerId) return
+            // When the native iOS passive touch tracker owns an active touch slide,
+            // it drives movement and cancellation directly from UIKit touchesCancelled.
+            if (pointer.type === 'touch' && pointer.claimed && this.prepared?.nativeManaged === true) {
+                if (event.type === 'lostpointercapture') return
+                this.releasePointer()
+                this.settle(false, 0, { __fromTouch: true, __forceNativeFinish: true })
+                return
+            }
             this.traceTouchDragEnd(pointer, event.type)
             this.cancel()
         }
@@ -331,7 +582,7 @@ export class LayeredPageTurnController {
             // WebKit can start the outer scroll view despite touch-action and
             // pointermove cancellation. Use the same axis lock here because a
             // touchmove can arrive before its corresponding pointermove.
-            if (this.claimDrag(pointer, this.point(touch), event.timeStamp)) event.preventDefault()
+            if (this.claimDrag(pointer, this.point(touch, pointer), event.timeStamp)) event.preventDefault()
         }, { signal, passive: false })
         const clearTouch = event => {
             if (event.touches.length === 0) touchIdentifier = undefined
@@ -348,39 +599,121 @@ export class LayeredPageTurnController {
             if (nestedScrollOwnsInput(event.composedPath(), this.renderer.getContents()[0]?.doc,
                 event.deltaX, event.deltaY)) return
             event.preventDefault()
-            this.interrupt()
+            if (this.prepared?.nativeManaged === true && this.settling) {
+                // Ignore trackpad inertia events while a committed native slide is
+                // settling; if settling back to 0 (cancel), reset cleanly for a fresh swipe.
+                if (this.settlingCommit) return
+                this.interrupt()
+                this.resetTurn()
+            } else {
+                this.interrupt()
+            }
             this.move(this.direction * this.progress + delta / this.width())
             this.env.clearTimeout(this.wheelTimer)
-            this.wheelTimer = this.env.setTimeout(() => this.settle(this.progress >= 0.5), 180)
+            if (this.progress >= 1 && this.prepared?.rubberBand !== true) {
+                // Commit immediately at full travel instead of waiting out trailing trackpad inertia.
+                this.settle(true, 0)
+            } else {
+                this.wheelTimer = this.env.setTimeout(() => this.settle(this.progress >= 0.5), 180)
+            }
         }, { signal, passive: false })
     }
-    move(signed) {
+    move(signed, { isTouch = false } = {}) {
         const direction = signed < 0 ? -1 : 1
         if (direction !== this.direction) this.resetTurn()
         this.direction = direction
         this.progress = Math.min(1, Math.abs(signed))
         if (!this.pending && !this.prepared) {
-            const generation = this.generation
-            this.pending = Promise.resolve(this.renderer.preparePageTurn(direction)).then(turn => {
-                if (generation !== this.generation) { turn?.cancel(); return null }
-                this.prepared = turn
-                turn?.update(this.progress)
-                return turn
-            }).catch(error => {
-                if (generation === this.generation) {
-                    this.cancel()
-                    this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
-                }
-                return null
-            })
+            const prepMeta = { isTouch, progress: this.progress }
+            const syncTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
+            if (syncTurn) {
+                this.prepared = syncTurn
+            } else {
+                const generation = this.generation
+                let pendingPromise
+                pendingPromise = Promise.resolve(this.renderer.preparePageTurn(direction, prepMeta)).then(turn => {
+                    if (this.pending === pendingPromise) this.pending = undefined
+                    if (generation !== this.generation) { turn?.cancel(); return null }
+                    this.prepared = turn
+                    turn?.update(this.progress, { isTouch })
+                    return turn
+                }).catch(error => {
+                    if (this.pending === pendingPromise) this.pending = undefined
+                    if (generation === this.generation) {
+                        this.cancel()
+                        this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
+                    }
+                    return null
+                })
+                this.pending = pendingPromise
+            }
         }
-        this.prepared?.update(this.progress)
+        if (this.prepared) {
+            const updated = this.prepared.update(this.progress, { isTouch })
+            if (updated === false) {
+                const targetProgress = this.progress
+                this.resetTurn()
+                this.direction = direction
+                this.progress = targetProgress
+                const prepMeta = { isTouch, progress: this.progress }
+                const retryTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
+                if (retryTurn) {
+                    this.prepared = retryTurn
+                    this.prepared.update(this.progress, { isTouch })
+                } else {
+                    const generation = this.generation
+                    let pendingPromise
+                    pendingPromise = Promise.resolve(this.renderer.preparePageTurn(direction, prepMeta)).then(turn => {
+                        if (this.pending === pendingPromise) this.pending = undefined
+                        if (generation !== this.generation) { turn?.cancel(); return null }
+                        this.prepared = turn
+                        turn?.update(this.progress, { isTouch })
+                        return turn
+                    }).catch(error => {
+                        if (this.pending === pendingPromise) this.pending = undefined
+                        if (generation === this.generation) {
+                            this.cancel()
+                            this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
+                        }
+                        return null
+                    })
+                    this.pending = pendingPromise
+                }
+            }
+        } else if (this.pending) this.renderer.paintPendingPageTurn?.(direction, this.progress)
+    }
+    get phase() { return this._phase }
+    get committing() { return this._phase === 'committing' }
+    get settling() {
+        return this._phase === 'settling-pending'
+            || this._phase === 'settling-cancel'
+            || this._phase === 'settling-commit'
+    }
+    get settlingCommit() { return this._phase === 'settling-commit' }
+    #beginSettlePhase() {
+        if (this._phase !== 'idle') return false
+        this._phase = 'settling-pending'
+        return true
+    }
+    #classifySettlePhase(shouldCommit) {
+        if (!this.settling) return
+        this._phase = shouldCommit ? 'settling-commit' : 'settling-cancel'
+    }
+    #beginCommitPhase() {
+        this._phase = 'committing'
+    }
+    #clearSettlePhase() {
+        if (this.settling) this._phase = 'idle'
+    }
+    #finishTurnPhase() {
+        this._phase = 'idle'
     }
     interrupt() {
         this.env.cancelAnimationFrame(this.frame)
         this.env.clearTimeout(this.wheelTimer)
         this.animation = (this.animation ?? 0) + 1
-        this.settling = false
+        this.#clearSettlePhase()
+        this.preemptSettleNow = null
         this.resolvePendingFinish?.(null)
         this.resolvePendingFinish = null
         // Once the renderer starts its transaction, cancelling the visual
@@ -404,12 +737,11 @@ export class LayeredPageTurnController {
         this.explicitTurn = true
         try {
             this.move(direction * 0.001)
-            return await this.finish(true, options)
+            return await this.finish(true, options, null)
         } finally { this.explicitTurn = false }
     }
-    async finish(commit, options = {}) {
-        if (this.settling || this.committing) return false
-        this.settling = true
+    async finish(commit, options = {}, velocity = null) {
+        if (!this.#beginSettlePhase()) return false
         const generation = this.generation
         const animation = this.animation = (this.animation ?? 0) + 1
         this.env.clearTimeout(this.wheelTimer)
@@ -421,9 +753,52 @@ export class LayeredPageTurnController {
         this.resolvePendingFinish = null
         if (!prepared) { this.cancel(); return false }
         const start = this.progress
-        const end = commit ? 1 : 0
-        const reduced = prepared.instant === true || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches
-        const started = this.env.performance.now()
+        const shouldCommit = commit && prepared.rubberBand !== true
+        this.#classifySettlePhase(shouldCommit)
+        const fromTouch = options?.__fromTouch === true
+        const forceNativeFinish = options?.__forceNativeFinish === true
+        const cleanOptions = (fromTouch || forceNativeFinish) ? { ...options } : options
+        if (fromTouch) delete cleanOptions.__fromTouch
+        if (forceNativeFinish) delete cleanOptions.__forceNativeFinish
+        if (prepared.nativeManaged === true && typeof prepared.awaitNativeFinish === 'function') {
+            this.preemptSettleNow = () => { prepared.preemptNativeSettle?.() }
+            let enteredCommit = false
+            try {
+                return await prepared.awaitNativeFinish({
+                    commit: shouldCommit,
+                    velocity,
+                    fromTouch,
+                    force: forceNativeFinish,
+                    options: cleanOptions,
+                    onCommitStart: () => {
+                        if (generation !== this.generation) return
+                        enteredCommit = true
+                        this.#beginCommitPhase()
+                        this.preemptSettleNow = null
+                    },
+                })
+            } catch (error) {
+                this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
+                throw error
+            } finally {
+                this.preemptSettleNow = null
+                if (generation === this.generation) {
+                    this.resetTurn()
+                    this.#finishTurnPhase()
+                } else if (enteredCommit && this.committing) {
+                    this.#finishTurnPhase()
+                }
+            }
+        }
+        const end = shouldCommit ? 1 : 0
+        const duration = settleDurationMs(start, end, velocity)
+        const reduced = prepared.instant === true
+            || duration <= 0
+            || (prepared.rubberBand === true && start <= 0.01)
+            || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches
+        const queuedAt = this.env.performance.now()
+        let started = null
+        let preempted = false
         return new Promise((resolve, reject) => {
             this.resolveFinish = resolve
             const step = async now => {
@@ -431,16 +806,30 @@ export class LayeredPageTurnController {
                 let finished = false
                 let commitStarted = false
                 try {
-                    const t = reduced || this.env.document.hidden ? 1 : Math.min(1, (now - started) / 220)
-                    this.progress = start + (end - start) * (1 - (1 - t) ** 3)
+                    if (started === null) {
+                        const dt = now - queuedAt
+                        if (dt >= 0 && dt <= 34) {
+                            started = now - Math.min(16.67, Math.max(8.33, dt))
+                        } else if (dt < 0) {
+                            started = now
+                        } else {
+                            started = queuedAt
+                        }
+                    }
+                    const t = reduced || preempted || this.env.document.hidden
+                        ? 1
+                        : Math.min(1, Math.max(0, (now - started) / duration))
+                    this.progress = settleProgress(t, start, end, velocity, duration)
                     if (prepared.update(this.progress) === false) {
                         finished = true
                         resolve(false)
                     } else if (t < 1) this.frame = this.env.requestAnimationFrame(step)
                     else {
                         finished = true
-                        this.committing = commitStarted = commit
-                        resolve(commit ? await prepared.commit(options) : false)
+                        commitStarted = shouldCommit
+                        if (shouldCommit) this.#beginCommitPhase()
+                        this.preemptSettleNow = null
+                        resolve(shouldCommit ? await prepared.commit(cleanOptions) : false)
                     }
                 } catch (error) {
                     finished = true
@@ -451,13 +840,30 @@ export class LayeredPageTurnController {
                     else resolve(false)
                 } finally {
                     if (finished) {
-                        this.committing = false
-                        if (generation === this.generation) this.resetTurn()
+                        this.preemptSettleNow = null
+                        if (generation === this.generation) {
+                            this.resetTurn()
+                            this.#finishTurnPhase()
+                        } else if (commitStarted && this.committing) {
+                            this.#finishTurnPhase()
+                        }
                     }
                 }
             }
+            this.preemptSettleNow = () => {
+                if (preempted || !this.settling || this.committing) return
+                preempted = true
+            }
             this.frame = this.env.requestAnimationFrame(step)
         })
+    }
+    preemptSettle() {
+        if (!this.settling || this.committing) return false
+        if (typeof this.preemptSettleNow === 'function') {
+            this.preemptSettleNow()
+            return true
+        }
+        return false
     }
     resetTurn() {
         this.generation += 1

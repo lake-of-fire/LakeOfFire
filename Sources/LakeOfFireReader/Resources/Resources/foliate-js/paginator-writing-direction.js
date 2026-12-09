@@ -15,6 +15,11 @@ export const writingDirectionInputsForDocument = (
         foliateWritingMode: body.getAttribute('data-mnb-foliate-writing-mode') ?? null,
         bodyHasVerticalClass: body.classList?.contains?.('reader-vertical-writing') === true,
         rootHasVrtlClass: documentElement.classList?.contains?.('vrtl') === true,
+        rootHasExplicitDirectionClass:
+            documentElement.classList?.contains?.('vrtl') === true
+            || documentElement.classList?.contains?.('vltr') === true
+            || documentElement.classList?.contains?.('hltr') === true
+            || documentElement.classList?.contains?.('hrtl') === true,
         bodyStyleWritingMode: bodyStyle.match(/writing-mode\s*:\s*([^;]+)/i)?.[1]?.trim?.() ?? null,
         rootStyleWritingMode: rootStyle.match(/writing-mode\s*:\s*([^;]+)/i)?.[1]?.trim?.() ?? null,
         bootstrapWritingMode: bootstrapText.match(/writing-mode\s*:\s*([^;]+)/i)?.[1]?.trim?.() ?? null,
@@ -32,6 +37,7 @@ export const documentHasLocalWritingDirectionSignal = (doc, observed = globalThi
         || inputs.foliateWritingMode
         || inputs.bodyHasVerticalClass
         || inputs.rootHasVrtlClass
+        || inputs.rootHasExplicitDirectionClass
         || inputs.bodyStyleWritingMode
         || inputs.rootStyleWritingMode
         || inputs.bootstrapWritingMode

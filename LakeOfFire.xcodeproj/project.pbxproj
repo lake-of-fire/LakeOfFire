@@ -10,6 +10,7 @@
 		00B5D3375C5A61D2C91460BD /* BookmarkButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4247D696DAB79A25C0D191BD /* BookmarkButton.swift */; };
 		01C8CB8BA73EF164A1D25A3C /* ReaderContentCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = D902C989E0E7F0D7A199EF72 /* ReaderContentCell.swift */; };
 		01EFDA9F827E56F28B89A8F5 /* String+StrippingHTML.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7864C63653918DC62961A70B /* String+StrippingHTML.swift */; };
+		02EA8B118472F1DBF8E34EED /* DebouncedOnChange.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = DD892CD97F506B30609A2CFA /* DebouncedOnChange.framework */; };
 		02F6DB915875489675BEE0C4 /* Archive+Data.swift in Sources */ = {isa = PBXBuildFile; fileRef = B885C5D3CABCD8999BB380AF /* Archive+Data.swift */; };
 		0444EA5C50C87D43827B918D /* ReaderFileURLSchemeHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93F5F5CC64BBF7FE53837251 /* ReaderFileURLSchemeHandler.swift */; };
 		0612E047238F89654ED31234 /* libLakeOfFireCore.a in Dependencies */ = {isa = PBXBuildFile; fileRef = BA3C8838F519FBAA54C13599 /* libLakeOfFireCore.a */; };
@@ -111,6 +112,7 @@
 		716CFBA789416BC4123C7800 /* libLakeOfFireCore.a in Dependencies */ = {isa = PBXBuildFile; fileRef = BA3C8838F519FBAA54C13599 /* libLakeOfFireCore.a */; };
 		744588F3F8042D1985945E50 /* WebFeedButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = C257921AF7AD599679F761F7 /* WebFeedButton.swift */; };
 		749F15F847BC15A8A7FFCAD0 /* Collections.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C61C089C1B653DE60FEEFBE1 /* Collections.framework */; };
+		74DDFA8F962056FB207955DB /* FeedKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5126A6F6B4DB514C3874C507 /* FeedKit.framework */; };
 		780F7EA475E4BF038CDB59EF /* libLakeOfFireContent.a in Dependencies */ = {isa = PBXBuildFile; fileRef = 3956EAD702E8250461971C1F /* libLakeOfFireContent.a */; };
 		793E22245AC31BCA04D92EAF /* Feed Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = E58665BB5C4CA1B4D6F5B559 /* Feed Models.swift */; };
 		7B4D92915A36D2E6FF70FB0D /* OPDSSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AA2729664E7B820C30DACA8 /* OPDSSupport.swift */; };
@@ -132,7 +134,6 @@
 		85FCF04F84F676E948878ABB /* LibraryFeedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDF670F54377EEB0720CA648 /* LibraryFeedView.swift */; };
 		8727866394456193176A54E7 /* YouTubeAdBlockUserScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FE045814BB20B76DE1F0FA1 /* YouTubeAdBlockUserScript.swift */; };
 		87AC8179EDD92C03E10BA186 /* Pow.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = 0ACFBB587A7997D2F15BBE19 /* Pow.framework */; };
-		8859D5406C983322DC02306A /* FeedKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F135F49810E7BF5364256A32 /* FeedKit.xcframework */; };
 		886875934EA3841C5B5E231D /* SwiftUIDownloads.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = F0EE620C1E15346F9A00D8EE /* SwiftUIDownloads.framework */; };
 		888A159F1C7F492ADB84ECCA /* ParseData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89514077A2D3DFC4E370326C /* ParseData.swift */; };
 		89133F99D9FE053692F8034B /* libJapaneseLanguageTools.a in Dependencies */ = {isa = PBXBuildFile; fileRef = 0F9C33E6F42DE554CC16A86A /* libJapaneseLanguageTools.a */; };
@@ -150,7 +151,6 @@
 		92E2D2F3905464F179DDF5AD /* SwiftUIDownloads.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = F0EE620C1E15346F9A00D8EE /* SwiftUIDownloads.framework */; };
 		94C80569CB911AF220273CA1 /* ReaderSelectionErrorPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47647F80C16A74BB11D2A31D /* ReaderSelectionErrorPolicy.swift */; };
 		962DF9E0C222801BC6B59F28 /* libLakeOfFireAdblock.a in Dependencies */ = {isa = PBXBuildFile; fileRef = 497C719B89832F484459EAB5 /* libLakeOfFireAdblock.a */; };
-		9671CA3480A310F31F611EE6 /* FeedKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F135F49810E7BF5364256A32 /* FeedKit.xcframework */; };
 		9698ECA908D8785FCB9C32FC /* URL+ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE1C1D617EC7AA8E290627A /* URL+ReaderView.swift */; };
 		979580DF06189621CF7CB131 /* Resources in Resources */ = {isa = PBXBuildFile; fileRef = 5167C1FBA25B7CF518F65926 /* Resources */; };
 		993045C9816D79E9C2785E47 /* ReaderFileManagerSetupModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21B11E43A2FD82E69D4CC4A3 /* ReaderFileManagerSetupModifier.swift */; };
@@ -182,6 +182,7 @@
 		BEFAF783D5FE9D30073339FE /* ReaderEBookSnapshotFingerprint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87EE04F1E9FEB8387CFB5F4D /* ReaderEBookSnapshotFingerprint.swift */; };
 		C156AEFFF4E87E82F7D397E3 /* ReaderConsoleLogsUserScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30A1DAE8ED246385CD7967D4 /* ReaderConsoleLogsUserScript.swift */; };
 		C185DF1F738CADE792650197 /* libLakeOfFireContent.a in Dependencies */ = {isa = PBXBuildFile; fileRef = 3956EAD702E8250461971C1F /* libLakeOfFireContent.a */; };
+		C2834BC078C20466B63C4D4F /* ReaderSVGImageReadinessBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06BACF3F9661DF4A3962FD9D /* ReaderSVGImageReadinessBridge.swift */; };
 		C2FF6FF353F4D8A768546D91 /* SwiftUtilities.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = 7CFA40FAA3716E54AC2D2750 /* SwiftUtilities.framework */; };
 		C30830A9C642B3EFE724D14A /* ReaderContentHorizontalList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61E59AC8F43CB9A301471ABB /* ReaderContentHorizontalList.swift */; };
 		C3E914F2969FAAD012F6790B /* ReaderViewModelActor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F747D237C65559FEC763B4B0 /* ReaderViewModelActor.swift */; };
@@ -224,6 +225,7 @@
 		E9A5FBE5A9EE1B46BC1642B5 /* OPML.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = 20D77CA7B347A9568C453FE8 /* OPML.framework */; };
 		EB6837B009027A5B466E2591 /* libLakeOfFireContent.a in Dependencies */ = {isa = PBXBuildFile; fileRef = 3956EAD702E8250461971C1F /* libLakeOfFireContent.a */; };
 		EB9A5589A44F98BDE3DA8616 /* ReaderImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 478B7F7FF550E7549BDC8459 /* ReaderImage.swift */; };
+		ED2DB4BADE2FDBB351C33C48 /* FeedKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5126A6F6B4DB514C3874C507 /* FeedKit.framework */; };
 		ED786D9E19DD9A9A419F258E /* ExpandableText.framework in Dependencies */ = {isa = PBXBuildFile; fileRef = 2D1235D7683CF901922B01A2 /* ExpandableText.framework */; };
 		EE18294F8009B8E0A5729DC5 /* ReaderFileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C862B081B81E9DCD4CC5E9 /* ReaderFileManager.swift */; };
 		EEAAA647CD83080360D5EB6C /* LibraryCategoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E5090C3B0565E597051BF78 /* LibraryCategoryView.swift */; };
@@ -521,6 +523,7 @@
 			dstSubfolderSpec = 16;
 			files = (
 				19AE9D394A65661F7F599AEE /* BigSyncKit.framework in Dependencies */,
+				02EA8B118472F1DBF8E34EED /* DebouncedOnChange.framework in Dependencies */,
 				ED786D9E19DD9A9A419F258E /* ExpandableText.framework in Dependencies */,
 				89133F99D9FE053692F8034B /* libJapaneseLanguageTools.a in Dependencies */,
 				847D1840A086D6418AFFBF4B /* LakeImage.framework in Dependencies */,
@@ -768,6 +771,7 @@
 
 /* Begin PBXFileReference section */
 		02BAC1AB3EDE760672F464A5 /* ContentCategoryButtons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCategoryButtons.swift; sourceTree = "<group>"; };
+		06BACF3F9661DF4A3962FD9D /* ReaderSVGImageReadinessBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSVGImageReadinessBridge.swift; sourceTree = "<group>"; };
 		07A1BD7B47F1692DFE646B77 /* YoutubeAdSkipUserScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YoutubeAdSkipUserScript.swift; sourceTree = "<group>"; };
 		08203A9F2F6D678C8517DD04 /* EbookPackageSessionEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EbookPackageSessionEnvironment.swift; sourceTree = "<group>"; };
 		08918BBF79DD68BDC46284B8 /* ReaderEBookZIPDirectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderEBookZIPDirectory.swift; sourceTree = "<group>"; };
@@ -834,6 +838,7 @@
 		4E12213CF1250504A9D195A1 /* Bookmark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bookmark.swift; sourceTree = "<group>"; };
 		4E18D0EF549BDEF032346A8D /* EbookURLSchemeHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EbookURLSchemeHandler.swift; sourceTree = "<group>"; };
 		50AB1CB0EB83EF2748B8F2DB /* ReaderEBookDirectorySnapshotArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderEBookDirectorySnapshotArchive.swift; sourceTree = "<group>"; };
+		5126A6F6B4DB514C3874C507 /* FeedKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = FeedKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		5167C1FBA25B7CF518F65926 /* Resources */ = {isa = PBXFileReference; path = Resources; sourceTree = "<group>"; };
 		5519821697984EAE0D645574 /* ReaderContentTextIngestion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderContentTextIngestion.swift; sourceTree = "<group>"; };
 		555FB666591E0A35784F8676 /* LibraryScriptFormSections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryScriptFormSections.swift; sourceTree = "<group>"; };
@@ -941,7 +946,6 @@
 		EF6A0734E99A7B2798C748C6 /* ReaderContentSelectionHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderContentSelectionHandoff.swift; sourceTree = "<group>"; };
 		EFD17083FF00574998607393 /* EbookHTMLResponseMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EbookHTMLResponseMetadata.swift; sourceTree = "<group>"; };
 		F0EE620C1E15346F9A00D8EE /* SwiftUIDownloads.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = SwiftUIDownloads.framework; sourceTree = BUILT_PRODUCTS_DIR; };
-		F135F49810E7BF5364256A32 /* FeedKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = FeedKit.xcframework; path = /Users/alex/.cache/tuist/Binaries/449d4add7eecc6442117a1bc0ee85106417d8601d23d2afb583b9753c1b13e4e/FeedKit.xcframework; sourceTree = "<absolute>"; };
 		F16024B793962C7E13A53B8C /* SwiftUIWebView.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = SwiftUIWebView.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		F2EF167FD61F0E4955E7FDB8 /* OrderedCollections.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = OrderedCollections.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		F59DCA22F6A9A89879058FFA /* SwiftCloudDrive.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = SwiftCloudDrive.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -1004,9 +1008,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				749F15F847BC15A8A7FFCAD0 /* Collections.framework in Frameworks */,
+				74DDFA8F962056FB207955DB /* FeedKit.framework in Frameworks */,
 				E1F101FA7F9EE76D00622B10 /* RealmSwift.framework in Frameworks */,
 				9D5B3F32C3B9FABF9B0333B5 /* ZIPFoundation.framework in Frameworks */,
-				9671CA3480A310F31F611EE6 /* FeedKit.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1014,8 +1018,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ED2DB4BADE2FDBB351C33C48 /* FeedKit.framework in Frameworks */,
 				50E8C51C79DF640151744F19 /* RealmSwift.framework in Frameworks */,
-				8859D5406C983322DC02306A /* FeedKit.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1128,6 +1132,7 @@
 				0EEF283122777FC51A7DAFF9 /* ReaderReadAloudController.swift */,
 				47647F80C16A74BB11D2A31D /* ReaderSelectionErrorPolicy.swift */,
 				355678653CC5882AE9C4748C /* ReaderSettings.swift */,
+				06BACF3F9661DF4A3962FD9D /* ReaderSVGImageReadinessBridge.swift */,
 				D9A9E2BDEC10079CE6CED146 /* ReaderToastBar.swift */,
 				96D232EF9DFC289EF1F9D2B6 /* ReaderToastsView.swift */,
 				FC691A7B2C1B4EC4D266E3A2 /* ReaderUnhandledTapUserScript.swift */,
@@ -1137,14 +1142,6 @@
 				7864C63653918DC62961A70B /* String+StrippingHTML.swift */,
 			);
 			path = Reader;
-			sourceTree = "<group>";
-		};
-		36803370BA380483361E6044 /* Cache */ = {
-			isa = PBXGroup;
-			children = (
-				F135F49810E7BF5364256A32 /* FeedKit.xcframework */,
-			);
-			name = Cache;
 			sourceTree = "<group>";
 		};
 		573E593243F99838A523F7FF /* LakeOfFireContentUI */ = {
@@ -1299,6 +1296,7 @@
 				DD892CD97F506B30609A2CFA /* DebouncedOnChange.framework */,
 				2D1235D7683CF901922B01A2 /* ExpandableText.framework */,
 				44214EC7D4875D6794B8842B /* FaviconFinder.framework */,
+				5126A6F6B4DB514C3874C507 /* FeedKit.framework */,
 				9C70D45904D4F0928CCAC4EE /* FilePicker.framework */,
 				0A07E441969025DDD60958D1 /* LakeImage.framework */,
 				5DC479A0C6C95A826B5E7C9C /* LakeKit.framework */,
@@ -1367,7 +1365,6 @@
 			children = (
 				9C8F3949A2A0930CDC25DF0B /* Products */,
 				883F9DAE286C43244573BE08 /* Project */,
-				36803370BA380483361E6044 /* Cache */,
 			);
 			sourceTree = "<group>";
 		};
@@ -2101,6 +2098,7 @@
 				8F83E3E0D028AB91C912C310 /* ReaderModeButton.swift in Sources */,
 				09C951CAF82A49704471FAF9 /* ReaderModeViewModel.swift in Sources */,
 				3F29F546721AACD744E56365 /* ReaderReadAloudController.swift in Sources */,
+				C2834BC078C20466B63C4D4F /* ReaderSVGImageReadinessBridge.swift in Sources */,
 				94C80569CB911AF220273CA1 /* ReaderSelectionErrorPolicy.swift in Sources */,
 				80E05426241473182B1338A2 /* ReaderSettings.swift in Sources */,
 				6ACF6EE4F619ED0BEE29F134 /* ReaderToastBar.swift in Sources */,
@@ -2425,16 +2423,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2446,12 +2447,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireAdblock-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireAdblock-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireAdblock;
 				PRODUCT_NAME = LakeOfFireAdblock;
@@ -2536,7 +2558,6 @@
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				"ONLY_ACTIVE_ARCH[sdk=iphonesimulator*]" = YES;
-				OTHER_SWIFT_FLAGS = "$(inherited)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = (
 					"$(inherited)",
@@ -2554,16 +2575,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2575,12 +2599,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireCore-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireCore-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireCore;
 				PRODUCT_NAME = LakeOfFireCore;
@@ -2607,16 +2652,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2628,12 +2676,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContentUI-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContentUI-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireContentUI;
 				PRODUCT_NAME = LakeOfFireContentUI;
@@ -2656,16 +2725,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2677,12 +2749,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContentUI-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContentUI-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireContentUI;
 				PRODUCT_NAME = LakeOfFireContentUI;
@@ -2709,16 +2802,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2730,12 +2826,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireWeb-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireWeb-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireWeb;
 				PRODUCT_NAME = LakeOfFireWeb;
@@ -2762,16 +2879,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2783,12 +2903,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireFiles-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireFiles-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireFiles;
 				PRODUCT_NAME = LakeOfFireFiles;
@@ -2833,22 +2974,21 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				EXECUTABLE_PREFIX = lib;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/../../../../../../../../../../../.cache/tuist/Binaries/449d4add7eecc6442117a1bc0ee85106417d8601d23d2afb583b9753c1b13e4e",
-				);
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2860,12 +3000,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContent-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContent-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PACKAGE_RESOURCE_BUNDLE_NAME = LakeOfFire_LakeOfFireContent;
 				PACKAGE_RESOURCE_TARGET_KIND = regular;
@@ -2895,16 +3056,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2916,12 +3080,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireAdblock-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireAdblock-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireAdblock;
 				PRODUCT_NAME = LakeOfFireAdblock;
@@ -2942,22 +3127,21 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				EXECUTABLE_PREFIX = lib;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/../../../../../../../../../../../.cache/tuist/Binaries/449d4add7eecc6442117a1bc0ee85106417d8601d23d2afb583b9753c1b13e4e",
-				);
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2969,12 +3153,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContent-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireContent-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PACKAGE_RESOURCE_BUNDLE_NAME = LakeOfFire_LakeOfFireContent;
 				PACKAGE_RESOURCE_TARGET_KIND = regular;
@@ -3058,6 +3263,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				"ONLY_ACTIVE_ARCH[sdk=iphonesimulator*]" = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRIP_INSTALLED_PRODUCT = NO;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = (
 					"$(inherited)",
 					SWIFT_PACKAGE,
@@ -3075,16 +3281,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3096,12 +3305,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireReader-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireReader-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PACKAGE_RESOURCE_BUNDLE_NAME = LakeOfFire_LakeOfFireReader;
 				PACKAGE_RESOURCE_TARGET_KIND = regular;
@@ -3158,16 +3388,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3179,12 +3412,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireCore-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireCore-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireCore;
 				PRODUCT_NAME = LakeOfFireCore;
@@ -3235,16 +3489,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3256,12 +3513,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireFiles-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireFiles-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireFiles;
 				PRODUCT_NAME = LakeOfFireFiles;
@@ -3320,16 +3598,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3341,12 +3622,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireReader-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireReader-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PACKAGE_RESOURCE_BUNDLE_NAME = LakeOfFire_LakeOfFireReader;
 				PACKAGE_RESOURCE_TARGET_KIND = regular;
@@ -3374,22 +3676,21 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				EXECUTABLE_PREFIX = lib;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/../../../../../../../../../../../.cache/tuist/Binaries/449d4add7eecc6442117a1bc0ee85106417d8601d23d2afb583b9753c1b13e4e",
-				);
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3401,12 +3702,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireLibrary-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireLibrary-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireLibrary;
 				PRODUCT_NAME = LakeOfFireLibrary;
@@ -3455,22 +3777,21 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				EXECUTABLE_PREFIX = lib;
-				FRAMEWORK_SEARCH_PATHS = (
-					"$(inherited)",
-					"$(SRCROOT)/../../../../../../../../../../../.cache/tuist/Binaries/449d4add7eecc6442117a1bc0ee85106417d8601d23d2afb583b9753c1b13e4e",
-				);
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3482,12 +3803,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireLibrary-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireLibrary-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireLibrary;
 				PRODUCT_NAME = LakeOfFireLibrary;
@@ -3514,16 +3856,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3535,12 +3880,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireWeb-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFireWeb-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFireWeb;
 				PRODUCT_NAME = LakeOfFireWeb;
@@ -3563,16 +3929,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3584,12 +3953,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFire-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFire-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFire;
 				PRODUCT_NAME = LakeOfFire;
@@ -3616,16 +4006,19 @@
 				EXECUTABLE_PREFIX = lib;
 				HEADER_SEARCH_PATHS = (
 					"$(inherited)",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-core/src/external/s2",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/realm-swift/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include",
-					"$(SRCROOT)/../../Tuist/.build/checkouts/zstd/lib",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Classes\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/Brotli/Brotli/Source/c/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/IntelRDFPMathLib20U2/LIBRARY/src\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/external/s2\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/Brotli/Derived/SwiftPackageIncludes/Brotli\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/Bid\"",
+					"\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/Projects/RealmDatabase/Derived/SwiftPackageIncludes/s2geometry\"",
 				);
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -3637,12 +4030,33 @@
 				OTHER_CFLAGS = (
 					"$(inherited)",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFire-deps.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				OTHER_LDFLAGS = "-ObjC";
 				OTHER_SWIFT_FLAGS = (
 					"$(inherited)",
 					"-Xcc",
 					"-fmodule-map-file=\"$(SRCROOT)/Derived/ModuleMaps/LakeOfFire-deps.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-core/src/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/realm-swift/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/checkouts/zstd/lib/module.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Bid/Bid.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/Brotli/Brotli.modulemap\"",
+					"-Xcc",
+					"-fmodule-map-file=\"$(PROJECT_DIR)/../../Tuist/.build/tuist-derived/ModuleMaps/s2geometry/s2geometry.modulemap\"",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = LakeOfFire;
 				PRODUCT_NAME = LakeOfFire;

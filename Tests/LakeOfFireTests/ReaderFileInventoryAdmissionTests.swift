@@ -657,4 +657,23 @@ final class ReaderFileInventoryAdmissionTests: XCTestCase {
             XCTAssertEqual(self.journals(f), before)
         }
     }
+
+    func testRefreshContentFileMetadataIndexesTopLevelDriveFileWithoutProcessCWD() async throws {
+        let directories = InventoryDirectoryRecorder()
+        try await withFixture(directoryContentsProvider: { url in
+            await directories.record(url.lastPathComponent)
+            return try FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .producesRelativePathURLs]
+            )
+        }) { f in
+            try Data("root-level fixture".utf8).write(to: f.library.appendingPathComponent("root-level.txt"))
+            let readerURL = try XCTUnwrap(URL(string: "reader-file://file/load/local/root-level.txt"))
+            let indexed = try await f.manager.refreshContentFileMetadata(forReaderFileURL: readerURL)
+            XCTAssertEqual(indexed?.url, readerURL)
+            let scannedDirectories = await directories.snapshot()
+            XCTAssertEqual(scannedDirectories, [f.library.lastPathComponent])
+        }
+    }
 }

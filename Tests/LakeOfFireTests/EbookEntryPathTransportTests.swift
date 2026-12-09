@@ -145,6 +145,20 @@ final class EbookServingRequestIdentityTests: XCTestCase {
         XCTAssertEqual(request.packageSessionID, session)
         XCTAssertEqual(request.subpath, "OPS/100%/image.png")
     }
+    func testViewerShellMainDocumentURLAuthorizesSlidePreviewAssetsForMatchingBookOnly() throws {
+        let base = ebookProcessedSectionBaseURL(sourceURL: source, sectionHref: "OPS/a.xhtml", generationID: generation, packageSessionID: session)
+        let assetURL = try XCTUnwrap(URL(string: base + "style.css"))
+        let previewRequest = try XCTUnwrap(ebookPathBackedEntryRequest(from: assetURL, mainDocumentURL: source))
+        XCTAssertEqual(previewRequest.sourceURL, source)
+        XCTAssertEqual(previewRequest.packageSessionID, session)
+        XCTAssertEqual(previewRequest.subpath, "OPS/style.css")
+
+        let otherBook = try XCTUnwrap(URL(string: "ebook://ebook/load/local/other.epub"))
+        XCTAssertNil(ebookPathBackedEntryRequest(from: assetURL, mainDocumentURL: otherBook))
+
+        let malformedProcessedSection = try XCTUnwrap(URL(string: "ebook://ebook/processed-section?sourceURL=\(source.absoluteString)"))
+        XCTAssertNil(ebookPathBackedEntryRequest(from: assetURL, mainDocumentURL: malformedProcessedSection))
+    }
     func testSameSourceWithAnotherDocumentCannotBorrowTheAssetLease() {
         let base = ebookProcessedSectionBaseURL(sourceURL: source, sectionHref: "OPS/a.xhtml", generationID: generation, packageSessionID: session)
         XCTAssertNil(ebookPathBackedEntryRequest(from: URL(string: base + "image.png")!, mainDocumentURL: owner(session: "dce2c5c5-2537-42b7-b678-67b57ac0bccb")))

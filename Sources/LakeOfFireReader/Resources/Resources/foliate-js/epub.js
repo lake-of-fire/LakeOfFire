@@ -309,7 +309,7 @@ const getMetadata = opf => {
         $$
     } = childGetter(opf, NS.OPF)
     const $metadata = $(opf.documentElement, 'metadata')
-    const els = Array.from($metadata.children)
+    const els = $metadata ? Array.from($metadata.children) : []
     const getValue = (obj, el) => {
         if (!el) return null
         const {
@@ -352,7 +352,7 @@ const getMetadata = opf => {
         ]
     }))
 
-    const getProperties = prefix => Object.fromEntries($$($metadata, 'meta')
+    const getProperties = prefix => Object.fromEntries(($metadata ? $$($metadata, 'meta') : [])
         .filter(filterAttribute('property', x => x?.startsWith(prefix)))
         .map(el => [el.getAttribute('property').replace(prefix, ''),
             getElementText(el)
@@ -433,7 +433,8 @@ const parseNCX = (doc, resolve = f => f) => {
         const $label = $(el, 'navLabel')
         const $content = $(el, 'content')
         const label = getElementText($label)
-        const href = resolveHref($content.getAttribute('src'))
+        const src = $content?.getAttribute('src')
+        const href = src ? resolveHref(src) : null
         if (el.localName === 'navPoint') {
             const els = $$(el, 'navPoint')
             return {
@@ -618,12 +619,12 @@ class Resources {
 
         const $manifest = $(opf.documentElement, 'manifest')
         const $spine = $(opf.documentElement, 'spine')
-        const $$itemref = $$($spine, 'itemref')
+        const $$itemref = $spine ? $$($spine, 'itemref') : []
 
-        this.manifest = $$($manifest, 'item')
+        this.manifest = ($manifest ? $$($manifest, 'item') : [])
             .map(getAttributes('href', 'id', 'media-type', 'properties', 'media-overlay'))
             .map(item => {
-                item.href = uriToArchivePath(resolveHref(item.href))
+                item.href = item.href ? uriToArchivePath(resolveHref(item.href)) : null
                 item.properties = item.properties?.split(/\s/)
                 return item
             })
@@ -631,10 +632,10 @@ class Resources {
             .map(getAttributes('idref', 'id', 'linear', 'properties'))
             .map(item => (item.properties = item.properties?.split(/\s/), item))
         this.pageProgressionDirection = $spine
-            .getAttribute('page-progression-direction')
+            ?.getAttribute('page-progression-direction') ?? null
 
         this.navPath = this.getItemByProperty('nav')?.href
-        this.ncxPath = (this.getItemByID($spine.getAttribute('toc')) ??
+        this.ncxPath = (this.getItemByID($spine?.getAttribute('toc')) ??
             this.manifest.find(item => item.mediaType === MIME.NCX))?.href
 
         const $guide = $(opf.documentElement, 'guide')
@@ -646,8 +647,8 @@ class Resources {
                 href
             }) => ({
                 label: title,
-                type: type.split(/\s/),
-                href: resolveHref(href),
+                type: type ? type.split(/\s/) : [],
+                href: href ? resolveHref(href) : null,
             }))
 
         this.cover = this.getItemByProperty('cover-image')
@@ -659,7 +660,7 @@ class Resources {
             this.getItemByHref(uriToArchivePath(this.guide
                 ?.find(ref => ref.type.includes('cover'))?.href ?? ''))
 
-        this.cfis = CFI.fromElements($$itemref)
+        this.cfis = $$itemref.length ? CFI.fromElements($$itemref) : []
     }
     getItemByID(id) {
         return this.manifest.find(item => item.id === id)
@@ -677,7 +678,7 @@ class Resources {
         // make sure it's an idref; if not, try again without the ID assertion
         // mainly because Epub.js used to generate wrong ID assertions
         // https://github.com/futurepress/epub.js/issues/1236
-        if ($itemref && $itemref.nodeName !== 'idref') {
+        if ($itemref && $itemref.localName !== 'itemref' && Array.isArray(top) && top.length > 0) {
             top[top.length - 1].id = null
             $itemref = CFI.toElement(this.opf, top)
         }
@@ -1008,8 +1009,8 @@ export class Loader {
                     if (child.data) {
                         const replacedData = await replaceSeries(child.data,
                             /(?:^|\s*)(href\s*=\s*['"])([^'"]*)(['"])/i,
-                            (_, p1, p2, p3) => this.loadHref(p2, href, parents)
-                            .then(p2 => `${p1}${p2}${p3}`))
+                            (match, p1, p2, p3) => this.loadHref(p2, href, parents)
+                            .then(loaded => loaded != null ? `${p1}${loaded}${p3}` : match))
                         child.replaceWith(doc.createProcessingInstruction(
                             child.target, replacedData))
                     }
@@ -1018,8 +1019,10 @@ export class Loader {
             }
             // replace hrefs (excluding anchors)
             // TODO: srcset?
-            const replace = async (el, attr) => el.setAttribute(attr,
-                await this.loadHref(el.getAttribute(attr), href, parents))
+            const replace = async (el, attr) => {
+                const loaded = await this.loadHref(el.getAttribute(attr), href, parents)
+                if (loaded != null) el.setAttribute(attr, loaded)
+            }
             for (const el of doc.querySelectorAll('link[href]')) await replace(el, 'href')
             manabiEpubReaderLoadLog('epub.loadReplaced.links', {
                 href,
@@ -1045,7 +1048,8 @@ export class Loader {
                     && svgResourceElements.has(el.localName) && el.hasAttribute('href')) {
                     await replace(el, 'href')
                 } else if (!el.hasAttribute('href') && el.hasAttributeNS(NS.XLINK, 'href')) {
-                    el.setAttributeNS(NS.XLINK, 'href', await this.loadHref(el.getAttributeNS(NS.XLINK, 'href'), href, parents))
+                    const loaded = await this.loadHref(el.getAttributeNS(NS.XLINK, 'href'), href, parents)
+                    if (loaded != null) el.setAttributeNS(NS.XLINK, 'href', loaded)
                 }
             }
             // replace inline styles
@@ -1187,11 +1191,12 @@ export class Loader {
             `(^|[^${pathCharacterClass}])(${urls.map(regexEscape).join('|')})(?![${pathCharacterClass}])([?#][^\\s"'\\x60<>]*)?`,
             'g'
         )
-        return replaceSeries(str, regex, async (_match, prefix, url, suffix = '') => {
+        return replaceSeries(str, regex, async (match, prefix, url, suffix = '') => {
             const replacement = await this.loadItem(
                 assetMap.get(url),
                 parents.concat(href)
             )
+            if (replacement == null) return match
             const { fragment } = splitInternalResourceReference(suffix)
             return `${prefix}${replacement}${fragment}`
         })
@@ -1467,10 +1472,12 @@ ${doc.querySelector('parsererror').innerText}`)
     }
     async loadMediaOverlay(item) {
         this.#assertActive()
-        const id = item.mediaOverlay
+        const id = item?.mediaOverlay
         if (!id) return null
-        const media = this.resources.getItemByID(id)
+        const media = this.resources?.getItemByID(id)
+        if (!media?.href) return null
         const doc = await this.#loadXML(media.href)
+        if (!doc) return null
         const parsed = parseSMIL(doc, url => resolveURL(url, media.href))
         return parsed
     }
@@ -1521,6 +1528,7 @@ ${doc.querySelector('parsererror').innerText}`)
         if (!cover?.href) return null
         const data = await this.loadBlob(cover.href)
         this.#assertActive()
+        if (!data) return null
         return new Blob([data], {
             type: cover.mediaType
         })

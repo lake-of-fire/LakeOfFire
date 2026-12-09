@@ -197,9 +197,37 @@ public class ReaderFileManager: ObservableObject {
         let modifiedAt: Date
     }
 
-    private struct MetadataRefreshEntry {
-        let id: UUID
-        let task: Task<MetadataScanResult, any Swift.Error>
+    private struct CoalescedEpochTaskCoordinator<Key: Hashable, Value: Sendable> {
+        struct Entry {
+            let id: UUID
+            let startEpoch: UInt64
+            let task: Task<Value, any Swift.Error>
+        }
+
+        private var entries = [Key: Entry]()
+        private var nextEpoch: UInt64 = 0
+
+        mutating func advanceEpoch() -> UInt64 {
+            nextEpoch &+= 1
+            return nextEpoch
+        }
+
+        func existingEntry(for key: Key) -> Entry? {
+            entries[key]
+        }
+
+        mutating func register(task: Task<Value, any Swift.Error>, for key: Key) -> UUID {
+            let startEpoch = advanceEpoch()
+            let id = UUID()
+            entries[key] = Entry(id: id, startEpoch: startEpoch, task: task)
+            return id
+        }
+
+        mutating func finish(id: UUID, for key: Key) {
+            if entries[key]?.id == id {
+                entries.removeValue(forKey: key)
+            }
+        }
     }
 
     private enum ContentFileIndexDecision {
@@ -218,10 +246,15 @@ public class ReaderFileManager: ObservableObject {
     
     public static var shared = ReaderFileManager()
 
+    private let stateLock = NSLock()
+    private var _historyRealmConfigurationOverride: Realm.Configuration?
     /// Keeps a manager's asynchronous indexing work in the same content Realm when a
     /// caller supplies an isolated configuration. Production managers continue to use
     /// `ReaderContentLoader.historyRealmConfiguration` at the start of each operation.
-    var historyRealmConfigurationOverride: Realm.Configuration?
+    var historyRealmConfigurationOverride: Realm.Configuration? {
+        get { stateLock.withLock { _historyRealmConfigurationOverride } }
+        set { stateLock.withLock { _historyRealmConfigurationOverride = newValue } }
+    }
     
     // TODO: Pull these from callbacks per above
     public var readerContentMimeTypes: [UTType] = [.plainText, .html, UTType(filenameExtension: "md") ?? UTType(importedAs: "net.daringfireball.markdown"), .zip]
@@ -245,21 +278,44 @@ public class ReaderFileManager: ObservableObject {
         }
     }
     
-    private var hasInitializedUbiquityContainerIdentifier = false
+    private var _hasInitializedUbiquityContainerIdentifier = false
+    private var hasInitializedUbiquityContainerIdentifier: Bool {
+        get { stateLock.withLock { _hasInitializedUbiquityContainerIdentifier } }
+        set { stateLock.withLock { _hasInitializedUbiquityContainerIdentifier = newValue } }
+    }
     // Like the installed drives/configuration, this selection identity must
     // be visible to synchronous owned-write admission on RealmBackgroundActor.
-    private var initializationID: UUID?
+    private var _initializationID: UUID?
+    private var initializationID: UUID? {
+        get { stateLock.withLock { _initializationID } }
+        set { stateLock.withLock { _initializationID = newValue } }
+    }
 
     @MainActor
     private var sharedInitialization: SharedInitialization?
     
-    /*@MainActor*/ public var cloudDrive: CloudDrive?
+    private var _cloudDrive: CloudDrive?
+    /*@MainActor*/ public var cloudDrive: CloudDrive? {
+        get { stateLock.withLock { _cloudDrive } }
+        set { stateLock.withLock { _cloudDrive = newValue } }
+    }
     //    /*@MainActor*/ @Published public var legacyCloudDrive: CloudDrive?
-    /*@MainActor*/ public var localDrive: CloudDrive?
+    private var _localDrive: CloudDrive?
+    /*@MainActor*/ public var localDrive: CloudDrive? {
+        get { stateLock.withLock { _localDrive } }
+        set { stateLock.withLock { _localDrive = newValue } }
+    }
     
-    public var ubiquityContainerIdentifier: String? = nil {
-        didSet {
-            if hasInitializedUbiquityContainerIdentifier, oldValue != ubiquityContainerIdentifier {
+    private var _ubiquityContainerIdentifier: String? = nil
+    public var ubiquityContainerIdentifier: String? {
+        get { stateLock.withLock { _ubiquityContainerIdentifier } }
+        set {
+            let shouldRefresh: Bool = stateLock.withLock {
+                let oldValue = _ubiquityContainerIdentifier
+                _ubiquityContainerIdentifier = newValue
+                return _hasInitializedUbiquityContainerIdentifier && oldValue != newValue
+            }
+            if shouldRefresh {
                 Task { [weak self] in
                     try await self?.refreshAllFilesMetadata()
                 }
@@ -269,7 +325,7 @@ public class ReaderFileManager: ObservableObject {
     
     @MainActor var inventoryRefreshQueue: ReaderFileRefreshQueue?
     @ReaderFileManagerActor
-    private var metadataRefreshEntries = [MetadataRefreshKey: MetadataRefreshEntry]()
+    private var metadataRefreshCoordinator = CoalescedEpochTaskCoordinator<MetadataRefreshKey, MetadataScanResult>()
 
     @MainActor
     private func resolvedInventoryRefreshQueue() -> ReaderFileRefreshQueue {
@@ -350,6 +406,11 @@ public class ReaderFileManager: ObservableObject {
         historyRealmConfigurationOverride ?? ReaderContentLoader.historyRealmConfiguration
     }
     
+    /// Optional startup gate installed by the host app so initial iCloud Drive
+    /// inventory scans wait until initial CloudKit dataset admission settles on
+    /// a fresh device (preventing false dataset conflicts from discovered files).
+    nonisolated(unsafe) public static var waitForStartupInventoryAdmission: (@Sendable () async -> Void)?
+
     @MainActor
     public func initializeShared(
         ubiquityContainerIdentifier: String,
@@ -366,7 +427,7 @@ public class ReaderFileManager: ObservableObject {
 
         if let sharedInitialization,
            sharedInitialization.containerIdentifier == ubiquityContainerIdentifier,
-           sharedInitialization.refreshInventory == refreshInventory {
+           sharedInitialization.refreshInventory || !refreshInventory {
             try await sharedInitialization.task.value.rethrowFailure()
             try Task.checkCancellation()
             return
@@ -434,13 +495,15 @@ public class ReaderFileManager: ObservableObject {
         nextCloudDrive?.observer = self
         nextLocalDrive.observer = self
 
-        // Suppress the identifier observer while committing the prepared
+        // Suppress the identifier observer while atomically committing the prepared
         // drive tuple. The structured refresh below is the single initial scan.
-        hasInitializedUbiquityContainerIdentifier = false
-        self.ubiquityContainerIdentifier = ubiquityContainerIdentifier
-        cloudDrive = nextCloudDrive
-        localDrive = nextLocalDrive
-        hasInitializedUbiquityContainerIdentifier = true
+        stateLock.withLock {
+            _hasInitializedUbiquityContainerIdentifier = false
+            _ubiquityContainerIdentifier = ubiquityContainerIdentifier
+            _cloudDrive = nextCloudDrive
+            _localDrive = nextLocalDrive
+            _hasInitializedUbiquityContainerIdentifier = true
+        }
 
         NotificationCenter.default.post(
             name: Self.driveAvailabilityDidChangeNotification,
@@ -482,7 +545,7 @@ public class ReaderFileManager: ObservableObject {
         }
     }
     
-    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+    public static func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
         guard var components = URLComponents(url: contentURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
@@ -513,6 +576,10 @@ public class ReaderFileManager: ObservableObject {
             return components.url
         }
         return nil
+    }
+
+    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+        Self.canonicalReaderBackingURL(for: contentURL)
     }
 
     @MainActor
@@ -848,8 +915,8 @@ public class ReaderFileManager: ObservableObject {
             guard let relativePathStr = Self.relativePath(for: fileURL, relativeTo: drive.rootDirectory) else {
                 continue
             }
-            let parentPath = URL(fileURLWithPath: relativePathStr).deletingLastPathComponent().relativePath
-            let relativeParentPath = parentPath == "." ? "" : parentPath
+            let parentPath = (relativePathStr as NSString).deletingLastPathComponent
+            let relativeParentPath = (parentPath == "." || parentPath == "/") ? "" : parentPath
             let metadataRefs = try await refreshFilesMetadata(drive: drive,
                 relativePath: RootRelativePath(path: relativeParentPath), selection: selection)
             try validateMetadataRefreshSelection(selection)
@@ -976,7 +1043,12 @@ public class ReaderFileManager: ObservableObject {
         // neither a stale result nor error authorizes removing copied bytes.
         do {
             try validateMetadataRefreshSelection(selection)
-            _ = try await refreshFilesMetadata(drive: drive, relativePath: targetDirectory, selection: selection)
+            _ = try await refreshFilesMetadata(
+                drive: drive,
+                relativePath: targetDirectory,
+                selection: selection,
+                forceFreshScan: true
+            )
             try validateMetadataRefreshSelection(selection)
             let realm = try await Realm.open(configuration: realmConfiguration)
             try validateMetadataRefreshSelection(selection)
@@ -1082,17 +1154,16 @@ public class ReaderFileManager: ObservableObject {
             throw ReaderFileManagerError.invalidFileURL
         }
         let (drive, filePath) = try extractCloudDrivePath(fromReaderFileURL: canonicalURL)
-        let parentPath = URL(fileURLWithPath: filePath.path)
-            .deletingLastPathComponent()
-            .relativePath
-        let scanPath = parentPath.isEmpty || parentPath == "."
+        let parentPath = (filePath.path as NSString).deletingLastPathComponent
+        let scanPath = (parentPath.isEmpty || parentPath == "." || parentPath == "/")
             ? nil : RootRelativePath(path: parentPath)
 
         try Task.checkCancellation()
         let discoveredFileRefs = try await refreshFilesMetadata(
             drive: drive,
             relativePath: scanPath,
-            selection: selection
+            selection: selection,
+            forceFreshScan: true
         )
         try validateMetadataRefreshSelection(selection)
 
@@ -1270,7 +1341,8 @@ public class ReaderFileManager: ObservableObject {
     private func refreshFilesMetadata(
         drive: CloudDrive,
         relativePath: RootRelativePath?,
-        selection: MetadataRefreshSelection
+        selection: MetadataRefreshSelection,
+        forceFreshScan: Bool = false
     ) async throws -> [ThreadSafeReference<ContentFile>]? {
         try validateMetadataRefreshSelection(selection)
         let realmConfiguration = selection.realmConfiguration
@@ -1281,7 +1353,8 @@ public class ReaderFileManager: ObservableObject {
             drive: drive,
             relativePath: relativePath,
             realmConfiguration: realmConfiguration,
-            selection: selection
+            selection: selection,
+            forceFreshScan: forceFreshScan
         )
         try self.validateMetadataRefreshSelection(selection)
         let references = try await makeContentFileReferences(
@@ -1297,7 +1370,8 @@ public class ReaderFileManager: ObservableObject {
         drive: CloudDrive,
         relativePath: RootRelativePath?,
         realmConfiguration: Realm.Configuration,
-        selection: MetadataRefreshSelection
+        selection: MetadataRefreshSelection,
+        forceFreshScan: Bool = false
     ) async throws -> MetadataScanResult {
         try self.validateMetadataRefreshSelection(selection)
         let key = MetadataRefreshKey(
@@ -1309,12 +1383,21 @@ public class ReaderFileManager: ObservableObject {
             realmFileURL: realmConfiguration.fileURL?.standardizedFileURL.absoluteString,
             realmInMemoryIdentifier: realmConfiguration.inMemoryIdentifier
         )
-        if let existing = metadataRefreshEntries[key] {
+        let requiredStartEpoch = forceFreshScan ? metadataRefreshCoordinator.advanceEpoch() : nil
+        while let existing = metadataRefreshCoordinator.existingEntry(for: key) {
+            try Task.checkCancellation()
+            if let requiredStartEpoch, existing.startEpoch < requiredStartEpoch {
+                // A scan started before a local file install may have already enumerated
+                // the directory; drain it and loop so a fresh scan indexes the new file.
+                _ = try? await existing.task.value
+                try Task.checkCancellation()
+                try self.validateMetadataRefreshSelection(selection)
+                continue
+            }
             metadataRefreshDidCoalesce?()
             return try await existing.task.value
         }
 
-        let id = UUID()
         let task = Task { @ReaderFileManagerActor [self] in
             try await scanFilesMetadata(
                 drive: drive,
@@ -1323,19 +1406,9 @@ public class ReaderFileManager: ObservableObject {
                 selection: selection
             )
         }
-        metadataRefreshEntries[key] = MetadataRefreshEntry(id: id, task: task)
-        do {
-            let result = try await task.value
-            if metadataRefreshEntries[key]?.id == id {
-                metadataRefreshEntries.removeValue(forKey: key)
-            }
-            return result
-        } catch {
-            if metadataRefreshEntries[key]?.id == id {
-                metadataRefreshEntries.removeValue(forKey: key)
-            }
-            throw error
-        }
+        let id = metadataRefreshCoordinator.register(task: task, for: key)
+        defer { metadataRefreshCoordinator.finish(id: id, for: key) }
+        return try await task.value
     }
 
     @ReaderFileManagerActor
@@ -1408,6 +1481,10 @@ public class ReaderFileManager: ObservableObject {
                     where: { lastPathComponent.hasSuffix($0) }
                    ),
                    isDirectory {
+                    let parentRelativePath = relativePath?.path ?? ""
+                    guard !tryRelativePath.path.isEmpty, tryRelativePath.path != parentRelativePath else {
+                        continue
+                    }
                     let discoveredFiles: MetadataScanResult
                     if coalesceChildScans {
                         discoveredFiles = try await coalescedFilesMetadataRefresh(
@@ -1552,7 +1629,6 @@ public class ReaderFileManager: ObservableObject {
                             ? nil : processingStartedAt
                         guard file.fileMetadataRefreshedAt != refreshedAt else { continue }
                         file.fileMetadataRefreshedAt = refreshedAt
-                        file.refreshChangeMetadata(explicitlyModified: true)
                     }
                     try self.validateMetadataRefreshSelection(selection)
                 }
@@ -1680,9 +1756,10 @@ public class ReaderFileManager: ObservableObject {
             }
             
             // Completion is published only after specialized processors return.
+            // `fileMetadataRefreshedAt` is a local-only cache stamp and does not
+            // mark the CloudKit record explicitly modified on its own.
             if contentFile.fileMetadataRefreshedAt != nil {
                 contentFile.fileMetadataRefreshedAt = nil
-                metadataUpdated = true
             }
             if metadataUpdated {
                 contentFile.refreshChangeMetadata(explicitlyModified: true)
@@ -1933,6 +2010,81 @@ public class ReaderFileManager: ObservableObject {
         )
     }
 
+    public struct AlreadyReadableEBookLookupContext: Sendable {
+        let localRootDirectory: URL
+        let cloudRootDirectory: URL?
+        let localDriveID: ObjectIdentifier?
+        let cloudDriveID: ObjectIdentifier?
+    }
+
+    @MainActor
+    public func alreadyReadableEBookLookupContext() -> AlreadyReadableEBookLookupContext {
+        AlreadyReadableEBookLookupContext(
+            localRootDirectory: localDrive?.rootDirectory ?? Self.getDocumentsDirectory(),
+            cloudRootDirectory: cloudDrive?.rootDirectory,
+            localDriveID: localDrive.map(ObjectIdentifier.init),
+            cloudDriveID: cloudDrive.map(ObjectIdentifier.init)
+        )
+    }
+
+    @MainActor
+    public func matchesAlreadyReadableEBookLookupContext(_ context: AlreadyReadableEBookLookupContext) -> Bool {
+        guard localDrive.map(ObjectIdentifier.init) == context.localDriveID,
+              cloudDrive.map(ObjectIdentifier.init) == context.cloudDriveID else {
+            return false
+        }
+        let currentLocal = localDrive?.rootDirectory ?? Self.getDocumentsDirectory()
+        let currentCloud = cloudDrive?.rootDirectory
+        guard currentLocal.absoluteString.utf8.elementsEqual(context.localRootDirectory.absoluteString.utf8) else {
+            return false
+        }
+        switch (currentCloud, context.cloudRootDirectory) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.absoluteString.utf8.elementsEqual(rhs.absoluteString.utf8)
+        default:
+            return false
+        }
+    }
+
+    /// Nonisolated batch-friendly variant of `resolveAlreadyReadableEBookURL`
+    /// that uses a MainActor-snapshotted drive-root context so library preflight
+    /// can check metadata off MainActor in parallel without per-file actor hops.
+    /// Callers must verify `matchesAlreadyReadableEBookLookupContext(_:)` on
+    /// MainActor after the batch completes.
+    public static func resolveAlreadyReadableEBookURL(
+        forReaderBackingURL url: URL,
+        using context: AlreadyReadableEBookLookupContext
+    ) throws -> URL? {
+        try Task.checkCancellation()
+        guard url.lakePathExtension.lowercased() == "epub" else { throw ReaderFileManagerError.invalidFileURL }
+        guard let canonicalURL = Self.canonicalReaderBackingURL(for: url) else {
+            throw ReaderFileManagerError.invalidFileURL
+        }
+        let relativePath = try Self.extractRelativePath(fileURL: canonicalURL)
+        guard let driveLocation = canonicalURL.pathComponents.dropFirst(2).first,
+              let storageLocation = ReaderBackingStorageLocation(rawValue: driveLocation) else {
+            throw ReaderFileManagerError.invalidFileURL
+        }
+        let rootDirectory: URL
+        let location: ReaderEBookLocalAvailability.StorageLocation
+        switch storageLocation {
+        case .local:
+            rootDirectory = context.localRootDirectory
+            location = .local
+        case .icloud:
+            guard let cloudRoot = context.cloudRootDirectory else { return nil }
+            rootDirectory = cloudRoot
+            location = .iCloud
+        }
+        let candidate = try relativePath.fileURL(forRoot: rootDirectory)
+        try Self.validateContainedPath(relativePath, within: rootDirectory)
+        _ = try Self.fileSystemEntryExists(at: candidate)
+        let readable = try ReaderEBookLocalAvailability.isAlreadyReadable(at: candidate, location: location)
+        return readable ? candidate : nil
+    }
+
     /// Automatic identity discovery must not use resolveReadableLocalURL,
     /// which can start provider downloads. This is a metadata-only eligibility
     /// check, with no local-path fallback for an unavailable iCloud source.
@@ -1944,7 +2096,7 @@ public class ReaderFileManager: ObservableObject {
         guard let candidate = observed.activeRootURL else { return nil }
         let location: ReaderEBookLocalAvailability.StorageLocation =
             observed.storageLocation == .icloud ? .iCloud : .local
-        let worker = Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .userInitiated) {
             try ReaderEBookLocalAvailability.isAlreadyReadable(at: candidate, location: location)
         }
         let readable = try await withTaskCancellationHandler {
@@ -2054,25 +2206,29 @@ public class ReaderFileManager: ObservableObject {
             return .notLocal
         }
         try Task.checkCancellation()
-        let values = try? url.resourceValues(forKeys: [
+        let name = url.lastPathComponent
+        let isICloudPlaceholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
+        guard let values = try? url.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemIsDownloadingKey,
             .ubiquitousItemIsUploadingKey,
             .ubiquitousItemDownloadingStatusKey,
-        ])
-        if values?.isUbiquitousItem == true {
-            if values?.ubiquitousItemIsUploading == true {
+        ]) else {
+            return isICloudPlaceholder ? .notLocal : .current
+        }
+        if values.isUbiquitousItem == true {
+            if values.ubiquitousItemIsUploading == true {
                 return .uploading
             }
-            if values?.ubiquitousItemIsDownloading == true {
+            if values.ubiquitousItemIsDownloading == true {
                 return .downloading
             }
-            if values?.ubiquitousItemDownloadingStatus == .current {
+            if values.ubiquitousItemDownloadingStatus == .current && !isICloudPlaceholder {
                 return .current
             }
             return .notLocal
         }
-        return .current
+        return isICloudPlaceholder ? .notLocal : .current
     }
 
     private static func requiredPayloadURLs(at rootURL: URL) throws -> [URL] {
@@ -2088,11 +2244,17 @@ public class ReaderFileManager: ObservableObject {
         if let enumerator = FileManager.default.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) {
             for case let fileURL as URL in enumerator {
                 try Task.checkCancellation()
-                if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                let name = fileURL.lastPathComponent
+                let isICloudPlaceholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
+                if name.hasPrefix(".") && !isICloudPlaceholder {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if isICloudPlaceholder || (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                     payloadURLs.append(fileURL)
                 }
             }
@@ -2110,7 +2272,7 @@ public class ReaderFileManager: ObservableObject {
             _ = try await coordinatedFileManager.contentsOfDirectory(
                 coordinatingAccessAt: rootURL,
                 includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
+                options: []
             )
             return true
         }
@@ -2282,7 +2444,10 @@ public extension ReaderFileManager {
     }
     
     @MainActor
-    func downloadable(url: URL, name: String, mediaType: String? = nil) async throws -> Downloadable? {
+    func downloadable(
+        url: URL, name: String, mediaType: String? = nil,
+        downloadController: DownloadController = .shared
+    ) async throws -> Downloadable? {
         let selection = try metadataRefreshSelection(realmConfiguration: resolvedHistoryRealmConfiguration)
         guard let drive = ((selection.cloudDrive?.isConnected ?? false)
             ? selection.cloudDrive : nil) ?? selection.localDrive else { return nil }
@@ -2303,14 +2468,45 @@ public extension ReaderFileManager {
             .appending(ReaderFileStoragePaths.downloadsDirectory)
             .appending(digest)
             .appending(filename)
-        try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
-        let targetURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
-        
-        return Downloadable(
-            url: url,
-            name: name,
-            localDestination: targetURL
+
+        func descriptor(on drive: CloudDrive) throws -> Downloadable {
+            try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
+            return Downloadable(url: url, name: name,
+                localDestination: try targetFilePath.fileURL(forRoot: drive.rootDirectory))
+        }
+
+        let preferredResult = Result { try descriptor(on: drive) }
+        guard let localDrive = selection.localDrive,
+              drive !== localDrive, localDrive.isConnected,
+              let localDownload = try? descriptor(on: localDrive) else { return try preferredResult.get() }
+        let preferred = try? preferredResult.get()
+
+        @MainActor
+        func activeDescriptor() -> Downloadable? {
+            [preferred, localDownload].compactMap { $0 }.first {
+                downloadController.isDownloading($0)
+                    || downloadController.downloadable(for: $0.id)?.isActive == true
+            }
+        }
+
+        // A drive change must preserve an in-flight transfer or a verified
+        // installation of this exact catalog resource.
+        if let active = activeDescriptor() { return active }
+        let localCopyIsReady = await Self.isDownloadReadyForImport(
+            downloadController.downloadable(for: localDownload.id) ?? localDownload
         )
+        try validateMetadataRefreshSelection(selection)
+        guard localCopyIsReady else {
+            if let active = activeDescriptor() { return active }
+            return try preferredResult.get()
+        }
+        guard let preferred else { return localDownload }
+
+        let preferredCopyIsReady = await Self.isDownloadReadyForImport(
+            downloadController.downloadable(for: preferred.id) ?? preferred
+        )
+        try validateMetadataRefreshSelection(selection)
+        return activeDescriptor() ?? (preferredCopyIsReady ? preferred : localDownload)
     }
 }
 

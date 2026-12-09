@@ -41,6 +41,68 @@ final class ReaderEBookPackageSnapshotTests: XCTestCase {
         }
     }
 
+    func testCandidateVersionTokenMatchesRegularFilesAndDetectsDirectoryChanges() throws {
+        try withFixture { source, parent in
+            XCTAssertEqual(
+                try ReaderEBookPackageSnapshot.candidateVersionToken(at: source),
+                try ReaderEBookPackageSnapshot.sourceVersionToken(at: source)
+            )
+            let dirBook = parent.appendingPathComponent("unpacked.epub", isDirectory: true)
+            let oebps = dirBook.appendingPathComponent("OEBPS", isDirectory: true)
+            try FileManager.default.createDirectory(at: oebps, withIntermediateDirectories: true)
+            let chapter = oebps.appendingPathComponent("ch1.xhtml")
+            try Data("chapter1".utf8).write(to: chapter)
+
+            let token1 = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook))
+            XCTAssertTrue(token1.hasPrefix("dir3:"))
+            XCTAssertEqual(try ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook), token1)
+
+            // Same-length edit to a nested file changes the directory token.
+            try Data("chapter2".utf8).write(to: chapter)
+            let token2 = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook))
+            XCTAssertNotEqual(token2, token1)
+
+            // Adding and removing a nested file changes the directory token.
+            let extra = oebps.appendingPathComponent("extra.xhtml")
+            try Data("extra".utf8).write(to: extra)
+            let token3 = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook))
+            XCTAssertNotEqual(token3, token2)
+            try FileManager.default.removeItem(at: extra)
+            let token4 = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook))
+            XCTAssertNotEqual(token4, token3)
+
+            // Symlinks inside a directory package are rejected.
+            let link = oebps.appendingPathComponent("link.xhtml")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: chapter)
+            XCTAssertThrowsError(try ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook)) {
+                XCTAssertEqual($0 as? ReaderEBookPackageSnapshotError, .unsupportedSource)
+            }
+            try FileManager.default.removeItem(at: link)
+
+            // Entry-count limit throws .limitExceeded instead of returning nil.
+            XCTAssertThrowsError(try ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook, maximumEntries: 1)) {
+                XCTAssertEqual($0 as? ReaderEBookPackageSnapshotError, .limitExceeded)
+            }
+
+            // FIFOs inside a directory package throw .unsupportedSource.
+            let fifo = oebps.appendingPathComponent("pipe")
+            XCTAssertEqual(fifo.withUnsafeFileSystemRepresentation { mkfifo($0!, 0o600) }, 0)
+            XCTAssertThrowsError(try ReaderEBookPackageSnapshot.candidateVersionToken(at: dirBook)) {
+                XCTAssertEqual($0 as? ReaderEBookPackageSnapshotError, .unsupportedSource)
+            }
+            try FileManager.default.removeItem(at: fifo)
+
+            // Distinct empty directories produce distinct version tokens via root fstat identity.
+            let emptyA = parent.appendingPathComponent("emptyA.epub", isDirectory: true)
+            let emptyB = parent.appendingPathComponent("emptyB.epub", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyA, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(at: emptyB, withIntermediateDirectories: false)
+            let tokenEmptyA = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: emptyA))
+            let tokenEmptyB = try XCTUnwrap(ReaderEBookPackageSnapshot.candidateVersionToken(at: emptyB))
+            XCTAssertNotEqual(tokenEmptyA, tokenEmptyB)
+        }
+    }
+
     func testRetainsIndependentBytesAfterOriginalIsEdited() throws {
         try withFixture { source, parent in
             let owned = try snapshot(source, parent)

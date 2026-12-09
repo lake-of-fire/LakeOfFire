@@ -62,16 +62,36 @@ enum ReaderEBookInitialization {
             guard currentBinding() == binding, isCurrentAttempt() else { throw CancellationError() }
         }
         try validate()
+#if DEBUG
+        let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+        let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try registerFrame(binding)
         try validate()
         try await acknowledge(binding)
+#if DEBUG
+        let tAck = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try validate()
         let prepared = try await prepare(binding)
+#if DEBUG
+        let tPrepare = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try validate()
         do {
             let position = try await restore(binding)
+#if DEBUG
+            let tRestore = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
             try validate()
             try await publish(binding, prepared, position)
+#if DEBUG
+            if coldTrace {
+                let tEnd = CFAbsoluteTimeGetCurrent()
+                let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                print("[COLD-PERF] ebookInit.done ack=\(ms(tAck - t0))ms prepare=\(ms(tPrepare - tAck))ms restore=\(ms(tRestore - tPrepare))ms publish=\(ms(tEnd - tRestore))ms total=\(ms(tEnd - t0))ms")
+            }
+#endif
         } catch is CancellationError {
             throw CancellationError()
         } catch {

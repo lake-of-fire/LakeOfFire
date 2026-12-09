@@ -133,10 +133,14 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
 
 extension Bookmark: SyncSkippablePropertiesModel {
     public func skipSyncingProperties() -> Set<String>? {
+        var skipped = Set<String>()
         if url.isFileURL || url.isHTTP || url.isReaderFileURL {
-            return ["htmlContent", "content", "isReaderModeAvailable"]
+            skipped.formUnion(["htmlContent", "content", "isReaderModeAvailable"])
         }
-        return nil
+        if self is ContentFile {
+            skipped.insert("fileMetadataRefreshedAt")
+        }
+        return skipped.isEmpty ? nil : skipped
     }
 }
 
