@@ -1293,7 +1293,17 @@ ${doc.querySelector('parsererror').innerText}`)
     }
     async init() {
         this.#assertActive()
-        const $container = await this.#loadXML('META-INF/container.xml')
+        const nativeOpfPath = this.#nativePackageDocumentPath
+        const [$container, preloadedOpfResult] = nativeOpfPath
+            ? await Promise.all([
+                this.#loadXML('META-INF/container.xml'),
+                this.#loadXML(nativeOpfPath).then(
+                    doc => ({ doc, error: null }),
+                    error => ({ doc: null, error }),
+                ),
+            ])
+            : [await this.#loadXML('META-INF/container.xml'), null]
+        this.#assertActive()
         if (!$container) throw new Error('Failed to load container file')
 
         const opfs = Array.from(
@@ -1303,7 +1313,13 @@ ${doc.querySelector('parsererror').innerText}`)
 
         if (!opfs.length) throw new Error('No package document defined in container')
         const opfPath = selectedEbookPackageDocument(opfs, this.#nativePackageDocumentPath)
-        const opf = await this.#loadXML(opfPath)
+        let opf
+        if (opfPath === nativeOpfPath && preloadedOpfResult) {
+            if (preloadedOpfResult.error) throw preloadedOpfResult.error
+            opf = preloadedOpfResult.doc
+        } else {
+            opf = await this.#loadXML(opfPath)
+        }
         if (!opf) throw new Error('Failed to load package document')
 
         const $encryption = await this.#loadXML('META-INF/encryption.xml')
