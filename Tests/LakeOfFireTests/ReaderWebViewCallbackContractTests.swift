@@ -401,9 +401,17 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             if (globalThis.manabiReaderFontStyleInstallation !== installation) throw new Error('Font gate owner replaced');
             const root = document.documentElement;
             if (root.dataset.mnbFontReady !== '1') {
-                await new Promise(resolve => {
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => {
+                        observer.disconnect();
+                        reject(new Error('Timed out waiting for data-mnb-font-ready=1'));
+                    }, 10000);
                     const observer = new MutationObserver(() => {
-                        if (root.dataset.mnbFontReady === '1') { observer.disconnect(); resolve(); }
+                        if (root.dataset.mnbFontReady === '1') {
+                            clearTimeout(timer);
+                            observer.disconnect();
+                            resolve();
+                        }
                     });
                     observer.observe(root, { attributes: true, attributeFilter: ['data-mnb-font-ready'] });
                 });
@@ -656,7 +664,20 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
 
             func captureVisibleRaster() async throws -> [String: Any] {
                 let value = try await webView.callAsyncJavaScript("""
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                // Headless macOS WKWebViews without an NSWindow have no display link,
+                // so requestAnimationFrame may never fire; bound the flush with a short timer.
+                await new Promise(resolve => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        void document.documentElement.offsetHeight;
+                        resolve();
+                    };
+                    const timer = setTimeout(finish, 100);
+                    requestAnimationFrame(() => requestAnimationFrame(finish));
+                });
                 const text = document.querySelector('p');
                 let canvas = document.querySelector('canvas');
                 if (!canvas) {

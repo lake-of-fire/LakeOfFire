@@ -28,13 +28,113 @@ export const synchronizePageTurnPreviewTheme = (source, preview) => {
     }
 }
 
-export const parsePageTurnPreviewDocument = (text, contentType) => {
-    // XHTML is standards-mode even without an HTML doctype. Match the document
-    // the real navigation will load rather than parsing every chapter as HTML.
-    const mediaType = contentType?.split(';')[0].trim().toLowerCase()
-    const parseType = ['application/xhtml+xml', 'application/xml', 'text/xml', 'image/svg+xml'].includes(mediaType)
-        ? mediaType : 'text/html'
-    return new DOMParser().parseFromString(text, parseType)
+const PREVIEW_SYNC_SEGMENT_TAGS = new Set(['m-m', 'm-t'])
+const PREVIEW_SYNC_SEGMENT_ATTRS = new Set(['style', 'class'])
+const PREVIEW_SYNC_IGNORED_SOURCE_BODY_ATTRS = new Set([
+    'data-mnb-tracking-status-applying',
+    'data-mnb-reader-presentation-state-signature',
+    'data-mnb-reader-presentation-state-reason',
+])
+const PREVIEW_SYNC_MIRRORED_SOURCE_BODY_ATTRS = new Set([
+    'data-mnb-tracking-enabled',
+    'data-mnb-jlpt-levels-enabled',
+    'data-mnb-ebook-subscription-preview-page',
+    'data-manabi-ebook-subscription-preview-page',
+    'data-manabi-color-scheme',
+    'data-manabi-light-theme',
+    'data-manabi-dark-theme',
+    'data-mnb-lookup-popover-presented',
+    ...pageTurnPreviewThemeAttributes,
+])
+
+const isSourceBodyTarget = (target, viewerDocument, sourceDocument) => {
+    if (!target) return false
+    if (sourceDocument?.body) return target === sourceDocument.body
+    return target !== viewerDocument?.body && (target.localName?.toLowerCase?.() ?? '') === 'body'
+}
+
+// Fast structural classifier used while a same-section preview iframe is still
+// loading so transient tracking hydration writes can be buffered and replayed
+// once ready instead of prematurely dirtying the cache.
+export const canBufferPageTurnPreviewMutation = (record, viewerDocument, sourceDocument = null) => {
+    if (record?.type !== 'attributes') return false
+    const target = record.target
+    const attr = record.attributeName
+    if (target === viewerDocument?.body && pageTurnPreviewThemeAttributes.includes(attr)) return true
+    if (isSourceBodyTarget(target, viewerDocument, sourceDocument)
+        && (PREVIEW_SYNC_IGNORED_SOURCE_BODY_ATTRS.has(attr) || PREVIEW_SYNC_MIRRORED_SOURCE_BODY_ATTRS.has(attr))) {
+        return true
+    }
+    const tag = target?.localName?.toLowerCase?.() ?? ''
+    return PREVIEW_SYNC_SEGMENT_TAGS.has(tag) && PREVIEW_SYNC_SEGMENT_ATTRS.has(attr) && Boolean(target?.id)
+}
+
+// Mirror pure word-tracking highlight attribute mutations (inline style/class on
+// identified <m-m>/<m-t> segments, plus tracking/theme flags on source/viewer
+// body) directly into the cached preview document so routine post-turn hydration
+// does not invalidate and re-clone the entire chapter iframe on every page turn.
+export const syncPageTurnPreviewSegmentMutations = (
+    records,
+    viewerDocument,
+    previewDocument,
+    sourceDocument = null,
+) => {
+    if (!records?.length) return true
+    if (!previewDocument?.body) return false
+    let syncTheme = false
+    const pendingBodyAttrs = new Map()
+    const pendingSegments = new Map()
+    for (const record of records) {
+        if (record.type !== 'attributes') return false
+        const target = record.target
+        const attr = record.attributeName
+        if (target === viewerDocument?.body && pageTurnPreviewThemeAttributes.includes(attr)) {
+            syncTheme = true
+            continue
+        }
+        if (isSourceBodyTarget(target, viewerDocument, sourceDocument)) {
+            if (PREVIEW_SYNC_IGNORED_SOURCE_BODY_ATTRS.has(attr)) continue
+            if (PREVIEW_SYNC_MIRRORED_SOURCE_BODY_ATTRS.has(attr)) {
+                pendingBodyAttrs.set(attr, target)
+                continue
+            }
+            return false
+        }
+        const tag = target?.localName?.toLowerCase?.() ?? ''
+        const id = target?.id
+        if (!PREVIEW_SYNC_SEGMENT_TAGS.has(tag)
+            || !PREVIEW_SYNC_SEGMENT_ATTRS.has(attr)
+            || !id) {
+            return false
+        }
+        const mirror = previewDocument.getElementById(id)
+        if (!mirror || (mirror.localName?.toLowerCase?.() ?? '') !== tag) return false
+        let attrs = pendingSegments.get(target)
+        if (!attrs) {
+            attrs = { mirror, style: false, class: false }
+            pendingSegments.set(target, attrs)
+        }
+        attrs[attr] = true
+    }
+    if (syncTheme) synchronizePageTurnPreviewTheme(viewerDocument, previewDocument)
+    for (const [attr, sourceBody] of pendingBodyAttrs) {
+        const value = sourceBody.getAttribute(attr)
+        if (value == null) previewDocument.body.removeAttribute(attr)
+        else if (previewDocument.body.getAttribute(attr) !== value) previewDocument.body.setAttribute(attr, value)
+    }
+    for (const [source, { mirror, style, class: syncClass }] of pendingSegments) {
+        if (style) {
+            const cssText = source.getAttribute('style')
+            if (cssText == null) mirror.removeAttribute('style')
+            else if (mirror.getAttribute('style') !== cssText) mirror.setAttribute('style', cssText)
+        }
+        if (syncClass) {
+            const className = source.getAttribute('class')
+            if (className == null) mirror.removeAttribute('class')
+            else if (mirror.getAttribute('class') !== className) mirror.setAttribute('class', className)
+        }
+    }
+    return true
 }
 
 const stylesheetNodes = root => Array.from(root.querySelectorAll('style, link[rel~="stylesheet"]'))
@@ -377,6 +477,10 @@ export const createPageTurnPreviewSurface = (top, content, head, foot) => {
     const paper = document.createElement('div')
     paper.className = 'mnb-slide-paper'
     sheet.append(paper, header, container, footer)
+    const lift = document.createElement('div')
+    lift.className = 'mnb-slide-lift'
+    lift.style.opacity = '0'
+    lift.setAttribute('aria-hidden', 'true')
     const shade = document.createElement('div')
     shade.className = 'mnb-slide-shade'
     shade.style.opacity = '0'
@@ -386,7 +490,7 @@ export const createPageTurnPreviewSurface = (top, content, head, foot) => {
     edgeShadow.className = 'mnb-slide-edge-shadow'
     edgeShadow.style.opacity = '0'
     edgeShadow.setAttribute('aria-hidden', 'true')
-    return { sheet, container, header, footer, shade, neighborShade, edgeShadow }
+    return { sheet, container, header, footer, lift, shade, neighborShade, edgeShadow }
 }
 
 // Cross-chapter turns peek a themed page with a centered spinner instead of
@@ -412,6 +516,10 @@ export const createPageTurnChapterLoadingSurface = top => {
         spinner.append(blade)
     }
     spinnerHost.append(spinner)
+    const lift = document.createElement('div')
+    lift.className = 'mnb-slide-lift'
+    lift.style.opacity = '0'
+    lift.setAttribute('aria-hidden', 'true')
     const shade = document.createElement('div')
     shade.className = 'mnb-slide-shade'
     shade.style.opacity = '0'
@@ -421,7 +529,7 @@ export const createPageTurnChapterLoadingSurface = top => {
     edgeShadow.className = 'mnb-slide-edge-shadow'
     edgeShadow.style.opacity = '0'
     edgeShadow.setAttribute('aria-hidden', 'true')
-    return { sheet, spinnerHost, shade, neighborShade, edgeShadow }
+    return { sheet, spinnerHost, lift, shade, neighborShade, edgeShadow }
 }
 
 export const disposePageTurnPreviewSurface = preview => {
@@ -431,9 +539,9 @@ export const disposePageTurnPreviewSurface = preview => {
         () => preview.observer?.disconnect(),
         () => preview.view?.destroy(),
         () => preview.sheet?.remove(),
+        () => preview.lift?.remove(),
         () => preview.shade?.remove(),
         () => preview.edgeShadow?.remove(),
-        () => preview.release?.(),
     ]) {
         try { dispose() } catch (error) { cleanupError ??= error }
     }
@@ -507,11 +615,14 @@ export const computeSlidePreviewLayout = ({
 
 const EDGE_SHADOW_WIDTH_PX = 20
 
-export const paintPageTurnPreview = (top, surface, pose, direction, reading = 'ltr', width = 0) => {
+export const paintPageTurnPreview = (top, surface, pose, direction, reading = 'ltr', width = 0, options = null) => {
     top.style.transform = `translate3d(${pose.currentX}px,0,0)`
     surface.sheet.style.transform = `translate3d(${pose.neighborX}px,0,0)`
     top.style.zIndex = direction > 0 ? '2' : '1'
     surface.sheet.style.zIndex = direction > 0 ? '1' : '2'
+    if (surface.lift) {
+        surface.lift.style.opacity = String(pose.currentLift ?? 0)
+    }
     surface.shade.style.opacity = pose.currentShade
     surface.neighborShade.style.opacity = pose.neighborShade
     // The current page fully covers its neighbor at rest. Hiding the shaded
@@ -525,6 +636,7 @@ export const paintPageTurnPreview = (top, surface, pose, direction, reading = 'l
             const edgeX = rtl ? topSheetX - EDGE_SHADOW_WIDTH_PX : topSheetX + width
             const fade = Math.min(1, pose.progress * 10, (1 - pose.progress) * 10)
             surface.edgeShadow.dataset.side = rtl ? 'left' : 'right'
+            surface.edgeShadow.dataset.nearBlack = options?.nearBlack ? 'true' : 'false'
             surface.edgeShadow.style.transform = `translate3d(${edgeX}px,0,0)`
             surface.edgeShadow.style.opacity = String(fade)
         } else {

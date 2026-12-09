@@ -18,9 +18,10 @@ import {
     scrolledPageTurnDecision as manabiScrolledPageTurnDecision,
     shouldSuppressPostPageTurnDuplicate as manabiShouldSuppressPostPageTurnDuplicate,
 } from './paginator-decisions.js'
-import { edgeRubberBandOffset, horizontalWheelPageDelta, LayeredPageTurnController, pageTurnDirectionForSpine, slideGeometry } from './layered-page-turn.js'
+import { edgeRubberBandOffset, horizontalWheelPageDelta, isNearBlackPaperLuma, LayeredPageTurnController, pageTurnDirectionForSpine, paperLiftStrength, parseCSSColorLuma, slideGeometry } from './layered-page-turn.js'
 import {
     applySlidePreviewDirection,
+    canBufferPageTurnPreviewMutation,
     computeSlidePreviewLayout,
     createPageTurnChapterLoadingSurface,
     createPageTurnPreviewSurface,
@@ -32,6 +33,7 @@ import {
     supportsPageTurnPreviewDocument,
     pageTurnPreviewThemeAttributes,
     synchronizePageTurnPreviewTheme,
+    syncPageTurnPreviewSegmentMutations,
 } from './page-turn-preview.js'
 import { installBookContentStyles } from './book-content-style.js'
 import { hasSingleMediaWithoutText } from './renderer-content.js'
@@ -62,15 +64,8 @@ const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 1200;
 // WebKit does not reliably fire iframe 'error' when a custom URL scheme fails.
 // Allow generous headroom for cold uncached Japanese chapter processing (esp. in Debug).
 const MANABI_VIEW_LOAD_TIMEOUT_MS = 60000;
-const manabiPaginatorTraceLog = (stage, payload = {}) => {
-    if (globalThis.__manabiTimelineTraceAll !== true) return;
-    try {
-        window?.webkit?.messageHandlers?.readerConsoleLog?.postMessage({
-            severity: 'notice',
-            arguments: `# READER paginator-trace stage=${stage} ${JSON.stringify(payload)}`,
-        });
-    } catch (_error) {}
-};
+const MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS = 1500;
+const MANABI_SLIDE_PREVIEW_PREWARM_DELAY_MS = 250;
 const MANABI_NEIGHBOR_PREFETCH_DELAY_MS = 0;
 const MANABI_NEIGHBOR_PREFETCH_AFTER_SECTION_DISPLAY_DELAY_MS = 1500;
 const CSS_DEFAULTS = MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS
@@ -1142,7 +1137,6 @@ class View {
                     if (logReaderLoad) {
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.iframeError', errorPayload);
                     }
-                    manabiPaginatorTraceLog('view.load.error', errorPayload);
                     reject(error);
                 }
                 const loadTimeout = setTimeout(() => {
@@ -1837,6 +1831,7 @@ export class Paginator extends HTMLElement {
         this.#sizesPromise = null
         //            console.log("sizes() from resize updated to ", this.#cachedSizes)
         this.#cachedStart = null
+        this.#invalidatePageMetricsCache()
         this.#invalidateVisibleRangeCache()
 
         if (this.#isLoading) {
@@ -1853,6 +1848,13 @@ export class Paginator extends HTMLElement {
     #slideCache = null
     #slideSequence = 0
     #settledSlideMetrics = null
+    #lastDisplaySettlePromise = null
+    #slidePrewarmTimer = null
+    #slidePrewarmAbort = null
+    #currentSlideTopTranslateX = 0
+    #pendingNativeSlideTurns = new Map()
+    #snapshotPeekActive = false
+    #snapshotPeekSaved = null
     #top
     #transitioning = false;
     //    #background
@@ -2070,7 +2072,7 @@ export class Paginator extends HTMLElement {
                 background: var(--theme-background-color, Canvas);
                 z-index: -1;
             }
-            .mnb-slide-paper, .mnb-slide-shade {
+            .mnb-slide-paper, .mnb-slide-lift, .mnb-slide-shade {
                 position: absolute;
                 inset: calc(-1 * var(--reader-page-bleed-top, 0px)) 0 calc(-1 * var(--reader-page-bleed-bottom, 0px));
                 pointer-events: none;
@@ -2124,6 +2126,10 @@ export class Paginator extends HTMLElement {
                 50% { opacity: 0.25; }
                 100% { opacity: 0; }
             }
+            .mnb-slide-lift {
+                background: white;
+                z-index: 4;
+            }
             .mnb-slide-shade {
                 background: black;
                 z-index: 5;
@@ -2141,6 +2147,12 @@ export class Paginator extends HTMLElement {
             }
             .mnb-slide-edge-shadow[data-side="left"] {
                 background: linear-gradient(to left, rgba(0, 0, 0, 0.16), rgba(0, 0, 0, 0.05) 45%, transparent);
+            }
+            .mnb-slide-edge-shadow[data-near-black="true"] {
+                background: linear-gradient(to right, rgba(255, 255, 255, 0.045) 0, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+            }
+            .mnb-slide-edge-shadow[data-side="left"][data-near-black="true"] {
+                background: linear-gradient(to left, rgba(255, 255, 255, 0.045) 0, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
             }
             #top.reader-loading {
                 pointer-events: none;
@@ -2213,7 +2225,7 @@ export class Paginator extends HTMLElement {
         this.#footer = this.#root.getElementById('footer')
 
         this.#containerScrollListener = () => {
-            if (this.#destroyed) return
+            if (this.#destroyed || this.#snapshotPeekActive) return
             const cached = this.#pageMetricsCache
             const currentStart = cached?.scrollProp
                 ? Math.abs(this.#container[cached.scrollProp] ?? NaN)
@@ -2231,7 +2243,7 @@ export class Paginator extends HTMLElement {
 
         // Continuously fire relocate during scroll
         this.#liveScrollListener = debounce(async () => {
-            if (this.#destroyed || !this.#view || this.#view.isLoading) return;
+            if (this.#destroyed || this.#snapshotPeekActive || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
                 const index = this.#index;
                 let fraction = 0;
@@ -2254,7 +2266,7 @@ export class Paginator extends HTMLElement {
         }, 450)
 
         this.#settledScrollListener = debounce(async () => {
-            if (this.#destroyed || !this.#view) return
+            if (this.#destroyed || this.#snapshotPeekActive || !this.#view) return
             if (this.scrolled) {
                 if (this.#justAnchored) {
                     this.#justAnchored = false
@@ -2320,8 +2332,19 @@ export class Paginator extends HTMLElement {
     // NOTE: In this foliate-js fork, currently paginator can only open a book once
     open(book, isCacheWarmer = false) {
         this.setPageTurnStyle('instant')
+        this.#cancelSlidePreviewPrewarm()
+        this.endSnapshotPeek()
         this.cancelPageTurn()
+        if (this.#pendingNativeSlideTurns.size > 0) {
+            const pending = Array.from(this.#pendingNativeSlideTurns.values())
+            this.#pendingNativeSlideTurns.clear()
+            for (const entry of pending) {
+                try { entry.resolveFinish?.(false) } catch {}
+            }
+        }
+        this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'destroy', reschedule: false })
         this.#settledSlideMetrics = null
+        this.#lastDisplaySettlePromise = null
         const previousLifecycleGeneration = this.#lifecycleGeneration
         this.#cancelLifecycleNavigation(
             previousLifecycleGeneration,
@@ -3394,13 +3417,32 @@ export class Paginator extends HTMLElement {
                         node.tagName !== 'reader-sentinel')))
         }
 
-        const visibleSentinels = doc.querySelectorAll(
-            visibleSentinelIDs
-                .map(id => `#${CSS.escape(id)}`)
-                .join(',')
-        );
-        const firstSentinel = visibleSentinels[0];
-        const lastSentinel = visibleSentinels[visibleSentinels.length - 1];
+        let firstSentinel = null;
+        let lastSentinel = null;
+        if (typeof doc.getElementById === 'function') {
+            for (let i = 0; i < visibleSentinelIDs.length; i += 1) {
+                const candidate = doc.getElementById(visibleSentinelIDs[i]);
+                if (candidate) {
+                    firstSentinel = candidate;
+                    break;
+                }
+            }
+            for (let i = visibleSentinelIDs.length - 1; i >= 0; i -= 1) {
+                const candidate = doc.getElementById(visibleSentinelIDs[i]);
+                if (candidate) {
+                    lastSentinel = candidate;
+                    break;
+                }
+            }
+        } else {
+            const visibleSentinels = doc.querySelectorAll(
+                visibleSentinelIDs
+                    .map(id => `#${CSS.escape(id)}`)
+                    .join(',')
+            );
+            firstSentinel = visibleSentinels[0] ?? null;
+            lastSentinel = visibleSentinels[visibleSentinels.length - 1] ?? null;
+        }
 
         const findNext = el => {
             let node = el?.nextSibling;
@@ -3821,7 +3863,6 @@ export class Paginator extends HTMLElement {
         return result
     }
     async render() {
-        this.#cancelSlideInteraction()
         if (!this.#view) {
             return
         }
@@ -3853,6 +3894,10 @@ export class Paginator extends HTMLElement {
             await this.#renderInFlightPromise
             return
         }
+        // Only retire an active slide interaction when layout actually reflows;
+        // no-op render() calls must not abort a user's mid-drag page swipe.
+        this.#cancelSlideInteraction()
+        this.#invalidatePageMetricsCache()
         this.#invalidateVisibleRangeCache()
 
         // avoid unwanted triggers
@@ -4035,32 +4080,29 @@ export class Paginator extends HTMLElement {
                 return cachedViewSize?.[sideProp] ?? 0
             }
             const view = this.#view
-            this.#viewSizePromise = new Promise(resolve => {
-                requestAnimationFrame(async () => {
-                    //                    const r = this.#view.element.getBoundingClientRect()
-                    //                    this.#view.cachedViewSize = {
-                    //                        width: r.width,
-                    //                        height: r.height,
-                    //                    }
-                    //                    resolve(this.#view.cachedViewSize[await this.sideProp()])
-                    //                    return ;
-                    const v = view?.element
-                    const cachedViewSize = {
-                        width: v.clientWidth,
-                        height: v.clientHeight,
+            let sizePromise
+            sizePromise = new Promise(resolve => {
+                requestAnimationFrame(() => {
+                    let cachedViewSize = { width: 0, height: 0 }
+                    try {
+                        const v = view?.element
+                        cachedViewSize = {
+                            width: v?.clientWidth ?? 0,
+                            height: v?.clientHeight ?? 0,
+                        }
+                        if (this.#view === view && v) {
+                            this.#view.cachedViewSize = cachedViewSize
+                        }
+                    } finally {
+                        if (this.#viewSizePromise === sizePromise) {
+                            this.#viewSizePromise = null
+                        }
+                        resolve(cachedViewSize)
                     }
-                    if (this.#view === view) {
-                        this.#view.cachedViewSize = cachedViewSize
-                    }
-                    this.#viewSizePromise = null
-                    //                                        console.log("viewSize() the rect we chose:", this.#view.cachedViewSize)
-                    //                                        console.log("viewSize() the rect magnitude we chose:", this.#view.cachedViewSize[await this.sideProp()])
-                    //                                        console.log('viewSize() prev slow but correct implementation rect:', this.#view.element.getBoundingClientRect())
-                    //                                        console.log('viewSize() prev slow but correct implementation chosen magnitude:', this.#view.element.getBoundingClientRect()[await this.sideProp()])
-                    resolve(cachedViewSize)
                 })
             })
-            const cachedViewSize = await this.#viewSizePromise
+            this.#viewSizePromise = sizePromise
+            const cachedViewSize = await sizePromise
             return cachedViewSize?.[sideProp] ?? 0
         }
         return this.#view.cachedViewSize[sideProp] ?? 0
@@ -4261,9 +4303,10 @@ export class Paginator extends HTMLElement {
     async scrollBy(dx, dy) {
         //        await this.#awaitDirection()
         await manabiRunAnimationFrameOperation(async () => {
-            const delta = this.#vertical ? dy : dx
+            if (!Array.isArray(this.#scrollBounds)) return
             const element = this.#container
             const scrollProp = await this.scrollProp()
+            const delta = scrollProp === 'scrollTop' ? dy : dx
             const [offset, a, b] = this.#scrollBounds
             const rtl = this.#rtl
             const min = rtl ? offset - b : offset - a
@@ -4276,6 +4319,7 @@ export class Paginator extends HTMLElement {
     }
     async snap(vx, vy) {
         //        await this.#awaitDirection();
+        if (!Array.isArray(this.#scrollBounds)) return
         const velocity = this.#vertical ? vy : vx
         const [offset, a, b] = this.#scrollBounds
         const metrics = await this.pageMetrics()
@@ -4283,6 +4327,7 @@ export class Paginator extends HTMLElement {
         const end = metrics.end
         const pages = metrics.pages
         const size = metrics.size
+        if (!Number.isFinite(size) || size <= 0) return
         const min = Math.abs(offset) - a
         const max = Math.abs(offset) + b
         const d = velocity * (this.#rtl ? -size : size)
@@ -4579,8 +4624,7 @@ export class Paginator extends HTMLElement {
                     requireCurrent?.()
                     return
                 }
-                // FIXME: vertical-rl only, not -lr
-                if (this.scrolled && this.#vertical) offset = -offset
+                if (this.scrolled && this.#vertical && this.#rtl) offset = -Math.abs(offset)
                 const rememberScrolledMetrics = () => {
                     requireCurrent?.()
                     const actualStart = liveStart()
@@ -4603,11 +4647,16 @@ export class Paginator extends HTMLElement {
                     this.#rememberPageMetrics(actualMetrics)
                     return actualMetrics
                 }
+                const zeroOrthogonalScrollAxis = () => {
+                    const orthoProp = scrollProp === 'scrollLeft' ? 'scrollTop' : 'scrollLeft'
+                    if (element[orthoProp] !== 0) element[orthoProp] = 0
+                }
                 if ((reason === 'snap' || effectiveSmooth) && this.hasAttribute('animated')) return manabiAnimate(
                     element[scrollProp], offset, 300, easeOutQuad,
                     x => {
                         requireCurrent?.()
                         element[scrollProp] = x
+                        zeroOrthogonalScrollAxis()
                     },
                 ).then(async () => {
                     requireCurrent?.()
@@ -4619,6 +4668,7 @@ export class Paginator extends HTMLElement {
                 else {
                     requireCurrent?.()
                     element[scrollProp] = offset
+                    zeroOrthogonalScrollAxis()
                     // WebKit can defer applying a programmatic paginated
                     // scroll until the next rendering update. Sampling in the
                     // same task then republishes the pre-turn locator even
@@ -4897,18 +4947,26 @@ export class Paginator extends HTMLElement {
                 return
             }
             if (!metrics.pages) return
-            const textPages = metrics.pages - 2
-            const newPage = Math.round(anchor * (textPages - 1))
+            const clampedAnchor = Math.max(0, Math.min(1, anchor))
+            const textPages = Math.max(0, metrics.pages - 2)
+            let targetPage
+            if (metrics.pages <= 1) {
+                targetPage = 0
+            } else if (metrics.pages === 2) {
+                targetPage = Math.round(clampedAnchor)
+            } else {
+                targetPage = Math.round(clampedAnchor * (textPages - 1)) + 1
+            }
             if (!this.#isCacheWarmer && manabiPaginatorVerbosePageTurns()) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.scrollToAnchor.fractionTarget', this.#layoutMetricDiagnostics(metrics, {
                     reason,
                     anchor,
                     textPages,
-                    targetPage: newPage + 1,
+                    targetPage,
                 }))
             }
             await this.#scrollToPage(
-                newPage + 1,
+                targetPage,
                 reason,
                 undefined,
                 metrics,
@@ -5237,7 +5295,9 @@ export class Paginator extends HTMLElement {
         )
         requireCurrent()
         this.#suspendOnExpandAnchor = false
+        this.#cancelSlidePreviewPrewarm()
         this.#settledSlideMetrics = null
+        this.#lastDisplaySettlePromise = null
         this.#setLoading(true, 'display.start')
         const displayStartedAt = manabiPerfNow();
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.start', {
@@ -5248,6 +5308,15 @@ export class Paginator extends HTMLElement {
         let displayError = null
         let previousIndexForRollback = null
         let previousViewForRollback = null
+        let previousViewCollapsedStyle = null
+        let previousContainerScroll = null
+        const previousDirectionForRollback = {
+            vertical: this.#vertical,
+            verticalRTL: this.#verticalRTL,
+            rtl: this.#rtl,
+            topVerticalClass: this.#top?.classList?.contains?.('vertical') === true,
+            topDir: this.#top?.getAttribute?.('dir') ?? null,
+        }
         let stagedView = null
         let visibleCommitCompleted = false
         const shouldLogReaderLoad = manabiShouldLogPaginatorReaderLoad(this.#isCacheWarmer)
@@ -5468,17 +5537,37 @@ export class Paginator extends HTMLElement {
                 )
                 requireCurrent()
                 if (hiddenOldViewForSectionSwap) {
-                    // Detach the previous chapter's DOM node before anchoring
-                    // so its stale dimensions/scroll axis do not interfere with
-                    // scrolling the incoming section, while keeping it alive for
-                    // rollback until visibleCommitCompleted.
-                    previousViewForSectionSwap?.element?.remove?.()
+                    // Collapse the outgoing chapter out of layout flow without
+                    // detaching its <iframe> (removing an iframe tears down its
+                    // WebKit browsing context and breaks pre-commit rollback).
+                    const prevEl = previousViewForSectionSwap?.element
+                    if (prevEl) {
+                        previousViewCollapsedStyle = prevEl.getAttribute('style')
+                        Object.assign(prevEl.style, {
+                            position: 'absolute',
+                            inset: '0',
+                            width: '0px',
+                            height: '0px',
+                            overflow: 'hidden',
+                            visibility: 'hidden',
+                            pointerEvents: 'none',
+                            zIndex: '-2',
+                        })
+                    }
                     if (this.#container) {
+                        previousContainerScroll = {
+                            left: this.#container.scrollLeft,
+                            top: this.#container.scrollTop,
+                        }
                         this.#container.scrollLeft = 0
                         this.#container.scrollTop = 0
                     }
                     this.#commitView(view)
-                    view.element.style.visibility = 'hidden'
+                    // Keep incoming view in normal flow with visibility intact so
+                    // scrollToAnchor never clamps and relocate's visibility check
+                    // does not treat the newly committed document as hidden.
+                    view.element.style.opacity = '0'
+                    view.element.style.pointerEvents = 'none'
                 } else {
                     this.#commitView(view)
                 }
@@ -5622,6 +5711,7 @@ export class Paginator extends HTMLElement {
                 position: 'relative',
                 inset: '',
                 visibility: '',
+                opacity: '',
                 pointerEvents: '',
                 zIndex: '',
             })
@@ -5677,8 +5767,30 @@ export class Paginator extends HTMLElement {
                 displayBoundary: true,
             })
         }
-        this.dispatchEvent(new CustomEvent('didDisplay', {}))
+        const settlePromises = []
+        this.dispatchEvent(new CustomEvent('didDisplay', {
+            detail: {
+                waitUntil: promise => {
+                    if (promise && typeof promise.then === 'function') {
+                        settlePromises.push(Promise.resolve(promise).catch(() => undefined))
+                    }
+                },
+            },
+        }))
+        if (settlePromises.length > 0) {
+            let settleTimer
+            this.#lastDisplaySettlePromise = Promise.race([
+                Promise.all(settlePromises),
+                new Promise(resolve => {
+                    settleTimer = setTimeout(resolve, MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS)
+                    settleTimer?.unref?.()
+                }),
+            ]).finally(() => clearTimeout(settleTimer))
+        } else {
+            this.#lastDisplaySettlePromise = null
+        }
         requireCurrent()
+        this.#scheduleSlidePreviewPrewarm()
         this.#schedulePastContentCorrection({
             index,
             anchor: normalizedLocalPage !== null ? null : resolvedAnchor,
@@ -5711,12 +5823,25 @@ export class Paginator extends HTMLElement {
                         reason: 'paginator.display.precommit-failed',
                     })
                 }
-                if (
-                    previousViewForRollback?.element
-                    && !previousViewForRollback.element.isConnected
-                    && this.#container
-                ) {
-                    this.#container.append(previousViewForRollback.element)
+                if (previousViewForRollback?.element && previousViewCollapsedStyle !== null) {
+                    previousViewForRollback.element.setAttribute('style', previousViewCollapsedStyle)
+                } else if (previousViewForRollback?.element && previousContainerScroll !== null) {
+                    previousViewForRollback.element.removeAttribute('style')
+                }
+                if (previousDirectionForRollback && previousViewForRollback) {
+                    this.#vertical = previousDirectionForRollback.vertical
+                    this.#verticalRTL = previousDirectionForRollback.verticalRTL
+                    this.#rtl = previousDirectionForRollback.rtl
+                    this.#top?.classList?.toggle?.('vertical', previousDirectionForRollback.topVerticalClass)
+                    if (previousDirectionForRollback.topDir != null) {
+                        this.#top?.setAttribute?.('dir', previousDirectionForRollback.topDir)
+                    } else {
+                        this.#top?.removeAttribute?.('dir')
+                    }
+                }
+                if (previousContainerScroll && this.#container) {
+                    this.#container.scrollLeft = previousContainerScroll.left
+                    this.#container.scrollTop = previousContainerScroll.top
                 }
                 if (
                     Number.isInteger(previousIndexForRollback)
@@ -5803,7 +5928,6 @@ export class Paginator extends HTMLElement {
             if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select) {
                 return false
             }
-            manabiPaginatorTraceLog('goTo.start', { fromIndex: currentIndex, toIndex: index, willLoadNewIndex })
             dispatchedGoTo = true
             this.dispatchEvent(new CustomEvent('goTo', {
                 detail: {
@@ -5957,15 +6081,8 @@ export class Paginator extends HTMLElement {
                     MANABI_NEIGHBOR_PREFETCH_AFTER_SECTION_DISPLAY_DELAY_MS
                 )
             }
-            manabiPaginatorTraceLog('goTo.finish', { fromIndex: currentIndex, toIndex: index, willLoadNewIndex })
             return true
         } catch (error) {
-            manabiPaginatorTraceLog('goTo.error', {
-                fromIndex: currentIndex,
-                toIndex: index,
-                willLoadNewIndex,
-                reason: error?.reason ?? error?.message ?? String(error),
-            })
             if (dispatchedGoTo) {
                 this.dispatchEvent(new CustomEvent('goToFailed', {
                     detail: {
@@ -6779,20 +6896,295 @@ export class Paginator extends HTMLElement {
     setPageTurnStyle(style) {
         const enabled = style === 'slide' && !this.#isCacheWarmer && !this.scrolled && !this.#destroyed
         if (enabled !== !!this.#slideController) {
+            this.#cancelSlidePreviewPrewarm()
             this.#slideController?.destroy()
             this.#slideController = null
             this.cancelPageTurn()
-            if (enabled) this.#slideController = new LayeredPageTurnController(this)
+            if (enabled) {
+                this.#slideController = new LayeredPageTurnController(this)
+                this.#scheduleSlidePreviewPrewarm()
+            }
         }
         // Publish the effective mode even when no controller transition was
         // needed. Viewer paper bleed follows this attribute, not preference.
-        this.setAttribute('page-turn', enabled ? 'slide' : 'instant')
+            this.setAttribute('page-turn', enabled ? 'slide' : 'instant')
+        if (!enabled) {
+            this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'pageTurnStyleInstant', reschedule: false })
+        }
+    }
+    #nativeSlideBridge() {
+        if (this.#isCacheWarmer || typeof window === 'undefined') return null
+        return window.webkit?.messageHandlers?.ebookSlideController ?? null
+    }
+    get hasNativeSlideBridge() {
+        return this.#nativeSlideBridge() !== null
+    }
+    get currentSlideTopTranslateX() {
+        return this.#currentSlideTopTranslateX
+    }
+    get snapshotPeekActive() {
+        return this.#snapshotPeekActive
+    }
+    get settledSlideMetricsSnapshot() {
+        const s = this.#settledSlideMetrics
+        if (!s || s.index !== this.#index || s.doc !== this.#view?.document || s.scrolled) return null
+        return { index: s.index, page: s.page, pages: s.pages, size: s.size, start: s.start, scrollProp: s.scrollProp, vertical: s.vertical, rtl: s.rtl }
+    }
+    get nativeSlideCommitActive() {
+        return Boolean(this.#slidePreview?.nativeManaged && this.#slidePreview?.covering)
+    }
+    beginSnapshotPeek(targetPage) {
+        const blockedBySlidePreview = Boolean(
+            this.#slidePreview && (!this.#slidePreview.nativeManaged || this.#slidePreview.covering)
+        )
+        if (this.#destroyed || this.scrolled || this.#isLoading || this.navigationInFlight
+            || blockedBySlidePreview || !this.#view?.document || !this.#container) {
+            return { ok: false, reason: 'unavailable' }
+        }
+        const metrics = this.#snapshotPeekSaved?.metrics ?? this.#settledSlideMetrics
+        if (!metrics || metrics.index !== this.#index || metrics.doc !== this.#view.document
+            || !metrics.scrollProp || !Number.isFinite(metrics.size) || metrics.size <= 0
+            || !Number.isFinite(metrics.pages) || metrics.pages < 3) {
+            return { ok: false, reason: 'unsettledMetrics' }
+        }
+        const normalizedTarget = Math.trunc(Number(targetPage))
+        if (!Number.isFinite(normalizedTarget) || normalizedTarget < 1 || normalizedTarget > metrics.pages - 2) {
+            return { ok: false, reason: 'outOfBounds' }
+        }
+        if (!this.#snapshotPeekSaved) {
+            this.#snapshotPeekSaved = {
+                metrics,
+                scrollProp: metrics.scrollProp,
+                scrollOffset: this.#container[metrics.scrollProp] ?? 0,
+                orthoProp: metrics.scrollProp === 'scrollLeft' ? 'scrollTop' : 'scrollLeft',
+                orthoOffset: this.#container[metrics.scrollProp === 'scrollLeft' ? 'scrollTop' : 'scrollLeft'] ?? 0,
+                scrollBehavior: this.#container.style?.scrollBehavior ?? '',
+                headerHTML: this.#header?.innerHTML ?? '',
+                headerVisibility: this.#header?.style?.visibility ?? '',
+                footerHTML: this.#footer?.innerHTML ?? '',
+                footerVisibility: this.#footer?.style?.visibility ?? '',
+                cachedStart: this.#cachedStart,
+                pageMetricsCache: this.#pageMetricsCache,
+                settledSlideMetrics: this.#settledSlideMetrics,
+            }
+        }
+        this.#snapshotPeekActive = true
+        if (this.#container.style) this.#container.style.scrollBehavior = 'auto'
+        const negativeScroll = metrics.rtl && metrics.scrollProp === 'scrollLeft'
+        this.#container[metrics.scrollProp] = metrics.size * (negativeScroll ? -normalizedTarget : normalizedTarget)
+        const orthoProp = metrics.scrollProp === 'scrollLeft' ? 'scrollTop' : 'scrollLeft'
+        if (this.#container[orthoProp] !== 0) this.#container[orthoProp] = 0
+        if (this.#header?.style) {
+            this.#header.style.visibility = !this.#vertical && normalizedTarget > 1 ? 'visible' : 'hidden'
+        }
+        return { ok: true, page: normalizedTarget, totalPages: metrics.pages, doc: this.#view.document }
+    }
+    endSnapshotPeek({ keepSuppressedUntilCleared = false } = {}) {
+        const saved = this.#snapshotPeekSaved
+        this.#snapshotPeekSaved = null
+        if (!saved) {
+            if (!keepSuppressedUntilCleared) this.#snapshotPeekActive = false
+            return { ok: true, restored: false }
+        }
+        if (this.#container) {
+            if (this.#container.style) this.#container.style.scrollBehavior = 'auto'
+            this.#container[saved.scrollProp] = saved.scrollOffset
+            if (this.#container[saved.orthoProp] !== saved.orthoOffset) {
+                this.#container[saved.orthoProp] = saved.orthoOffset
+            }
+            if (this.#container.style) this.#container.style.scrollBehavior = saved.scrollBehavior ?? ''
+        }
+        if (this.#header) {
+            if (this.#header.innerHTML !== saved.headerHTML) this.#header.innerHTML = saved.headerHTML
+            this.#header.style.visibility = saved.headerVisibility
+        }
+        if (this.#footer) {
+            if (this.#footer.innerHTML !== saved.footerHTML) this.#footer.innerHTML = saved.footerHTML
+            this.#footer.style.visibility = saved.footerVisibility
+        }
+        this.#cachedStart = saved.cachedStart
+        this.#pageMetricsCache = saved.pageMetricsCache
+        this.#settledSlideMetrics = saved.settledSlideMetrics
+        if (!keepSuppressedUntilCleared) {
+            this.#snapshotPeekActive = false
+        }
+        return { ok: true, restored: true }
+    }
+    finishSnapshotPeekSuppression() {
+        if (!this.#snapshotPeekSaved) {
+            this.#snapshotPeekActive = false
+        }
+    }
+    #resolvedSlideThemeBackground() {
+        try {
+            if (typeof getComputedStyle === 'function') {
+                const paper = this.#top?.querySelector?.('.mnb-slide-paper') ?? null
+                const contentDoc = this.#view?.document ?? null
+                for (const el of [document.body, document.documentElement, contentDoc?.body, contentDoc?.documentElement, paper]) {
+                    if (!el) continue
+                    const view = el.ownerDocument?.defaultView ?? globalThis
+                    const bg = view?.getComputedStyle?.(el)?.backgroundColor || ''
+                    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg
+                }
+            }
+        } catch {}
+        return ''
+    }
+    async completeNativeSlideTurn(seq, committed) {
+        const entry = this.#pendingNativeSlideTurns.get(seq)
+        if (!entry || entry.completing) {
+            return { ok: false, moved: false }
+        }
+        entry.completing = true
+        const { preview, cleanup, commitTurn, kind, resolveFinish, rejectFinish, getOptions, onCommitStart } = entry
+        try {
+            if (!committed || this.#destroyed || this.#slidePreview !== preview) {
+                preview.nativeCompleted = true
+                cleanup(false)
+                resolveFinish(false)
+                return { ok: true, committed: false, moved: false }
+            }
+            onCommitStart?.()
+            preview.covering = true
+            const turnOptions = getOptions?.() ?? {}
+            const result = await commitTurn(turnOptions)
+            if (kind === 'crossChapter') {
+                const settle = this.#lastDisplaySettlePromise
+                if (result && settle && !this.#destroyed && this.#slidePreview === preview) {
+                    await settle
+                }
+            }
+            if (result && typeof requestAnimationFrame === 'function') {
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+            }
+            const settled = this.#settledSlideMetrics
+            const liveNavHidden = document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true
+            preview.nativeCompleted = true
+            resolveFinish(result)
+            return {
+                ok: true,
+                committed: true,
+                moved: Boolean(result && result?.ignored !== true && result?.owned !== false),
+                sectionIndex: this.#index,
+                pageIndex: settled?.page ?? null,
+                totalPages: settled?.pages ?? null,
+                liveNavHidden,
+            }
+        } catch (error) {
+            preview.nativeCompleted = true
+            rejectFinish(error)
+            return { ok: false, committed: true, moved: false, error: error?.message ?? String(error) }
+        } finally {
+            this.#pendingNativeSlideTurns.delete(seq)
+            if (this.#slidePreview === preview) {
+                preview.nativeCompleted = true
+                cleanup(false)
+            }
+        }
+    }
+    #buildNativeSlideTurn({ preview, sequence, direction, activeIndex, currentPage = null, page, pages, kind, current, cleanup, commitTurn, bridge, meta }) {
+        let resolveFinish = () => {}
+        let rejectFinish = () => {}
+        let finishOptions = {}
+        let commitStartHandler = null
+        const completionPromise = new Promise((resolve, reject) => {
+            resolveFinish = resolve
+            rejectFinish = reject
+        })
+        // Prevent unhandledrejection if native completes and throws before JS awaits completionPromise.
+        completionPromise.catch(() => {})
+        if (this.#top?.style) {
+            this.#top.style.transform = ''
+        }
+        this.#currentSlideTopTranslateX = 0
+        preview.ready = true
+        preview.nativeManaged = true
+        preview.nativeSeq = sequence
+        preview.nativeCompleted = false
+        preview.isChapterLoading = kind === 'crossChapter'
+        preview.covering = false
+        preview.resolveNativeCancelled = () => {
+            this.#pendingNativeSlideTurns.delete(sequence)
+            resolveFinish(false)
+        }
+        this.#pendingNativeSlideTurns.set(sequence, {
+            preview,
+            cleanup,
+            commitTurn,
+            kind,
+            resolveFinish,
+            rejectFinish,
+            completing: false,
+            getOptions: () => finishOptions,
+            onCommitStart: () => commitStartHandler?.(),
+        })
+        const isTouch = meta?.isTouch === true
+        const initialProgress = Number.isFinite(meta?.progress) ? Math.max(0, Math.min(1, meta.progress)) : 0
+        bridge.postMessage({
+            action: 'begin',
+            seq: sequence,
+            sectionIndex: activeIndex,
+            page: Number.isFinite(currentPage) ? currentPage : (this.#settledSlideMetrics?.page ?? (page - direction)),
+            targetPage: page,
+            totalPages: pages,
+            direction,
+            reading: this.pageTurnDirection,
+            kind,
+            isTouch,
+            progress: initialProgress,
+            themeBackground: this.#resolvedSlideThemeBackground(),
+        })
+        return {
+            nativeManaged: true,
+            rubberBand: kind === 'rubberBand',
+            isChapterLoading: kind === 'crossChapter',
+            update: (progress, updateMeta = null) => {
+                if (!current()) return false
+                const clamped = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0
+                // Active touch drags are tracked directly at 120Hz in UIKit with zero IPC;
+                // avoid dirtying DOM attributes/styles underneath the native overlay every move.
+                if (updateMeta?.isTouch !== true) {
+                    this.dataset.turnProgress = String(direction * clamped)
+                    bridge.postMessage({ action: 'update', seq: sequence, progress: clamped })
+                }
+                return true
+            },
+            awaitNativeFinish: async ({ commit, velocity, fromTouch, force = false, options, onCommitStart = null }) => {
+                finishOptions = options ?? {}
+                commitStartHandler = typeof onCommitStart === 'function' ? onCommitStart : null
+                if (!fromTouch || force) {
+                    bridge.postMessage({
+                        action: 'finish',
+                        seq: sequence,
+                        commit: Boolean(commit),
+                        velocity: velocity === null || !Number.isFinite(velocity) ? null : velocity,
+                        force: Boolean(force),
+                    })
+                }
+                return await completionPromise
+            },
+            preemptNativeSettle: () => {
+                bridge.postMessage({ action: 'preempt', seq: sequence })
+            },
+            cancel: () => {
+                bridge.postMessage({ action: 'cancel', seq: sequence, force: false })
+                cleanup(false)
+            },
+            commit: async options => {
+                finishOptions = options ?? {}
+                const outcome = await this.completeNativeSlideTurn(sequence, true)
+                return outcome.moved
+            },
+        }
     }
     get pageTurnDirection() {
         // Spine progression owns horizontal gesture and page-sheet direction.
         // Chapter writing mode controls layout; vertical-lr must not reverse
         // an explicitly LTR book's next-page motion.
         return pageTurnDirectionForSpine(this.bookDir)
+    }
+    preemptSlideSettle() {
+        return this.#slideController?.preemptSettle?.() === true
     }
     #cancelSlideInteraction() {
         if (this.#slideController?.committing) return
@@ -6803,7 +7195,190 @@ export class Paginator extends HTMLElement {
         const cleanupError = disposePageTurnPreviewSurface(preview)
         if (cleanupError) this.dispatchEvent(new CustomEvent('pageturnerror', { detail: cleanupError }))
     }
+    #cancelSlidePreviewPrewarm() {
+        clearTimeout(this.#slidePrewarmTimer)
+        this.#slidePrewarmTimer = null
+        if (this.#slidePrewarmAbort) {
+            this.#slidePrewarmAbort.abort()
+            this.#slidePrewarmAbort = null
+        }
+    }
+    #drainPreviewMutations(preview) {
+        if (!preview?.surfaceState) return false
+        if (preview.surfaceState.dirty) return false
+        const buffered = preview.surfaceState.pendingMutations
+        const live = preview.observer?.takeRecords?.() ?? []
+        const hasBuffered = buffered && buffered.length > 0
+        if (!hasBuffered && live.length === 0) return true
+        const combined = hasBuffered ? buffered.concat(live) : live
+        if (preview.ready && preview.view?.document
+            && syncPageTurnPreviewSegmentMutations(combined, document, preview.view.document, preview.activeDocument)) {
+            if (buffered) buffered.length = 0
+            return true
+        }
+        preview.surfaceState.dirty = true
+        if (buffered) buffered.length = 0
+        return false
+    }
+    #scheduleSlidePreviewPrewarm() {
+        this.#cancelSlidePreviewPrewarm()
+        if (this.#nativeSlideBridge()) return
+        if (!this.#slideController || this.#isCacheWarmer || this.scrolled || this.#destroyed) return
+        if (typeof window !== 'undefined'
+            && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return
+        const timer = setTimeout(() => {
+            if (this.#slidePrewarmTimer !== timer) return
+            this.#slidePrewarmTimer = null
+            void this.#prewarmSlidePreview()
+        }, MANABI_SLIDE_PREVIEW_PREWARM_DELAY_MS)
+        timer?.unref?.()
+        this.#slidePrewarmTimer = timer
+    }
+    async #prewarmSlidePreview() {
+        if (!this.#slideController || this.#isCacheWarmer || this.scrolled || this.#destroyed
+            || this.navigationInFlight || this.#isLoading || this.#slidePreview || this.#slideCache
+            || this.bookEndcap?.visible || !this.#view?.document?.body) return
+        const settled = this.#settledSlideMetrics
+        const activeView = this.#view
+        const activeIndex = this.#index
+        if (!settled || settled.index !== activeIndex || settled.doc !== activeView.document
+            || settled.pages < 4) return
+        if (!supportsPageTurnPreviewDocument(activeView.document)) return
+        if (activeView.document.getElementsByTagName('*').length > MANABI_MAX_SLIDE_PREVIEW_ELEMENTS) return
+        const layoutKey = JSON.stringify(activeView.layout)
+        const abort = new AbortController()
+        this.#slidePrewarmAbort = abort
+        const preview = { abort }
+        const isStillValid = () => !abort.signal.aborted
+            && this.#slidePrewarmAbort === abort
+            && !this.#destroyed
+            && !!this.#slideController
+            && !this.scrolled
+            && !this.navigationInFlight
+            && !this.#isLoading
+            && !this.#slidePreview
+            && !this.#slideCache
+            && this.#view === activeView
+            && this.#index === activeIndex
+        const requireStillValid = () => { if (!isStillValid()) throw new Error('slidePreviewPrewarmCancelled') }
+        let readyTimer
+        const cancelled = new Promise(resolve => {
+            abort.signal.addEventListener('abort', resolve, { once: true })
+        })
+        const deadline = new Promise((_, reject) => {
+            readyTimer = setTimeout(() => reject(new Error('slidePreviewPrewarmTimeout')),
+                MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS)
+            readyTimer?.unref?.()
+        })
+        const waitForPrewarm = operation => Promise.race([cancelled, deadline, operation])
+        try {
+            await this.#populateSameSectionPreviewSurface({
+                preview, activeView, index: activeIndex, layoutKey,
+                waitForPreview: waitForPrewarm,
+                current: isStillValid,
+                requireCurrent: requireStillValid,
+            })
+            if (!isStillValid() || !this.#drainPreviewMutations(preview)) {
+                this.#disposeSlideSurface(preview)
+                return
+            }
+            preview.stylesheetKey = pageTurnPreviewStylesheetKey(activeView.document)
+            preview.sheet.style.visibility = 'hidden'
+            preview.sheet.style.removeProperty('transform')
+            preview.surfaceState.reposition = null
+            this.#slideCache = preview
+        } catch {
+            this.#disposeSlideSurface(preview)
+        } finally {
+            clearTimeout(readyTimer)
+            if (this.#slidePrewarmAbort === abort) this.#slidePrewarmAbort = null
+        }
+    }
+    async #populateSameSectionPreviewSurface({
+        preview, activeView, index, layoutKey, waitForPreview, requireCurrent,
+    }) {
+        const sourceDoc = activeView.document
+        const baseURL = sourceDoc.baseURI
+        const surface = createPageTurnPreviewSurface(this.#top, this.#container, this.#header, this.#footer)
+        Object.assign(preview, surface, { index, layoutKey, stylesheetKey: null, activeDocument: sourceDoc })
+        const { sheet, container } = surface
+        this.#root.append(sheet)
+        const surfaceState = preview.surfaceState = { dirty: false, reposition: null, pendingMutations: [] }
+        // Observe before copying; native visual hydration can mutate the source
+        // while preview styles, fonts or layout are pending. Pure tracking/theme
+        // attribute mutations are buffered during clone setup and mirrored into
+        // the cached preview once ready so page turns keep the cache hot.
+        preview.observer = new MutationObserver(records => {
+            if (surfaceState.dirty) {
+                const active = this.#slidePreview
+                if (active?.surfaceState === surfaceState) {
+                    synchronizePageTurnPreviewTheme(document, active.view?.document)
+                }
+                return
+            }
+            if (preview.ready && preview.view?.document) {
+                const combined = surfaceState.pendingMutations.length > 0
+                    ? surfaceState.pendingMutations.concat(records)
+                    : records
+                if (syncPageTurnPreviewSegmentMutations(combined, document, preview.view.document, sourceDoc)) {
+                    surfaceState.pendingMutations.length = 0
+                    return
+                }
+            } else if (records.every(record => canBufferPageTurnPreviewMutation(record, document, sourceDoc))) {
+                surfaceState.pendingMutations.push(...records)
+                return
+            }
+            surfaceState.dirty = true
+            surfaceState.pendingMutations.length = 0
+            const active = this.#slidePreview
+            if (active?.surfaceState === surfaceState) {
+                synchronizePageTurnPreviewTheme(document, active.view?.document)
+            }
+        })
+        preview.observer.observe(sourceDoc.documentElement, {
+            subtree: true, childList: true, attributes: true, characterData: true,
+        })
+        preview.observer.observe(document.body, {
+            attributes: true, attributeFilter: pageTurnPreviewThemeAttributes,
+        })
+        const view = new View({ container, isCacheWarmer: false, isPreview: true,
+            onBeforeExpand: async () => {}, onExpand: async () => surfaceState.reposition?.() })
+        preview.view = view
+        container.append(view.element)
+        await waitForPreview(view.loadPreview(sourceDoc, baseURL, async doc => {
+            requireCurrent()
+            await this.#installStyleElementsForDocument(doc)
+            requireCurrent()
+            this.#applyStylesToDocument(doc)
+            // Apply the publication's language and current reader paint
+            // settings without admitting a live document or sidecars.
+            this.dispatchEvent(new CustomEvent('pageturnpreviewload', {
+                detail: { doc, index, sameSection: true },
+            }))
+            requireCurrent()
+            synchronizePageTurnPreviewTheme(document, doc)
+        }, directionInfo => {
+            requireCurrent()
+            preview.direction = applySlidePreviewDirection(sheet, directionInfo, {
+                flow: activeView.layout.flow,
+                enableColumnizationOptimizations: MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS,
+                prepareLayoutMeasurement: manabiPreparePaginatorLayoutMeasurement,
+            })
+            return this.#slidePreviewLayout(view, activeView.layout, preview.direction, container)
+        }))
+        requireCurrent()
+        await waitForPreview(Promise.all([
+            view.document.fonts?.ready,
+            ...Array.from(view.document.images, image => image.decode?.().catch(() => {})),
+        ]))
+        requireCurrent()
+        await waitForPreview(view.expand())
+        requireCurrent()
+        preview.ready = true
+        this.#drainPreviewMutations(preview)
+    }
     cancelPageTurn(keepSurface = false) {
+        this.#cancelSlidePreviewPrewarm()
         const sequence = ++this.#slideSequence
         const preview = this.#slidePreview
         this.#slidePreview = null
@@ -6813,16 +7388,21 @@ export class Paginator extends HTMLElement {
         }
         if (!preview) return sequence
         preview.covering = false
+        this.#currentSlideTopTranslateX = 0
         for (const property of ['transform', 'z-index', 'will-change']) this.#top.style.removeProperty(property)
         preview.sheet?.style?.removeProperty?.('will-change')
         this.removeAttribute('data-turn-progress')
+        if (preview.nativeManaged && Number.isInteger(preview.nativeSeq) && !preview.nativeCompleted) {
+            this.#nativeSlideBridge()?.postMessage?.({ action: 'cancel', seq: preview.nativeSeq, force: !keepSurface })
+            preview.resolveNativeCancelled?.()
+        }
         preview.abort.abort()
         preview.resolveCancelled?.()
+        preview.lift?.remove()
         preview.shade?.remove()
         preview.edgeShadow?.remove()
-        const isCleanForCache = keepSurface && preview.ready && !preview.isChapterLoading
-            && preview.surfaceState && !preview.surfaceState.dirty
-            && !preview.observer?.takeRecords().length && !this.#destroyed
+        const isCleanForCache = !this.#nativeSlideBridge() && keepSurface && preview.ready && !preview.isChapterLoading
+            && this.#drainPreviewMutations(preview) && !this.#destroyed
         if (isCleanForCache) {
             preview.stylesheetKey ??= preview.activeDocument
                 ? pageTurnPreviewStylesheetKey(preview.activeDocument)
@@ -6834,6 +7414,11 @@ export class Paginator extends HTMLElement {
             preview.surfaceState.reposition = null
         } else this.#disposeSlideSurface(preview)
         this.dispatchEvent(new Event('pageturnpreviewend'))
+        if (!this.#slideCache && !this.#slidePreview && this.#slideController
+            && !this.#destroyed && !this.#isLoading && !this.navigationInFlight
+            && (this.#settledSlideMetrics?.pages ?? 0) >= 4) {
+            this.#scheduleSlidePreviewPrewarm()
+        }
         return sequence
     }
     get pageTurnPreviewActive() { return this.#slidePreview !== null }
@@ -6843,6 +7428,7 @@ export class Paginator extends HTMLElement {
         if (this.#destroyed || !preview || preview.ready || direction !== 1) return false
         const width = this.getBoundingClientRect().width
         const pose = slideGeometry(progress, direction, this.pageTurnDirection, width)
+        this.#currentSlideTopTranslateX = pose.currentX
         this.#top.style.transform = `translate3d(${pose.currentX}px,0,0)`
         this.#top.style.zIndex = '2'
         return true
@@ -6872,7 +7458,9 @@ export class Paginator extends HTMLElement {
             rubberBand: true,
             update: progress => {
                 if (!current()) return false
-                paintEdgeRubberBand(this.#top, edgeRubberBandOffset(progress, direction, this.pageTurnDirection, width))
+                const offset = edgeRubberBandOffset(progress, direction, this.pageTurnDirection, width)
+                this.#currentSlideTopTranslateX = offset
+                paintEdgeRubberBand(this.#top, offset)
                 this.dataset.turnProgress = String(direction * progress)
                 return true
             },
@@ -6883,18 +7471,23 @@ export class Paginator extends HTMLElement {
     #buildChapterLoadingSlideTurn({ preview, direction, current, cleanup, commitTurn }) {
         const surface = createPageTurnChapterLoadingSurface(this.#top)
         Object.assign(preview, surface, { ready: true, isChapterLoading: true, covering: false })
-        const { sheet, shade, edgeShadow } = surface
+        const { sheet, lift, shade, edgeShadow } = surface
         this.#root.append(sheet)
+        if (lift) this.#top.append(lift)
         this.#top.append(shade)
         if (edgeShadow) this.#root.append(edgeShadow)
         this.#top.style.willChange = 'transform'
         sheet.style.willChange = 'transform'
         const width = this.getBoundingClientRect().width
+        const paperLuma = parseCSSColorLuma(this.#resolvedSlideThemeBackground())
+        const paperLiftMax = paperLiftStrength(paperLuma)
+        const nearBlack = isNearBlackPaperLuma(paperLuma)
         const update = progress => {
             if (!current()) return false
             const reading = this.pageTurnDirection
-            const pose = slideGeometry(progress, direction, reading, width)
-            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
+            const pose = slideGeometry(progress, direction, reading, width, paperLiftMax)
+            this.#currentSlideTopTranslateX = pose.currentX
+            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width, { nearBlack })
             this.dataset.turnProgress = String(direction * pose.progress)
             return true
         }
@@ -6911,7 +7504,12 @@ export class Paginator extends HTMLElement {
                 sheet.style.zIndex = '3'
                 preview.covering = true
                 try {
-                    return await commitTurn(options)
+                    const result = await commitTurn(options)
+                    const settle = this.#lastDisplaySettlePromise
+                    if (result && settle && !this.#destroyed && this.#slidePreview === preview) {
+                        await settle
+                    }
+                    return result
                 } finally {
                     cleanup(false)
                 }
@@ -6919,7 +7517,8 @@ export class Paginator extends HTMLElement {
         }
     }
     #buildSameSectionSlideTurn({ preview, direction, page, metrics, current, locationIsCurrent, cleanup, commitTurn }) {
-        const { sheet, container, header, footer, shade, edgeShadow, view } = preview
+        const { sheet, container, header, footer, lift, shade, edgeShadow, view } = preview
+        if (lift) this.#top.append(lift)
         this.#top.append(shade)
         if (edgeShadow) this.#root.append(edgeShadow)
         this.#top.style.willChange = 'transform'
@@ -6940,11 +7539,15 @@ export class Paginator extends HTMLElement {
         preview.surfaceState.reposition()
         header.style.visibility = !previewVertical && targetPage > 1 ? 'visible' : 'hidden'
         const width = this.getBoundingClientRect().width
+        const paperLuma = parseCSSColorLuma(this.#resolvedSlideThemeBackground())
+        const paperLiftMax = paperLiftStrength(paperLuma)
+        const nearBlack = isNearBlackPaperLuma(paperLuma)
         const update = progress => {
             if (!current()) return false
             const reading = this.pageTurnDirection
-            const pose = slideGeometry(progress, direction, reading, width)
-            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width)
+            const pose = slideGeometry(progress, direction, reading, width, paperLiftMax)
+            this.#currentSlideTopTranslateX = pose.currentX
+            paintPageTurnPreview(this.#top, preview, pose, direction, reading, width, { nearBlack })
             this.dataset.turnProgress = String(direction * pose.progress)
             return true
         }
@@ -6972,9 +7575,9 @@ export class Paginator extends HTMLElement {
             },
         }
     }
-    preparePageTurnSync(direction) {
+    preparePageTurnSync(direction, meta = null) {
         if (direction !== -1 && direction !== 1) return null
-        if (this.#destroyed || this.navigationInFlight || this.scrolled || this.#isLoading
+        if (this.#slidePreview || this.#destroyed || this.#snapshotPeekActive || this.navigationInFlight || this.scrolled || this.#isLoading
             || this.bookEndcap?.visible || !this.#view?.document?.body) return null
         const activeView = this.#view
         const activeIndex = this.#index
@@ -6998,26 +7601,26 @@ export class Paginator extends HTMLElement {
         // End-of-book forward falls through to async preparePageTurn for endcap handoff.
         if (index == null && direction > 0) return null
 
+        const bridge = this.#nativeSlideBridge()
         let reusableCache = null
-        if (index === activeIndex) {
+        if (!bridge && index === activeIndex) {
             if (!supportsPageTurnPreviewDocument(activeView.document)) return null
             const cached = this.#slideCache
             const layoutKey = JSON.stringify(activeView.layout)
             const candidateCacheMatches = cached?.activeDocument === activeView.document
                 && cached.index === index && cached.layoutKey === layoutKey
-                && cached.surfaceState && !cached.surfaceState.dirty
-                && !cached.observer?.takeRecords().length
+                && this.#drainPreviewMutations(cached)
             if (!candidateCacheMatches) return null
             const stylesheetKey = pageTurnPreviewStylesheetKey(activeView.document)
             if (cached.stylesheetKey !== stylesheetKey) return null
             reusableCache = cached
         }
 
-        this.cancelPageTurn(true)
-        const sequence = this.#slideSequence
+        this.#cancelSlidePreviewPrewarm()
+        if (reusableCache) this.#slideCache = null
+        const sequence = ++this.#slideSequence
         const preview = { abort: new AbortController() }
         this.#slidePreview = preview
-        this.dispatchEvent(new Event('pageturnpreviewstart'))
         const locationIsCurrent = () => !this.#destroyed && this.#view === activeView && this.#index === activeIndex
         const current = () => this.#slideSequence === sequence && this.#slidePreview === preview && locationIsCurrent()
         const cleanup = (keepSurface = true) => { if (this.#slidePreview === preview) this.cancelPageTurn(keepSurface) }
@@ -7025,9 +7628,26 @@ export class Paginator extends HTMLElement {
             ...options, navigationSource: options?.navigationSource ?? 'paginator.slide',
             slidePreviewCommit: true,
         })
+        this.dispatchEvent(new Event('pageturnpreviewstart'))
+        if (!current()) {
+            this.#disposeSlideSurface(reusableCache)
+            return null
+        }
         this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
             input: 'slide', source: 'paginator.slide',
         })
+        if (!current()) {
+            this.#disposeSlideSurface(reusableCache)
+            return null
+        }
+
+        if (bridge) {
+            const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
+            return this.#buildNativeSlideTurn({
+                preview, sequence, direction, activeIndex, currentPage: settled.page, page, pages: settled.pages,
+                kind, current, cleanup, commitTurn, bridge, meta,
+            })
+        }
 
         if (index == null) {
             preview.ready = true
@@ -7036,16 +7656,16 @@ export class Paginator extends HTMLElement {
         if (index !== activeIndex) {
             return this.#buildChapterLoadingSlideTurn({ preview, direction, current, cleanup, commitTurn })
         }
-        this.#slideCache = null
         Object.assign(preview, reusableCache, { abort: preview.abort, resolveCancelled: preview.resolveCancelled })
         preview.covering = false
         return this.#buildSameSectionSlideTurn({
             preview, direction, page, metrics: settled, current, locationIsCurrent, cleanup, commitTurn,
         })
     }
-    async preparePageTurn(direction) {
+    async preparePageTurn(direction, meta = null) {
         if (direction !== -1 && direction !== 1) return null
         this.cancelPageTurn(true)
+        this.#cancelSlidePreviewPrewarm()
         if (this.#destroyed || this.navigationInFlight || this.scrolled || this.#isLoading
             || this.bookEndcap?.visible || !this.#view?.document?.body) return null
         const sequence = this.#slideSequence
@@ -7101,6 +7721,16 @@ export class Paginator extends HTMLElement {
             this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
                 input: 'slide', source: 'paginator.slide',
             })
+            requireCurrent()
+            const bridge = this.#nativeSlideBridge()
+            if (bridge) {
+                if (index == null && direction > 0) return fallback()
+                const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
+                return this.#buildNativeSlideTurn({
+                    preview, sequence, direction, activeIndex, currentPage: metrics.page, page, pages: metrics.pages,
+                    kind, current, cleanup, commitTurn, bridge, meta,
+                })
+            }
             // At the very start of the book, provide subtle rubber-band
             // resistance instead of a frozen screen. Forward at the end of the
             // book keeps the instant endcap handoff.
@@ -7126,8 +7756,7 @@ export class Paginator extends HTMLElement {
             this.#slideCache = null
             const candidateCacheMatches = cached?.activeDocument === activeView.document
                 && cached.index === index && cached.layoutKey === layoutKey
-                && cached.surfaceState && !cached.surfaceState.dirty
-                && !cached.observer?.takeRecords().length
+                && this.#drainPreviewMutations(cached)
             const stylesheetKey = candidateCacheMatches
                 ? pageTurnPreviewStylesheetKey(activeView.document)
                 : null
@@ -7137,71 +7766,12 @@ export class Paginator extends HTMLElement {
                 preview.covering = false
             } else this.#disposeSlideSurface(cached)
             if (!reuse) {
-                const sourceDoc = activeView.document
-                const baseURL = activeView.document.baseURI
-                if (sourceDoc.getElementsByTagName('*').length > MANABI_MAX_SLIDE_PREVIEW_ELEMENTS) {
+                if (activeView.document.getElementsByTagName('*').length > MANABI_MAX_SLIDE_PREVIEW_ELEMENTS) {
                     return fallback()
                 }
-                const surface = createPageTurnPreviewSurface(this.#top, this.#container, this.#header, this.#footer)
-                Object.assign(preview, surface, { index, layoutKey, stylesheetKey: null, activeDocument: activeView.document })
-                const { sheet, container } = surface
-                this.#root.append(sheet)
-                const surfaceState = preview.surfaceState = { dirty: false, reposition: null }
-                // Observe before copying; native visual hydration can mutate
-                // the source while preview styles, fonts or layout are pending.
-                preview.observer = new MutationObserver(() => {
-                    surfaceState.dirty = true
-                    // Native theme updates target viewer/live documents. Keep
-                    // this owned paint-only copy in sync, even while a commit
-                    // is loading its replacement document behind the sheet.
-                    const active = this.#slidePreview
-                    // Cached surfaces survive across transaction objects.
-                    if (active?.surfaceState === surfaceState) {
-                        synchronizePageTurnPreviewTheme(document, active.view?.document)
-                    }
+                await this.#populateSameSectionPreviewSurface({
+                    preview, activeView, index, layoutKey, waitForPreview, requireCurrent,
                 })
-                preview.observer.observe(activeView.document.documentElement, {
-                    subtree: true, childList: true, attributes: true, characterData: true,
-                })
-                preview.observer.observe(document.body, {
-                    attributes: true, attributeFilter: pageTurnPreviewThemeAttributes,
-                })
-                const view = new View({ container, isCacheWarmer: false, isPreview: true,
-                    onBeforeExpand: async () => {}, onExpand: async () => surfaceState.reposition?.() })
-                preview.view = view
-                container.append(view.element)
-                await waitForPreview(view.loadPreview(sourceDoc, baseURL, async doc => {
-                    requireCurrent()
-                    await this.#installStyleElementsForDocument(doc)
-                    requireCurrent()
-                    this.#applyStylesToDocument(doc)
-                    // Apply the publication's language and current reader paint
-                    // settings without admitting a live document or sidecars.
-                    this.dispatchEvent(new CustomEvent('pageturnpreviewload', {
-                        detail: { doc, index, sameSection: true },
-                    }))
-                    requireCurrent()
-                    // Preparation hooks may hold an earlier presentation
-                    // snapshot. The viewer owns the current native palette.
-                    synchronizePageTurnPreviewTheme(document, doc)
-                }, directionInfo => {
-                    requireCurrent()
-                    preview.direction = applySlidePreviewDirection(sheet, directionInfo, {
-                        flow: activeView.layout.flow,
-                        enableColumnizationOptimizations: MANABI_ENABLE_COLUMNIZATION_OPTIMIZATIONS,
-                        prepareLayoutMeasurement: manabiPreparePaginatorLayoutMeasurement,
-                    })
-                    return this.#slidePreviewLayout(view, activeView.layout, preview.direction, container)
-                }))
-                if (!current()) return null
-                await waitForPreview(Promise.all([
-                    view.document.fonts?.ready,
-                    ...Array.from(view.document.images, image => image.decode?.().catch(() => {})),
-                ]))
-                requireCurrent()
-                await waitForPreview(view.expand())
-                requireCurrent()
-                preview.ready = true
             }
             return this.#buildSameSectionSlideTurn({
                 preview, direction, page, metrics, current, locationIsCurrent, cleanup, commitTurn,
@@ -7311,8 +7881,19 @@ export class Paginator extends HTMLElement {
     }
     destroy() {
         this.setPageTurnStyle('instant')
+        this.#cancelSlidePreviewPrewarm()
+        this.endSnapshotPeek()
         this.cancelPageTurn()
+        if (this.#pendingNativeSlideTurns.size > 0) {
+            const pending = Array.from(this.#pendingNativeSlideTurns.values())
+            this.#pendingNativeSlideTurns.clear()
+            for (const entry of pending) {
+                try { entry.resolveFinish?.(false) } catch {}
+            }
+        }
+        this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'destroy', reschedule: false })
         this.#settledSlideMetrics = null
+        this.#lastDisplaySettlePromise = null
         if (this.#destroyed) return
         const lifecycleGeneration = this.#lifecycleGeneration
         this.#destroyed = true

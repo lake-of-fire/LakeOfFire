@@ -283,10 +283,17 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
                         try await { @RealmBackgroundActor in
-                            let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
-                                realmConfiguration: realmConfiguration
-                            )
-                            let frozenLibraryConfiguration = libraryConfiguration.freeze()
+                            let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+                            let existingConfiguration = bgRealm.objects(LibraryConfiguration.self)
+                                .where { !$0.isDeleted }
+                                .sorted { lhs, rhs in
+                                    if lhs.createdAt != rhs.createdAt {
+                                        return lhs.createdAt < rhs.createdAt
+                                    }
+                                    return lhs.id.uuidString < rhs.id.uuidString
+                                }
+                                .first
+                            let frozenLibraryConfiguration = existingConfiguration?.freeze()
                             await MainActor.run { [weak self] in
                                 guard let self else { return }
                                 if self.isLibraryPresented {

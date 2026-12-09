@@ -1667,6 +1667,9 @@ public class ReaderModeViewModel: ObservableObject {
     public var ebookProcessedTextCacheWriter: EbookProcessedTextCacheWriter? = nil {
         willSet { processingDependencyWillChange() }
     }
+    public var ebookForegroundSectionGate: EbookForegroundSectionGate? = nil {
+        willSet { processingDependencyWillChange() }
+    }
     public var ebookProcessingVariantProvider: EbookProcessingVariantProvider? = nil {
         willSet { processingDependencyWillChange() }
     }
@@ -1676,6 +1679,11 @@ public class ReaderModeViewModel: ObservableObject {
     public var nativeEbookSectionPrewarmer: ((URL, String, Bool) async throws -> EBookNativeSectionPrewarmResult)? = nil {
         willSet { processingDependencyWillChange() }
     }
+    /// Speculatively starts processing the restored initial EPUB section right
+    /// after `restore` finishes (overlapping `loadViewerScript` + JS boot) via
+    /// `EbookURLSchemeHandler`'s shared `EBookSectionProcessingDeduper`.
+    @MainActor
+    public var ebookInitialSectionPrewarmer: ((URL, String, ReaderContentEbookInitialRestore?) -> Task<Void, Never>?)? = nil
     public var processReadabilityContent: ((String, URL, URL?, Bool, Bool, String?, ((SwiftSoup.Document) async -> SwiftSoup.Document)) async throws -> SwiftSoup.Document)? = nil {
         willSet { processingDependencyWillChange() }
     }
@@ -4526,7 +4534,7 @@ public class ReaderModeViewModel: ObservableObject {
             if let pendingKey, pendingKey == pageKey || pendingKey == pageLoaderKey {
                 return true
             }
-            if let pendingLoaderKey, pendingLoaderKey == pageKey || pendingLoaderKey == pendingKey {
+            if let pendingLoaderKey, pendingLoaderKey == pageKey || pendingLoaderKey == pageLoaderKey {
                 return true
             }
             return false

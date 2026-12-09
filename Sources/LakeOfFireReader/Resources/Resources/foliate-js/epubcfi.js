@@ -177,8 +177,10 @@ export const compare = (a, b) => {
                                     if (x.index < y.index) return -1
                                         if (i === maxIndex) {
                                             // TODO: compare temporal & spatial offsets
-                                            if (x.offset > y.offset) return 1
-                                                if (x.offset < y.offset) return -1
+                                            const xOffset = x.offset ?? -1
+                                            const yOffset = y.offset ?? -1
+                                            if (xOffset > yOffset) return 1
+                                                if (xOffset < yOffset) return -1
                                                     }
                     }
                 }
@@ -194,6 +196,7 @@ const isElementNode = ({ nodeType }) => nodeType === 1
 // so multiple text nodes need to be combined, and nonexistent ones counted;
 // see "Step Reference to Child Element or Character Data (/)" in EPUB CFI spec
 const indexChildNodes = node => {
+    if (!node?.childNodes) return ['before', 'after']
     const nodes = Array.from(node.childNodes)
     // "content other than element and character data is ignored"
     .filter(node =>
@@ -225,12 +228,14 @@ const indexChildNodes = node => {
 const getNodeByIndex = (node, index) => node ? indexChildNodes(node)[index] : null
 
 const partsToNode = (node, parts) => {
+    if (!Array.isArray(parts) || parts.length === 0) return null
     const { id } = parts[parts.length - 1]
     if (id) {
         const el = node.ownerDocument.getElementById(id)
         if (el) return { node: el, offset: 0 }
     }
-    for (const { index } of parts) {
+    for (const { index: rawIndex } of parts) {
+        let index = rawIndex
         let newNode = getNodeByIndex(node, index)
         // skip over 'reader-sentinel' elements
         while (Array.isArray(newNode) ? false :
@@ -244,6 +249,7 @@ const partsToNode = (node, parts) => {
         if (newNode === 'last') return { node: node.lastChild ?? node }
         if (newNode === 'before') return { node, before: true }
         if (newNode === 'after') return { node, after: true }
+        if (!newNode) return null
         node = newNode
     }
     const { offset } = parts[parts.length - 1]
@@ -255,9 +261,14 @@ const partsToNode = (node, parts) => {
         if (sum + length >= offset) return { node: n, offset: offset - sum }
         sum += length
     }
+    const last = node[node.length - 1]
+    return last ? { node: last, offset: last.nodeValue.length } : null
 }
 
 const nodeToParts = (node, offset) => {
+    if (!node || !node.parentNode || node === node.ownerDocument?.documentElement || node.parentNode === node.ownerDocument) {
+        return []
+    }
     if (node.nodeType === 1 && node.localName?.toLowerCase() === 'reader-sentinel') {
         return nodeToParts(node.parentNode, offset);
     }
@@ -308,13 +319,19 @@ export const toRange = (doc, parts) => {
     const root = doc.documentElement
     const start = partsToNode(root, startParts[0])
     const end = partsToNode(root, endParts[0])
+    if (!start?.node || !end?.node) return null
+    const clampOffset = (node, offset) => {
+        const raw = Number.isFinite(offset) ? offset : 0
+        const max = node.nodeType === 3 ? (node.nodeValue?.length ?? 0) : (node.childNodes?.length ?? 0)
+        return Math.max(0, Math.min(max, raw))
+    }
     const range = doc.createRange()
     if (start.before) range.setStartBefore(start.node)
         else if (start.after) range.setStartAfter(start.node)
-            else range.setStart(start.node, start.offset)
+            else range.setStart(start.node, clampOffset(start.node, start.offset))
                 if (end.before) range.setEndBefore(end.node)
                     else if (end.after) range.setEndAfter(end.node)
-                        else range.setEnd(end.node, end.offset)
+                        else range.setEnd(end.node, clampOffset(end.node, end.offset))
                             return range
                             }
 
@@ -331,8 +348,12 @@ export const fromElements = elements => {
     return results
 }
 
-export const toElement = (doc, parts) =>
-partsToNode(doc.documentElement, collapse(parts)).node
+export const toElement = (doc, parts) => {
+    const parsed = typeof parts === 'string' ? parse(parts) : parts
+    const collapsed = collapse(parsed)
+    const flat = Array.isArray(collapsed?.[0]) ? collapsed[0] : collapsed
+    return partsToNode(doc.documentElement, flat)?.node ?? null
+}
 
 // turn indices into standard CFIs when you don't have an actual package document
 export const fake = {

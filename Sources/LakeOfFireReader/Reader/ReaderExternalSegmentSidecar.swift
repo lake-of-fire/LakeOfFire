@@ -173,36 +173,320 @@ public func ebookProcessedSectionPayloadHasDurableSegmentIdentities(
 /// structural, coverage, sidecar, and ownership checks here; callers holding
 /// an already-authoritative immutable payload use the cheap capability check
 /// above.
+private struct ReaderInspectedSegmentRecord {
+    let element: Element
+    let runtimeIdentifier: String
+    let sentenceIdentifier: String?
+    let sentenceOwned: Bool
+    let paragraphIdentifier: String?
+}
+
+private struct ReaderDocumentInspection {
+    let segmentIdentifiers: [String]?
+    let segmentRecords: [ReaderInspectedSegmentRecord]
+    let sentenceCount: Int
+    let sentenceOwnershipValid: Bool
+    let hasCanonicalSidecar: Bool
+    let transportMarkers: [Element]
+    let hasCompleteJapaneseCoverage: Bool
+    let coverageDigest: String?
+    let sourceVisibleTextDigest: String?
+}
+
+@inline(__always)
+private func readerHashUTF8String(_ value: String, into hasher: inout SHA256) {
+    var copy = value
+    copy.withUTF8 { buffer in
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
+        hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: buffer.count))
+    }
+}
+
+@inline(__always)
+private func readerHashCoverageField(_ value: String, into hasher: inout SHA256) {
+    var copy = value
+    copy.withUTF8 { buffer in
+        var length = UInt64(buffer.count).littleEndian
+        withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+        if let base = buffer.baseAddress, !buffer.isEmpty {
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: buffer.count))
+        }
+    }
+}
+
+@inline(__always)
+private func readerHashCoverageTag(
+    _ loweredTagName: String,
+    closing: Bool,
+    into hasher: inout SHA256
+) {
+    var copy = loweredTagName
+    copy.withUTF8 { buffer in
+        let extra = closing ? 3 : 2
+        var length = UInt64(buffer.count + extra).littleEndian
+        withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+        if closing {
+            var prefix: (UInt8, UInt8) = (0x3C, 0x2F) // "</"
+            withUnsafeBytes(of: &prefix) { hasher.update(bufferPointer: $0) }
+        } else {
+            var prefix: UInt8 = 0x3C // "<"
+            withUnsafeBytes(of: &prefix) { hasher.update(bufferPointer: $0) }
+        }
+        if let base = buffer.baseAddress, !buffer.isEmpty {
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: buffer.count))
+        }
+        var suffix: UInt8 = 0x3E // ">"
+        withUnsafeBytes(of: &suffix) { hasher.update(bufferPointer: $0) }
+    }
+}
+
+private func readerSHA256Hex(_ digest: SHA256.Digest) -> String {
+    let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    var out = [UInt8]()
+    out.reserveCapacity(64)
+    for byte in digest {
+        out.append(hexDigits[Int(byte >> 4)])
+        out.append(hexDigits[Int(byte & 0x0F)])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
+private func inspectReaderDocument(
+    _ document: SwiftSoup.Document,
+    includeSourceVisibleTextDigest: Bool
+) -> ReaderDocumentInspection {
+    let body = document.body()
+    var segmentIdentifiers = [String]()
+    var hasInvalidSegmentIdentifier = false
+    var segmentRecords = [ReaderInspectedSegmentRecord]()
+    var sentenceCount = 0
+    var sentenceIdentifiers = Set<String>()
+    var sentenceOwnershipValid = true
+    var hasCanonicalSidecar = false
+    var transportMarkers = [Element]()
+    var hasCompleteJapaneseCoverage = body != nil
+    var coverageHasher = SHA256()
+    var sourceHasher = SHA256()
+    var sourceHashFailed = false
+
+    func visit(
+        _ node: Node,
+        inBody: Bool,
+        inCoverageExcludedSubtree: Bool,
+        inFinalAuthorityMarker: Bool,
+        coverageSentenceID: String?,
+        ownedCoverageSentenceID: String?,
+        ancestorSentenceID: String?,
+        ancestorSentenceOwned: Bool,
+        ancestorParagraphID: String?
+    ) {
+        var childInBody = inBody
+        var childInCoverageExcluded = inCoverageExcludedSubtree
+        var childInFinalAuthorityMarker = inFinalAuthorityMarker
+        var childCoverageSentenceID = coverageSentenceID
+        var childOwnedCoverageSentenceID = ownedCoverageSentenceID
+        var childAncestorSentenceID = ancestorSentenceID
+        var childAncestorSentenceOwned = ancestorSentenceOwned
+        var childAncestorParagraphID = ancestorParagraphID
+
+        var loweredTagNameForClosing: String? = nil
+
+        if let element = node as? Element {
+            if !childInBody && element === body {
+                childInBody = true
+            }
+            let tagName = element.tagNameNormal()
+            let isFinalAuthorityMarker = tagName == "meta"
+                && (try? element.attr("name")) == ReaderPretransformedEbookSidecarContract.transportMarkerName
+            if isFinalAuthorityMarker {
+                transportMarkers.append(element)
+            }
+            if tagName == "script",
+               (try? element.attr("id")) == "mnb-segment-metadata" {
+                hasCanonicalSidecar = true
+            }
+            if tagName == "m-m" {
+                let id = (try? element.attr("id")) ?? ""
+                if id.isEmpty {
+                    hasInvalidSegmentIdentifier = true
+                } else {
+                    segmentIdentifiers.append(id)
+                }
+                segmentRecords.append(ReaderInspectedSegmentRecord(
+                    element: element,
+                    runtimeIdentifier: id,
+                    sentenceIdentifier: ancestorSentenceID,
+                    sentenceOwned: ancestorSentenceOwned,
+                    paragraphIdentifier: ancestorParagraphID
+                ))
+            } else if tagName == "m-s" {
+                sentenceCount += 1
+                let sid = (try? element.attr("sid")) ?? ""
+                let owned = (try? element.attr("o")) == "true"
+                if sid.isEmpty || !owned || !sentenceIdentifiers.insert(sid).inserted {
+                    sentenceOwnershipValid = false
+                }
+                childAncestorSentenceID = sid
+                childAncestorSentenceOwned = owned
+                if childInBody {
+                    if !childInCoverageExcluded {
+                        if owned && !sid.isEmpty {
+                            childOwnedCoverageSentenceID = sid
+                        } else {
+                            hasCompleteJapaneseCoverage = false
+                        }
+                    }
+                    if !childInFinalAuthorityMarker && !isFinalAuthorityMarker {
+                        childCoverageSentenceID = sid
+                    }
+                }
+            } else if tagName == "m-c" {
+                childAncestorParagraphID = try? element.attr("pid")
+            }
+
+            if childInBody {
+                if !childInCoverageExcluded && readerCoverageExcludedElementNames.contains(tagName) {
+                    childInCoverageExcluded = true
+                }
+                if isFinalAuthorityMarker {
+                    childInFinalAuthorityMarker = true
+                } else if !childInFinalAuthorityMarker {
+                    readerHashCoverageTag(tagName, closing: false, into: &coverageHasher)
+                    loweredTagNameForClosing = tagName
+                }
+                if includeSourceVisibleTextDigest && !sourceHashFailed && !childInCoverageExcluded,
+                   tagName == "ruby",
+                   !readerRubyIsGenerated(element) {
+                    readerHashCoverageField("#source-ruby", into: &sourceHasher)
+                    readerHashCoverageField(
+                        readerSourceTextExcludingRubyAnnotations(element),
+                        into: &sourceHasher
+                    )
+                    readerHashSourceRubyAnnotationBytes(element, into: &sourceHasher)
+                }
+            }
+        } else if childInBody {
+            if let text = node as? TextNode {
+                let wholeText = text.getWholeText()
+                if !childInCoverageExcluded {
+                    if hasCompleteJapaneseCoverage,
+                       childOwnedCoverageSentenceID == nil,
+                       readerTextContainsJapaneseLanguageScalar(wholeText) {
+                        hasCompleteJapaneseCoverage = false
+                    }
+                    if includeSourceVisibleTextDigest && !sourceHashFailed {
+                        readerHashUTF8String(wholeText, into: &sourceHasher)
+                    }
+                }
+                if !childInFinalAuthorityMarker {
+                    readerHashCoverageField(childCoverageSentenceID ?? "-", into: &coverageHasher)
+                    readerHashCoverageField(wholeText, into: &coverageHasher)
+                }
+            } else if let data = node as? DataNode {
+                if !childInFinalAuthorityMarker {
+                    readerHashCoverageField("#data", into: &coverageHasher)
+                    readerHashCoverageField(data.getWholeData(), into: &coverageHasher)
+                }
+                if includeSourceVisibleTextDigest && !sourceHashFailed && !childInCoverageExcluded {
+                    do {
+                        let fragments = try SwiftSoup.Parser.parseFragment(
+                            data.getWholeDataUTF8(),
+                            data.parent() as? Element,
+                            data.getBaseUriUTF8()
+                        )
+                        for fragment in fragments {
+                            try readerHashVisibleSourceTextBytes(fragment, into: &sourceHasher)
+                        }
+                    } catch {
+                        sourceHashFailed = true
+                    }
+                }
+            } else if let comment = node as? Comment {
+                if !childInFinalAuthorityMarker {
+                    readerHashCoverageField("#comment", into: &coverageHasher)
+                    readerHashCoverageField(comment.getData(), into: &coverageHasher)
+                }
+            }
+        }
+
+        let count = node.childNodeSize()
+        for index in 0..<count {
+            visit(
+                node.childNode(index),
+                inBody: childInBody,
+                inCoverageExcludedSubtree: childInCoverageExcluded,
+                inFinalAuthorityMarker: childInFinalAuthorityMarker,
+                coverageSentenceID: childCoverageSentenceID,
+                ownedCoverageSentenceID: childOwnedCoverageSentenceID,
+                ancestorSentenceID: childAncestorSentenceID,
+                ancestorSentenceOwned: childAncestorSentenceOwned,
+                ancestorParagraphID: childAncestorParagraphID
+            )
+        }
+
+        if let closingTag = loweredTagNameForClosing {
+            readerHashCoverageTag(closingTag, closing: true, into: &coverageHasher)
+        }
+    }
+
+    visit(
+        document,
+        inBody: false,
+        inCoverageExcludedSubtree: false,
+        inFinalAuthorityMarker: false,
+        coverageSentenceID: nil,
+        ownedCoverageSentenceID: nil,
+        ancestorSentenceID: nil,
+        ancestorSentenceOwned: false,
+        ancestorParagraphID: nil
+    )
+
+    return ReaderDocumentInspection(
+        segmentIdentifiers: hasInvalidSegmentIdentifier ? nil : segmentIdentifiers,
+        segmentRecords: segmentRecords,
+        sentenceCount: sentenceCount,
+        sentenceOwnershipValid: sentenceOwnershipValid,
+        hasCanonicalSidecar: hasCanonicalSidecar,
+        transportMarkers: transportMarkers,
+        hasCompleteJapaneseCoverage: hasCompleteJapaneseCoverage,
+        coverageDigest: body != nil ? readerSHA256Hex(coverageHasher.finalize()) : nil,
+        sourceVisibleTextDigest: (includeSourceVisibleTextDigest && body != nil && !sourceHashFailed)
+            ? readerSHA256Hex(sourceHasher.finalize())
+            : nil
+    )
+}
+
 private func deeplyValidatesEbookProcessedSectionPayload(
     _ payload: EbookProcessedSectionPayload
 ) -> Bool {
     guard payload.isAuthoritativelyProcessed else { return false }
     guard let html = String(data: payload.documentHTML, encoding: .utf8),
-          let document = try? SwiftSoup.parse(html),
-          let documentSegmentIdentifiers = generatedReaderSegmentIdentifiers(in: document) else {
+          let document = try? SwiftSoup.parse(html) else {
         return false
     }
-    guard readerDocumentHasCompleteJapaneseCoverage(document) else { return false }
-    let canonicalSidecars = (try? document.select("script#mnb-segment-metadata").array()) ?? []
-    let transportMarkers = readerPretransformedEbookTransportMarkers(in: document)
-    guard canonicalSidecars.isEmpty else { return false }
+    let inspection = inspectReaderDocument(document, includeSourceVisibleTextDigest: false)
+    guard let documentSegmentIdentifiers = inspection.segmentIdentifiers,
+          inspection.hasCompleteJapaneseCoverage,
+          !inspection.hasCanonicalSidecar else {
+        return false
+    }
     guard !payload.segmentSidecar.isEmpty else {
         return documentSegmentIdentifiers.isEmpty
-            && transportMarkers.count == 1
-            && transportMarkers.first.map {
+            && inspection.transportMarkers.count == 1
+            && inspection.transportMarkers.first.map {
                 readerSegmentFreeTransportMarkerIsValid(
                     $0,
-                    document: document
+                    inspection: inspection
                 )
             } == true
     }
     guard !documentSegmentIdentifiers.isEmpty,
-          transportMarkers.count == 1,
-          let marker = transportMarkers.first,
+          inspection.transportMarkers.count == 1,
+          let marker = inspection.transportMarkers.first,
           readerPretransformedEbookTransportMarkerIsValid(
               marker,
               segmentSidecar: payload.segmentSidecar,
-              document: document,
+              inspection: inspection,
               documentSegmentIdentifiers: documentSegmentIdentifiers
           ) else {
         return false
@@ -210,29 +494,1123 @@ private func deeplyValidatesEbookProcessedSectionPayload(
     return true
 }
 
+private struct FastReaderSegmentRecord {
+    let runtimeIdentifier: String
+    let sentenceIdentifier: String?
+    let sentenceOwned: Bool
+    let paragraphIdentifier: String?
+    let surfaceText: String
+}
+
+private struct FastReaderDocumentInspection {
+    let headTagEndOffset: Int
+    let bodyTagStartOffset: Int
+    let segmentIdentifiers: [String]
+    let segmentRecords: [FastReaderSegmentRecord]
+    let sentenceCount: Int
+    let sentenceOwnershipValid: Bool
+    let hasCompleteJapaneseCoverage: Bool
+    let coverageDigest: String
+    let sourceVisibleTextDigest: String
+}
+
+/// Strict single-pass UTF-8 verifier for freshly serialized processed ebook HTML.
+/// Computes the exact same `coverageDigest`, `sourceVisibleTextDigest`, Japanese
+/// coverage check, `<m-s>`/`<m-m>`/`<m-c>` ownership, and segment surface texts as
+/// `SwiftSoup.parse` + `inspectReaderDocument` + `canonicalReaderSegmentSurface`.
+/// Returns `nil` on any ambiguous, malformed, or HTML5-tricky construct so the
+/// caller falls back to `SwiftSoup.parse` as the authoritative oracle.
+private func fastInspectProcessedDocumentHTML(
+    _ documentHTML: Data
+) -> FastReaderDocumentInspection? {
+    let count = documentHTML.count
+    guard count >= 32 else { return nil }
+    return documentHTML.withUnsafeBytes { rawBuf -> FastReaderDocumentInspection? in
+        guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+
+        // Fast-reject NUL (0x00) and CR (0x0D) via libc SIMD memchr, then validate UTF-8
+        // skipping 8 ASCII bytes per word so HTML5 input matches SwiftSoup byte-for-byte.
+        if memchr(base, 0x00, count) != nil || memchr(base, 0x0D, count) != nil {
+            return nil
+        }
+        var vi = 0
+        while vi + 8 <= count {
+            let word = UnsafeRawPointer(base + vi).loadUnaligned(as: UInt64.self)
+            if (word & 0x8080_8080_8080_8080) == 0 {
+                vi += 8
+                continue
+            }
+            let b0 = base[vi]
+            if b0 < 0x80 {
+                vi += 1
+            } else if b0 >= 0xC2 && b0 <= 0xDF {
+                guard vi + 1 < count, (base[vi + 1] & 0xC0) == 0x80 else { return nil }
+                vi += 2
+            } else if b0 >= 0xE0 && b0 <= 0xEF {
+                guard vi + 2 < count else { return nil }
+                let b1 = base[vi + 1], b2 = base[vi + 2]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return nil }
+                if b0 == 0xE0 && b1 < 0xA0 { return nil }
+                if b0 == 0xED && b1 >= 0xA0 { return nil }
+                vi += 3
+            } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                guard vi + 3 < count else { return nil }
+                let b1 = base[vi + 1], b2 = base[vi + 2], b3 = base[vi + 3]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return nil }
+                if b0 == 0xF0 && b1 < 0x90 { return nil }
+                if b0 == 0xF4 && b1 >= 0x90 { return nil }
+                vi += 4
+            } else {
+                return nil
+            }
+        }
+        while vi < count {
+            let b0 = base[vi]
+            if b0 < 0x80 {
+                vi += 1
+            } else if b0 >= 0xC2 && b0 <= 0xDF {
+                guard vi + 1 < count, (base[vi + 1] & 0xC0) == 0x80 else { return nil }
+                vi += 2
+            } else if b0 >= 0xE0 && b0 <= 0xEF {
+                guard vi + 2 < count else { return nil }
+                let b1 = base[vi + 1], b2 = base[vi + 2]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return nil }
+                if b0 == 0xE0 && b1 < 0xA0 { return nil }
+                if b0 == 0xED && b1 >= 0xA0 { return nil }
+                vi += 3
+            } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                guard vi + 3 < count else { return nil }
+                let b1 = base[vi + 1], b2 = base[vi + 2], b3 = base[vi + 3]
+                guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return nil }
+                if b0 == 0xF0 && b1 < 0x90 { return nil }
+                if b0 == 0xF4 && b1 >= 0x90 { return nil }
+                vi += 4
+            } else {
+                return nil
+            }
+        }
+
+        @inline(__always)
+        func lowerASCII(_ b: UInt8) -> UInt8 {
+            UTF8MarkupScanner.lowerASCII(b)
+        }
+
+        @inline(__always)
+        func isWS(_ b: UInt8) -> Bool {
+            UTF8MarkupScanner.isHTMLWhitespace(b)
+        }
+
+        @inline(__always)
+        func bytesMatchLower(_ start: Int, _ len: Int, _ expected: StaticString) -> Bool {
+            UTF8MarkupScanner.bytesMatchLowercased(base, at: start, count: len, expected: expected)
+        }
+
+        // Parse simple attribute value (no entities, no duplicate target attrs).
+        // Returns `.some(value)` if found, `.some(nil)` if absent, `.none` if ambiguous.
+        func parseUniqueAttribute(
+            named target: StaticString,
+            from start: Int,
+            to end: Int
+        ) -> String?? {
+            if end > start,
+               (memchr(base + start, 0x26, end - start) != nil || memchr(base + start, 0x3C, end - start) != nil) {
+                return .none
+            }
+            var found: String? = nil
+            var pos = start
+            while pos < end {
+                while pos < end && (isWS(base[pos]) || base[pos] == 0x2F) { pos += 1 }
+                guard pos < end else { break }
+                let aStart = pos
+                while pos < end && !isWS(base[pos]) && base[pos] != 0x3D && base[pos] != 0x2F { pos += 1 }
+                let aLen = pos - aStart
+                guard aLen > 0 else { return .none }
+                let matches = bytesMatchLower(aStart, aLen, target)
+                while pos < end && isWS(base[pos]) { pos += 1 }
+                var vStart = pos
+                var vEnd = pos
+                if pos < end && base[pos] == 0x3D {
+                    pos += 1
+                    while pos < end && isWS(base[pos]) { pos += 1 }
+                    if pos < end && (base[pos] == 0x22 || base[pos] == 0x27) {
+                        let q = base[pos]
+                        pos += 1
+                        vStart = pos
+                        while pos < end && base[pos] != q { pos += 1 }
+                        guard pos < end else { return .none }
+                        vEnd = pos
+                        pos += 1
+                    } else {
+                        vStart = pos
+                        while pos < end && !isWS(base[pos]) {
+                            if base[pos] == 0x22 || base[pos] == 0x27 { return .none }
+                            pos += 1
+                        }
+                        vEnd = pos
+                    }
+                }
+                if matches {
+                    if found != nil { return .none }
+                    found = String(decoding: UnsafeBufferPointer(start: base + vStart, count: vEnd - vStart), as: UTF8.self)
+                }
+            }
+            return .some(found)
+        }
+
+        enum RubyKind { case generated, source, ambiguous }
+
+        func classifyRubyAttributes(from start: Int, to end: Int) -> RubyKind {
+            if end > start,
+               (memchr(base + start, 0x26, end - start) != nil || memchr(base + start, 0x3C, end - start) != nil) {
+                return .ambiguous
+            }
+            var seenClass = false
+            var seenGen = false
+            var isGen = false
+            var pos = start
+            while pos < end {
+                while pos < end && (isWS(base[pos]) || base[pos] == 0x2F) { pos += 1 }
+                guard pos < end else { break }
+                let aStart = pos
+                while pos < end && !isWS(base[pos]) && base[pos] != 0x3D && base[pos] != 0x2F { pos += 1 }
+                let aLen = pos - aStart
+                guard aLen > 0 else { return .ambiguous }
+                let isClass = aLen == 5 && bytesMatchLower(aStart, 5, "class")
+                let isDataGen = aLen == 18 && bytesMatchLower(aStart, 18, "data-mnb-generated")
+                while pos < end && isWS(base[pos]) { pos += 1 }
+                var vStart = pos
+                var vEnd = pos
+                if pos < end && base[pos] == 0x3D {
+                    pos += 1
+                    while pos < end && isWS(base[pos]) { pos += 1 }
+                    if pos < end && (base[pos] == 0x22 || base[pos] == 0x27) {
+                        let q = base[pos]
+                        pos += 1
+                        vStart = pos
+                        while pos < end && base[pos] != q { pos += 1 }
+                        guard pos < end else { return .ambiguous }
+                        vEnd = pos
+                        pos += 1
+                    } else {
+                        vStart = pos
+                        while pos < end && !isWS(base[pos]) {
+                            if base[pos] == 0x22 || base[pos] == 0x27 { return .ambiguous }
+                            pos += 1
+                        }
+                        vEnd = pos
+                    }
+                }
+                if isClass {
+                    if seenClass { return .ambiguous }
+                    seenClass = true
+                    var t = vStart
+                    while t < vEnd {
+                        while t < vEnd && isWS(base[t]) { t += 1 }
+                        let ts = t
+                        while t < vEnd && !isWS(base[t]) { t += 1 }
+                        if t - ts == 7 && bytesMatchLower(ts, 7, "mnb-gen") {
+                            isGen = true
+                        }
+                    }
+                } else if isDataGen {
+                    if seenGen { return .ambiguous }
+                    seenGen = true
+                    if vEnd - vStart == 4
+                        && base[vStart] == 0x74 && base[vStart + 1] == 0x72
+                        && base[vStart + 2] == 0x75 && base[vStart + 3] == 0x65 {
+                        isGen = true
+                    }
+                }
+            }
+            return isGen ? .generated : .source
+        }
+
+        @inline(__always)
+        func scanTagEnd(from cursor: Int) -> Int? {
+            UTF8MarkupScanner.scanTagEnd(in: base, count: count, from: cursor, failOnUnquotedLessThan: true)
+        }
+
+        // Phase 1: Scan document preamble + <head> strictly up to <body>.
+        var index = 0
+        var headTagEndOffset = -1
+        var bodyTagStartOffset = -1
+        var inHead = false
+        var sawHeadClose = false
+        var sawHTMLOpen = false
+        var sawDocType = false
+        var sawXMLDeclaration = false
+
+        while index < count {
+            while index < count && isWS(base[index]) { index += 1 }
+            guard index < count, base[index] == 0x3C, index + 1 < count else { return nil }
+            let next = base[index + 1]
+            if next == 0x21 { // '!' -> allow leading <!DOCTYPE ...> only
+                guard !sawHTMLOpen, !inHead, index + 9 < count,
+                      bytesMatchLower(index + 2, 7, "doctype"),
+                      let tagEnd = scanTagEnd(from: index + 9) else { return nil }
+                sawDocType = true
+                index = tagEnd + 1
+                continue
+            }
+            if next == 0x3F { // '?' -> allow leading lowercase <?xml ...?> only (matches SwiftSoup.looksLikeXml)
+                guard !sawDocType, !sawXMLDeclaration, !sawHTMLOpen, !inHead, index + 5 < count,
+                      base[index + 2] == 0x78 && base[index + 3] == 0x6D && base[index + 4] == 0x6C,
+                      let tagEnd = scanTagEnd(from: index + 5) else { return nil }
+                sawXMLDeclaration = true
+                index = tagEnd + 1
+                continue
+            }
+            let isClosing = next == 0x2F
+            var cursor = isClosing ? (index + 2) : (index + 1)
+            let nameStart = cursor
+            while cursor < count && !isWS(base[cursor]) && base[cursor] != 0x3E && base[cursor] != 0x2F {
+                cursor += 1
+            }
+            let nameLen = cursor - nameStart
+            guard nameLen > 0, let tagEnd = scanTagEnd(from: cursor) else { return nil }
+            let isSelfClosing = !isClosing && tagEnd > cursor && base[tagEnd - 1] == 0x2F
+
+            if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "html") {
+                guard !sawHTMLOpen, !isSelfClosing else { return nil }
+                sawHTMLOpen = true
+                index = tagEnd + 1
+                continue
+            }
+            if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "head") {
+                guard !inHead, !sawHeadClose, !isSelfClosing else { return nil }
+                inHead = true
+                headTagEndOffset = tagEnd + 1
+                index = tagEnd + 1
+                continue
+            }
+            if isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "head") {
+                guard inHead else { return nil }
+                inHead = false
+                sawHeadClose = true
+                index = tagEnd + 1
+                continue
+            }
+            if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "body") {
+                guard !inHead, headTagEndOffset >= 0, sawHeadClose, !isSelfClosing else { return nil }
+                bodyTagStartOffset = index
+                index = tagEnd + 1
+                break
+            }
+            guard inHead else { return nil }
+            // Only safe head elements: meta, link, base, title, style
+            if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "meta") {
+                guard let nameAttr = parseUniqueAttribute(named: "name", from: cursor, to: tagEnd) else { return nil }
+                if nameAttr == ReaderPretransformedEbookSidecarContract.transportMarkerName {
+                    return nil
+                }
+                index = tagEnd + 1
+                continue
+            }
+            if !isClosing && ((nameLen == 4 && bytesMatchLower(nameStart, 4, "link"))
+                || (nameLen == 4 && bytesMatchLower(nameStart, 4, "base"))) {
+                index = tagEnd + 1
+                continue
+            }
+            if !isClosing && !isSelfClosing && ((nameLen == 5 && bytesMatchLower(nameStart, 5, "title"))
+                || (nameLen == 5 && bytesMatchLower(nameStart, 5, "style"))) {
+                let isStyle = lowerASCII(base[nameStart]) == 0x73
+                // Scan to closing </title> or </style>; reject any forbidden head substring.
+                var scan = tagEnd + 1
+                var foundClose = -1
+                while scan < count {
+                    guard let ltPtr = memchr(base + scan, 0x3C, count - scan) else { return nil }
+                    let lt = UnsafePointer(ltPtr.assumingMemoryBound(to: UInt8.self)) - base
+                    guard lt + 1 < count else { return nil }
+                    let c1 = base[lt + 1]
+                    if c1 == 0x2F, lt + 7 < count,
+                       (isStyle ? bytesMatchLower(lt + 2, 5, "style") : bytesMatchLower(lt + 2, 5, "title")),
+                       (base[lt + 7] == 0x3E || isWS(base[lt + 7])) {
+                        guard let closeEnd = scanTagEnd(from: lt + 7) else { return nil }
+                        foundClose = closeEnd + 1
+                        break
+                    }
+                    // Bail if raw text contains anything `readerHeadSliceAllowsIsolatedMarkerVerification` forbids.
+                    if c1 == 0x21 { return nil }
+                    let lc1 = lowerASCII(c1)
+                    if lc1 == 0x73 || lc1 == 0x6D || lc1 == 0x74 || lc1 == 0x6E || lc1 == 0x69 || lc1 == 0x78 || lc1 == 0x70 {
+                        return nil
+                    }
+                    scan = lt + 1
+                }
+                guard foundClose >= 0 else { return nil }
+                index = foundClose
+                continue
+            }
+            return nil
+        }
+
+        guard headTagEndOffset >= 0, bodyTagStartOffset >= headTagEndOffset else { return nil }
+
+        // Phase 2: Single-pass scan of <body>...</body>.
+        var coverageHasher = SHA256()
+        var sourceHasher = SHA256()
+        var covBuf = [UInt8]()
+        covBuf.reserveCapacity(8192)
+        var srcBuf = [UInt8]()
+        srcBuf.reserveCapacity(8192)
+
+        @inline(__always)
+        func flushCovBuf() {
+            if !covBuf.isEmpty {
+                covBuf.withUnsafeBytes { coverageHasher.update(bufferPointer: $0) }
+                covBuf.removeAll(keepingCapacity: true)
+            }
+        }
+
+        @inline(__always)
+        func flushSrcBuf() {
+            if !srcBuf.isEmpty {
+                srcBuf.withUnsafeBytes { sourceHasher.update(bufferPointer: $0) }
+                srcBuf.removeAll(keepingCapacity: true)
+            }
+        }
+
+        @inline(__always)
+        func appendLE64(_ value: UInt64, to buf: inout [UInt8]) {
+            buf.append(UInt8(truncatingIfNeeded: value))
+            buf.append(UInt8(truncatingIfNeeded: value >> 8))
+            buf.append(UInt8(truncatingIfNeeded: value >> 16))
+            buf.append(UInt8(truncatingIfNeeded: value >> 24))
+            buf.append(UInt8(truncatingIfNeeded: value >> 32))
+            buf.append(UInt8(truncatingIfNeeded: value >> 40))
+            buf.append(UInt8(truncatingIfNeeded: value >> 48))
+            buf.append(UInt8(truncatingIfNeeded: value >> 56))
+        }
+
+        @inline(__always)
+        func covAppendBytes(_ bytes: [UInt8]) {
+            appendLE64(UInt64(bytes.count), to: &covBuf)
+            covBuf.append(contentsOf: bytes)
+            if covBuf.count >= 6144 { flushCovBuf() }
+        }
+
+        @inline(__always)
+        func covAppendTag(_ tagName: String, closing: Bool) {
+            let extra = closing ? 3 : 2
+            appendLE64(UInt64(tagName.utf8.count + extra), to: &covBuf)
+            covBuf.append(0x3C)
+            if closing { covBuf.append(0x2F) }
+            covBuf.append(contentsOf: tagName.utf8)
+            covBuf.append(0x3E)
+            if covBuf.count >= 6144 { flushCovBuf() }
+        }
+
+        @inline(__always)
+        func srcAppendRaw(_ bytes: [UInt8]) {
+            srcBuf.append(contentsOf: bytes)
+            if srcBuf.count >= 6144 { flushSrcBuf() }
+        }
+
+        @inline(__always)
+        func srcAppendField(_ bytes: [UInt8]) {
+            appendLE64(UInt64(bytes.count), to: &srcBuf)
+            srcBuf.append(contentsOf: bytes)
+            if srcBuf.count >= 6144 { flushSrcBuf() }
+        }
+
+        covAppendTag("body", closing: false)
+
+        var tagStack = [String]()
+        tagStack.reserveCapacity(16)
+        tagStack.append("body")
+
+        var segmentIdentifiers = [String]()
+        var segmentRecords = [FastReaderSegmentRecord]()
+        var sentenceIdentifiers = Set<String>()
+        var sentenceCount = 0
+        var sentenceOwnershipValid = true
+        var hasCompleteJapaneseCoverage = true
+
+        var activeSentenceID: String? = nil
+        let dashBytes: [UInt8] = [0x2D]
+        var activeSentenceIDBytes: [UInt8] = dashBytes
+        var activeSentenceOwned = false
+        var activeOwnedCoverageSentenceID: String? = nil
+        var paragraphStack = [String?]()
+
+        var inSegment = false
+        var currentSegmentID = ""
+        var currentSegmentSentenceID: String? = nil
+        var currentSegmentSentenceOwned = false
+        var currentSegmentParagraphID: String? = nil
+        var currentSegmentSurfaceBytes = [UInt8]()
+
+        var inRuby = false
+        var inSourceRuby = false
+        var rubyAnnotationDepth = 0
+        var sourceRubyAnnotationTag: UInt8 = 0 // 0=none, 1=rt, 2=rp
+        var sourceRubyBaseBytes = [UInt8]()
+        var sourceRubyCurrentAnnotationBytes = [UInt8]()
+        var sourceRubyAnnotations = [(isRT: Bool, bytes: [UInt8])]()
+
+        var textRunBytes = [UInt8]()
+        textRunBytes.reserveCapacity(256)
+        var lastBodyChildWasText = false
+
+        @inline(__always)
+        func bytesContainJapaneseScalar(_ bytes: [UInt8]) -> Bool {
+            var i = 0
+            let n = bytes.count
+            while i < n {
+                let b0 = bytes[i]
+                if b0 < 0x80 {
+                    i += 1
+                    continue
+                }
+                let scalar: UInt32
+                if b0 < 0xE0 {
+                    scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
+                    i += 2
+                } else if b0 < 0xF0 {
+                    scalar = (UInt32(b0 & 0x0F) << 12)
+                        | (UInt32(bytes[i + 1] & 0x3F) << 6)
+                        | UInt32(bytes[i + 2] & 0x3F)
+                    i += 3
+                } else {
+                    scalar = (UInt32(b0 & 0x07) << 18)
+                        | (UInt32(bytes[i + 1] & 0x3F) << 12)
+                        | (UInt32(bytes[i + 2] & 0x3F) << 6)
+                        | UInt32(bytes[i + 3] & 0x3F)
+                    i += 4
+                }
+                switch scalar {
+                case 0x3005...0x3007, 0x3031...0x3035, 0x303B,
+                     0x3040...0x30FF, 0x31F0...0x31FF,
+                     0x3400...0x4DBF, 0x4E00...0x9FFF,
+                     0xF900...0xFAFF, 0xFF66...0xFF9F,
+                     0x1AFF0...0x1AFFF, 0x1B000...0x1B12F,
+                     0x20000...0x3134F:
+                    return true
+                default:
+                    continue
+                }
+            }
+            return false
+        }
+
+        @inline(__always)
+        func flushTextRun() {
+            guard !textRunBytes.isEmpty else { return }
+            if tagStack.count == 1 {
+                lastBodyChildWasText = true
+            }
+            covAppendBytes(activeSentenceIDBytes)
+            covAppendBytes(textRunBytes)
+            if rubyAnnotationDepth == 0 {
+                if hasCompleteJapaneseCoverage,
+                   activeOwnedCoverageSentenceID == nil,
+                   bytesContainJapaneseScalar(textRunBytes) {
+                    hasCompleteJapaneseCoverage = false
+                }
+                if inSourceRuby {
+                    sourceRubyBaseBytes.append(contentsOf: textRunBytes)
+                } else {
+                    srcAppendRaw(textRunBytes)
+                }
+                if inSegment {
+                    currentSegmentSurfaceBytes.append(contentsOf: textRunBytes)
+                }
+            } else if inSourceRuby {
+                sourceRubyCurrentAnnotationBytes.append(contentsOf: textRunBytes)
+            }
+            textRunBytes.removeAll(keepingCapacity: true)
+        }
+
+        @inline(__always)
+        func isVoidBodyTag(_ start: Int, _ len: Int) -> Bool {
+            switch len {
+            case 2: return bytesMatchLower(start, 2, "br") || bytesMatchLower(start, 2, "hr")
+            case 3: return bytesMatchLower(start, 3, "img") || bytesMatchLower(start, 3, "wbr") || bytesMatchLower(start, 3, "col")
+            case 4: return bytesMatchLower(start, 4, "area") || bytesMatchLower(start, 4, "base") || bytesMatchLower(start, 4, "link") || bytesMatchLower(start, 4, "meta")
+            case 5: return bytesMatchLower(start, 5, "embed") || bytesMatchLower(start, 5, "input") || bytesMatchLower(start, 5, "param") || bytesMatchLower(start, 5, "track")
+            case 6: return bytesMatchLower(start, 6, "source")
+            default: return false
+            }
+        }
+
+        @inline(__always)
+        func isBlockClosingP(_ tag: String) -> Bool {
+            switch tag {
+            case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+                 "ul", "ol", "li", "blockquote", "section", "article",
+                 "aside", "header", "footer", "nav", "main", "pre",
+                 "hr", "dl", "dt", "dd", "figure", "figcaption",
+                 "form", "fieldset", "address", "table",
+                 "details", "summary", "menu", "hgroup", "dialog",
+                 "center", "dir", "listing", "search":
+                return true
+            default:
+                return false
+            }
+        }
+
+        var bodyClosed = false
+        while index < count {
+            let b = base[index]
+            if b == 0x3C { // '<'
+                guard index + 1 < count else { return nil }
+                let next = base[index + 1]
+                if next == 0x21 || next == 0x3F { return nil }
+                let isClosing = next == 0x2F
+                var cursor = isClosing ? (index + 2) : (index + 1)
+                let nameStart = cursor
+                while cursor < count && !isWS(base[cursor]) && base[cursor] != 0x3E && base[cursor] != 0x2F {
+                    cursor += 1
+                }
+                let nameLen = cursor - nameStart
+                guard nameLen > 0, let tagEnd = scanTagEnd(from: cursor) else { return nil }
+                let isSelfClosing = !isClosing && tagEnd > cursor && base[tagEnd - 1] == 0x2F
+
+                // Fast-path common tags without allocating a fresh lowercase String.
+                let tagName: String
+                if nameLen == 3 && lowerASCII(base[nameStart]) == 0x6D && base[nameStart + 1] == 0x2D {
+                    let c2 = lowerASCII(base[nameStart + 2])
+                    if c2 == 0x6D { tagName = "m-m" }
+                    else if c2 == 0x73 { tagName = "m-s" }
+                    else if c2 == 0x63 { tagName = "m-c" }
+                    else { tagName = String(decoding: UnsafeBufferPointer(start: base + nameStart, count: nameLen), as: UTF8.self).lowercased() }
+                } else if nameLen == 1 && lowerASCII(base[nameStart]) == 0x70 {
+                    tagName = "p"
+                } else if nameLen == 2 && lowerASCII(base[nameStart]) == 0x72 && lowerASCII(base[nameStart + 1]) == 0x74 {
+                    tagName = "rt"
+                } else if nameLen == 2 && lowerASCII(base[nameStart]) == 0x72 && lowerASCII(base[nameStart + 1]) == 0x70 {
+                    tagName = "rp"
+                } else if nameLen == 2 && lowerASCII(base[nameStart]) == 0x72 && lowerASCII(base[nameStart + 1]) == 0x62 {
+                    tagName = "rb"
+                } else if nameLen == 4 && bytesMatchLower(nameStart, 4, "ruby") {
+                    tagName = "ruby"
+                } else if nameLen == 4 && bytesMatchLower(nameStart, 4, "span") {
+                    tagName = "span"
+                } else if nameLen == 4 && bytesMatchLower(nameStart, 4, "body") {
+                    tagName = "body"
+                } else if nameLen == 3 && bytesMatchLower(nameStart, 3, "div") {
+                    tagName = "div"
+                } else if nameLen == 2 && bytesMatchLower(nameStart, 2, "br") {
+                    tagName = "br"
+                } else {
+                    tagName = String(decoding: UnsafeBufferPointer(start: base + nameStart, count: nameLen), as: UTF8.self).lowercased()
+                }
+
+                flushTextRun()
+
+                if isClosing && tagName == "body" {
+                    guard tagStack.count == 1, tagStack[0] == "body",
+                          !inSegment, !inRuby, activeSentenceID == nil, paragraphStack.isEmpty else {
+                        return nil
+                    }
+                    tagStack.removeLast()
+                    index = tagEnd + 1
+                    bodyClosed = true
+                    break
+                }
+
+                // Handle generated <script id="mnb-segment-metadata-aggregate">...</script> directly
+                // (its raw JSON payload is a single DataNode hashed as "#data" + bytes in coverageHasher).
+                if tagName == "script" {
+                    guard !isClosing, !isSelfClosing, !inSegment, !inRuby, activeSentenceID == nil,
+                          let scriptID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd),
+                          scriptID == "mnb-segment-metadata-aggregate" else {
+                        return nil
+                    }
+                    let dataStart = tagEnd + 1
+                    guard let ltPtr = memchr(base + dataStart, 0x3C, count - dataStart) else { return nil }
+                    let ltPos = UnsafePointer(ltPtr.assumingMemoryBound(to: UInt8.self)) - base
+                    guard ltPos + 8 < count,
+                          base[ltPos + 1] == 0x2F,
+                          bytesMatchLower(ltPos + 2, 6, "script"),
+                          (base[ltPos + 8] == 0x3E || isWS(base[ltPos + 8])),
+                          let closeEnd = scanTagEnd(from: ltPos + 8) else {
+                        return nil
+                    }
+                    covAppendTag("script", closing: false)
+                    let dataLen = ltPos - dataStart
+                    if dataLen > 0 {
+                        if sawXMLDeclaration && memchr(base + dataStart, 0x26, dataLen) != nil {
+                            return nil
+                        }
+                        // SwiftSoup.parse auto-selects XmlTreeBuilder when input starts with `<?xml`,
+                        // parsing <script> text as a TextNode ("-"), whereas HtmlTreeBuilder parses
+                        // <script> content as a DataNode ("#data").
+                        covAppendBytes(sawXMLDeclaration ? dashBytes : [0x23, 0x64, 0x61, 0x74, 0x61])
+                        appendLE64(UInt64(dataLen), to: &covBuf)
+                        flushCovBuf()
+                        coverageHasher.update(bufferPointer: UnsafeRawBufferPointer(start: base + dataStart, count: dataLen))
+                    }
+                    covAppendTag("script", closing: true)
+                    if tagStack.count == 1 {
+                        lastBodyChildWasText = false
+                    }
+                    index = closeEnd + 1
+                    continue
+                }
+
+                // Bail on excluded/raw-text/foreign/table/complex HTML5 tags inside <body>.
+                switch tagName {
+                case "style", "template", "noscript", "iframe", "textarea",
+                     "xmp", "plaintext", "title", "svg", "math", "noembed", "noframes",
+                     "meta", "table", "tbody", "thead", "tfoot", "tr", "td", "th", "colgroup",
+                     "select", "option", "optgroup", "head", "html":
+                    return nil
+                default:
+                    break
+                }
+
+                if isClosing {
+                    guard !tagStack.isEmpty, tagStack.last == tagName else { return nil }
+                    tagStack.removeLast()
+                    if tagName == "body" {
+                        guard tagStack.isEmpty, !inSegment, !inRuby, activeSentenceID == nil, paragraphStack.isEmpty else {
+                            return nil
+                        }
+                        index = tagEnd + 1
+                        bodyClosed = true
+                        break
+                    }
+                    if tagStack.count == 1 {
+                        lastBodyChildWasText = false
+                    }
+                    if tagName == "m-m" {
+                        guard inSegment else { return nil }
+                        let surface = String(decoding: currentSegmentSurfaceBytes, as: UTF8.self)
+                        segmentRecords.append(FastReaderSegmentRecord(
+                            runtimeIdentifier: currentSegmentID,
+                            sentenceIdentifier: currentSegmentSentenceID,
+                            sentenceOwned: currentSegmentSentenceOwned,
+                            paragraphIdentifier: currentSegmentParagraphID,
+                            surfaceText: surface
+                        ))
+                        currentSegmentSurfaceBytes.removeAll(keepingCapacity: true)
+                        inSegment = false
+                    } else if tagName == "m-s" {
+                        activeSentenceID = nil
+                        activeSentenceIDBytes = dashBytes
+                        activeSentenceOwned = false
+                        activeOwnedCoverageSentenceID = nil
+                    } else if tagName == "m-c" {
+                        guard !paragraphStack.isEmpty else { return nil }
+                        paragraphStack.removeLast()
+                    } else if tagName == "rt" || tagName == "rp" {
+                        guard rubyAnnotationDepth > 0 else { return nil }
+                        rubyAnnotationDepth -= 1
+                        if inSourceRuby {
+                            let expectedCode: UInt8 = tagName == "rt" ? 1 : 2
+                            guard sourceRubyAnnotationTag == expectedCode else { return nil }
+                            sourceRubyAnnotations.append((isRT: tagName == "rt", bytes: sourceRubyCurrentAnnotationBytes))
+                            sourceRubyCurrentAnnotationBytes.removeAll(keepingCapacity: true)
+                            sourceRubyAnnotationTag = 0
+                        }
+                    } else if tagName == "ruby" {
+                        guard inRuby, rubyAnnotationDepth == 0 else { return nil }
+                        if inSourceRuby {
+                            guard sourceRubyAnnotationTag == 0 else { return nil }
+                            srcAppendField([0x23, 0x73, 0x6F, 0x75, 0x72, 0x63, 0x65, 0x2D, 0x72, 0x75, 0x62, 0x79]) // "#source-ruby"
+                            srcAppendField(sourceRubyBaseBytes)
+                            for ann in sourceRubyAnnotations {
+                                srcAppendField(ann.isRT ? [0x72, 0x74] : [0x72, 0x70])
+                                srcAppendField(ann.bytes)
+                            }
+                            if !sourceRubyBaseBytes.isEmpty {
+                                srcAppendRaw(sourceRubyBaseBytes)
+                            }
+                            sourceRubyBaseBytes.removeAll(keepingCapacity: true)
+                            sourceRubyAnnotations.removeAll(keepingCapacity: true)
+                            inSourceRuby = false
+                        }
+                        inRuby = false
+                    }
+                    covAppendTag(tagName, closing: true)
+                    index = tagEnd + 1
+                    continue
+                }
+
+                // Opening tag inside <body>
+                if tagStack.contains("p") && isBlockClosingP(tagName) {
+                    return nil
+                }
+                if tagName == "a" && tagStack.contains("a") {
+                    return nil
+                }
+                if tagName == "li" {
+                    for ancestor in tagStack.reversed() {
+                        if ancestor == "li" { return nil }
+                        if ancestor == "ul" || ancestor == "ol" || ancestor == "menu" || ancestor == "template" { break }
+                    }
+                }
+                if (tagName == "dt" || tagName == "dd")
+                    && (tagStack.last == "dt" || tagStack.last == "dd") {
+                    return nil
+                }
+                if (tagName == "rt" || tagName == "rp" || tagName == "rb" || tagName == "rtc")
+                    && (tagStack.last == "rt" || tagStack.last == "rp" || tagStack.last == "rb" || tagStack.last == "rtc") {
+                    return nil
+                }
+
+                if isVoidBodyTag(nameStart, nameLen) {
+                    if tagStack.count == 1 {
+                        lastBodyChildWasText = false
+                    }
+                    covAppendTag(tagName, closing: false)
+                    covAppendTag(tagName, closing: true)
+                    index = tagEnd + 1
+                    continue
+                }
+
+                guard !isSelfClosing else { return nil }
+
+                if tagName == "m-m" {
+                    guard !inSegment else { return nil }
+                    guard let parsedID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd) else {
+                        return nil
+                    }
+                    let id = parsedID ?? ""
+                    guard !id.isEmpty else { return nil }
+                    segmentIdentifiers.append(id)
+                    inSegment = true
+                    currentSegmentID = id
+                    currentSegmentSentenceID = activeSentenceID
+                    currentSegmentSentenceOwned = activeSentenceOwned
+                    currentSegmentParagraphID = paragraphStack.last ?? nil
+                    currentSegmentSurfaceBytes.removeAll(keepingCapacity: true)
+                } else if tagName == "m-s" {
+                    guard activeSentenceID == nil else { return nil }
+                    guard let parsedSID = parseUniqueAttribute(named: "sid", from: cursor, to: tagEnd),
+                          let parsedOwned = parseUniqueAttribute(named: "o", from: cursor, to: tagEnd) else {
+                        return nil
+                    }
+                    let sid = parsedSID ?? ""
+                    let owned = parsedOwned == "true"
+                    sentenceCount += 1
+                    if sid.isEmpty || !owned || !sentenceIdentifiers.insert(sid).inserted {
+                        sentenceOwnershipValid = false
+                    }
+                    activeSentenceID = sid
+                    activeSentenceIDBytes = Array(sid.utf8)
+                    activeSentenceOwned = owned
+                    if rubyAnnotationDepth == 0 {
+                        if owned && !sid.isEmpty {
+                            activeOwnedCoverageSentenceID = sid
+                        } else {
+                            hasCompleteJapaneseCoverage = false
+                        }
+                    }
+                } else if tagName == "m-c" {
+                    guard let parsedPID = parseUniqueAttribute(named: "pid", from: cursor, to: tagEnd) else {
+                        return nil
+                    }
+                    paragraphStack.append(parsedPID ?? "")
+                } else if tagName == "ruby" {
+                    guard !inRuby, rubyAnnotationDepth == 0 else { return nil }
+                    switch classifyRubyAttributes(from: cursor, to: tagEnd) {
+                    case .ambiguous:
+                        return nil
+                    case .generated:
+                        inRuby = true
+                        inSourceRuby = false
+                    case .source:
+                        inRuby = true
+                        inSourceRuby = true
+                        sourceRubyAnnotationTag = 0
+                        sourceRubyBaseBytes.removeAll(keepingCapacity: true)
+                        sourceRubyCurrentAnnotationBytes.removeAll(keepingCapacity: true)
+                        sourceRubyAnnotations.removeAll(keepingCapacity: true)
+                    }
+                } else if tagName == "rt" || tagName == "rp" {
+                    guard inRuby else { return nil }
+                    if inSourceRuby {
+                        guard sourceRubyAnnotationTag == 0 else { return nil }
+                        sourceRubyAnnotationTag = tagName == "rt" ? 1 : 2
+                    }
+                    rubyAnnotationDepth += 1
+                }
+
+                covAppendTag(tagName, closing: false)
+                tagStack.append(tagName)
+                index = tagEnd + 1
+                continue
+            }
+            if b == 0x26 { // '&'
+                guard let nextIndex = UTF8MarkupScanner.decodeEntityUTF8(
+                    in: base,
+                    count: count,
+                    from: index,
+                    includeNBSP: true,
+                    rejectC1Controls: true,
+                    stopOnLessThan: true,
+                    appendByte: { textRunBytes.append($0) }
+                ) else { return nil }
+                index = nextIndex
+                continue
+            }
+            // Fast scan plain text up to next '<' or '&'.
+            let runStart = index
+            index += 1
+            while index < count && base[index] != 0x3C && base[index] != 0x26 {
+                index += 1
+            }
+            textRunBytes.append(contentsOf: UnsafeBufferPointer(start: base + runStart, count: index - runStart))
+        }
+
+        guard bodyClosed else { return nil }
+
+        // Phase 3: Scan trailing whitespace + </html> + trailing whitespace.
+        // SwiftSoup's HTML parser does not append trailing whitespace after </body>
+        // into document.body(); validate that only whitespace + </html> follow.
+        var sawHTMLClose = false
+        while index < count {
+            let b = base[index]
+            if isWS(b) {
+                index += 1
+                continue
+            }
+            if !sawHTMLClose && b == 0x3C && index + 6 < count && base[index + 1] == 0x2F
+                && bytesMatchLower(index + 2, 4, "html")
+                && (base[index + 6] == 0x3E || isWS(base[index + 6])) {
+                guard let closeEnd = scanTagEnd(from: index + 6) else { return nil }
+                sawHTMLClose = true
+                index = closeEnd + 1
+                continue
+            }
+            return nil
+        }
+        guard sawHTMLClose else { return nil }
+        covAppendTag("body", closing: true)
+        flushCovBuf()
+        flushSrcBuf()
+
+        return FastReaderDocumentInspection(
+            headTagEndOffset: headTagEndOffset,
+            bodyTagStartOffset: bodyTagStartOffset,
+            segmentIdentifiers: segmentIdentifiers,
+            segmentRecords: segmentRecords,
+            sentenceCount: sentenceCount,
+            sentenceOwnershipValid: sentenceOwnershipValid,
+            hasCompleteJapaneseCoverage: hasCompleteJapaneseCoverage,
+            coverageDigest: readerSHA256Hex(coverageHasher.finalize()),
+            sourceVisibleTextDigest: readerSHA256Hex(sourceHasher.finalize())
+        )
+    }
+}
+
 private func readerDocumentHTMLByInstallingOwnershipMarker(
     _ documentHTML: Data,
     segmentSidecar: Data,
     expectedSourceVisibleTextDigest: String
 ) -> Data? {
+#if DEBUG
+    let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+    let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+    // Overlap JSON sidecar decoding + structural validation with HTML inspection.
+    final class PrevalidatedSidecarBox: @unchecked Sendable {
+        var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
+    }
+    let sidecarGroup: DispatchGroup?
+    let sidecarBox: PrevalidatedSidecarBox?
+    if !segmentSidecar.isEmpty && documentHTML.count >= 4096 {
+        let group = DispatchGroup()
+        let box = PrevalidatedSidecarBox()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.result = prevalidatedReaderSegmentSidecarIdentityProjections(segmentSidecar)
+            group.leave()
+        }
+        sidecarGroup = group
+        sidecarBox = box
+    } else {
+        sidecarGroup = nil
+        sidecarBox = nil
+    }
+    defer { sidecarGroup?.wait() }
+
+    // Fast single-pass UTF-8 verification avoiding full SwiftSoup parse (~190ms)
+    // and DOM walk (~40ms) on clean freshly serialized chapters.
+    // On ANY mismatch or ambiguity, fall through to SwiftSoup as the authoritative oracle.
+    if let fast = fastInspectProcessedDocumentHTML(documentHTML) {
+#if DEBUG
+        let tInspect = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+        let fastMarked: Data? = {
+            guard fast.hasCompleteJapaneseCoverage else {
+#if DEBUG
+                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=japaneseCoverage") }
+#endif
+                return nil
+            }
+            guard fast.sourceVisibleTextDigest == expectedSourceVisibleTextDigest else {
+#if DEBUG
+                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sourceVisibleTextDigest") }
+#endif
+                return nil
+            }
+            guard fast.sentenceOwnershipValid else {
+#if DEBUG
+                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sentenceOwnership") }
+#endif
+                return nil
+            }
+            if segmentSidecar.isEmpty {
+                guard fast.segmentIdentifiers.isEmpty else { return nil }
+                let marker = readerPretransformedEbookOwnershipMarker(
+                    segmentSidecar: segmentSidecar,
+                    segmentCount: 0,
+                    sentenceCount: fast.sentenceCount,
+                    coverageDigest: fast.coverageDigest
+                )
+                let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
+                var markedDocumentHTML = Data()
+                markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
+                markedDocumentHTML.append(documentHTML[..<insertionIndex])
+                markedDocumentHTML.append(marker)
+                markedDocumentHTML.append(documentHTML[insertionIndex...])
+                let markedBodyStart = markedDocumentHTML.index(
+                    markedDocumentHTML.startIndex,
+                    offsetBy: fast.bodyTagStartOffset + marker.count
+                )
+                if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
+                   let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
+                   markedHeadDoc.body()?.childNodeSize() == 0,
+                   (try? markedHeadDoc.select("m-m, m-s, script#mnb-segment-metadata").isEmpty()) == true {
+                    let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
+                    if headMarkers.count == 1,
+                       let installedMarker = headMarkers.first,
+                       (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
+                       (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
+                       (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
+                       (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
+                       (try? installedMarker.attr("data-mnb-sidecar-revision")) == String(stableHash(data: Data()), radix: 16, uppercase: true),
+                       (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == "0",
+                       (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
+                        return markedDocumentHTML
+                    }
+                }
+                return nil
+            }
+            let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
+            if let sidecarGroup, let sidecarBox {
+                sidecarGroup.wait()
+                if let prevalidated = sidecarBox.result,
+                   prevalidated.projections.count == fast.segmentIdentifiers.count,
+                   prevalidated.projections.elementsEqual(fast.segmentIdentifiers, by: { $0.runtimeIdentifier == $1 }) {
+                    resolvedProjections = prevalidated.projections
+                } else {
+                    resolvedProjections = nil
+                }
+            } else {
+                resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
+                    segmentSidecar,
+                    generatedSegmentIdentifiers: fast.segmentIdentifiers
+                )
+            }
+            guard !fast.segmentIdentifiers.isEmpty,
+                  fast.sentenceCount > 0,
+                  let projections = resolvedProjections,
+                  fast.segmentRecords.count == projections.count else {
+#if DEBUG
+                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=projectionsCount") }
+#endif
+                return nil
+            }
+            for i in 0..<projections.count {
+                let record = fast.segmentRecords[i]
+                let projection = projections[i]
+                if record.runtimeIdentifier != projection.runtimeIdentifier
+                    || record.sentenceIdentifier != projection.sentenceIdentifier
+                    || !record.sentenceOwned
+                    || record.paragraphIdentifier != projection.paragraphIdentifier
+                    || record.surfaceText != projection.surfaceText {
+#if DEBUG
+                    if coldTrace {
+                        print("[COLD-PERF] proofFast.fallback reason=projectionMismatch idx=\(i) id=\(record.runtimeIdentifier) fastSurf=\(record.surfaceText.prefix(20)) sidecarSurf=\(projection.surfaceText.prefix(20)) fastPID=\(record.paragraphIdentifier ?? "nil") sidecarPID=\(projection.paragraphIdentifier)")
+                    }
+#endif
+                    return nil
+                }
+            }
+            let sidecarRevisionHex = String(stableHash(data: segmentSidecar), radix: 16, uppercase: true)
+            let marker = readerPretransformedEbookOwnershipMarker(
+                segmentSidecar: segmentSidecar,
+                segmentCount: projections.count,
+                sentenceCount: fast.sentenceCount,
+                coverageDigest: fast.coverageDigest,
+                precomputedRevisionHex: sidecarRevisionHex
+            )
+#if DEBUG
+            let tBeforeInsert = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+            let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
+            var markedDocumentHTML = Data()
+            markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
+            markedDocumentHTML.append(documentHTML[..<insertionIndex])
+            markedDocumentHTML.append(marker)
+            markedDocumentHTML.append(documentHTML[insertionIndex...])
+            let markedBodyStart = markedDocumentHTML.index(
+                markedDocumentHTML.startIndex,
+                offsetBy: fast.bodyTagStartOffset + marker.count
+            )
+            if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
+               let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
+               markedHeadDoc.body()?.childNodeSize() == 0,
+               !readerDocumentContainsForbiddenHeadElements(markedHeadDoc) {
+                let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
+                if headMarkers.count == 1,
+                   let installedMarker = headMarkers.first,
+                   (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
+                   (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
+                   (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
+                   (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
+                   (try? installedMarker.attr("data-mnb-sidecar-revision")) == sidecarRevisionHex,
+                   (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == String(projections.count),
+                   (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
+#if DEBUG
+                    if coldTrace {
+                        let tEnd = CFAbsoluteTimeGetCurrent()
+                        let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                        print("[COLD-PERF] proofComplete fast=true parse=0ms inspect=\(ms(tInspect - t0))ms sidecar=\(ms(tBeforeInsert - tInspect))ms insert=\(ms(tEnd - tBeforeInsert))ms total=\(ms(tEnd - t0))ms")
+                    }
+#endif
+                    return markedDocumentHTML
+                }
+            }
+#if DEBUG
+            if coldTrace { print("[COLD-PERF] proofFast.fallback reason=headVerify") }
+#endif
+            return nil
+        }()
+        if let fastMarked {
+            return fastMarked
+        }
+    }
+
     guard let html = String(data: documentHTML, encoding: .utf8),
-          let document = try? SwiftSoup.parse(html),
-          let documentSegmentIdentifiers = generatedReaderSegmentIdentifiers(in: document),
-          readerDocumentHasCompleteJapaneseCoverage(document),
-          readerVisibleSourceTextDigest(document) == expectedSourceVisibleTextDigest,
-          let coverageDigest = readerVisibleContentCoverageDigest(document) else {
+          let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let canonicalSidecars = (try? document.select("script#mnb-segment-metadata").array()) ?? []
-    guard canonicalSidecars.isEmpty else { return nil }
-    let existingMarkers = readerPretransformedEbookTransportMarkers(in: document)
+#if DEBUG
+    let tParse = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+    let inspection = inspectReaderDocument(document, includeSourceVisibleTextDigest: true)
+#if DEBUG
+    let tInspect = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+    guard let documentSegmentIdentifiers = inspection.segmentIdentifiers,
+          inspection.hasCompleteJapaneseCoverage,
+          inspection.sourceVisibleTextDigest == expectedSourceVisibleTextDigest,
+          let coverageDigest = inspection.coverageDigest,
+          !inspection.hasCanonicalSidecar else {
+        return nil
+    }
+    let existingMarkers = inspection.transportMarkers
     guard !segmentSidecar.isEmpty else {
         guard documentSegmentIdentifiers.isEmpty,
-              let sentences = try? document.getElementsByTag("m-s").array(),
-              readerSentenceOwnershipIsValid(sentences) else { return nil }
+              inspection.sentenceOwnershipValid else { return nil }
         if existingMarkers.count == 1,
            let marker = existingMarkers.first,
-           readerSegmentFreeTransportMarkerIsValid(marker, document: document) {
+           readerSegmentFreeTransportMarkerIsValid(marker, inspection: inspection) {
             return documentHTML
         }
         guard existingMarkers.isEmpty else { return nil }
@@ -240,32 +1618,53 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
             readerPretransformedEbookOwnershipMarker(
                 segmentSidecar: segmentSidecar,
                 segmentCount: 0,
-                sentenceCount: sentences.count,
+                sentenceCount: inspection.sentenceCount,
                 coverageDigest: coverageDigest
             ),
             into: documentHTML,
             segmentSidecar: segmentSidecar,
-            expectsSegments: false
+            expectsSegments: false,
+            verifiedInspection: inspection,
+            verifiedDocumentSegmentIdentifiers: documentSegmentIdentifiers
+        )
+    }
+    let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
+    if let sidecarGroup, let sidecarBox {
+        sidecarGroup.wait()
+        if let prevalidated = sidecarBox.result,
+           prevalidated.projections.count == documentSegmentIdentifiers.count {
+            let documentIdentifierSet = Set(documentSegmentIdentifiers)
+            if documentIdentifierSet.count == documentSegmentIdentifiers.count,
+               prevalidated.identifiers == documentIdentifierSet,
+               prevalidated.projections.map(\.runtimeIdentifier) == documentSegmentIdentifiers {
+                resolvedProjections = prevalidated.projections
+            } else {
+                resolvedProjections = nil
+            }
+        } else {
+            resolvedProjections = nil
+        }
+    } else {
+        resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
+            segmentSidecar,
+            generatedSegmentIdentifiers: documentSegmentIdentifiers
         )
     }
     guard !documentSegmentIdentifiers.isEmpty,
-          let projections = validatedReaderSegmentSidecarIdentityProjections(
-              segmentSidecar,
-              generatedSegmentIdentifiers: documentSegmentIdentifiers
-          ),
-          readerSegmentSidecarProjectionsMatchDocument(projections, document: document),
-          let sentences = try? document.getElementsByTag("m-s").array(),
-          !sentences.isEmpty else {
+          let projections = resolvedProjections,
+          readerSegmentSidecarProjectionsMatchInspection(projections, inspection: inspection),
+          inspection.sentenceCount > 0,
+          inspection.sentenceOwnershipValid else {
         return nil
     }
-    guard readerSentenceOwnershipIsValid(sentences) else { return nil }
     if existingMarkers.count == 1,
        let existingMarker = existingMarkers.first,
        readerPretransformedEbookTransportMarkerIsValid(
            existingMarker,
            segmentSidecar: segmentSidecar,
-           document: document,
-           documentSegmentIdentifiers: documentSegmentIdentifiers
+           inspection: inspection,
+           documentSegmentIdentifiers: documentSegmentIdentifiers,
+           prevalidatedProjections: projections
        ) {
         return documentHTML
     }
@@ -274,22 +1673,95 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     let marker = readerPretransformedEbookOwnershipMarker(
         segmentSidecar: segmentSidecar,
         segmentCount: projections.count,
-        sentenceCount: sentences.count,
+        sentenceCount: inspection.sentenceCount,
         coverageDigest: coverageDigest
     )
-    return readerDocumentHTMLByInsertingOwnershipMarker(
+#if DEBUG
+    let tBeforeInsert = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+    let marked = readerDocumentHTMLByInsertingOwnershipMarker(
         marker,
         into: documentHTML,
         segmentSidecar: segmentSidecar,
-        expectsSegments: true
+        expectsSegments: true,
+        verifiedInspection: inspection,
+        verifiedDocumentSegmentIdentifiers: documentSegmentIdentifiers,
+        verifiedProjections: projections
     )
+#if DEBUG
+    if coldTrace {
+        let tEnd = CFAbsoluteTimeGetCurrent()
+        let ms = { (d: Double) in Int((d * 1000).rounded()) }
+        print("[COLD-PERF] proofComplete parse=\(ms(tParse - t0))ms inspect=\(ms(tInspect - tParse))ms sidecar=\(ms(tBeforeInsert - tInspect))ms insert=\(ms(tEnd - tBeforeInsert))ms total=\(ms(tEnd - t0))ms")
+    }
+#endif
+    return marked
+}
+
+private func readerHeadSliceAllowsIsolatedMarkerVerification(
+    in originalHTML: Data,
+    insertionIndex: Data.Index
+) -> Data.Index? {
+    guard let headTagEnd = openingElementTagEnd(named: "head", in: originalHTML),
+          headTagEnd == insertionIndex,
+          let bodyTagStart = openingElementTagStart(named: "body", in: originalHTML),
+          bodyTagStart >= insertionIndex else {
+        return nil
+    }
+    let headPrefix = originalHTML[..<bodyTagStart]
+    guard let headPrefixText = String(data: headPrefix, encoding: .utf8) else {
+        return nil
+    }
+    let lowered = headPrefixText.lowercased()
+    for forbidden in ["<!--", "<![", "<script", "<m-m", "<m-s", "<template", "<noscript", "<iframe", "<textarea", "<xmp", "<plaintext"] {
+        if lowered.contains(forbidden) {
+            return nil
+        }
+    }
+    return bodyTagStart
+}
+
+private func openingElementTagStart(named expectedName: String, in html: Data) -> Data.Index? {
+    let expected = Array(expectedName.utf8)
+    let expectedCount = expected.count
+    let offset: Int? = html.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        let count = rawBuf.count
+        var cursor = 0
+        while cursor < count {
+            guard let ltPtr = memchr(base + cursor, 0x3C, count - cursor) else { return nil }
+            let pos = UnsafePointer(ltPtr.assumingMemoryBound(to: UInt8.self)) - base
+            let nameStart = pos + 1
+            let nameEnd = nameStart + expectedCount
+            if nameEnd < count, isReaderTagBoundary(base[nameEnd]) {
+                var matched = true
+                for i in 0..<expectedCount {
+                    let b = base[nameStart + i]
+                    let lowered = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+                    if lowered != expected[i] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    return pos
+                }
+            }
+            cursor = pos + 1
+        }
+        return nil
+    }
+    return offset.map { html.index(html.startIndex, offsetBy: $0) }
 }
 
 private func readerDocumentHTMLByInsertingOwnershipMarker(
     _ marker: Data,
     into documentHTML: Data,
     segmentSidecar: Data,
-    expectsSegments: Bool
+    expectsSegments: Bool,
+    verifiedInspection: ReaderDocumentInspection? = nil,
+    verifiedDocumentSegmentIdentifiers: [String]? = nil,
+    verifiedProjections: [ReaderSegmentSidecarIdentityProjection]? = nil
 ) -> Data? {
     guard let insertionIndex = readerOwnershipMarkerInsertionIndex(in: documentHTML) else {
         return nil
@@ -300,145 +1772,545 @@ private func readerDocumentHTMLByInsertingOwnershipMarker(
     markedDocumentHTML.append(marker)
     markedDocumentHTML.append(documentHTML[insertionIndex...])
 
+    // Fast path: when inserting directly after a clean <head> strictly before <body>,
+    // verify the spliced <head> slice with SwiftSoup (~1KB) instead of re-parsing the
+    // entire multi-megabyte body that was just parsed and validated above.
+    if let verifiedInspection,
+       let verifiedDocumentSegmentIdentifiers,
+       let originalBodyStart = readerHeadSliceAllowsIsolatedMarkerVerification(
+           in: documentHTML,
+           insertionIndex: insertionIndex
+       ) {
+        let markedBodyStart = markedDocumentHTML.index(
+            markedDocumentHTML.startIndex,
+            offsetBy: documentHTML.distance(from: documentHTML.startIndex, to: originalBodyStart) + marker.count
+        )
+        if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
+           let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
+           markedHeadDoc.body()?.childNodeSize() == 0,
+           (try? markedHeadDoc.select("m-m, m-s, script#mnb-segment-metadata").isEmpty()) == true {
+            let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
+            if headMarkers.count == 1, let installedMarker = headMarkers.first {
+                let markerIsValid = expectsSegments
+                    ? readerPretransformedEbookTransportMarkerIsValid(
+                        installedMarker,
+                        segmentSidecar: segmentSidecar,
+                        inspection: verifiedInspection,
+                        documentSegmentIdentifiers: verifiedDocumentSegmentIdentifiers,
+                        prevalidatedProjections: verifiedProjections
+                    )
+                    : verifiedDocumentSegmentIdentifiers.isEmpty
+                        && readerSegmentFreeTransportMarkerIsValid(
+                            installedMarker,
+                            inspection: verifiedInspection
+                        )
+                if markerIsValid {
+                    return markedDocumentHTML
+                }
+            }
+        }
+    }
+
     guard let markedHTML = String(data: markedDocumentHTML, encoding: .utf8),
-          let markedDocument = try? SwiftSoup.parse(markedHTML),
-          let markedIdentifiers = generatedReaderSegmentIdentifiers(in: markedDocument),
-          readerPretransformedEbookTransportMarkers(in: markedDocument).count == 1,
-          let installedMarker = readerPretransformedEbookTransportMarkers(in: markedDocument).first else {
+          let markedDocument = try? SwiftSoup.parse(markedHTML) else {
+        return nil
+    }
+    let markedInspection = inspectReaderDocument(markedDocument, includeSourceVisibleTextDigest: false)
+    guard let markedIdentifiers = markedInspection.segmentIdentifiers,
+          markedInspection.transportMarkers.count == 1,
+          let installedMarker = markedInspection.transportMarkers.first else {
         return nil
     }
     let markerIsValid = expectsSegments
         ? readerPretransformedEbookTransportMarkerIsValid(
             installedMarker,
             segmentSidecar: segmentSidecar,
-            document: markedDocument,
+            inspection: markedInspection,
             documentSegmentIdentifiers: markedIdentifiers
         )
         : markedIdentifiers.isEmpty
             && readerSegmentFreeTransportMarkerIsValid(
                 installedMarker,
-                document: markedDocument
+                inspection: markedInspection
             )
     guard markerIsValid else { return nil }
     return markedDocumentHTML
-}
-
-private func readerSentenceOwnershipIsValid(_ sentences: [Element]) -> Bool {
-    var identifiers = Set<String>()
-    for sentence in sentences {
-        guard let identifier = try? sentence.attr("sid"),
-              !identifier.isEmpty,
-              identifiers.insert(identifier).inserted,
-              (try? sentence.attr("o")) == "true" else {
-            return false
-        }
-    }
-    return true
 }
 
 private let readerCoverageExcludedElementNames: Set<String> = [
     "script", "style", "rt", "rp", "template", "noscript",
 ]
 
-private func readerDocumentHasCompleteJapaneseCoverage(
-    _ document: SwiftSoup.Document
-) -> Bool {
-    guard let body = document.body() else { return false }
-    return readerNodeHasCompleteJapaneseCoverage(body, ownedSentenceIdentifier: nil)
-}
-
-private func readerNodeHasCompleteJapaneseCoverage(
-    _ node: Node,
-    ownedSentenceIdentifier: String?
-) -> Bool {
-    var sentenceIdentifier = ownedSentenceIdentifier
-    if let element = node as? Element {
-        let tagName = element.tagName().lowercased()
-        if readerCoverageExcludedElementNames.contains(tagName) { return true }
-        if tagName == "m-s" {
-            guard (try? element.attr("o")) == "true",
-                  let identifier = try? element.attr("sid"),
-                  !identifier.isEmpty else {
-                return false
-            }
-            sentenceIdentifier = identifier
-        }
-    }
-    if let text = node as? TextNode,
-       readerTextContainsJapaneseLanguageScalar(text.getWholeText()),
-       sentenceIdentifier == nil {
-        return false
-    }
-    for index in 0..<node.childNodeSize() where !readerNodeHasCompleteJapaneseCoverage(
-        node.childNode(index),
-        ownedSentenceIdentifier: sentenceIdentifier
-    ) {
-        return false
-    }
-    return true
-}
-
-/// Hashes the visible text tree and its owned-sentence boundaries rather than
-/// serialized markup. Provenance restamps and XHTML formatting stay byte-stable,
-/// while appended or moved visible text invalidates the cached authority marker.
-private func readerVisibleContentCoverageDigest(
-    _ document: SwiftSoup.Document
-) -> String? {
-    guard let body = document.body() else { return nil }
-    var bytes = Data()
-    readerAppendVisibleCoverageBytes(
-        body,
-        ownedSentenceIdentifier: nil,
-        to: &bytes
-    )
-    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-}
-
 func readerVisibleSourceTextDigest(_ document: SwiftSoup.Document) -> String? {
     guard let body = document.body() else { return nil }
-    var bytes = Data()
+    var hasher = SHA256()
     do {
-        try readerAppendVisibleSourceTextBytes(body, to: &bytes)
+        try readerHashVisibleSourceTextBytes(body, into: &hasher)
     } catch {
         return nil
     }
-    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    return readerSHA256Hex(hasher.finalize())
 }
 
-private func readerAppendVisibleSourceTextBytes(_ node: Node, to bytes: inout Data) throws {
-    if let element = node as? Element,
-       readerCoverageExcludedElementNames.contains(element.tagName().lowercased()) {
+private func readerHashCoverageBytes(_ bytes: [UInt8], into hasher: inout SHA256) {
+    var length = UInt64(bytes.count).littleEndian
+    withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+    if !bytes.isEmpty {
+        bytes.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+    }
+}
+
+private func readerHashVisibleSourceTextBytes(_ node: Node, into hasher: inout SHA256) throws {
+    if let text = node as? TextNode {
+        let utf8 = text.getWholeTextUTF8()
+        if !utf8.isEmpty {
+            utf8.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+        }
         return
     }
     // Fresh native EPUB fragments are retained as raw markup until transport
     // serialization. Read the same visible text as the parsed cache-hit path;
     // ignoring DataNodes binds the completion proof to an empty source instead.
     if let rawMarkup = node as? DataNode {
+        let rawBytes = rawMarkup.getWholeDataUTF8()
+        if readerFastHashGeneratedDataNodeVisibleText(rawBytes, into: &hasher) {
+            return
+        }
         let fragments = try SwiftSoup.Parser.parseFragment(
-            rawMarkup.getWholeDataUTF8(),
+            rawBytes,
             rawMarkup.parent() as? Element,
             rawMarkup.getBaseUriUTF8()
         )
         for fragment in fragments {
-            try readerAppendVisibleSourceTextBytes(fragment, to: &bytes)
+            try readerHashVisibleSourceTextBytes(fragment, into: &hasher)
         }
         return
     }
-    if let ruby = node as? Element,
-       ruby.tagName().lowercased() == "ruby",
-       !readerRubyIsGenerated(ruby) {
-        readerAppendCoverageField("#source-ruby", to: &bytes)
-        readerAppendCoverageField(
-            readerSourceTextExcludingRubyAnnotations(ruby),
-            to: &bytes
-        )
-        readerAppendSourceRubyAnnotationBytes(ruby, to: &bytes)
+    if let element = node as? Element {
+        let tagName = element.tagNameNormal()
+        if readerCoverageExcludedElementNames.contains(tagName) {
+            return
+        }
+        if tagName == "ruby", !readerRubyIsGenerated(element) {
+            readerHashCoverageField("#source-ruby", into: &hasher)
+            readerHashCoverageField(
+                readerSourceTextExcludingRubyAnnotations(element),
+                into: &hasher
+            )
+            readerHashSourceRubyAnnotationBytes(element, into: &hasher)
+        }
     }
-    if let text = node as? TextNode {
-        bytes.append(contentsOf: text.getWholeText().utf8)
+    for child in node.getChildNodes() {
+        try readerHashVisibleSourceTextBytes(child, into: &hasher)
     }
-    for index in 0..<node.childNodeSize() {
-        try readerAppendVisibleSourceTextBytes(node.childNode(index), to: &bytes)
+}
+
+/// Fast UTF-8 scanner for generated reader markup `DataNode`s that produces the
+/// exact same visible-text SHA-256 bytes as `SwiftSoup.Parser.parseFragment`
+/// followed by `readerHashVisibleSourceTextBytes`. Returns `false` (falling
+/// back to SwiftSoup) whenever it encounters source `<ruby>` (non-`mnb-gen`),
+/// comments/declarations/PIs, excluded non-ruby tags (`script`/`style`/
+/// `template`/`noscript`), or non-basic HTML entities.
+private func readerFastHashGeneratedDataNodeVisibleText(
+    _ bytes: [UInt8],
+    into hasher: inout SHA256
+) -> Bool {
+    let count = bytes.count
+    guard count > 0 else { return true }
+    return bytes.withUnsafeBufferPointer { buf -> Bool in
+        guard let base = buf.baseAddress else { return true }
+        var candidateHasher = hasher
+        var index = 0
+        var textRunStart = 0
+        var excludedRubyAnnotationDepth = 0
+
+        @inline(__always)
+        func lowerASCII(_ b: UInt8) -> UInt8 {
+            (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+        }
+
+        @inline(__always)
+        func matchTag2(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8) -> Bool {
+            len == 2 && lowerASCII(base[start]) == c0 && lowerASCII(base[start + 1]) == c1
+        }
+
+        @inline(__always)
+        func matchTag4(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8) -> Bool {
+            len == 4
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+        }
+
+        @inline(__always)
+        func matchTag5(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8) -> Bool {
+            len == 5
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+                && lowerASCII(base[start + 4]) == c4
+        }
+
+        @inline(__always)
+        func matchTag6(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8, _ c5: UInt8) -> Bool {
+            len == 6
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+                && lowerASCII(base[start + 4]) == c4
+                && lowerASCII(base[start + 5]) == c5
+        }
+
+        @inline(__always)
+        func matchTag8(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8, _ c5: UInt8, _ c6: UInt8, _ c7: UInt8) -> Bool {
+            len == 8
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+                && lowerASCII(base[start + 4]) == c4
+                && lowerASCII(base[start + 5]) == c5
+                && lowerASCII(base[start + 6]) == c6
+                && lowerASCII(base[start + 7]) == c7
+        }
+
+        enum GeneratedRubyClassification {
+            case generated
+            case source
+            case ambiguous
+        }
+
+        @inline(__always)
+        func isAttrWhitespace(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+        }
+
+        @inline(__always)
+        func classifyGeneratedRubyAttributes(from start: Int, to end: Int) -> GeneratedRubyClassification {
+            // Match `readerRubyIsGenerated` semantics exactly:
+            //   ruby.hasClass("mnb-gen") || ruby.attr("data-mnb-generated") == "true"
+            // Fall back to SwiftSoup (.ambiguous) on entities, duplicate target attrs,
+            // or malformed/ambiguous attribute syntax.
+            var pos = start
+            while pos < end {
+                let b = base[pos]
+                if b == 0x26 || b == 0x3C { return .ambiguous } // '&' or '<'
+                pos += 1
+            }
+            var seenClass = false
+            var seenGeneratedAttr = false
+            var isGenerated = false
+            pos = start
+            while pos < end {
+                while pos < end && (isAttrWhitespace(base[pos]) || base[pos] == 0x2F) {
+                    pos += 1
+                }
+                guard pos < end else { break }
+                let attrNameStart = pos
+                while pos < end {
+                    let c = base[pos]
+                    if isAttrWhitespace(c) || c == 0x3D || c == 0x2F { break }
+                    pos += 1
+                }
+                let attrNameLen = pos - attrNameStart
+                guard attrNameLen > 0 else { return .ambiguous }
+                let isClassAttr = attrNameLen == 5 && matchTag5(attrNameStart, 5, 0x63, 0x6C, 0x61, 0x73, 0x73) // class
+                let isDataGeneratedAttr: Bool = attrNameLen == 18
+                    && lowerASCII(base[attrNameStart]) == 0x64 // d
+                    && lowerASCII(base[attrNameStart + 1]) == 0x61 // a
+                    && lowerASCII(base[attrNameStart + 2]) == 0x74 // t
+                    && lowerASCII(base[attrNameStart + 3]) == 0x61 // a
+                    && base[attrNameStart + 4] == 0x2D // -
+                    && lowerASCII(base[attrNameStart + 5]) == 0x6D // m
+                    && lowerASCII(base[attrNameStart + 6]) == 0x6E // n
+                    && lowerASCII(base[attrNameStart + 7]) == 0x62 // b
+                    && base[attrNameStart + 8] == 0x2D // -
+                    && lowerASCII(base[attrNameStart + 9]) == 0x67 // g
+                    && lowerASCII(base[attrNameStart + 10]) == 0x65 // e
+                    && lowerASCII(base[attrNameStart + 11]) == 0x6E // n
+                    && lowerASCII(base[attrNameStart + 12]) == 0x65 // e
+                    && lowerASCII(base[attrNameStart + 13]) == 0x72 // r
+                    && lowerASCII(base[attrNameStart + 14]) == 0x61 // a
+                    && lowerASCII(base[attrNameStart + 15]) == 0x74 // t
+                    && lowerASCII(base[attrNameStart + 16]) == 0x65 // e
+                    && lowerASCII(base[attrNameStart + 17]) == 0x64 // d
+
+                while pos < end && isAttrWhitespace(base[pos]) {
+                    pos += 1
+                }
+                var valStart = pos
+                var valEnd = pos
+                if pos < end && base[pos] == 0x3D { // '='
+                    pos += 1
+                    while pos < end && isAttrWhitespace(base[pos]) {
+                        pos += 1
+                    }
+                    if pos < end && (base[pos] == 0x22 || base[pos] == 0x27) {
+                        let q = base[pos]
+                        pos += 1
+                        valStart = pos
+                        while pos < end && base[pos] != q {
+                            pos += 1
+                        }
+                        guard pos < end else { return .ambiguous }
+                        valEnd = pos
+                        pos += 1
+                    } else {
+                        valStart = pos
+                        while pos < end && !isAttrWhitespace(base[pos]) {
+                            if base[pos] == 0x22 || base[pos] == 0x27 { return .ambiguous }
+                            pos += 1
+                        }
+                        valEnd = pos
+                    }
+                }
+                if isClassAttr {
+                    if seenClass { return .ambiguous }
+                    seenClass = true
+                    var tPos = valStart
+                    while tPos < valEnd {
+                        while tPos < valEnd && isAttrWhitespace(base[tPos]) { tPos += 1 }
+                        let tokStart = tPos
+                        while tPos < valEnd && !isAttrWhitespace(base[tPos]) { tPos += 1 }
+                        if tPos - tokStart == 7
+                            && lowerASCII(base[tokStart]) == 0x6D
+                            && lowerASCII(base[tokStart + 1]) == 0x6E
+                            && lowerASCII(base[tokStart + 2]) == 0x62
+                            && base[tokStart + 3] == 0x2D
+                            && lowerASCII(base[tokStart + 4]) == 0x67
+                            && lowerASCII(base[tokStart + 5]) == 0x65
+                            && lowerASCII(base[tokStart + 6]) == 0x6E {
+                            isGenerated = true
+                        }
+                    }
+                } else if isDataGeneratedAttr {
+                    if seenGeneratedAttr { return .ambiguous }
+                    seenGeneratedAttr = true
+                    if valEnd - valStart == 4
+                        && base[valStart] == 0x74
+                        && base[valStart + 1] == 0x72
+                        && base[valStart + 2] == 0x75
+                        && base[valStart + 3] == 0x65 {
+                        isGenerated = true
+                    }
+                }
+            }
+            return isGenerated ? .generated : .source
+        }
+
+        @inline(__always)
+        func decodeEntity(from ampIndex: Int) -> (bytes: [UInt8], nextIndex: Int)? {
+            var semi = ampIndex + 1
+            let maxSemi = min(count, ampIndex + 12)
+            while semi < maxSemi && base[semi] != 0x3B && base[semi] != 0x26 && base[semi] != 0x3C {
+                semi += 1
+            }
+            guard semi < maxSemi, base[semi] == 0x3B else { return nil }
+            let eStart = ampIndex + 1
+            let eLen = semi - eStart
+            if eLen == 2 && base[eStart] == 0x6C && base[eStart + 1] == 0x74 { return ([0x3C], semi + 1) } // lt
+            if eLen == 2 && base[eStart] == 0x67 && base[eStart + 1] == 0x74 { return ([0x3E], semi + 1) } // gt
+            if eLen == 3 && base[eStart] == 0x61 && base[eStart + 1] == 0x6D && base[eStart + 2] == 0x70 { return ([0x26], semi + 1) } // amp
+            if eLen == 4 && base[eStart] == 0x71 && base[eStart + 1] == 0x75 && base[eStart + 2] == 0x6F && base[eStart + 3] == 0x74 { return ([0x22], semi + 1) } // quot
+            if eLen == 4 && base[eStart] == 0x61 && base[eStart + 1] == 0x70 && base[eStart + 2] == 0x6F && base[eStart + 3] == 0x73 { return ([0x27], semi + 1) } // apos
+            if eLen == 4 && base[eStart] == 0x6E && base[eStart + 1] == 0x62 && base[eStart + 2] == 0x73 && base[eStart + 3] == 0x70 { return ([0xC2, 0xA0], semi + 1) } // nbsp
+            if eLen >= 2 && base[eStart] == 0x23 { // numeric entity
+                var codePoint: UInt32 = 0
+                if base[eStart + 1] == 0x78 || base[eStart + 1] == 0x58 { // hex &#x...;
+                    guard eLen >= 3 else { return nil }
+                    for p in (eStart + 2)..<semi {
+                        let c = base[p]
+                        let digit: UInt32
+                        if c >= 0x30 && c <= 0x39 { digit = UInt32(c - 0x30) }
+                        else if c >= 0x61 && c <= 0x66 { digit = UInt32(c - 0x61 + 10) }
+                        else if c >= 0x41 && c <= 0x46 { digit = UInt32(c - 0x41 + 10) }
+                        else { return nil }
+                        codePoint = codePoint &* 16 &+ digit
+                        if codePoint > 0x10FFFF { return nil }
+                    }
+                } else { // decimal &#...;
+                    for p in (eStart + 1)..<semi {
+                        let c = base[p]
+                        guard c >= 0x30 && c <= 0x39 else { return nil }
+                        codePoint = codePoint &* 10 &+ UInt32(c - 0x30)
+                        if codePoint > 0x10FFFF { return nil }
+                    }
+                }
+                // Reject 0 and Windows-1252 remapped control range (0x80...0x9F) so HTML5 replacement matches SwiftSoup.
+                guard codePoint > 0, !(codePoint >= 0x80 && codePoint <= 0x9F),
+                      let scalar = UnicodeScalar(codePoint) else { return nil }
+                return (Array(String(scalar).utf8), semi + 1)
+            }
+            return nil
+        }
+
+        var inSourceRuby = false
+        var sourceRubyAnnotationTag: UInt8 = 0 // 0=none, 1=rt, 2=rp
+        var sourceRubyBaseBytes = [UInt8]()
+        var sourceRubyCurrentAnnotationBytes = [UInt8]()
+        var sourceRubyAnnotations = [(isRT: Bool, bytes: [UInt8])]()
+
+        @inline(__always)
+        func flushRun(upTo end: Int) {
+            guard end > textRunStart else { return }
+            if inSourceRuby {
+                let slice = UnsafeBufferPointer(start: base + textRunStart, count: end - textRunStart)
+                if sourceRubyAnnotationTag == 0 {
+                    sourceRubyBaseBytes.append(contentsOf: slice)
+                } else {
+                    sourceRubyCurrentAnnotationBytes.append(contentsOf: slice)
+                }
+            } else if excludedRubyAnnotationDepth == 0 {
+                candidateHasher.update(bufferPointer: UnsafeRawBufferPointer(start: base + textRunStart, count: end - textRunStart))
+            }
+        }
+
+        while index < count {
+            let byte = base[index]
+            if byte == 0x3C { // '<'
+                flushRun(upTo: index)
+                guard index + 1 < count else { return false }
+                let next = base[index + 1]
+                if next == 0x21 || next == 0x3F { return false }
+                let isClosing = next == 0x2F
+                var cursor = isClosing ? (index + 2) : (index + 1)
+                let nameStart = cursor
+                while cursor < count {
+                    let c = base[cursor]
+                    if c == 0x20 || c == 0x3E || c == 0x2F || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C {
+                        break
+                    }
+                    cursor += 1
+                }
+                let nameLen = cursor - nameStart
+                guard nameLen > 0 else { return false }
+
+                var tagEnd = cursor
+                var quote: UInt8 = 0
+                while tagEnd < count {
+                    let c = base[tagEnd]
+                    if quote != 0 {
+                        if c == quote { quote = 0 }
+                    } else if c == 0x3E {
+                        break
+                    } else if c == 0x3C {
+                        return false
+                    } else if c == 0x22 || c == 0x27 {
+                        quote = c
+                    }
+                    tagEnd += 1
+                }
+                guard tagEnd < count, quote == 0 else { return false }
+                let isSelfClosing = !isClosing && tagEnd > cursor && base[tagEnd - 1] == 0x2F
+
+                if nameLen == 2 {
+                    let isRT = matchTag2(nameStart, 2, 0x72, 0x74)
+                    let isRP = !isRT && matchTag2(nameStart, 2, 0x72, 0x70)
+                    if isRT || isRP {
+                        if inSourceRuby {
+                            let tagCode: UInt8 = isRT ? 1 : 2
+                            if isClosing {
+                                guard sourceRubyAnnotationTag == tagCode else { return false }
+                                sourceRubyAnnotations.append((isRT: isRT, bytes: sourceRubyCurrentAnnotationBytes))
+                                sourceRubyCurrentAnnotationBytes.removeAll(keepingCapacity: true)
+                                sourceRubyAnnotationTag = 0
+                            } else if isSelfClosing {
+                                return false
+                            } else {
+                                guard sourceRubyAnnotationTag == 0 else { return false }
+                                sourceRubyAnnotationTag = tagCode
+                            }
+                        } else {
+                            if isClosing {
+                                if excludedRubyAnnotationDepth == 0 { return false }
+                                excludedRubyAnnotationDepth -= 1
+                            } else if isSelfClosing {
+                                return false
+                            } else {
+                                excludedRubyAnnotationDepth += 1
+                            }
+                        }
+                    }
+                } else if nameLen == 4 {
+                    if matchTag4(nameStart, 4, 0x72, 0x75, 0x62, 0x79) { // ruby
+                        if isClosing {
+                            if inSourceRuby {
+                                guard sourceRubyAnnotationTag == 0 else { return false }
+                                readerHashCoverageField("#source-ruby", into: &candidateHasher)
+                                readerHashCoverageBytes(sourceRubyBaseBytes, into: &candidateHasher)
+                                for annotation in sourceRubyAnnotations {
+                                    readerHashCoverageField(annotation.isRT ? "rt" : "rp", into: &candidateHasher)
+                                    readerHashCoverageBytes(annotation.bytes, into: &candidateHasher)
+                                }
+                                if !sourceRubyBaseBytes.isEmpty {
+                                    sourceRubyBaseBytes.withUnsafeBytes { candidateHasher.update(bufferPointer: $0) }
+                                }
+                                sourceRubyBaseBytes.removeAll(keepingCapacity: true)
+                                sourceRubyAnnotations.removeAll(keepingCapacity: true)
+                                inSourceRuby = false
+                            }
+                        } else if isSelfClosing {
+                            return false
+                        } else {
+                            switch classifyGeneratedRubyAttributes(from: cursor, to: tagEnd) {
+                            case .ambiguous:
+                                return false
+                            case .source:
+                                guard !inSourceRuby, excludedRubyAnnotationDepth == 0 else {
+                                    return false
+                                }
+                                inSourceRuby = true
+                                sourceRubyAnnotationTag = 0
+                                sourceRubyBaseBytes.removeAll(keepingCapacity: true)
+                                sourceRubyCurrentAnnotationBytes.removeAll(keepingCapacity: true)
+                                sourceRubyAnnotations.removeAll(keepingCapacity: true)
+                            case .generated:
+                                if inSourceRuby {
+                                    // Nested generated ruby inside source ruby: fall back to SwiftSoup.
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                } else if nameLen == 5 {
+                    if matchTag5(nameStart, 5, 0x73, 0x74, 0x79, 0x6C, 0x65) { return false } // style
+                } else if nameLen == 6 {
+                    if matchTag6(nameStart, 6, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) { return false } // script
+                } else if nameLen == 8 {
+                    if matchTag8(nameStart, 8, 0x74, 0x65, 0x6D, 0x70, 0x6C, 0x61, 0x74, 0x65) // template
+                        || matchTag8(nameStart, 8, 0x6E, 0x6F, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) { // noscript
+                        return false
+                    }
+                }
+                index = tagEnd + 1
+                textRunStart = index
+                continue
+            }
+            if byte == 0x26 && (inSourceRuby || excludedRubyAnnotationDepth == 0) { // '&'
+                flushRun(upTo: index)
+                guard let decoded = decodeEntity(from: index) else { return false }
+                if inSourceRuby {
+                    if sourceRubyAnnotationTag == 0 {
+                        sourceRubyBaseBytes.append(contentsOf: decoded.bytes)
+                    } else {
+                        sourceRubyCurrentAnnotationBytes.append(contentsOf: decoded.bytes)
+                    }
+                } else {
+                    decoded.bytes.withUnsafeBytes { candidateHasher.update(bufferPointer: $0) }
+                }
+                index = decoded.nextIndex
+                textRunStart = index
+                continue
+            }
+            index += 1
+        }
+        guard excludedRubyAnnotationDepth == 0, !inSourceRuby else { return false }
+        flushRun(upTo: count)
+        hasher = candidateHasher
+        return true
     }
 }
 
@@ -447,23 +2319,23 @@ private func readerRubyIsGenerated(_ ruby: Element) -> Bool {
         || (try? ruby.attr("data-mnb-generated")) == "true"
 }
 
-private func readerAppendSourceRubyAnnotationBytes(
+private func readerHashSourceRubyAnnotationBytes(
     _ node: Node,
-    to bytes: inout Data
+    into hasher: inout SHA256
 ) {
     if let element = node as? Element {
         let tagName = element.tagName().lowercased()
         if tagName == "rt" || tagName == "rp" {
-            readerAppendCoverageField(tagName, to: &bytes)
-            readerAppendCoverageField(
+            readerHashCoverageField(tagName, into: &hasher)
+            readerHashCoverageField(
                 readerRubyAnnotationText(element),
-                to: &bytes
+                into: &hasher
             )
             return
         }
     }
     for index in 0..<node.childNodeSize() {
-        readerAppendSourceRubyAnnotationBytes(node.childNode(index), to: &bytes)
+        readerHashSourceRubyAnnotationBytes(node.childNode(index), into: &hasher)
     }
 }
 
@@ -476,58 +2348,6 @@ private func readerRubyAnnotationText(_ node: Node) -> String {
         result += readerRubyAnnotationText(node.childNode(index))
     }
     return result
-}
-
-private func readerAppendVisibleCoverageBytes(
-    _ node: Node,
-    ownedSentenceIdentifier: String?,
-    to bytes: inout Data
-) {
-    var sentenceIdentifier = ownedSentenceIdentifier
-    if let element = node as? Element {
-        let tagName = element.tagName().lowercased()
-        if readerElementIsFinalAuthorityMarker(element) {
-            return
-        }
-        if tagName == "m-s" {
-            sentenceIdentifier = (try? element.attr("sid")) ?? ""
-        }
-        readerAppendCoverageField("<\(tagName)>", to: &bytes)
-    }
-    if let text = node as? TextNode {
-        readerAppendCoverageField(sentenceIdentifier ?? "-", to: &bytes)
-        readerAppendCoverageField(text.getWholeText(), to: &bytes)
-    } else if let data = node as? DataNode {
-        readerAppendCoverageField("#data", to: &bytes)
-        readerAppendCoverageField(data.getWholeData(), to: &bytes)
-    } else if let comment = node as? Comment {
-        readerAppendCoverageField("#comment", to: &bytes)
-        readerAppendCoverageField(comment.getData(), to: &bytes)
-    }
-    for index in 0..<node.childNodeSize() {
-        readerAppendVisibleCoverageBytes(
-            node.childNode(index),
-            ownedSentenceIdentifier: sentenceIdentifier,
-            to: &bytes
-        )
-    }
-    if let element = node as? Element,
-       !readerElementIsFinalAuthorityMarker(element) {
-        readerAppendCoverageField("</\(element.tagName().lowercased())>", to: &bytes)
-    }
-}
-
-private func readerElementIsFinalAuthorityMarker(_ element: Element) -> Bool {
-    element.tagName().lowercased() == "meta"
-        && (try? element.attr("name"))
-            == ReaderPretransformedEbookSidecarContract.transportMarkerName
-}
-
-private func readerAppendCoverageField(_ value: String, to bytes: inout Data) {
-    let field = Data(value.utf8)
-    var length = UInt64(field.count).littleEndian
-    withUnsafeBytes(of: &length) { bytes.append(contentsOf: $0) }
-    bytes.append(field)
 }
 
 private func readerTextContainsJapaneseLanguageScalar(_ text: String) -> Bool {
@@ -548,7 +2368,7 @@ private func readerTextContainsJapaneseLanguageScalar(_ text: String) -> Bool {
 
 private func readerSegmentFreeTransportMarkerIsValid(
     _ marker: Element,
-    document: SwiftSoup.Document
+    inspection: ReaderDocumentInspection
 ) -> Bool {
     guard (try? marker.attr("data-mnb-pretransformed-ebook")) == "true",
           (try? marker.attr("data-mnb-sidecar-schema-version"))
@@ -558,27 +2378,49 @@ private func readerSegmentFreeTransportMarkerIsValid(
           (try? marker.attr("data-mnb-sidecar-revision"))
             == String(stableHash(data: Data()), radix: 16, uppercase: true),
           (try? marker.attr("data-mnb-sidecar-segment-count")) == "0",
-          let coverageDigest = readerVisibleContentCoverageDigest(document),
+          let coverageDigest = inspection.coverageDigest,
           (try? marker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute))
             == coverageDigest,
           let sentenceCountValue = try? marker.attr("data-mnb-sidecar-sentence-count"),
           let sentenceCount = exactNonnegativeDecimalInteger(sentenceCountValue),
-          let sentences = try? document.getElementsByTag("m-s").array(),
-          sentences.count == sentenceCount,
-          readerSentenceOwnershipIsValid(sentences) else {
+          inspection.sentenceCount == sentenceCount,
+          inspection.sentenceOwnershipValid else {
         return false
     }
     return true
+}
+
+private func readerDocumentContainsForbiddenHeadElements(_ document: SwiftSoup.Document) -> Bool {
+    var stack: [Node] = [document]
+    stack.reserveCapacity(16)
+    while let node = stack.popLast() {
+        if let element = node as? Element {
+            let tag = element.tagNameNormal()
+            if tag == "m-m" || tag == "m-s"
+                || (tag == "script" && (try? element.attr("id")) == "mnb-segment-metadata") {
+                return true
+            }
+        }
+        let childCount = node.childNodeSize()
+        if childCount > 0 {
+            for i in 0..<childCount {
+                stack.append(node.childNode(i))
+            }
+        }
+    }
+    return false
 }
 
 private func readerPretransformedEbookOwnershipMarker(
     segmentSidecar: Data,
     segmentCount: Int,
     sentenceCount: Int,
-    coverageDigest: String
+    coverageDigest: String,
+    precomputedRevisionHex: String? = nil
 ) -> Data {
-    Data("""
-    <meta name="\(ReaderPretransformedEbookSidecarContract.transportMarkerName)" data-mnb-pretransformed-ebook="true" data-mnb-sidecar-schema-version="\(ReaderCompactSegmentSidecarSchema.currentVersion)" data-mnb-sidecar-contract-version="\(ReaderPretransformedEbookSidecarContract.contractVersion)" data-mnb-sidecar-revision="\(String(stableHash(data: segmentSidecar), radix: 16, uppercase: true))" data-mnb-sidecar-segment-count="\(segmentCount)" data-mnb-sidecar-sentence-count="\(sentenceCount)" \(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)="\(coverageDigest)" />
+    let revisionHex = precomputedRevisionHex ?? String(stableHash(data: segmentSidecar), radix: 16, uppercase: true)
+    return Data("""
+    <meta name="\(ReaderPretransformedEbookSidecarContract.transportMarkerName)" data-mnb-pretransformed-ebook="true" data-mnb-sidecar-schema-version="\(ReaderCompactSegmentSidecarSchema.currentVersion)" data-mnb-sidecar-contract-version="\(ReaderPretransformedEbookSidecarContract.contractVersion)" data-mnb-sidecar-revision="\(revisionHex)" data-mnb-sidecar-segment-count="\(segmentCount)" data-mnb-sidecar-sentence-count="\(sentenceCount)" \(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)="\(coverageDigest)" />
     """.utf8)
 }
 
@@ -588,42 +2430,53 @@ private func readerOwnershipMarkerInsertionIndex(in html: Data) -> Data.Index? {
             return index
         }
     }
-    return html.startIndex
+    return readerDocumentPreambleEndIndex(in: html)
 }
 
 private func openingElementTagEnd(named expectedName: String, in html: Data) -> Data.Index? {
-    let bytes = [UInt8](html)
     let expected = Array(expectedName.utf8)
-    var cursor = 0
-    while cursor < bytes.count {
-        guard bytes[cursor] == UInt8(ascii: "<") else {
-            cursor += 1
-            continue
-        }
-        let nameStart = cursor + 1
-        let nameEnd = nameStart + expected.count
-        guard nameEnd < bytes.count,
-              asciiBytesEqualIgnoringCase(bytes[nameStart..<nameEnd], expected),
-              isReaderTagBoundary(bytes[nameEnd]) else {
-            cursor += 1
-            continue
-        }
-        var quote: UInt8?
-        var tagCursor = nameEnd
-        while tagCursor < bytes.count {
-            let byte = bytes[tagCursor]
-            if let activeQuote = quote {
-                if byte == activeQuote { quote = nil }
-            } else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") {
-                quote = byte
-            } else if byte == UInt8(ascii: ">") {
-                return html.index(html.startIndex, offsetBy: tagCursor + 1)
+    let expectedCount = expected.count
+    let offset: Int? = html.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        let count = rawBuf.count
+        var cursor = 0
+        while cursor < count {
+            guard let ltPtr = memchr(base + cursor, 0x3C, count - cursor) else { return nil }
+            let pos = UnsafePointer(ltPtr.assumingMemoryBound(to: UInt8.self)) - base
+            let nameStart = pos + 1
+            let nameEnd = nameStart + expectedCount
+            if nameEnd < count, isReaderTagBoundary(base[nameEnd]) {
+                var matched = true
+                for i in 0..<expectedCount {
+                    let b = base[nameStart + i]
+                    let lowered = (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+                    if lowered != expected[i] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    var quote: UInt8 = 0
+                    var tagCursor = nameEnd
+                    while tagCursor < count {
+                        let byte = base[tagCursor]
+                        if quote != 0 {
+                            if byte == quote { quote = 0 }
+                        } else if byte == 0x22 || byte == 0x27 {
+                            quote = byte
+                        } else if byte == 0x3E {
+                            return tagCursor + 1
+                        }
+                        tagCursor += 1
+                    }
+                    return nil
+                }
             }
-            tagCursor += 1
+            cursor = pos + 1
         }
         return nil
     }
-    return nil
+    return offset.map { html.index(html.startIndex, offsetBy: $0) }
 }
 
 private func asciiBytesEqualIgnoringCase(
@@ -659,15 +2512,16 @@ private func readerPretransformedEbookTransportMarkers(
 private func readerPretransformedEbookTransportMarkerIsValid(
     _ marker: Element,
     segmentSidecar: Data,
-    document: SwiftSoup.Document,
-    documentSegmentIdentifiers: [String]
+    inspection: ReaderDocumentInspection,
+    documentSegmentIdentifiers: [String],
+    prevalidatedProjections: [ReaderSegmentSidecarIdentityProjection]? = nil
 ) -> Bool {
     guard (try? marker.attr("data-mnb-pretransformed-ebook")) == "true",
           (try? marker.attr("data-mnb-sidecar-schema-version"))
             == String(ReaderCompactSegmentSidecarSchema.currentVersion),
           (try? marker.attr("data-mnb-sidecar-contract-version"))
             == String(ReaderPretransformedEbookSidecarContract.contractVersion),
-          let coverageDigest = readerVisibleContentCoverageDigest(document),
+          let coverageDigest = inspection.coverageDigest,
           (try? marker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute))
             == coverageDigest,
           (try? marker.attr("data-mnb-sidecar-revision"))
@@ -677,41 +2531,34 @@ private func readerPretransformedEbookTransportMarkerIsValid(
           segmentCount == documentSegmentIdentifiers.count,
           let sentenceCountValue = try? marker.attr("data-mnb-sidecar-sentence-count"),
           let sentenceCount = exactPositiveDecimalInteger(sentenceCountValue),
-          let projections = validatedReaderSegmentSidecarIdentityProjections(
+          inspection.sentenceCount == sentenceCount,
+          inspection.sentenceOwnershipValid else {
+        return false
+    }
+    if let prevalidatedProjections {
+        return prevalidatedProjections.count == segmentCount
+    }
+    guard let projections = validatedReaderSegmentSidecarIdentityProjections(
               segmentSidecar,
               generatedSegmentIdentifiers: documentSegmentIdentifiers
           ),
-          projections.count == segmentCount,
-          let sentences = try? document.getElementsByTag("m-s").array(),
-          sentences.count == sentenceCount else {
+          projections.count == segmentCount else {
         return false
     }
-    var sentenceIdentifiers = Set<String>()
-    for sentence in sentences {
-        guard let identifier = try? sentence.attr("sid"),
-              !identifier.isEmpty,
-              sentenceIdentifiers.insert(identifier).inserted,
-              (try? sentence.attr("o")) == "true" else {
-            return false
-        }
-    }
-    return readerSegmentSidecarProjectionsMatchDocument(projections, document: document)
+    return readerSegmentSidecarProjectionsMatchInspection(projections, inspection: inspection)
 }
 
-private func readerSegmentSidecarProjectionsMatchDocument(
+private func readerSegmentSidecarProjectionsMatchInspection(
     _ projections: [ReaderSegmentSidecarIdentityProjection],
-    document: SwiftSoup.Document
+    inspection: ReaderDocumentInspection
 ) -> Bool {
-    guard let segmentElements = try? document.getElementsByTag("m-m").array(),
-          segmentElements.count == projections.count else { return false }
-    for (segment, projection) in zip(segmentElements, projections) {
-        guard (try? segment.attr("id")) == projection.runtimeIdentifier,
-              let sentence = nearestReaderAncestor(named: "m-s", from: segment),
-              let paragraph = nearestReaderAncestor(named: "m-c", from: segment),
-              (try? sentence.attr("sid")) == projection.sentenceIdentifier,
-              (try? sentence.attr("o")) == "true",
-              (try? paragraph.attr("pid")) == projection.paragraphIdentifier,
-              canonicalReaderSegmentSurface(segment) == projection.surfaceText else {
+    guard inspection.segmentRecords.count == projections.count else { return false }
+    for (record, projection) in zip(inspection.segmentRecords, projections) {
+        guard record.runtimeIdentifier == projection.runtimeIdentifier,
+              record.sentenceIdentifier == projection.sentenceIdentifier,
+              record.sentenceOwned,
+              record.paragraphIdentifier == projection.paragraphIdentifier,
+              canonicalReaderSegmentSurface(record.element) == projection.surfaceText else {
             return false
         }
     }
@@ -723,25 +2570,23 @@ private func canonicalReaderSegmentSurface(_ segment: Element) -> String? {
 }
 
 private func readerSourceTextExcludingRubyAnnotations(_ node: Node) -> String {
-    if let element = node as? Element {
-        let tagName = element.tagNameNormal()
-        if tagName == "rt" || tagName == "rp" { return "" }
-    }
-    if let text = node as? TextNode { return text.getWholeText() }
     var result = ""
-    for index in 0..<node.childNodeSize() {
-        result += readerSourceTextExcludingRubyAnnotations(node.childNode(index))
-    }
+    appendReaderSourceTextExcludingRubyAnnotations(node, into: &result)
     return result
 }
 
-private func nearestReaderAncestor(named tagName: String, from element: Element) -> Element? {
-    var candidate = element.parent() as? Element
-    while let current = candidate {
-        if current.tagNameNormal() == tagName { return current }
-        candidate = current.parent() as? Element
+private func appendReaderSourceTextExcludingRubyAnnotations(_ node: Node, into result: inout String) {
+    if let element = node as? Element {
+        let tagName = element.tagNameNormal()
+        if tagName == "rt" || tagName == "rp" { return }
     }
-    return nil
+    if let text = node as? TextNode {
+        result += text.getWholeText()
+        return
+    }
+    for index in 0..<node.childNodeSize() {
+        appendReaderSourceTextExcludingRubyAnnotations(node.childNode(index), into: &result)
+    }
 }
 
 private func exactPositiveDecimalInteger(_ value: String) -> Int? {
@@ -762,37 +2607,213 @@ private func exactNonnegativeDecimalInteger(_ value: String) -> Int? {
     return integer
 }
 
-private func validatedReaderSegmentSidecarIdentityProjections(
-    _ sidecar: Data,
-    generatedSegmentIdentifiers: [String]
-) -> [ReaderSegmentSidecarIdentityProjection]? {
+private struct CompactSidecarSkippedJSONValue: Decodable {
+    init(from _: Decoder) throws {}
+}
+
+private struct CompactSidecarDecodedTables: Decodable {
+    let j: [[Int]]
+    let n: [[Int]]
+    let s: [String]
+    let ns: [String]
+    let p: [String]
+    let h: [String]
+    let x: [String]
+    let sid: [String]
+    let pid: [String]
+    let res: [CompactSidecarSkippedJSONValue]?
+    let f: [String]?
+}
+
+private struct CompactSidecarDecodedSegmentRow: Decodable {
+    let token: String
+    let h: Int
+    let j: Int?
+    let n: Int?
+    let s: Int?
+    let ns: Int?
+    let p: Int?
+    let jlpt: Int?
+    let x: Int
+    let sid: Int
+    let pid: Int
+    let res: Int?
+    let s12: Int?
+    let s13: Int?
+    let tupleCount: Int
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        token = try c.decode(String.self)
+        h = try c.decode(Int.self)
+        j = try c.decodeIfPresent(Int.self)
+        n = try c.decodeIfPresent(Int.self)
+        s = try c.decodeIfPresent(Int.self)
+        ns = try c.decodeIfPresent(Int.self)
+        p = try c.decodeIfPresent(Int.self)
+        jlpt = try c.decodeIfPresent(Int.self)
+        x = try c.decode(Int.self)
+        sid = try c.decode(Int.self)
+        pid = try c.decode(Int.self)
+        var count = 11
+        if !c.isAtEnd {
+            res = try c.decodeIfPresent(Int.self)
+            count = 12
+        } else {
+            res = nil
+        }
+        if !c.isAtEnd {
+            s12 = try c.decodeIfPresent(Int.self)
+            count = 13
+        } else {
+            s12 = nil
+        }
+        if !c.isAtEnd {
+            s13 = try c.decodeIfPresent(Int.self)
+            count = 14
+        } else {
+            s13 = nil
+        }
+        guard c.isAtEnd else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: c.codingPath, debugDescription: "Unexpected trailing tuple element")
+            )
+        }
+        tupleCount = count
+    }
+}
+
+private struct CompactSidecarDecodedRoot: Decodable {
+    let v: Int
+    let t: CompactSidecarDecodedTables
+    let s: [CompactSidecarDecodedSegmentRow]
+}
+
+/// Fast typed `JSONDecoder` path for canonical compact segment sidecars.
+/// Uses Foundation's release-optimized native scanner without `JSONSerialization`'s
+/// ~50k ObjC `NSArray`/`NSNumber`/`NSString` bridges; returns `nil` on any edge case
+/// so callers fall back to `JSONSerialization` as the authoritative oracle.
+private func fastPrevalidatedReaderSegmentSidecarIdentityProjections(
+    _ sidecar: Data
+) -> (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)? {
+    guard let root = try? JSONDecoder().decode(CompactSidecarDecodedRoot.self, from: sidecar),
+          root.v == ReaderCompactSegmentSidecarSchema.currentVersion else {
+        return nil
+    }
+    let tables = root.t
+    @inline(__always)
+    func isValidPositiveID(_ id: Int) -> Bool {
+        id > 0 && id <= maximumExactJSONInteger
+    }
+    for row in tables.j {
+        for id in row where !isValidPositiveID(id) { return nil }
+    }
+    for row in tables.n {
+        for id in row where !isValidPositiveID(id) { return nil }
+    }
+    for v in tables.s where v.isEmpty { return nil }
+    for v in tables.ns where v.isEmpty { return nil }
+    for v in tables.p where v.isEmpty { return nil }
+    for v in tables.h where v.isEmpty { return nil }
+    for v in tables.x where v.isEmpty { return nil }
+    for v in tables.sid where v.isEmpty { return nil }
+    for v in tables.pid where v.isEmpty { return nil }
+    if let fingerprints = tables.f {
+        for v in fingerprints where v.isEmpty { return nil }
+    }
+
+    let jCount = tables.j.count
+    let nCount = tables.n.count
+    let sCount = tables.s.count
+    let nsCount = tables.ns.count
+    let pCount = tables.p.count
+    let hCount = tables.h.count
+    let xCount = tables.x.count
+    let sidCount = tables.sid.count
+    let pidCount = tables.pid.count
+    let resCount = tables.res?.count
+
+    var identifiers = Set<String>(minimumCapacity: root.s.count)
+    var projections = [ReaderSegmentSidecarIdentityProjection]()
+    projections.reserveCapacity(root.s.count)
+
+    for row in root.s {
+        guard let identifier = expandedReaderSegmentIdentifier(from: row.token),
+              identifiers.insert(identifier).inserted,
+              row.h >= 0 && row.h < hCount,
+              row.j.map({ $0 >= 0 && $0 < jCount }) ?? true,
+              row.n.map({ $0 >= 0 && $0 < nCount }) ?? true,
+              row.s.map({ $0 >= 0 && $0 < sCount }) ?? true,
+              row.ns.map({ $0 >= 0 && $0 < nsCount }) ?? true,
+              row.p.map({ $0 >= 0 && $0 < pCount }) ?? true,
+              row.jlpt.map({ $0 >= 1 && $0 <= 5 }) ?? true,
+              row.x >= 0 && row.x < xCount,
+              row.sid >= 0 && row.sid < sidCount,
+              row.pid >= 0 && row.pid < pidCount,
+              (row.tupleCount == 11
+                || (row.res != nil && resCount != nil && row.res! >= 0 && row.res! < resCount!)
+                || (row.tupleCount >= 13 && row.res == nil)),
+              row.s12.map({ $0 >= 0 && $0 < xCount }) ?? true,
+              row.s13.map({ $0 >= 0 && $0 < xCount }) ?? true else {
+            return nil
+        }
+        projections.append(ReaderSegmentSidecarIdentityProjection(
+            runtimeIdentifier: identifier,
+            segmentHash: tables.h[row.h],
+            surfaceText: tables.x[row.x],
+            sentenceIdentifier: tables.sid[row.sid],
+            paragraphIdentifier: tables.pid[row.pid]
+        ))
+    }
+    return (projections, identifiers)
+}
+
+private func prevalidatedReaderSegmentSidecarIdentityProjections(
+    _ sidecar: Data
+) -> (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)? {
+    if let fast = fastPrevalidatedReaderSegmentSidecarIdentityProjections(sidecar) {
+        return fast
+    }
     guard let object = try? JSONSerialization.jsonObject(with: sidecar),
           let root = object as? [String: Any],
           exactNonnegativeJSONInteger(root["v"])
             == ReaderCompactSegmentSidecarSchema.currentVersion,
           let tables = root["t"] as? [String: Any],
           compactSidecarTablesAreValid(tables),
-          let segments = root["s"] as? [[Any]],
-          segments.count == generatedSegmentIdentifiers.count else {
+          let segments = root["s"] as? [[Any]] else {
         return nil
     }
 
-    func tableValue(_ key: String, tuple: [Any], index: Int) -> Any? {
+    guard let tableH = tables["h"] as? [Any],
+          let tableJ = tables["j"] as? [Any],
+          let tableN = tables["n"] as? [Any],
+          let tableS = tables["s"] as? [Any],
+          let tableNS = tables["ns"] as? [Any],
+          let tableP = tables["p"] as? [Any],
+          let tableX = tables["x"] as? [Any],
+          let tableSID = tables["sid"] as? [Any],
+          let tablePID = tables["pid"] as? [Any] else {
+        return nil
+    }
+    let tableRes = tables["res"] as? [Any]
+
+    @inline(__always)
+    func tableValue(_ table: [Any], tuple: [Any], index: Int) -> Any? {
         guard tuple.indices.contains(index),
               let tableIndex = exactNonnegativeJSONInteger(tuple[index]),
-              let table = tables[key] as? [Any],
               table.indices.contains(tableIndex) else {
             return nil
         }
         return table[tableIndex]
     }
 
-    func optionalReferenceIsValid(_ key: String, tuple: [Any], index: Int) -> Bool {
+    @inline(__always)
+    func optionalReferenceIsValid(_ table: [Any], tuple: [Any], index: Int) -> Bool {
         guard tuple.indices.contains(index) else { return false }
-        return tuple[index] is NSNull || tableValue(key, tuple: tuple, index: index) != nil
+        return tuple[index] is NSNull || tableValue(table, tuple: tuple, index: index) != nil
     }
 
-    var identifiers = Set<String>()
+    var identifiers = Set<String>(minimumCapacity: segments.count)
     var projections = [ReaderSegmentSidecarIdentityProjection]()
     projections.reserveCapacity(segments.count)
     for tuple in segments {
@@ -800,29 +2821,29 @@ private func validatedReaderSegmentSidecarIdentityProjections(
               let token = tuple.first as? String,
               let identifier = expandedReaderSegmentIdentifier(from: token),
               identifiers.insert(identifier).inserted,
-              let segmentHash = tableValue("h", tuple: tuple, index: 1) as? String,
+              let segmentHash = tableValue(tableH, tuple: tuple, index: 1) as? String,
               !segmentHash.isEmpty,
-              optionalReferenceIsValid("j", tuple: tuple, index: 2),
-              optionalReferenceIsValid("n", tuple: tuple, index: 3),
-              optionalReferenceIsValid("s", tuple: tuple, index: 4),
-              optionalReferenceIsValid("ns", tuple: tuple, index: 5),
-              optionalReferenceIsValid("p", tuple: tuple, index: 6),
+              optionalReferenceIsValid(tableJ, tuple: tuple, index: 2),
+              optionalReferenceIsValid(tableN, tuple: tuple, index: 3),
+              optionalReferenceIsValid(tableS, tuple: tuple, index: 4),
+              optionalReferenceIsValid(tableNS, tuple: tuple, index: 5),
+              optionalReferenceIsValid(tableP, tuple: tuple, index: 6),
               optionalJLPTLevelIsValid(tuple[7]),
-              let surface = tableValue("x", tuple: tuple, index: 8) as? String,
+              let surface = tableValue(tableX, tuple: tuple, index: 8) as? String,
               !surface.isEmpty,
-              let sentence = tableValue("sid", tuple: tuple, index: 9) as? String,
+              let sentence = tableValue(tableSID, tuple: tuple, index: 9) as? String,
               !sentence.isEmpty,
-              let paragraph = tableValue("pid", tuple: tuple, index: 10) as? String,
+              let paragraph = tableValue(tablePID, tuple: tuple, index: 10) as? String,
               !paragraph.isEmpty,
               (tuple.count == 11
-                || tableValue("res", tuple: tuple, index: 11) != nil
+                || (tableRes != nil && tableValue(tableRes!, tuple: tuple, index: 11) != nil)
                 || (tuple.count >= 13 && tuple[11] is NSNull)),
               (tuple.count < 13
                 || tuple[12] is NSNull
-                || (tableValue("x", tuple: tuple, index: 12) as? String)?.isEmpty == false),
+                || (tableValue(tableX, tuple: tuple, index: 12) as? String)?.isEmpty == false),
               (tuple.count < 14
                 || tuple[13] is NSNull
-                || (tableValue("x", tuple: tuple, index: 13) as? String)?.isEmpty == false) else {
+                || (tableValue(tableX, tuple: tuple, index: 13) as? String)?.isEmpty == false) else {
             return nil
         }
         projections.append(ReaderSegmentSidecarIdentityProjection(
@@ -833,13 +2854,24 @@ private func validatedReaderSegmentSidecarIdentityProjections(
             paragraphIdentifier: paragraph
         ))
     }
-    let documentIdentifierSet = Set(generatedSegmentIdentifiers)
-    guard documentIdentifierSet.count == generatedSegmentIdentifiers.count,
-          identifiers == documentIdentifierSet,
-          projections.map(\.runtimeIdentifier) == generatedSegmentIdentifiers else {
+    return (projections, identifiers)
+}
+
+private func validatedReaderSegmentSidecarIdentityProjections(
+    _ sidecar: Data,
+    generatedSegmentIdentifiers: [String]
+) -> [ReaderSegmentSidecarIdentityProjection]? {
+    guard let prevalidated = prevalidatedReaderSegmentSidecarIdentityProjections(sidecar),
+          prevalidated.projections.count == generatedSegmentIdentifiers.count else {
         return nil
     }
-    return projections
+    let documentIdentifierSet = Set(generatedSegmentIdentifiers)
+    guard documentIdentifierSet.count == generatedSegmentIdentifiers.count,
+          prevalidated.identifiers == documentIdentifierSet,
+          prevalidated.projections.map(\.runtimeIdentifier) == generatedSegmentIdentifiers else {
+        return nil
+    }
+    return prevalidated.projections
 }
 
 private let maximumExactJSONInteger = 9_007_199_254_740_991
@@ -910,23 +2942,6 @@ private func expandedReaderSegmentIdentifier(from token: String) -> String? {
     // The producer strips only the common `mnb-s` prefix. Its suffix may
     // contain separators such as the hyphens used by body/chunk identifiers.
     return "mnb-s" + token
-}
-
-private func generatedReaderSegmentIdentifiers(
-    in document: SwiftSoup.Document
-) -> [String]? {
-    guard let elements = try? document.select("m-m").array() else {
-        return nil
-    }
-    var identifiers = [String]()
-    identifiers.reserveCapacity(elements.count)
-    for element in elements {
-        guard let identifier = try? element.attr("id"), !identifier.isEmpty else {
-            return nil
-        }
-        identifiers.append(identifier)
-    }
-    return identifiers
 }
 
 struct ReaderExternalSegmentSidecarEntry: Sendable {
@@ -1429,11 +3444,7 @@ func externalizingCanonicalReaderSegmentSidecar(
             endpointURL: nil
         )
     }
-    let closingHead = Data("</head>".utf8)
-    let openingBody = Data("<body".utf8)
-    let insertionIndex = published.documentHTML.range(of: closingHead)?.lowerBound
-        ?? published.documentHTML.range(of: openingBody)?.lowerBound
-        ?? published.documentHTML.startIndex
+    let insertionIndex = readerExternalSidecarDescriptorInsertionIndex(in: published.documentHTML)
     var output = Data()
     output.reserveCapacity(published.documentHTML.count + descriptor.count)
     output.append(published.documentHTML[..<insertionIndex])
@@ -1445,6 +3456,188 @@ func externalizingCanonicalReaderSegmentSidecar(
         signature: published.signature,
         endpointURL: published.endpointURL
     )
+}
+
+private func readerExternalSidecarDescriptorInsertionIndex(in html: Data) -> Data.Index {
+    let bytes = Array(html)
+    let closingHead = Array("</head".utf8)
+    let openingBody = Array("<body".utf8)
+    let openingStyle = Array("<style".utf8)
+    let openingTitle = Array("<title".utf8)
+    let openingScript = Array("<script".utf8)
+    let closingStyle = Array("</style".utf8)
+    let closingTitle = Array("</title".utf8)
+    let closingScript = Array("</script".utf8)
+    var index = 0
+    var fallbackBodyIndex: Int?
+    while index < bytes.count {
+        guard bytes[index] == 0x3C else { // '<'
+            index += 1
+            continue
+        }
+        // Skip HTML comments <!-- ... -->
+        if index + 4 <= bytes.count,
+           bytes[index + 1] == 0x21,
+           bytes[index + 2] == 0x2D,
+           bytes[index + 3] == 0x2D {
+            var close = index + 4
+            var found = false
+            while close + 2 < bytes.count {
+                if bytes[close] == 0x2D, bytes[close + 1] == 0x2D, bytes[close + 2] == 0x3E {
+                    index = close + 3
+                    found = true
+                    break
+                }
+                close += 1
+            }
+            if !found { break }
+            continue
+        }
+        if matchesASCIIInsensitivePrefix(closingHead, at: index, in: bytes),
+           hasASCIIHTMLTagBoundary(after: index + closingHead.count, in: bytes) {
+            return html.index(html.startIndex, offsetBy: index)
+        }
+        if fallbackBodyIndex == nil,
+           matchesASCIIInsensitivePrefix(openingBody, at: index, in: bytes),
+           hasASCIIHTMLTagBoundary(after: index + openingBody.count, in: bytes) {
+            fallbackBodyIndex = index
+            break
+        }
+        // Skip raw-text head elements (<style>, <title>, <script>) so literal `</head>` inside them is ignored.
+        let rawCloseTarget: [UInt8]?
+        if matchesASCIIInsensitivePrefix(openingStyle, at: index, in: bytes),
+           hasASCIIHTMLTagBoundary(after: index + openingStyle.count, in: bytes) {
+            rawCloseTarget = closingStyle
+        } else if matchesASCIIInsensitivePrefix(openingTitle, at: index, in: bytes),
+                  hasASCIIHTMLTagBoundary(after: index + openingTitle.count, in: bytes) {
+            rawCloseTarget = closingTitle
+        } else if matchesASCIIInsensitivePrefix(openingScript, at: index, in: bytes),
+                  hasASCIIHTMLTagBoundary(after: index + openingScript.count, in: bytes) {
+            rawCloseTarget = closingScript
+        } else {
+            rawCloseTarget = nil
+        }
+        if let rawCloseTarget {
+            guard let openEnd = findTagCloseByte(from: index + 1, in: bytes) else { break }
+            var scan = openEnd + 1
+            var foundClose = false
+            while scan < bytes.count {
+                if bytes[scan] == 0x3C,
+                   matchesASCIIInsensitivePrefix(rawCloseTarget, at: scan, in: bytes),
+                   hasASCIIHTMLTagBoundary(after: scan + rawCloseTarget.count, in: bytes),
+                   let closeEnd = findTagCloseByte(from: scan + rawCloseTarget.count, in: bytes) {
+                    index = closeEnd + 1
+                    foundClose = true
+                    break
+                }
+                scan += 1
+            }
+            if !foundClose { break }
+            continue
+        }
+        index += 1
+    }
+    if let fallbackBodyIndex {
+        return html.index(html.startIndex, offsetBy: fallbackBodyIndex)
+    }
+    return readerDocumentPreambleEndIndex(in: html)
+}
+
+private func matchesASCIIInsensitivePrefix(_ needle: [UInt8], at start: Int, in bytes: [UInt8]) -> Bool {
+    guard start + needle.count <= bytes.count else { return false }
+    for i in 0..<needle.count {
+        let b = bytes[start + i]
+        let lower = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+        if lower != needle[i] { return false }
+    }
+    return true
+}
+
+private func hasASCIIHTMLTagBoundary(after index: Int, in bytes: [UInt8]) -> Bool {
+    guard index < bytes.count else { return true }
+    let b = bytes[index]
+    return b == 0x3E || b == 0x2F || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+}
+
+private func findTagCloseByte(from start: Int, in bytes: [UInt8]) -> Int? {
+    var cursor = start
+    var quote: UInt8 = 0
+    while cursor < bytes.count {
+        let b = bytes[cursor]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 0x22 || b == 0x27 {
+            quote = b
+        } else if b == 0x3E {
+            return cursor
+        }
+        cursor += 1
+    }
+    return nil
+}
+
+private func readerDocumentPreambleEndIndex(in html: Data) -> Data.Index {
+    let bytes = Array(html)
+    // Preserve leading XML declarations, comments, and DOCTYPE so prepending <meta> never forces quirks mode.
+    var cursor = 0
+    while cursor < bytes.count {
+        while cursor < bytes.count && (bytes[cursor] == 0x20 || bytes[cursor] == 0x09 || bytes[cursor] == 0x0A || bytes[cursor] == 0x0D) {
+            cursor += 1
+        }
+        if cursor + 4 <= bytes.count,
+           bytes[cursor] == 0x3C, bytes[cursor + 1] == 0x21,
+           bytes[cursor + 2] == 0x2D, bytes[cursor + 3] == 0x2D {
+            var closeCursor = cursor + 4
+            var foundClose = false
+            while closeCursor + 2 < bytes.count {
+                if bytes[closeCursor] == 0x2D, bytes[closeCursor + 1] == 0x2D, bytes[closeCursor + 2] == 0x3E {
+                    cursor = closeCursor + 3
+                    foundClose = true
+                    break
+                }
+                closeCursor += 1
+            }
+            if foundClose { continue }
+            break
+        }
+        if cursor + 2 <= bytes.count, bytes[cursor] == 0x3C, (bytes[cursor + 1] == 0x3F || bytes[cursor + 1] == 0x21) {
+            if let closeOffset = bytes[cursor...].firstIndex(of: 0x3E) {
+                cursor = closeOffset + 1
+                continue
+            }
+        }
+        break
+    }
+    return html.index(html.startIndex, offsetBy: cursor)
+}
+
+private func findASCIIInsensitiveTag(
+    _ lowercaseNeedle: [UInt8],
+    requireTagBoundary: Bool,
+    in haystack: [UInt8]
+) -> Int? {
+    let n = lowercaseNeedle.count
+    guard n > 0, haystack.count >= n else { return nil }
+    let limit = haystack.count - n
+    outer: for i in 0...limit {
+        for j in 0..<n {
+            var b = haystack[i + j]
+            if b >= 0x41 && b <= 0x5A { b += 32 }
+            if b != lowercaseNeedle[j] {
+                continue outer
+            }
+        }
+        if requireTagBoundary {
+            let after = i + n
+            guard after < haystack.count else { continue outer }
+            let next = haystack[after]
+            guard next == 0x3E || next == 0x2F || next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D else {
+                continue outer
+            }
+        }
+        return i
+    }
+    return nil
 }
 
 func publishingCanonicalReaderSegmentSidecar(

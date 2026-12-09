@@ -923,3 +923,197 @@ test('goTo emits goToFailed when section load rejects after dispatching goTo', a
         paginator.destroy()
     }
 })
+
+test('beginSnapshotPeek and endSnapshotPeek silence scroll/relocate and restore exact offsets and chrome', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    const header = paginator.shadowRoot.nodes.get('header')
+    const footer = paginator.shadowRoot.nodes.get('footer')
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'multi.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=multi.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const settled = paginator.settledSlideMetricsSnapshot
+        assert.ok(settled, 'Expected settledSlideMetricsSnapshot after goTo')
+        assert.equal(settled.page, 1)
+        assert.ok(settled.pages >= 5, `Expected multi-page chapter (got ${settled.pages})`)
+        const originalScrollLeft = container.scrollLeft
+        container.style.scrollBehavior = 'smooth'
+        header.innerHTML = '<span>H1</span>'
+        header.style.visibility = 'hidden'
+        footer.innerHTML = '<span>F1</span>'
+        footer.style.visibility = 'visible'
+
+        let relocateCount = 0
+        paginator.addEventListener('relocate', () => { relocateCount += 1 })
+
+        // Sentinel indices (0 and pages - 1) must be rejected.
+        assert.equal(paginator.beginSnapshotPeek(0).ok, false)
+        assert.equal(paginator.beginSnapshotPeek(settled.pages - 1).ok, false)
+        assert.equal(paginator.snapshotPeekActive, false)
+
+        // Valid neighbor page (2) moves container silently without firing relocate.
+        const peek = paginator.beginSnapshotPeek(2)
+        assert.equal(peek.ok, true)
+        assert.equal(peek.page, 2)
+        assert.equal(paginator.snapshotPeekActive, true)
+        assert.equal(container.style.scrollBehavior, 'auto')
+        assert.equal(container.scrollLeft, 1600)
+        assert.equal(container.scrollTop, 0)
+        assert.equal(header.style.visibility, 'visible')
+        container.dispatchEvent(new Event('scroll'))
+        container.dispatchEvent(new Event('scrollend'))
+        assert.equal(relocateCount, 0)
+
+        // End peek keeping suppression armed until the 2-rAF fence finishes.
+        const restored = paginator.endSnapshotPeek({ keepSuppressedUntilCleared: true })
+        assert.equal(restored.ok, true)
+        assert.equal(restored.restored, true)
+        assert.equal(container.scrollLeft, originalScrollLeft)
+        assert.equal(container.style.scrollBehavior, 'smooth')
+        assert.equal(header.style.visibility, 'hidden')
+        assert.equal(footer.style.visibility, 'visible')
+        assert.equal(paginator.snapshotPeekActive, true)
+        container.dispatchEvent(new Event('scroll'))
+        assert.equal(relocateCount, 0)
+
+        paginator.finishSnapshotPeekSuppression()
+        assert.equal(paginator.snapshotPeekActive, false)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch update IPC, and commits via completeNativeSlideTurn', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const messages = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { messages.push(payload) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    // Simulate a huge 50,000-element chapter — native bridge must NOT reject it with instant fallback!
+    doc.getElementsByTagName = tag => (tag === '*' ? { length: 50_000 } : [])
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    container.scrollTop = 42 // verify orthogonal scroll axis gets zeroed on display/scroll
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'huge.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=huge.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(paginator.hasNativeSlideBridge, true)
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        assert.equal(container.scrollTop, 0, 'Expected orthogonal scrollTop to be zeroed in horizontal pagination')
+        const expectedTotalPages = paginator.settledSlideMetricsSnapshot.pages
+        assert.ok(expectedTotalPages >= 5, `Expected multi-page chapter (got ${expectedTotalPages})`)
+
+        const turn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn, 'Expected native turn preparation')
+        assert.equal(turn.nativeManaged, true)
+        assert.equal(turn.instant, undefined)
+        const beginMsg = messages.find(m => m.action === 'begin')
+        assert.ok(beginMsg, 'Expected single begin IPC message')
+        assert.equal(beginMsg.kind, 'sameSection')
+        assert.equal(beginMsg.page, 1)
+        assert.equal(beginMsg.targetPage, 2)
+        assert.equal(beginMsg.totalPages, expectedTotalPages)
+        assert.equal(beginMsg.isTouch, true)
+
+        // Touch drag updates must NOT post per-frame IPC messages.
+        const countBeforeTouchUpdates = messages.length
+        turn.update(0.25, { isTouch: true })
+        turn.update(0.55, { isTouch: true })
+        assert.equal(messages.length, countBeforeTouchUpdates)
+
+        // Non-touch (mouse/trackpad) updates still post update messages.
+        turn.update(0.65, { isTouch: false })
+        assert.equal(messages.at(-1)?.action, 'update')
+
+        // Complete via native callback; nativeSlideCommitActive must be true during relocate.
+        assert.equal(paginator.nativeSlideCommitActive, false)
+        let commitActiveDuringRelocate = false
+        paginator.addEventListener('relocate', () => {
+            commitActiveDuringRelocate = paginator.nativeSlideCommitActive
+        }, { once: true })
+        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true)
+        assert.equal(commitActiveDuringRelocate, true)
+        assert.equal(paginator.nativeSlideCommitActive, false)
+        assert.equal(outcome.ok, true)
+        assert.equal(outcome.committed, true)
+        assert.equal(outcome.moved, true)
+        assert.equal(paginator.settledSlideMetricsSnapshot?.page, 2)
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})

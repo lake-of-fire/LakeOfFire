@@ -342,6 +342,30 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(result.endpointURL)
     }
 
+    func testExternalizingCanonicalSidecarHandlesUppercaseHeadAndPreservesDoctype() {
+        let canonicalJSON = #"{"v":\#(ReaderCompactSegmentSidecarSchema.currentVersion),"t":{"j":[],"n":[],"s":[],"ns":[],"p":[],"h":["h"],"x":["本文"],"sid":["s"],"pid":["p"]},"s":[["!m",0,null,null,null,null,null,null,0,0,0]]}"#
+        let uppercaseHTML = """
+        <!DOCTYPE html><HTML><HEAD><TITLE>T</TITLE></HEAD><BODY><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c><script id="mnb-segment-metadata">\(canonicalJSON)</script></BODY></HTML>
+        """
+        let upperResult = externalizingCanonicalReaderSegmentSidecar(in: Array(uppercaseHTML.utf8), scheme: .ebook)
+        let upperOutput = String(decoding: upperResult.documentHTML, as: UTF8.self)
+        XCTAssertTrue(upperOutput.hasPrefix("<!DOCTYPE html>"), upperOutput)
+        XCTAssertTrue(upperOutput.contains(#"<meta name="mnb-segment-sidecar""#), upperOutput)
+        if let metaRange = upperOutput.range(of: #"<meta name="mnb-segment-sidecar""#),
+           let closeHeadRange = upperOutput.range(of: "</HEAD>") {
+            XCTAssertLessThan(metaRange.lowerBound, closeHeadRange.lowerBound)
+        } else {
+            XCTFail("Expected meta tag before </HEAD>: \(upperOutput)")
+        }
+
+        let headlessHTML = """
+        <!DOCTYPE html><p><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c><script id="mnb-segment-metadata">\(canonicalJSON)</script></p>
+        """
+        let headlessResult = externalizingCanonicalReaderSegmentSidecar(in: Array(headlessHTML.utf8), scheme: .ebook)
+        let headlessOutput = String(decoding: headlessResult.documentHTML, as: UTF8.self)
+        XCTAssertTrue(headlessOutput.hasPrefix("<!DOCTYPE html><meta name=\"mnb-segment-sidecar\""), headlessOutput)
+    }
+
     func testExternalSidecarIdentityIsDeterministicAndCacheable() throws {
         let payload = EbookProcessedSectionPayload.successfulReaderProcessing(
             documentHTML: Data("<html><head></head><body><m-c pid=\"p\"><m-s sid=\"s\" o=\"true\"><m-m id=\"m\">本文</m-m></m-s></m-c></body></html>".utf8),
@@ -2438,5 +2462,337 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertFalse(result.isAuthoritativelyProcessed)
         let writerInvocationCount = await writerInvocationCounter.count
         XCTAssertEqual(writerInvocationCount, 0)
+    }
+
+    func testCompletionProofAcceptsHeadStyleAndPreservesIsolatedVerification() throws {
+        let docHTML = """
+        <!doctype html><html><head><meta charset="utf-8"><style>body { writing-mode: vertical-rl; }</style></head><body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c></body></html>
+        """
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h"], "x": ["本文"], "sid": ["s"], "pid": ["p"],
+            ] as [String: Any],
+            "s": [currentSchemaBaseTuple],
+        ])
+        let payload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: docHTML)
+            .complete(documentHTML: Data(docHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+        let rendered = String(decoding: payload.documentHTML, as: UTF8.self)
+        XCTAssertTrue(rendered.contains("<style>body { writing-mode: vertical-rl; }</style>"))
+    }
+
+    func testCompletionProofDataNodeFastHashMatchesParsedFragmentWithMixedRuby() throws {
+        // First paragraph uses generated ruby + HTML entities (hits fast DataNode scanner);
+        // second paragraph starts with plain text then a source <ruby> (triggers atomic fallback
+        // to SwiftSoup fragment parsing without duplicating earlier bytes in the SHA-256 hasher).
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-gen\">漢<rt>かん</rt></ruby>&amp;&lt;&gt;&quot;&#39;</m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\">空の<ruby>陽菜<rt>ひな</rt></ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["漢&<>\"'", "空の陽菜"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testCompletionProofDataNodeFastHashHandlesEntitiesSourceRubyAndNestedFallback() throws {
+        // p1: source <ruby> with <rp>/<rt> + &nbsp; + decimal/hex numeric entities (fast path)
+        // p2: nested <ruby> preceded by text (atomic fallback to SwiftSoup without duplicating prefix bytes)
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-src\">陽菜<rp>(</rp><rt>ひな</rt><rp>)</rp></ruby>&nbsp;&#12288;&#x3000;</m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\">前<ruby>外<ruby>内<rt>うち</rt></ruby><rt>そと</rt></ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["陽菜\u{00A0}\u{3000}\u{3000}", "前外内"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testCompletionProofDataNodeFastHashMatchesSwiftSoupForEdgeRubyAttributesAndSelfClosingTags() throws {
+        // p1: class="not-mnb-gen" and data-mnb-generated="false" are SOURCE ruby (not generated).
+        // p2: class="extra mnb-gen" is generated ruby; self-closing <rt/> falls back to SwiftSoup.
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"not-mnb-gen\">漢<rt>かん</rt></ruby><ruby data-mnb-generated=\"false\">海<rt>うみ</rt></ruby></m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\"><ruby class=\"extra mnb-gen\">山<rt>やま</rt></ruby><ruby class=\"mnb-gen\">森<rt/>もり</ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        // Prove class="not-mnb-gen" and data-mnb-generated="false" were NOT misclassified as generated ruby.
+        let generatedDoc = try SwiftSoup.parse(
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-gen\">漢<rt>かん</rt></ruby><ruby data-mnb-generated=\"true\">海<rt>うみ</rt></ruby></m-m></m-s></m-c></p><p><m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\"><ruby class=\"extra mnb-gen\">山<rt>やま</rt></ruby><ruby class=\"mnb-gen\">森<rt/>もり</ruby></m-m></m-s></m-c></p></body></html>"
+        )
+        XCTAssertNotEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(generatedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["漢海", "山森もり"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testFastUTF8ProofCompleteMatchesDeepSwiftSoupOracleAcrossRealisticChapterHTML() throws {
+        // Exercises fastInspectProcessedDocumentHTML with XML PI, DOCTYPE, <head> style/link/meta,
+        // generated & source <ruby>, HTML entities, void <br/>, and trailing whitespace after </body>.
+        let chapterHTML = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <!DOCTYPE html>
+        <html xmlns="http://www.w3.org/1999/xhtml" class="vrtl">
+        <head>
+        <meta charset="utf-8"/>
+        <title>第一章</title>
+        <link rel="stylesheet" href="style.css"/>
+        <style>html { writing-mode: vertical-rl; }</style>
+        </head>
+        <body>
+        <div class="main">
+        <p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m><m-m id="_m1x2">の&amp;<ruby><rb>諦</rb><rt>あきら</rt></ruby></m-m></m-s></m-c><br/></p>
+        <p><m-c pid="p2"><m-s sid="s2" o="true"><m-m id="_m2x1">空&#x3000;&lt;青&gt;</m-m></m-s></m-c></p>
+        </div>
+        <script id="mnb-segment-metadata-aggregate" type="application/json">{"c":3,"s":["s1","s2"]}</script>
+        </body>
+        </html>
+        """
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2", "h3"],
+                "x": ["天気", "の&諦", "空\u{3000}<青>"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["~1x2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 0, 0],
+                ["~2x1", 2, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 2, 1, 1],
+            ],
+        ])
+        let payload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: chapterHTML)
+            .complete(documentHTML: Data(chapterHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+        // Round-trip through cache decode so `deeplyValidatesEbookProcessedSectionPayload`
+        // independently re-parses the entire document with SwiftSoup and verifies every digest & segment.
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let restored = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(restored))
+    }
+
+    func testFastUTF8ProofCompleteHandlesXMLParsedChapterWithTrailingNewlinesAfterBody() throws {
+        // Real EPUB XHTML sections are parsed with Parser.xmlParser() and end with </body>\n</html>\n.
+        // Verify fast proof completion produces an authoritative payload whose coverageDigest
+        // passes full SwiftSoup re-parsing via decodedEbookProcessedSectionCacheValue.
+        let xmlChapterHTML = "<?xml version='1.0' encoding='utf-8'?>\n"
+            + "<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"ja\">\n"
+            + "<head><title>c1</title><meta charset=\"utf-8\"/></head>\n"
+            + "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body>\n</html>\n"
+        let xmlDoc = try SwiftSoup.parse(xmlChapterHTML, "", SwiftSoup.Parser.xmlParser())
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: xmlDoc))
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: Data(xmlChapterHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let restored = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(restored))
+    }
+
+    func testFastInspectMatchesSwiftSoupCoverageDigestForAggregateScriptAndHTML5BlockClosingP() throws {
+        // Putting an HTML comment in <head> forces fastInspectProcessedDocumentHTML to bail out
+        // and use SwiftSoup, while <body> is byte-identical. Both paths must produce the exact
+        // same data-mnb-reader-coverage-digest for <script id="mnb-segment-metadata-aggregate">
+        // and for HTML5 <p>-closing elements like <details>.
+        let bodyMarkup = "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<p><details><summary>note</summary></details></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body>\n</html>\n"
+        let fastHTML = "<!DOCTYPE html><html><head><title>c1</title></head>\n" + bodyMarkup
+        let swiftSoupHTML = "<!DOCTYPE html><html><head><!-- force-swiftsoup --><title>c1</title></head>\n" + bodyMarkup
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+
+        let fastPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: fastHTML)
+            .complete(documentHTML: Data(fastHTML.utf8), segmentSidecar: sidecar)
+        let swiftSoupPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: swiftSoupHTML)
+            .complete(documentHTML: Data(swiftSoupHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(fastPayload.isAuthoritativelyProcessed)
+        XCTAssertTrue(swiftSoupPayload.isAuthoritativelyProcessed)
+
+        let fastDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self))
+        let swiftSoupDoc = try SwiftSoup.parse(String(decoding: swiftSoupPayload.documentHTML, as: UTF8.self))
+        let markerSelector = "meta[name=mnb-pretransformed-ebook-sidecar]"
+        let fastDigest = try fastDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let swiftSoupDigest = try swiftSoupDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let scriptChild = try fastDoc.select("script#mnb-segment-metadata-aggregate").first()?.getChildNodes().first
+        XCTAssertNotNil(fastDigest)
+        XCTAssertEqual(
+            fastDigest,
+            swiftSoupDigest,
+            "Mismatch between fast and SwiftSoup coverageDigest (scriptChild=\(String(describing: scriptChild.map { type(of: $0) })))"
+        )
+
+        // Also test a clean chapter WITHOUT <details> so fastInspectProcessedDocumentHTML stays on the fast path.
+        let cleanBody = "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body></html>"
+        let cleanFastHTML = "<!DOCTYPE html><html><head><title>c1</title></head>\n" + cleanBody
+        let cleanSwiftSoupHTML = "<!DOCTYPE html><html><head><!-- force-swiftsoup --><title>c1</title></head>\n" + cleanBody
+        let cleanFastPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: cleanFastHTML)
+            .complete(documentHTML: Data(cleanFastHTML.utf8), segmentSidecar: sidecar)
+        let cleanSwiftSoupPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: cleanSwiftSoupHTML)
+            .complete(documentHTML: Data(cleanSwiftSoupHTML.utf8), segmentSidecar: sidecar)
+        let cleanFastDoc = try SwiftSoup.parse(String(decoding: cleanFastPayload.documentHTML, as: UTF8.self))
+        let cleanSwiftSoupDoc = try SwiftSoup.parse(String(decoding: cleanSwiftSoupPayload.documentHTML, as: UTF8.self))
+        let cleanFastDigest = try cleanFastDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let cleanSwiftSoupDigest = try cleanSwiftSoupDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let cleanScriptChild = try cleanFastDoc.select("script#mnb-segment-metadata-aggregate").first()?.getChildNodes().first
+        XCTAssertEqual(
+            cleanFastDigest,
+            cleanSwiftSoupDigest,
+            "Clean fast vs SwiftSoup digest mismatch (scriptChild=\(String(describing: cleanScriptChild.map { type(of: $0) })))"
+        )
+        let roundTripped = try XCTUnwrap(
+            decodedEbookProcessedSectionCacheValue(encodedEbookProcessedSectionCacheValue(cleanFastPayload))
+        )
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(roundTripped))
+    }
+
+    func testParseOPFManifestAndSpineHandlesCommentsCDATASelfClosingAndEntities() throws {
+        let opf = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf">
+          <!-- don't let apostrophes or <item id="fake" href="bad.xhtml"/> or </spine> break parsing -->
+          <manifest/>
+          <manifest>
+            <![CDATA[<item id="cdata" href="bad2.xhtml"/>]]>
+            <item id="c1" href="text/ch1&amp;2&#x26;3.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <!-- <itemref idref="fake"/> </spine> -->
+            <itemref idref="c1" linear="no"/>
+            <itemref idref="c2"/>
+          </spine>
+        </package>
+        """
+        let parsed = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(opf))
+        XCTAssertNil(parsed.manifestHrefByID["fake"])
+        XCTAssertNil(parsed.manifestHrefByID["cdata"])
+        XCTAssertEqual(parsed.manifestHrefByID["c1"], "text/ch1&2&3.xhtml")
+        XCTAssertEqual(parsed.manifestHrefByID["c2"], "text/ch2.xhtml")
+        XCTAssertEqual(parsed.spineItems.map(\.idref), ["c1", "c2"])
+        XCTAssertEqual(parsed.spineItems.map(\.isLinear), [false, true])
+
+        let emptySpineOPF = "<package><manifest><item id=\"c1\" href=\"a.xhtml\"/></manifest><spine/><itemref idref=\"ghost\"/></package>"
+        let parsedEmpty = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(emptySpineOPF))
+        XCTAssertTrue(parsedEmpty.spineItems.isEmpty)
+    }
+
+    func testParseSpineIndexAnchorsToEPUBCFISpinePrefix() {
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/2[cover]!/4/2)"), 0)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/4[chap1]!/4/6/2)"), 1)
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/4/6/2)"))
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/3!/4/2)"))
     }
 }

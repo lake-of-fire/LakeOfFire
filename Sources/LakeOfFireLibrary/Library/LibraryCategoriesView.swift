@@ -307,7 +307,7 @@ struct LibraryCategoriesView: View {
             guard let exportedXML = libraryManagerViewModel.exportedOPML?.xml else { return }
             savePanel = savePanel ?? NSSavePanel()
             guard let savePanel = savePanel else { return }
-            savePanel.allowedContentTypes = [UTType(exportedAs: "public.opml")]
+            savePanel.allowedContentTypes = [UTType(exportedAs: "public.opml", conformingTo: .xml)]
             savePanel.allowsOtherFileTypes = false
             savePanel.prompt = "Export OPML"
             savePanel.title = "Export OPML"
@@ -315,22 +315,26 @@ struct LibraryCategoriesView: View {
             savePanel.message = "Choose a location for the exported OPML file."
             savePanel.isExtensionHidden = false
             savePanel.nameFieldStringValue = "ManabiReaderUserLibrary.opml"
-            guard let window = window else { return }
-            savePanel.beginSheetModal(for: window) { result in
+            let writeExport: @MainActor (NSApplication.ModalResponse) -> Void = { result in
                 if result == NSApplication.ModalResponse.OK, let url = savePanel.url {
-                    Task { @MainActor in
-                        //                                    let filename = url.lastPathComponent
-                        do {
-                            try exportedXML.write(to: url, atomically: true, encoding: String.Encoding.utf8)
-                        }
-                        catch let error as NSError {
-                            NSApplication.shared.presentError(error)
-                        }
+                    do {
+                        try exportedXML.write(to: url, atomically: true, encoding: String.Encoding.utf8)
+                    } catch let error as NSError {
+                        NSApplication.shared.presentError(error)
                     }
                 }
             }
+            if let targetWindow = window ?? NSApp.keyWindow ?? NSApp.mainWindow {
+                savePanel.beginSheetModal(for: targetWindow) { result in
+                    Task { @MainActor in
+                        writeExport(result)
+                    }
+                }
+            } else {
+                writeExport(savePanel.runModal())
+            }
         } label: {
-            Label("Export My Library…", systemImage: "square.and.arrow.down")
+            Label("Export My Library…", systemImage: "square.and.arrow.up")
                 .frame(maxWidth: .infinity)
         }
         .background(WindowAccessor(for: $window))
@@ -354,7 +358,9 @@ struct LibraryCategoriesView: View {
     @ViewBuilder var userLibraryView: some View {
         let categories = (viewModel.userLibraryCategories ?? []).filter { !$0.isInvalidated }
         let displayedCategoryIDs = categories.map(\.id)
-        ForEach(categories) { category in
+        ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
+            let previousEditableIndex = categories[..<index].lastIndex(where: \.isUserEditable)
+            let nextEditableIndex = categories[(index + 1)...].firstIndex(where: \.isUserEditable)
             NavigationLink(value: LibrarySidebarDestination.category(category.id)) {
                 FeedCategoryButtonLabel(
                     title: category.title,
@@ -382,6 +388,36 @@ struct LibraryCategoriesView: View {
                 }
             }
             .contextMenu {
+#if os(macOS)
+                if category.isUserEditable {
+                    if let previousEditableIndex {
+                        Button {
+                            _ = viewModel.moveCategories(
+                                fromOffsets: IndexSet(integer: index),
+                                toOffset: previousEditableIndex,
+                                displayedCategoryIDs: displayedCategoryIDs
+                            )
+                        } label: {
+                            Label("Move Up", systemImage: "arrow.up")
+                        }
+                    }
+                    if let nextEditableIndex {
+                        Button {
+                            _ = viewModel.moveCategories(
+                                fromOffsets: IndexSet(integer: index),
+                                toOffset: nextEditableIndex + 1,
+                                displayedCategoryIDs: displayedCategoryIDs
+                            )
+                        } label: {
+                            Label("Move Down", systemImage: "arrow.down")
+                        }
+                    }
+                    if (previousEditableIndex != nil || nextEditableIndex != nil),
+                       viewModel.showDeleteButton(category: category) {
+                        Divider()
+                    }
+                }
+#endif
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
                         Task {

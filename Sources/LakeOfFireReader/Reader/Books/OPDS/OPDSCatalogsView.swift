@@ -134,26 +134,44 @@ class OPDSCatalogsViewModel: ObservableObject {
 struct OPDSCatalogsView: View {
     @EnvironmentObject private var viewModel: OPDSCatalogsViewModel
     @State private var showingCatalogDetail: OPDSCatalogSnapshot?
+    @Environment(\.dismiss) private var dismiss
     
     @EnvironmentObject private var bookLibraryModalsModel: BookLibraryModalsModel
     
     var body: some View {
         List {
-            ForEach(viewModel.catalogs) { catalog in
+            ForEach(Array(viewModel.catalogs.enumerated()), id: \.element.id) { index, catalog in
                 Button(catalog.title) {
                     showingCatalogDetail = catalog
                 }
-                .sheet(item: $showingCatalogDetail) { catalog in
-                    NavigationStack {
-                        OPDSCatalogDetailView(catalog: catalog)
+#if os(macOS)
+                .contextMenu {
+                    Button(role: .destructive) {
+                        deleteCatalogs(at: IndexSet(integer: index))
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
                 }
+#endif
             }
             .onDelete(perform: deleteCatalogs)
         }
+        .sheet(item: $showingCatalogDetail) { catalog in
+            NavigationStack {
+                OPDSCatalogDetailView(catalog: catalog)
+            }
+#if os(macOS)
+            .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
+#endif
+        }
         .navigationTitle("Ebook Catalogs")
         .toolbar {
-            Button("Add") { bookLibraryModalsModel.showingAddCatalog = true }
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Done") { dismiss() }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Add") { bookLibraryModalsModel.showingAddCatalog = true }
+            }
         }
     }
     
@@ -164,6 +182,7 @@ struct OPDSCatalogsView: View {
 
 struct OPDSCatalogDetailView: View {
     let catalog: OPDSCatalogSnapshot
+    @Environment(\.dismiss) private var dismiss
     @State private var publications: [Publication] = []
     @State private var errorMessage: String?
     
@@ -172,6 +191,11 @@ struct OPDSCatalogDetailView: View {
             Text(publication.title)
         }
         .navigationTitle("Catalog Details")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Done") { dismiss() }
+            }
+        }
         .onAppear {
             fetchCatalog()
         }
@@ -202,40 +226,52 @@ struct AddCatalogView: View {
     @Environment(\.dismiss) var dismiss
     
     var body: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("Catalog Details")) {
-                    TextField("Title", text: $title)
-                    TextField("URL", text: $url)
+        Group {
+            if #available(iOS 16, macOS 13, *) {
+                NavigationStack {
+                    addCatalogForm
                 }
-                
-                if let errorMessage = errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundColor(.red)
-                    }
-                }
-                
-                Section {
-                    Button("Add") {
-                        Task {
-                            await addCatalog(title: title, url: url)
-                        }
-                    }
-                    .disabled(title.isEmpty || url.isEmpty)
+            } else {
+                NavigationView {
+                    addCatalogForm
                 }
             }
-            .navigationTitle("Add New Catalog")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    if #available(iOS 26, macOS 26, *) {
-                        Button(role: .cancel) { dismiss() } label: {
-                            Text("Cancel")
-                        }
-                        .tint(.primary)
-                    } else {
-                        Button("Cancel") { dismiss() }
+        }
+    }
+
+    private var addCatalogForm: some View {
+        Form {
+            Section(header: Text("Catalog Details")) {
+                TextField("Title", text: $title)
+                TextField("URL", text: $url)
+            }
+            
+            if let errorMessage = errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .foregroundColor(.red)
+                }
+            }
+            
+            Section {
+                Button("Add") {
+                    Task {
+                        await addCatalog(title: title, url: url)
                     }
+                }
+                .disabled(title.isEmpty || url.isEmpty)
+            }
+        }
+        .navigationTitle("Add New Catalog")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                if #available(iOS 26, macOS 26, *) {
+                    Button(role: .cancel) { dismiss() } label: {
+                        Text("Cancel")
+                    }
+                    .tint(.primary)
+                } else {
+                    Button("Cancel") { dismiss() }
                 }
             }
         }

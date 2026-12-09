@@ -1301,7 +1301,6 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 }
             }
 #else
-#if DEBUG
             if allowEditing {
                 List(selection: multiSelectionBinding) {
                     listContent
@@ -1311,11 +1310,6 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                     listContent
                 }
             }
-#else
-            List(selection: $entrySelection) {
-                listContent
-            }
-#endif
 #endif
         }
         .listItemTint(appTint)
@@ -1447,6 +1441,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                     readerContentListModalsModel.presentDeleteConfirmation(for: selected)
                 }
             } label: {
+#if os(iOS)
                 if #available(iOS 26, *), allowEditing {
                     Image(systemName: "trash")
                         .font(.system(size: 24, weight: .regular, design: .rounded))
@@ -1463,8 +1458,13 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 } else {
                     Label("Delete", systemImage: "trash")
                 }
+#else
+                Label("Delete", systemImage: "trash")
+#endif
             }
+#if os(iOS)
             .buttonStyle(.plain)
+#endif
             .disabled(isDeletionToolbarButtonDisabled)
             .opacity(isDeletionToolbarButtonDisabled ? 0.45 : 1)
         }

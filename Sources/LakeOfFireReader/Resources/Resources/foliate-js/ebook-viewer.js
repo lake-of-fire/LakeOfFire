@@ -22,15 +22,24 @@ import {
     captureVisibleMarkReadNavigation,
 } from './native-mark-read-request.js'
 import {
-    compactEbookSegmentMetadataPayloadIsCurrent,
-    compactEbookSegmentSchemaVersionsAreCompatible,
-    compactEbookSegmentSidecarVersion,
     ebookSegmentIdentity,
     ebookSegmentIdentifierAliases,
-    expandCompactEbookSegmentResolution,
-    expandCompactEbookSegmentIDToken,
     stableEbookSegmentIdentityVersion,
 } from './ebook-segment-identity.js'
+import {
+    stableSegmentID,
+    manabiCanParseCompactSegmentSidecar,
+    manabiSidecarTableValue,
+    manabiSidecarTableArray,
+    manabiExpandSegmentIDToken,
+    manabiExpandCompactSegmentMetadata,
+    manabiCompactSegmentMetadataTables,
+    manabiSegmentMetadataAliases,
+    ManabiLazySegmentMetadataMap,
+    ManabiLazySegmentScopeMap,
+    manabiSegmentMetadataSidecarSnapshot,
+    manabiSidecarNumberArray,
+} from './ebook-segment-sidecar-runtime.js'
 import {
     ebookDocumentFrameIdentity,
     nativeLookupFramePublicationTransition,
@@ -131,235 +140,6 @@ const manabiEventScreenPoint = event => {
         y: point.screenY ?? point.clientY ?? null,
     };
 };
-
-const manabiSegmentSidecarParserVersion = compactEbookSegmentSidecarVersion;
-const manabiSegmentSidecarNativeVersion = Number.isSafeInteger(
-    globalThis.manabi_compactSegmentSidecarSchemaVersion
-)
-    ? globalThis.manabi_compactSegmentSidecarSchemaVersion
-    : null;
-const manabiSegmentSidecarSchemaIsCompatible = compactEbookSegmentSchemaVersionsAreCompatible(
-    manabiSegmentSidecarNativeVersion
-);
-const manabiCanParseCompactSegmentSidecar = (payload) => (
-    manabiSegmentSidecarSchemaIsCompatible
-    && compactEbookSegmentMetadataPayloadIsCurrent(payload)
-);
-globalThis.manabi_segmentSidecarSchemaDiagnostics = Object.freeze({
-    parserVersion: manabiSegmentSidecarParserVersion,
-    nativeVersion: manabiSegmentSidecarNativeVersion,
-    nativeSchemaIsCompatible: manabiSegmentSidecarSchemaIsCompatible,
-    acceptsPayload: manabiCanParseCompactSegmentSidecar,
-});
-
-const manabiSidecarTableValue = (table, index, fallback = null) => (
-    Number.isInteger(index) && Array.isArray(table) && index >= 0 && index < table.length
-        ? table[index]
-        : fallback
-);
-
-const manabiSidecarTableArray = (tables, shortKey) => (
-    Array.isArray(tables?.[shortKey])
-        ? tables[shortKey]
-        : []
-);
-
-const manabiExpandSegmentIDToken = expandCompactEbookSegmentIDToken;
-
-const manabiExpandCompactSegmentMetadata = (segment, tables) => {
-    const segmentHash = manabiSidecarTableValue(tables.h, segment?.[1], null);
-    const sentenceID = manabiSidecarTableValue(tables.sid, segment?.[9], null);
-    const paragraphID = manabiSidecarTableValue(tables.pid, segment?.[10], null);
-    const jmdictEntryIDs = manabiSidecarTableValue(tables.j, segment?.[2], []);
-    const jmnedictEntryIDs = manabiSidecarTableValue(tables.n, segment?.[3], []);
-    const resolution = expandCompactEbookSegmentResolution(
-        manabiSidecarTableValue(tables.res, segment?.[11], null),
-        jmdictEntryIDs,
-        jmnedictEntryIDs
-    );
-    return {
-        i: manabiExpandSegmentIDToken(segment?.[0]),
-        h: segmentHash,
-        sid: stableSegmentID(sentenceID, segmentHash),
-        sentenceID,
-        paragraphID,
-        pid: paragraphID,
-        j: jmdictEntryIDs,
-        n: jmnedictEntryIDs,
-        s: manabiSidecarTableValue(tables.s, segment?.[4], null),
-        ns: manabiSidecarTableValue(tables.ns, segment?.[5], null),
-        p: manabiSidecarTableValue(tables.p, segment?.[6], null),
-        l: segment?.[7],
-        x: manabiSidecarTableValue(tables.x, segment?.[8], null),
-        scopeText: manabiSidecarTableValue(tables.x, segment?.[12], null),
-        paragraphScopeText: manabiSidecarTableValue(tables.x, segment?.[13], null),
-        selectedLexicon: resolution?.selectedLexicon ?? null,
-        selectedEntryID: resolution?.selectedEntryID ?? null,
-        canonicalSearchString: resolution?.canonicalSearchString ?? null,
-        requiresCommittedDictionarySelection: true,
-    };
-};
-
-const manabiCompactSegmentMetadataTables = (payload) => ({
-    h: manabiSidecarTableArray(payload.t, 'h'),
-    j: manabiSidecarTableArray(payload.t, 'j'),
-    n: manabiSidecarTableArray(payload.t, 'n'),
-    s: manabiSidecarTableArray(payload.t, 's'),
-    ns: manabiSidecarTableArray(payload.t, 'ns'),
-    p: manabiSidecarTableArray(payload.t, 'p'),
-    x: manabiSidecarTableArray(payload.t, 'x'),
-    sid: manabiSidecarTableArray(payload.t, 'sid'),
-    pid: manabiSidecarTableArray(payload.t, 'pid'),
-    res: manabiSidecarTableArray(payload.t, 'res'),
-});
-
-class ManabiLazySegmentMetadataMap extends Map {
-    constructor(payload) {
-        super();
-        this.compactSegments = [];
-        this.tables = null;
-        this.indexedSegmentCount = 0;
-        this.materializedSegmentCount = 0;
-        this.stableAliasesIndexed = false;
-        if (!manabiCanParseCompactSegmentSidecar(payload)) {
-            return;
-        }
-        this.compactSegments = payload.s;
-        this.tables = manabiCompactSegmentMetadataTables(payload);
-        for (let tupleIndex = 0; tupleIndex < payload.s.length; tupleIndex += 1) {
-            const compactSegment = payload.s[tupleIndex];
-            const elementID = manabiExpandSegmentIDToken(compactSegment?.[0]);
-            if (!elementID) continue;
-            const reference = tupleIndex + 1;
-            super.set(elementID, reference);
-            this.indexedSegmentCount += 1;
-        }
-    }
-
-    ensureStableAliasesIndexed() {
-        if (this.stableAliasesIndexed || !this.tables) return;
-        this.stableAliasesIndexed = true;
-        for (let tupleIndex = 0; tupleIndex < this.compactSegments.length; tupleIndex += 1) {
-            const compactSegment = this.compactSegments[tupleIndex];
-            const segmentHash = manabiSidecarTableValue(this.tables.h, compactSegment?.[1], null);
-            const sentenceID = manabiSidecarTableValue(this.tables.sid, compactSegment?.[9], null);
-            const stableID = stableSegmentID(sentenceID, segmentHash);
-            if (stableID) super.set(stableID, tupleIndex + 1);
-        }
-    }
-
-    get(identifier) {
-        let value = super.get(identifier);
-        if (value === undefined) {
-            this.ensureStableAliasesIndexed();
-            value = super.get(identifier);
-        }
-        if (!Number.isInteger(value)) return value;
-        const compactSegment = this.compactSegments[value - 1];
-        if (!compactSegment || !this.tables) return undefined;
-        const metadata = manabiExpandCompactSegmentMetadata(compactSegment, this.tables);
-        for (const alias of manabiSegmentMetadataAliases(metadata)) {
-            super.set(alias, metadata);
-        }
-        this.materializedSegmentCount += 1;
-        return metadata;
-    }
-
-    has(identifier) {
-        return this.get(identifier) !== undefined;
-    }
-}
-
-class ManabiLazySegmentScopeMap extends Map {
-    constructor(compactSegments, scopeTable, scopeTupleIndex) {
-        super();
-        this.compactSegments = compactSegments;
-        this.scopeTable = scopeTable;
-        this.scopeTupleIndex = scopeTupleIndex;
-        this.isIndexed = false;
-    }
-
-    ensureIndexed() {
-        if (this.isIndexed) return;
-        // Sentence and paragraph pickers are user-driven. Build their deterministic sidecar
-        // indexes on first use instead of allocating arrays for the whole section before paint.
-        this.isIndexed = true;
-        for (const compactSegment of this.compactSegments) {
-            const scopeID = manabiSidecarTableValue(
-                this.scopeTable,
-                compactSegment?.[this.scopeTupleIndex],
-                null
-            );
-            const elementID = manabiExpandSegmentIDToken(compactSegment?.[0]);
-            if (typeof scopeID !== 'string' || scopeID.length === 0 || !elementID) continue;
-            const existingSegmentIDs = super.get(scopeID);
-            if (existingSegmentIDs) {
-                existingSegmentIDs.push(elementID);
-            } else {
-                super.set(scopeID, [elementID]);
-            }
-        }
-    }
-
-    get(identifier) {
-        this.ensureIndexed();
-        return super.get(identifier);
-    }
-}
-
-const manabiSegmentMetadataAliases = (segment) => {
-    const aliases = [];
-    const add = (identifier) => {
-        if (typeof identifier !== 'string' || identifier.length === 0) return;
-        if (!aliases.includes(identifier)) aliases.push(identifier);
-    };
-    add(segment?.i);
-    add(segment?.sid);
-    return aliases;
-};
-
-const manabiSegmentMetadataSidecarSnapshot = (doc) => {
-    if (!doc) return { sidecars: [], sidecarTexts: [], sidecarPayloads: [], sidecarSignature: 'none' };
-    const canonicalSidecar = doc.getElementById?.('mnb-segment-metadata') ?? null;
-    // Processed EPUB sections have one canonical Swift-emitted sidecar. Keep this
-    // bootstrap O(1); the general reader script owns dynamic multi-sidecar content.
-    const sidecars = canonicalSidecar ? [canonicalSidecar] : [];
-    const externalEntry = canonicalSidecar ? null : (doc.manabiExternalSegmentSidecar ?? null);
-    const cachedSnapshot = doc.__manabiFoliateSegmentMetadataSidecarSnapshot;
-    if (cachedSnapshot?.sidecars?.length === sidecars.length
-        && sidecars.every((sidecar, index) => cachedSnapshot.sidecars[index] === sidecar)
-        && cachedSnapshot.externalEntry === externalEntry) {
-        return cachedSnapshot;
-    }
-    const sidecarTexts = sidecars.length > 0
-        ? sidecars.map(sidecar => sidecar.textContent || '')
-        : (externalEntry?.payload ? [''] : []);
-    // The Swift-produced sidecar node is immutable for the lifetime of its EPUB document, and
-    // cache reuse above is already guarded by node identity. Use an identity generation instead
-    // of hashing its large JSON text on the first visible load.
-    if (canonicalSidecar) {
-        doc.__manabiFoliateSegmentMetadataSidecarGeneration =
-            (doc.__manabiFoliateSegmentMetadataSidecarGeneration || 0) + 1;
-    }
-    const sidecarSignature = externalEntry?.signature
-        ? `external:${externalEntry.signature}`
-        : (canonicalSidecar
-            ? `canonical:${doc.__manabiFoliateSegmentMetadataSidecarGeneration}`
-            : 'none');
-    const snapshot = {
-        sidecars,
-        sidecarTexts,
-        sidecarPayloads: externalEntry?.payload ? [externalEntry.payload] : [],
-        sidecarSignature,
-        externalEntry,
-    };
-    doc.__manabiFoliateSegmentMetadataSidecarSnapshot = snapshot;
-    return snapshot;
-};
-
-const manabiSidecarNumberArray = (value) => Array.isArray(value)
-    ? value.filter(item => typeof item === 'number' && Number.isFinite(item))
-    : [];
 
 const manabiMaxExampleSentenceCodePointCount = 7000;
 const manabiHighSurrogateMinimum = 0xD800;
@@ -619,6 +399,7 @@ const markReaderRenderReady = (reason = 'unspecified') => {
         body.dataset.mnbReaderRenderReady = '1';
     }
     globalThis.__manabiPostReaderDocStateEvent?.(`renderReady.${reason}`);
+    globalThis.reader?.notifyNativeSlideStateReady?.(`renderReady.${reason}`);
 };
 
 const finishInitialRestoreRenderReadyGateWithTerminalResult = (reason = 'initialRestore.terminalResult') => {
@@ -1050,11 +831,101 @@ const resolveEpubRelativePath = (url, relativeTo) => {
     }
 };
 
+const inlineStyleTargetsRootWritingMode = (cssText) => {
+    const stripped = String(cssText ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
+    if (!/(?:-webkit-)?writing-mode\s*:/i.test(stripped)) {
+        return false;
+    }
+    const rootSelectorPattern = /(?:^|[\s>+~])(?:html|body|:root)(?:[.#[:][^,\s>+~]*)*\s*$/i;
+    const rulePattern = /([^{}@;]+)\{([^{}]*)\}/g;
+    let matchedAnyRule = false;
+    let match;
+    while ((match = rulePattern.exec(stripped)) !== null) {
+        matchedAnyRule = true;
+        const selectors = match[1];
+        const declarations = match[2];
+        if (!/(?:^|;)\s*(?:-webkit-)?writing-mode\s*:/i.test(declarations)) {
+            continue;
+        }
+        for (const selector of selectors.split(',')) {
+            const trimmed = selector.trim();
+            if (trimmed && rootSelectorPattern.test(trimmed)) {
+                return true;
+            }
+        }
+    }
+    // Fall back safely only if the stylesheet had unparseable/unbalanced braces around writing-mode.
+    return !matchedAnyRule;
+};
+
+const inlineStylesheetImports = async (
+    cssText,
+    stylesheetHref,
+    loadText,
+    signal = null,
+    visited = new Set(),
+    depth = 0
+) => {
+    if (!cssText || typeof loadText !== 'function' || depth >= 4 || signal?.aborted) {
+        return cssText;
+    }
+    const strippedCSS = String(cssText).replace(/\/\*[\s\S]*?\*\//g, '');
+    const importPattern = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)|"([^"]+)"|'([^']+)')([^;]*);/gi;
+    const matches = Array.from(strippedCSS.matchAll(importPattern));
+    if (matches.length === 0) {
+        return cssText;
+    }
+    let output = '';
+    let lastIndex = 0;
+    for (const match of matches) {
+        if (signal?.aborted) return cssText;
+        output += strippedCSS.slice(lastIndex, match.index);
+        lastIndex = match.index + match[0].length;
+        const rawTarget = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? '').trim();
+        const trailingMedia = (match[6] ?? '').trim();
+        if (!rawTarget || /^(?:https?:|data:|blob:)/i.test(rawTarget)) {
+            output += match[0];
+            continue;
+        }
+        const resolvedImportHref = resolveEpubRelativePath(rawTarget, stylesheetHref);
+        if (visited.has(resolvedImportHref)) {
+            continue;
+        }
+        visited.add(resolvedImportHref);
+        try {
+            const importedCSS = await loadText(resolvedImportHref, { signal });
+            if (signal?.aborted) return cssText;
+            if (!importedCSS) {
+                output += match[0];
+                continue;
+            }
+            const expandedCSS = await inlineStylesheetImports(
+                importedCSS,
+                resolvedImportHref,
+                loadText,
+                signal,
+                visited,
+                depth + 1
+            );
+            output += trailingMedia
+                ? `@media ${trailingMedia} {\n${expandedCSS}\n}`
+                : expandedCSS;
+        } catch (_error) {
+            output += match[0];
+        }
+    }
+    output += strippedCSS.slice(lastIndex);
+    return output;
+};
+
+const rawSectionStylesheetWritingDirectionCache = new Map();
+
 const computeRawSectionWritingDirectionFromText = async (
     href,
     text,
     loadText,
-    signal = null
+    signal = null,
+    baseHref = null
 ) => {
     if (signal?.aborted || !text || typeof DOMParser !== 'function') return null;
     let doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
@@ -1077,43 +948,285 @@ const computeRawSectionWritingDirectionFromText = async (
         return { direction: 'horizontal', writingMode: 'horizontal-tb' };
     }
     const explicitDataDir = doc.body?.getAttribute?.('data-mnb-writing-direction')?.trim?.().toLowerCase?.() ?? null;
-    const rootClasses = String(doc.documentElement?.className ?? '').split(/\s+/).filter(Boolean);
-    const bodyClasses = String(doc.body?.className ?? '').split(/\s+/).filter(Boolean);
-    if (
-        explicitDataDir === 'vertical'
-        || rootClasses.includes('vrtl')
-        || bodyClasses.includes('reader-vertical-writing')
-    ) {
-        return { direction: 'vertical', writingMode: 'vertical-rl' };
+    const styleTags = Array.from(doc.querySelectorAll?.('style') || []);
+    const hasInlineStyleWritingMode = styleTags.some(node => {
+        const css = node.textContent ?? '';
+        return inlineStyleTargetsRootWritingMode(css) || /@import\b/i.test(css);
+    });
+    const rootClasses = (doc.documentElement?.getAttribute?.('class') ?? '').split(/\s+/).filter(Boolean);
+    const bodyClasses = (doc.body?.getAttribute?.('class') ?? '').split(/\s+/).filter(Boolean);
+    if (!hasInlineStyleWritingMode) {
+        if (rootClasses.includes('vltr')) {
+            return { direction: 'vertical', writingMode: 'vertical-lr' };
+        }
+        if (
+            explicitDataDir === 'vertical'
+            || rootClasses.includes('vrtl')
+            || bodyClasses.includes('reader-vertical-writing')
+        ) {
+            return { direction: 'vertical', writingMode: 'vertical-rl' };
+        }
+        if (
+            explicitDataDir === 'horizontal'
+            || rootClasses.includes('hltr')
+            || rootClasses.includes('hrtl')
+        ) {
+            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+        }
     }
-    if (
-        explicitDataDir === 'horizontal'
-        || rootClasses.includes('hltr')
-    ) {
-        return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+
+    const isStylesheetLink = link => {
+        const rel = link?.getAttribute?.('rel');
+        if (!rel) return false;
+        return rel.trim().toLowerCase().split(/\s+/).includes('stylesheet');
+    };
+
+    const rawStylesheetLinks = Array.from(doc.querySelectorAll?.('link[href]') ?? []).filter(isStylesheetLink);
+    const resolvedStylesheetKey = styleTags.length === 0 && baseHref
+        ? [
+            baseHref,
+            rootClasses.join(' '),
+            bodyClasses.join(' '),
+            doc.documentElement?.getAttribute?.('dir') ?? '',
+            doc.body?.getAttribute?.('dir') ?? '',
+            rawStylesheetLinks.map(link => resolveEpubRelativePath(link.getAttribute('href') || '', href)).join('|'),
+        ].join('\0')
+        : null;
+    if (resolvedStylesheetKey && rawSectionStylesheetWritingDirectionCache.has(resolvedStylesheetKey)) {
+        return rawSectionStylesheetWritingDirectionCache.get(resolvedStylesheetKey);
     }
 
     const cloneDoc = document.implementation.createHTMLDocument();
     const clonedHead = doc.head?.cloneNode?.(true) ?? cloneDoc.createElement('head');
+    if (doc.body?.querySelectorAll) {
+        for (const bodyStyle of Array.from(doc.body.querySelectorAll('style'))) {
+            clonedHead.appendChild(bodyStyle.cloneNode(true));
+        }
+        for (const bodyLink of Array.from(doc.body.querySelectorAll('link[href]'))) {
+            if (isStylesheetLink(bodyLink)) {
+                clonedHead.appendChild(bodyLink.cloneNode(true));
+            }
+        }
+    }
     clonedHead.querySelectorAll?.('script')?.forEach?.(el => el.remove());
 
     const blobURLs = [];
     let iframe = null;
     try {
-        const stylesheetLinks = Array.from(clonedHead.querySelectorAll?.('link[rel="stylesheet"][href]') ?? []);
-        for (const link of stylesheetLinks) {
+        if (baseHref && !clonedHead.querySelector?.('base[href]')) {
+            try {
+                const resolvedBase = new URL(href || '', baseHref).href;
+                const baseEl = cloneDoc.createElement('base');
+                baseEl.setAttribute('href', resolvedBase);
+                clonedHead.insertBefore(baseEl, clonedHead.firstChild);
+            } catch (_error) {}
+        }
+        let hasAnyWritingModeDeclaration = false;
+        let canUseStaticCSSWritingMode = true;
+        const collectedCSSTexts = [];
+        const clonedStyleTags = Array.from(clonedHead.querySelectorAll?.('style') ?? []);
+        for (const styleEl of clonedStyleTags) {
             if (signal?.aborted) return null;
+            const css = styleEl.textContent ?? '';
+            if (!css) continue;
+            if (/@import\b/i.test(css)) {
+                try {
+                    const expandedCSS = await inlineStylesheetImports(
+                        css,
+                        href,
+                        loadText,
+                        signal,
+                        new Set([href])
+                    );
+                    if (signal?.aborted) return null;
+                    styleEl.textContent = expandedCSS;
+                    collectedCSSTexts.push(expandedCSS);
+                    if (/@import\b/i.test(expandedCSS)) {
+                        canUseStaticCSSWritingMode = false;
+                    }
+                    if (/writing-mode|@import\b/i.test(expandedCSS)) {
+                        hasAnyWritingModeDeclaration = true;
+                    }
+                } catch (_error) {
+                    hasAnyWritingModeDeclaration = true;
+                    canUseStaticCSSWritingMode = false;
+                }
+            } else {
+                collectedCSSTexts.push(css);
+                if (/writing-mode/i.test(css)) {
+                    hasAnyWritingModeDeclaration = true;
+                }
+            }
+        }
+        const stylesheetLinks = Array.from(clonedHead.querySelectorAll?.('link[href]') ?? []).filter(isStylesheetLink);
+        const linkResults = await Promise.all(stylesheetLinks.map(async link => {
+            if (signal?.aborted) return { aborted: true };
             const stylesheetHref = link.getAttribute('href');
-            if (!stylesheetHref || /^(?:https?:|data:|blob:)/i.test(stylesheetHref)) continue;
+            if (!stylesheetHref) return { skip: true };
+            if (/^(?:https?:|data:|blob:)/i.test(stylesheetHref)) {
+                return { external: true };
+            }
             const resolvedHref = resolveEpubRelativePath(stylesheetHref, href);
             try {
                 const css = await loadText?.(resolvedHref, { signal });
-                if (signal?.aborted) return null;
-                if (!css) continue;
-                const stylesheetBlobURL = URL.createObjectURL(new Blob([css], { type: 'text/css' }));
-                blobURLs.push(stylesheetBlobURL);
-                link.href = stylesheetBlobURL;
-            } catch (_error) {}
+                if (signal?.aborted) return { aborted: true };
+                if (!css) {
+                    return { missing: true, resolvedHref, link };
+                }
+                const expandedCSS = await inlineStylesheetImports(
+                    css,
+                    resolvedHref,
+                    loadText,
+                    signal,
+                    new Set([resolvedHref])
+                );
+                if (signal?.aborted) return { aborted: true };
+                return { expandedCSS, link };
+            } catch (_error) {
+                return { failed: true };
+            }
+        }));
+        if (signal?.aborted || linkResults.some(r => r?.aborted)) return null;
+        for (const item of linkResults) {
+            if (!item || item.skip) continue;
+            if (item.external || item.failed) {
+                hasAnyWritingModeDeclaration = true;
+                canUseStaticCSSWritingMode = false;
+                continue;
+            }
+            if (item.missing) {
+                if (baseHref) {
+                    try {
+                        item.link.setAttribute('href', new URL(item.resolvedHref, baseHref).href);
+                    } catch (_error) {}
+                }
+                hasAnyWritingModeDeclaration = true;
+                canUseStaticCSSWritingMode = false;
+                continue;
+            }
+            const expandedCSS = item.expandedCSS;
+            collectedCSSTexts.push(expandedCSS);
+            if (/@import\b/i.test(expandedCSS)) {
+                canUseStaticCSSWritingMode = false;
+            }
+            if (/writing-mode|@import\b/i.test(expandedCSS)) {
+                hasAnyWritingModeDeclaration = true;
+            }
+        }
+
+        const cacheAndReturnFastResult = result => {
+            if (resolvedStylesheetKey) {
+                if (rawSectionStylesheetWritingDirectionCache.size >= 64) {
+                    rawSectionStylesheetWritingDirectionCache.clear();
+                }
+                rawSectionStylesheetWritingDirectionCache.set(resolvedStylesheetKey, result);
+            }
+            return result;
+        };
+
+        if (!hasAnyWritingModeDeclaration) {
+            const rootClass = String(doc.documentElement?.getAttribute?.('class') ?? '');
+            const bodyClass = String(doc.body?.getAttribute?.('class') ?? '');
+            let fastResult = null;
+            if (rootClass.split(/\s+/).includes('hltr') || bodyClass.length > 0) {
+                fastResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            } else if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+                fastResult = { direction: 'vertical', writingMode: inlineWritingMode };
+            } else if (inlineWritingMode === 'horizontal-tb') {
+                fastResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            }
+            return cacheAndReturnFastResult(fastResult);
+        }
+
+        // Fast static CSS resolution for unambiguous root/body/class writing-mode rules
+        // (e.g. `.class1 { writing-mode: vertical-rl; }` on `<body class="class1">`),
+        // avoiding a hidden blob iframe roundtrip on cold open. Falls back to the iframe
+        // probe on @media/@supports/@layer/!important/complex selectors/conflicting modes.
+        if (canUseStaticCSSWritingMode && collectedCSSTexts.length > 0) {
+            const rootClassSet = new Set(rootClasses);
+            const bodyClassSet = new Set(bodyClasses);
+            const matchedModes = new Set();
+            let ambiguousCSS = false;
+            const simpleSelectorRe = /^(?:(html|body|:root))?(?:\.([a-zA-Z0-9_-]+))*$/i;
+            for (const rawCSS of collectedCSSTexts) {
+                const stripped = String(rawCSS).replace(/\/\*[\s\S]*?\*\//g, '');
+                if (!/writing-mode/i.test(stripped)) continue;
+                if (/@(?:media|supports|layer|container|import)\b|!important/i.test(stripped)) {
+                    ambiguousCSS = true;
+                    break;
+                }
+                const ruleRe = /([^{}@;]+)\{([^{}]*)\}/g;
+                let matchedRule = false;
+                let m;
+                while ((m = ruleRe.exec(stripped)) !== null) {
+                    matchedRule = true;
+                    const decls = m[2];
+                    if (!/(?:-webkit-)?writing-mode\s*:/i.test(decls)) continue;
+                    let ruleMode = null;
+                    for (const dm of decls.matchAll(/(?:^|;)\s*(?:-webkit-)?writing-mode\s*:\s*([^;]+)/gi)) {
+                        const val = dm[1].trim().toLowerCase();
+                        if (val === 'vertical-rl' || val === 'vertical-lr' || val === 'horizontal-tb') {
+                            ruleMode = val;
+                        } else {
+                            ambiguousCSS = true;
+                            break;
+                        }
+                    }
+                    if (ambiguousCSS || !ruleMode) {
+                        ambiguousCSS = true;
+                        break;
+                    }
+                    for (const rawSel of m[1].split(',')) {
+                        const sel = rawSel.trim();
+                        if (!sel) continue;
+                        const sm = simpleSelectorRe.exec(sel);
+                        if (!sm) {
+                            if (/(?:html|body|:root)/i.test(sel)) {
+                                ambiguousCSS = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        const tagPart = sm[1]?.toLowerCase() ?? null;
+                        const classes = sel.match(/\.([a-zA-Z0-9_-]+)/g)?.map(c => c.slice(1)) ?? [];
+                        const matchesRoot = (tagPart === null || tagPart === 'html' || tagPart === ':root')
+                            && (tagPart !== null || classes.length > 0)
+                            && classes.every(c => rootClassSet.has(c));
+                        const matchesBody = (tagPart === null || tagPart === 'body')
+                            && (tagPart !== null || classes.length > 0)
+                            && classes.every(c => bodyClassSet.has(c));
+                        if (matchesRoot || matchesBody) {
+                            matchedModes.add(ruleMode);
+                        }
+                    }
+                    if (ambiguousCSS) break;
+                }
+                if (ambiguousCSS || !matchedRule) {
+                    ambiguousCSS = true;
+                    break;
+                }
+            }
+            if (!ambiguousCSS && matchedModes.size === 1) {
+                const mode = Array.from(matchedModes)[0];
+                if (mode === 'vertical-rl' || mode === 'vertical-lr') {
+                    return cacheAndReturnFastResult({ direction: 'vertical', writingMode: mode });
+                }
+                if (mode === 'horizontal-tb') {
+                    const rootClass = String(doc.documentElement?.getAttribute?.('class') ?? '');
+                    const bodyClass = String(doc.body?.getAttribute?.('class') ?? '');
+                    if (rootClass.split(/\s+/).includes('hltr') || bodyClass.length > 0) {
+                        return cacheAndReturnFastResult({ direction: 'horizontal', writingMode: 'horizontal-tb' });
+                    }
+                }
+            }
+        }
+
+        // Materialize stylesheet blobs only when falling through to the iframe probe.
+        for (const item of linkResults) {
+            if (!item || !item.expandedCSS || !item.link) continue;
+            const stylesheetBlobURL = URL.createObjectURL(new Blob([item.expandedCSS], { type: 'text/css' }));
+            blobURLs.push(stylesheetBlobURL);
+            item.link.setAttribute('href', stylesheetBlobURL);
         }
 
         if (signal?.aborted) return null;
@@ -1125,6 +1238,7 @@ const computeRawSectionWritingDirectionFromText = async (
         }
 
         iframe = document.createElement('iframe');
+        iframe.name = 'manabi-writing-mode-probe';
         iframe.style.cssText = 'position:fixed;visibility:hidden;width:0;height:0;border:0;contain:strict;';
         document.documentElement.appendChild(iframe);
         const documentBlobURL = URL.createObjectURL(new Blob(
@@ -1152,8 +1266,9 @@ const computeRawSectionWritingDirectionFromText = async (
             iframe.src = documentBlobURL;
         });
         if (!loaded || signal?.aborted) return null;
-        await new Promise(resolve => scheduleNextFrame(resolve));
-        if (signal?.aborted) return null;
+        // getComputedStyle() synchronously flushes styles immediately after the
+        // iframe load event; waiting for requestAnimationFrame stalls on macOS
+        // when the window is occluded or still launching.
         const probeDoc = iframe.contentDocument;
         const bodyStyle = iframe.contentWindow?.getComputedStyle?.(probeDoc?.body);
         const rootStyle = iframe.contentWindow?.getComputedStyle?.(probeDoc?.documentElement);
@@ -1165,28 +1280,33 @@ const computeRawSectionWritingDirectionFromText = async (
         const hasVerticalWritingClass =
             probeDoc?.body?.classList?.contains?.('reader-vertical-writing') === true
             || probeDoc?.documentElement?.classList?.contains?.('vrtl') === true;
+        let probedResult = null;
         if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') {
-            return { direction: 'vertical', writingMode };
+            probedResult = { direction: 'vertical', writingMode };
+        } else if (hasVerticalWritingClass) {
+            probedResult = { direction: 'vertical', writingMode: 'vertical-rl' };
+        } else {
+            const rootClass = String(probeDoc?.documentElement?.className ?? '');
+            const bodyClass = String(probeDoc?.body?.className ?? '');
+            if (writingMode === 'horizontal-tb'
+                && (
+                    rootClass.split(/\s+/).includes('hltr')
+                    || bodyClass.length > 0
+                )) {
+                probedResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            } else if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+                probedResult = { direction: 'vertical', writingMode: inlineWritingMode };
+            } else if (inlineWritingMode === 'horizontal-tb') {
+                probedResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            }
         }
-        if (hasVerticalWritingClass) {
-            return { direction: 'vertical', writingMode: 'vertical-rl' };
+        if (resolvedStylesheetKey) {
+            if (rawSectionStylesheetWritingDirectionCache.size >= 64) {
+                rawSectionStylesheetWritingDirectionCache.clear();
+            }
+            rawSectionStylesheetWritingDirectionCache.set(resolvedStylesheetKey, probedResult);
         }
-        const rootClass = String(probeDoc?.documentElement?.className ?? '');
-        const bodyClass = String(probeDoc?.body?.className ?? '');
-        if (writingMode === 'horizontal-tb'
-            && (
-                rootClass.split(/\s+/).includes('hltr')
-                || bodyClass.length > 0
-            )) {
-            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
-        }
-        if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
-            return { direction: 'vertical', writingMode: inlineWritingMode };
-        }
-        if (inlineWritingMode === 'horizontal-tb') {
-            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
-        }
-        return null;
+        return probedResult;
     } finally {
         iframe?.remove?.();
         for (const url of blobURLs) {
@@ -1240,7 +1360,8 @@ const computeRawSectionWritingDirection = async (
                     href,
                     rawText,
                     loadText,
-                    rawProbeController?.signal ?? signal
+                    rawProbeController?.signal ?? signal,
+                    sourceURL
                 );
                 if (!isCurrent() || signal?.aborted) {
                     finish(null);
@@ -1477,55 +1598,117 @@ const visibleUnsegmentedContentKind = (
     }
     if (!visibleBounds) return null;
 
-    const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, clipPath, mask, marker, pattern'
-        + ', [data-mnb-image-failure-recovery], [data-mnb-svg-image-failure-recovery]';
-    const media = 'img, image, video, canvas, object, embed, iframe, use, path, rect, circle, ellipse, line, polygon, polyline';
+    const unsegmentedIgnoredTags = new Set([
+        'head', 'script', 'style', 'template', 'noscript', 'title', 'desc',
+        'metadata', 'defs', 'symbol', 'clippath', 'clipPath', 'mask', 'marker', 'pattern',
+    ]);
+    const unsegmentedMediaTags = new Set([
+        'img', 'image', 'video', 'canvas', 'object', 'embed', 'iframe', 'use',
+        'path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline',
+    ]);
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-            return node.nodeType === Node.ELEMENT_NODE && node.matches(ignored)
-                ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                if (
+                    unsegmentedIgnoredTags.has(node.localName)
+                    || node.hasAttribute?.('data-mnb-image-failure-recovery')
+                    || node.hasAttribute?.('data-mnb-svg-image-failure-recovery')
+                ) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+            }
+            return NodeFilter.FILTER_ACCEPT;
         },
     });
     const range = doc.createRange();
+    const ancestorRenderableCache = new WeakMap();
+    const elementVisibleCache = new WeakMap();
+    const isAncestorChainRenderable = (startElement) => {
+        if (!startElement) return true;
+        const cached = ancestorRenderableCache.get(startElement);
+        if (cached !== undefined) return cached;
+        const chain = [];
+        let cursor = startElement;
+        let result = true;
+        while (cursor) {
+            const known = ancestorRenderableCache.get(cursor);
+            if (known !== undefined) {
+                result = known;
+                break;
+            }
+            const style = win.getComputedStyle(cursor);
+            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) {
+                result = false;
+                ancestorRenderableCache.set(cursor, false);
+                break;
+            }
+            chain.push(cursor);
+            cursor = cursor.parentElement;
+        }
+        for (let i = 0; i < chain.length; i += 1) {
+            ancestorRenderableCache.set(chain[i], result);
+        }
+        return result;
+    };
+    const isElementEffectivelyVisible = (element) => {
+        if (!element) return false;
+        const cached = elementVisibleCache.get(element);
+        if (cached !== undefined) return cached;
+        const style = win.getComputedStyle(element);
+        let visible = style.visibility === 'visible'
+            && style.display !== 'none'
+            && style.contentVisibility !== 'hidden'
+            && Number(style.opacity) !== 0;
+        if (visible) {
+            visible = isAncestorChainRenderable(element.parentElement);
+            ancestorRenderableCache.set(element, visible);
+        } else if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) {
+            ancestorRenderableCache.set(element, false);
+        }
+        elementVisibleCache.set(element, visible);
+        return visible;
+    };
+    const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
+        && Number.isFinite(rect?.top)
+        && rect.left >= visibleBounds.left
+        && rect.left < visibleBounds.right
+        && rect.top >= visibleBounds.top
+        && rect.top < visibleBounds.bottom;
     let hasPendingVisibleImage = false;
     let hasFailedVisibleImage = false;
     let hasVisibleHTMLImageFallback = false;
     let hasPendingVisibleSVGImage = false;
     for (let node = root; node; node = walker.nextNode()) {
         const text = node.nodeType === Node.TEXT_NODE;
-        if (text ? !node.data.trim() : !node.matches(media)) continue;
+        if (text ? !node.data.trim() : !unsegmentedMediaTags.has(node.localName)) continue;
         if (text) range.selectNodeContents(node);
         const rects = (text ? range : node).getClientRects();
-        const visibleRects = Array.from(rects);
         const isImage = !text && node.localName === 'img';
         const imageHasSource = isImage && (node.hasAttribute('src') || node.hasAttribute('srcset'));
-        const pendingImage = isImage
-            && (node.complete !== true || (node.naturalWidth <= 0 && !imageHasSource));
+        const pendingImage = isImage && imageHasSource && node.complete !== true;
         const failedImage = isImage && imageHasSource
             && node.complete === true && node.naturalWidth <= 0;
+        let intersectsVisibleBounds = false;
+        let imageHasVisibleAnchor = false;
+        const needsAnchorCheck = pendingImage || failedImage;
+        for (let i = 0; i < rects.length; i += 1) {
+            const rect = rects[i];
+            if (!intersectsVisibleBounds && rectIntersectsBounds(rect, visibleBounds)) {
+                intersectsVisibleBounds = true;
+                break;
+            }
+            if (needsAnchorCheck && !imageHasVisibleAnchor && visiblePendingImageAnchor(rect)) {
+                imageHasVisibleAnchor = true;
+            }
+        }
         // An intrinsic-size image can expose only its insertion point until it decodes.
-        const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
-            && Number.isFinite(rect?.top)
-            && rect.left >= visibleBounds.left
-            && rect.left < visibleBounds.right
-            && rect.top >= visibleBounds.top
-            && rect.top < visibleBounds.bottom;
-        const intersectsVisibleBounds = visibleRects.some(rect => rectIntersectsBounds(rect, visibleBounds));
-        const imageHasVisibleAnchor = (pendingImage || failedImage) && (
-            visibleRects.some(visiblePendingImageAnchor)
-            || (visibleRects.length === 0 && visiblePendingImageAnchor(node.getBoundingClientRect()))
-        );
+        if (!intersectsVisibleBounds && needsAnchorCheck && !imageHasVisibleAnchor && rects.length === 0) {
+            imageHasVisibleAnchor = visiblePendingImageAnchor(node.getBoundingClientRect());
+        }
         if (!intersectsVisibleBounds && !imageHasVisibleAnchor) continue;
 
         const element = text ? node.parentElement : node;
-        if (win.getComputedStyle(element).visibility !== 'visible') continue;
-        let ancestor = element;
-        while (ancestor) {
-            const style = win.getComputedStyle(ancestor);
-            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
-            ancestor = ancestor.parentElement;
-        }
-        if (!ancestor) {
+        if (isElementEffectivelyVisible(element)) {
             if (text) return 'text';
             if (failedImage) {
                 hasFailedVisibleImage = true;
@@ -1646,58 +1829,95 @@ const getVisibleJapaneseTextStateForRenderer = (renderer, visibleRange = null, v
 
 const manabiElementTextContainsJapanese = (element) => /[\u3040-\u30ff\u3400-\u9fff]/.test(element?.textContent ?? '');
 
+const isManabiWhitespaceOnlyText = (value) => {
+    const len = value.length;
+    if (len === 0) return true;
+    const first = value.charCodeAt(0);
+    if (first > 32 && first < 160) return false;
+    return /^\s*$/.test(value);
+};
+
+const compactManabiSegmentSubtree = (container, isWhitespaceStripContainer, isInlineTrimContainer) => {
+    for (let node = container.firstChild; node;) {
+        const next = node.nextSibling;
+        if (node.nodeType === Node.TEXT_NODE) {
+            const value = node.nodeValue ?? '';
+            if (isWhitespaceStripContainer) {
+                if (isManabiWhitespaceOnlyText(value)) {
+                    node.remove();
+                }
+            } else if (isInlineTrimContainer && value.length > 0) {
+                const first = value.charCodeAt(0);
+                const last = value.charCodeAt(value.length - 1);
+                if (first <= 32 || first >= 160 || last <= 32 || last >= 160) {
+                    const trimmed = value.trim();
+                    if (trimmed.length > 0 && trimmed !== value) {
+                        node.nodeValue = trimmed;
+                    }
+                }
+            }
+        } else if (node.nodeType === Node.ELEMENT_NODE && node.firstChild) {
+            const tag = node.localName || node.tagName?.toLowerCase?.() || '';
+            compactManabiSegmentSubtree(
+                node,
+                tag === 'ruby',
+                tag === 'm-t' || tag === 'rt'
+            );
+        }
+        node = next;
+    }
+};
+
 const normalizeManabiSegmentWhitespace = (doc) => {
     try {
         if (!doc?.body || isCacheWarmerDocument(doc)) return;
         const shouldRemoveInterSegmentWhitespace =
             doc.body.classList?.contains?.('reader-vertical-writing') === true
             && doc.body.dataset?.isEbook === 'true';
+        const shouldCompactIntraSegmentWhitespace =
+            doc.body.dataset?.mnbSegmentWhitespaceCompacted !== 'true';
+        if (!shouldRemoveInterSegmentWhitespace && !shouldCompactIntraSegmentWhitespace) return;
+        const segments = doc.getElementsByTagName?.('m-m') ?? [];
         if (shouldRemoveInterSegmentWhitespace) {
-            const segments = doc.getElementsByTagName?.('m-m') ?? [];
+            let cachedJapaneseElement = null;
+            let cachedJapaneseResult = false;
             for (let index = 0; index < segments.length; index += 1) {
                 const previous = segments[index];
-                const removableNodes = [];
                 let sibling = previous.nextSibling;
+                if (!sibling || sibling.nodeType === Node.ELEMENT_NODE) continue;
+                let removableNodes = null;
                 let gapContainsText = false;
                 while (sibling && sibling.nodeType !== Node.ELEMENT_NODE) {
                     if (sibling.nodeType === Node.TEXT_NODE) {
                         const value = sibling.nodeValue ?? '';
-                        if (value.length > 0 && !/^\s+$/.test(value)) {
+                        if (value.length > 0 && !isManabiWhitespaceOnlyText(value)) {
                             gapContainsText = true;
                             break;
                         }
                         if (value.length > 0) {
-                            removableNodes.push(sibling);
+                            if (removableNodes === null) removableNodes = [sibling];
+                            else removableNodes.push(sibling);
                         }
                     }
                     sibling = sibling.nextSibling;
                 }
-                if (gapContainsText || sibling?.tagName?.toLowerCase?.() !== 'm-m') continue;
-                if (!manabiElementTextContainsJapanese(previous) || !manabiElementTextContainsJapanese(sibling)) continue;
+                if (gapContainsText || removableNodes === null || sibling?.tagName?.toLowerCase?.() !== 'm-m') continue;
+                const previousHasJapanese = (previous === cachedJapaneseElement)
+                    ? cachedJapaneseResult
+                    : manabiElementTextContainsJapanese(previous);
+                if (!previousHasJapanese) continue;
+                const siblingHasJapanese = manabiElementTextContainsJapanese(sibling);
+                cachedJapaneseElement = sibling;
+                cachedJapaneseResult = siblingHasJapanese;
+                if (!siblingHasJapanese) continue;
                 for (const node of removableNodes) {
                     node.remove();
                 }
             }
         }
-        if (doc.body.dataset?.mnbSegmentWhitespaceCompacted !== 'true') {
-            for (const segment of doc.querySelectorAll?.('m-m') ?? []) {
-                for (const containerNode of [segment, ...Array.from(segment.querySelectorAll?.('ruby') ?? [])]) {
-                    for (const node of Array.from(containerNode.childNodes ?? [])) {
-                        if (node?.nodeType === Node.TEXT_NODE && /^\s*$/.test(node.nodeValue ?? '')) {
-                            node.remove();
-                        }
-                    }
-                }
-                for (const inlineNode of segment.querySelectorAll?.('m-t, rt') ?? []) {
-                    for (const node of Array.from(inlineNode.childNodes ?? [])) {
-                        if (node?.nodeType !== Node.TEXT_NODE) continue;
-                        const value = node.nodeValue ?? '';
-                        const trimmed = value.trim();
-                        if (trimmed.length > 0 && trimmed !== value) {
-                            node.nodeValue = trimmed;
-                        }
-                    }
-                }
+        if (shouldCompactIntraSegmentWhitespace) {
+            for (let index = 0; index < segments.length; index += 1) {
+                compactManabiSegmentSubtree(segments[index], true, false);
             }
         }
     } catch (_error) {}
@@ -1914,6 +2134,7 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
     }
     if (!isPageTurnNavigationState) {
         body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
+        body.__manabiPendingEbookNavigationTransition = null;
     }
     return changed;
 };
@@ -2084,7 +2305,9 @@ const installReaderPresentationState = (settings = null, reason = 'unknown') => 
     if (normalized.readerFontSizeCSS) globalThis.manabiReaderFontSizeCSS = normalized.readerFontSizeCSS;
     if (normalized.maxWidthOverride) globalThis.manabiReaderMaxWidthOverride = normalized.maxWidthOverride;
     if (normalized.writingDirection) globalThis.__manabiEbookViewerWritingDirection = normalized.writingDirection;
-    applyReaderPresentationStateToDocument(document, normalized, reason);
+    if (applyReaderPresentationStateToDocument(document, normalized, reason)) {
+        window.manabiInvalidateEBookSlideSnapshots?.(`presentation:${reason}`, true);
+    }
     return normalized;
 };
 
@@ -2517,6 +2740,7 @@ const getNextChromeInsetRevision = () => {
 const applyResolvedChromeInsetState = (state) => {
     for (const target of [document.documentElement, document.body].filter(Boolean)) {
         target.style.setProperty('--mnb-reader-stage-top-inset', state.obscuredTopInset);
+        target.style.removeProperty('--mnb-ebook-full-bleed-top-inset');
         target.style.setProperty('--mnb-toolbar-bottom-offset', state.toolbarBottomOffset);
     }
     const readerStage = document.getElementById('reader-stage');
@@ -2545,6 +2769,17 @@ const applyStoredChromeInsets = (reason = 'unknown', incomingState = null) => {
     let nextState = incomingState
         ? normalizeChromeInsetState(incomingState, reason)
         : previousState;
+    if (incomingState && incomingState.obscuredTopInset == null) {
+        const preservedTop = parseChromeInsetPixelValue(previousState.obscuredTopInset) > 0
+            ? previousState.obscuredTopInset
+            : (globalThis.__manabiLastPositiveChromeInsets?.obscuredTopInset ?? null);
+        if (preservedTop && parseChromeInsetPixelValue(preservedTop) > 0) {
+            nextState = {
+                ...nextState,
+                obscuredTopInset: preservedTop,
+            };
+        }
+    }
 
     if (!Number.isFinite(nextState.revision)) {
         nextState.revision = incomingState ? getNextChromeInsetRevision() : previousState.revision;
@@ -2858,13 +3093,6 @@ const emptySegmentMetadataBootstrap = () => ({
     sentenceArchive: new Map(),
 });
 
-const stableSegmentID = (sentenceID, segmentHash) => (
-    typeof sentenceID === 'string' && sentenceID.length > 0
-    && typeof segmentHash === 'string' && segmentHash.length > 0
-        ? `${sentenceID}-${segmentHash}`
-        : null
-);
-
 const mapLikeOrEmpty = (value) => (
     value && typeof value.get === 'function' && typeof value.keys === 'function'
         ? value
@@ -2977,14 +3205,18 @@ const prepareVisibleSegmentItem = (item, bootstrap = null) => {
 };
 
 const prepareVisibleSegmentsResult = (visibleSegmentsResult, doc = null) => {
-    if (visibleSegmentsResult?.preparedVisiblePayload === true && visibleSegmentsResult?.segmentMetadataBootstrap) {
+    const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
+    const hasRealBootstrap = Boolean(existingBootstrap && existingBootstrap.renderabilityOnly !== true);
+    if (visibleSegmentsResult?.preparedVisiblePayload === true && hasRealBootstrap) {
         return visibleSegmentsResult;
     }
     const visibleSegments = visibleSegmentsResult?.visibleSegments;
     if (!Array.isArray(visibleSegments) || visibleSegments.length === 0) {
         return visibleSegmentsResult;
     }
-    const bootstrap = visibleSegmentsResult?.segmentMetadataBootstrap || segmentMetadataBootstrap(doc || visibleSegments[0]?.node?.ownerDocument);
+    const bootstrap = hasRealBootstrap
+        ? existingBootstrap
+        : segmentMetadataBootstrap(doc || visibleSegments[0]?.node?.ownerDocument);
     for (const item of visibleSegments) {
         prepareVisibleSegmentItem(item, bootstrap);
     }
@@ -3755,6 +3987,8 @@ const mergeMeasuredVisibleSegments = (baseSegments, measuredSegments) => {
 
 const orderedSeedWindowForVisibleBounds = (segmentNodes, visibleBounds, {
     margin = 6,
+    horizontalRTL = false,
+    horizontalAxisPrimary = false,
 } = {}) => {
     if (!Array.isArray(segmentNodes) || segmentNodes.length === 0 || !visibleBounds) {
         return null;
@@ -3790,10 +4024,17 @@ const orderedSeedWindowForVisibleBounds = (segmentNodes, visibleBounds, {
     };
     const positionForRect = (rect) => {
         if (!rect) return 'unknown';
-        if (rect.bottom <= visibleBounds.top) return 'before';
-        if (rect.top >= visibleBounds.bottom) return 'after';
-        if (rect.right <= visibleBounds.left) return 'before';
-        if (rect.left >= visibleBounds.right) return 'after';
+        if (horizontalRTL) {
+            if (rect.left >= visibleBounds.right) return 'before';
+            if (rect.right <= visibleBounds.left) return 'after';
+        } else {
+            if (rect.right <= visibleBounds.left) return 'before';
+            if (rect.left >= visibleBounds.right) return 'after';
+        }
+        if (!horizontalAxisPrimary) {
+            if (rect.bottom <= visibleBounds.top) return 'before';
+            if (rect.top >= visibleBounds.bottom) return 'after';
+        }
         return 'intersects';
     };
     let low = 0;
@@ -4072,12 +4313,62 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
     const expandedRangeResult = useVisibleRange
         ? collectExpandedRangeSegments(doc, visibleRange, visibleBounds, { includeClientRects, bootstrap })
         : null;
+    const orderedWindowAxis = (() => {
+        if (!isEbookDoc) return { horizontalRTL: false, horizontalAxisPrimary: false };
+        // When paginator lays pages vertically via scrollTop, pages stack along Y
+        // regardless of writing-mode; check frame vs container aspect first.
+        if (
+            frameRect
+            && containerRect
+            && containerRect.height > 0
+            && containerRect.width > 0
+            && frameRect.height > containerRect.height * 1.25
+            && frameRect.width <= containerRect.width * 1.25
+        ) {
+            return { horizontalRTL: false, horizontalAxisPrimary: false };
+        }
+        let bodyWritingMode = '';
+        let rootWritingMode = '';
+        let bodyDirection = '';
+        let rootDirection = '';
+        try {
+            const rootStyle = doc.defaultView?.getComputedStyle?.(doc.documentElement);
+            const bodyStyle = doc.body ? doc.defaultView?.getComputedStyle?.(doc.body) : null;
+            bodyWritingMode = String(bodyStyle?.writingMode || '').toLowerCase();
+            rootWritingMode = String(rootStyle?.writingMode || '').toLowerCase();
+            bodyDirection = String(bodyStyle?.direction || '').toLowerCase();
+            rootDirection = String(rootStyle?.direction || '').toLowerCase();
+        } catch (_error) {}
+        const explicitVerticalMode = [bodyWritingMode, rootWritingMode].find(
+            mode => mode === 'vertical-rl' || mode === 'sideways-rl' || mode === 'vertical-lr' || mode === 'sideways-lr'
+        ) || '';
+        if (explicitVerticalMode === 'vertical-rl' || explicitVerticalMode === 'sideways-rl') {
+            return { horizontalRTL: true, horizontalAxisPrimary: true };
+        }
+        if (explicitVerticalMode === 'vertical-lr' || explicitVerticalMode === 'sideways-lr') {
+            return { horizontalRTL: false, horizontalAxisPrimary: true };
+        }
+        const isVertical = doc.body?.dataset?.mnbFoliateWritingDirection === 'vertical'
+            || doc.body?.classList?.contains?.('reader-vertical-writing') === true;
+        if (isVertical) {
+            // Vertical EPUBs (Japanese tategaki) default to vertical-rl (right-to-left horizontal progression).
+            return { horizontalRTL: true, horizontalAxisPrimary: true };
+        }
+        const rootDir = (doc.body?.getAttribute?.('dir') || doc.documentElement?.getAttribute?.('dir') || '').toLowerCase();
+        const computedDirection = bodyDirection || rootDirection;
+        const horizontalRTL = rootDir === 'rtl' || computedDirection === 'rtl';
+        return { horizontalRTL, horizontalAxisPrimary: false };
+    })();
     const orderedDocumentWindowCandidate = isEbookDoc
         && useOrderedDocumentWindow === true
         && !expandedRangeResult
         && normalizedSeedSegmentNodes.length === 0
         && !!visibleBounds
-        ? orderedSeedWindowForVisibleBounds(orderedSegmentNodesForDocument(doc).nodes, visibleBounds, { margin: 8 })
+        ? orderedSeedWindowForVisibleBounds(orderedSegmentNodesForDocument(doc).nodes, visibleBounds, {
+            margin: 8,
+            horizontalRTL: orderedWindowAxis.horizontalRTL,
+            horizontalAxisPrimary: orderedWindowAxis.horizontalAxisPrimary,
+        })
         : null;
     const orderedDocumentWindow = (orderedDocumentWindowCandidate?.segmentNodes?.length ?? 0) > 0
         ? orderedDocumentWindowCandidate
@@ -4149,7 +4440,11 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
             )
         )
         && !!visibleBounds
-        ? (orderedDocumentWindow ?? orderedSeedWindowForVisibleBounds(viewportSampleSegmentNodes, visibleBounds, { margin: 8 }))
+        ? (orderedDocumentWindow ?? orderedSeedWindowForVisibleBounds(viewportSampleSegmentNodes, visibleBounds, {
+            margin: 8,
+            horizontalRTL: orderedWindowAxis.horizontalRTL,
+            horizontalAxisPrimary: orderedWindowAxis.horizontalAxisPrimary,
+        }))
         : null;
     const boundedSegmentNodes = expandedRangeResult?.segmentNodes ?? orderedSeedWindow?.segmentNodes ?? viewportSampleSegmentNodes ?? null;
     const shouldUseRangeAncestorFallback = !isEbookDoc
@@ -4987,7 +5282,10 @@ const expandedVisibleSegmentsResultForStatusHydration = (doc, visibleSegmentsRes
     if (!isDocumentLike(doc) || visibleSegments.length === 0 || adjacentSegmentCount <= 0) {
         return visibleSegmentsResult;
     }
-    const bootstrap = visibleSegmentsResult?.segmentMetadataBootstrap || segmentMetadataBootstrap(doc);
+    const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
+    const bootstrap = existingBootstrap && existingBootstrap.renderabilityOnly !== true
+        ? existingBootstrap
+        : segmentMetadataBootstrap(doc);
     prepareVisibleSegmentsResult(visibleSegmentsResult, doc);
     const orderedSegments = orderedSegmentNodesForDocument(doc);
     const indexByNode = orderedSegments.indexByNode;
@@ -5090,6 +5388,7 @@ const hydrateVisibleTrackingStatusesForVisibleSegments = (doc, visibleSegmentsRe
             synchronous,
             allowPartialTrackedWords,
             retainHiddenEbookStatusClasses,
+            strictVisibleSegmentCount: hydrationResult?.hydrationStrictVisibleSegmentCount,
         }) ?? null;
     } catch {
         if (doc) {
@@ -5508,10 +5807,10 @@ const getView = async (source, {
 } = {}) => {
     let book
     if (source?.kind === 'native' && source.url) {
-        const {
-            EPUB
-        } = await import('./epub.js')
-        const loader = await makeNativeEpubLoader(source, { isCurrent })
+        const [{ EPUB }, loader] = await Promise.all([
+            import('./epub.js'),
+            makeNativeEpubLoader(source, { isCurrent }),
+        ])
         book = await initializeEPUBBook(EPUB, loader)
     } else if (source?.kind === 'file' && source.file?.size) {
         const file = source.file
@@ -5646,9 +5945,67 @@ const percentFormat = new Intl.NumberFormat(locales, {
 
 const loadingVisualDelayMs = 200;
 const navSpinnerMaximumMs = 1200;
+const MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS = 1500;
+
+const getNativeSlideControllerBridge = () => {
+    const handler = globalThis.webkit?.messageHandlers?.ebookSlideController;
+    return typeof handler?.postMessage === 'function' ? handler : null;
+};
+
+window.manabiCompleteNativeSlideTurn = async (seq, committed) => {
+    const reader = globalThis.reader;
+    const renderer = reader?.view?.renderer;
+    if (!renderer || typeof renderer.completeNativeSlideTurn !== 'function') {
+        return { ok: false, moved: false };
+    }
+    const result = await renderer.completeNativeSlideTurn(seq, committed);
+    if (committed && result?.moved && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function') {
+        await reader.waitForPendingNativeSlideRelocatePaint();
+    }
+    if (result && typeof result === 'object' && reader?.navHUD && typeof reader.navHUD.hideNavigationDueToScroll === 'boolean') {
+        result.liveNavHidden = reader.navHUD.hideNavigationDueToScroll === true;
+    }
+    return result;
+};
+
+window.manabiInvalidateEBookSlideSnapshots = (reason = 'manual', reschedule = true) => {
+    const normalizedReason = String(reason || 'manual');
+    const isTerminalInvalidation = normalizedReason === 'pageTurnStyleInstant'
+        || normalizedReason === 'close'
+        || normalizedReason === 'destroy';
+    if (!isTerminalInvalidation && globalThis.reader?.view?.renderer?.snapshotPeekActive === true) {
+        const prev = globalThis.__manabiDeferredEBookSlideInvalidation;
+        globalThis.__manabiDeferredEBookSlideInvalidation = {
+            reason: normalizedReason,
+            reschedule: Boolean(reschedule) || Boolean(prev?.reschedule),
+        };
+        return false;
+    }
+    if (isTerminalInvalidation) {
+        globalThis.__manabiDeferredEBookSlideInvalidation = null;
+    }
+    const bridge = getNativeSlideControllerBridge();
+    if (!bridge) return false;
+    try {
+        bridge.postMessage({
+            action: 'invalidate',
+            reason: normalizedReason,
+            reschedule: isTerminalInvalidation ? false : Boolean(reschedule),
+        });
+        return true;
+    } catch (_error) {
+        return false;
+    }
+};
 
 class Reader {
     #closed = false;
+    #snapshotPeekGeneration = 0;
+    #navHiddenHarvestRescheduleTimer = null;
+    #snapshotPeekSavedState = null;
+    #snapshotPeekSavedTransitionSuppressed = null;
+    #deferredTrackingStatusRefreshReason = null;
+    #pendingNativeSlideRelocatePaintPromise = null;
     #pageLifetime = {};
     #successfulBookReadPublication = null;
     #pendingMarkReadAdvance = null;
@@ -5658,6 +6015,8 @@ class Reader {
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
     #didDisplaySequence = 0;
+    #lastSlidePreviewEndedAtMs = 0;
+    #slideCoverSuppressedLoadingIndicator = false;
     #listenerCleanups = new Set();
     #globalBindingCleanups = new Set();
     #documentScopes = new Map();
@@ -5791,7 +6150,13 @@ class Reader {
         if (this.#closed) return false;
         const doc = explicitDoc ?? getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
         if (!isDocumentLike(doc)) return false;
-        const currentPageURL = doc.location?.href ?? null;
+        let currentPageURL = doc.location?.href ?? null;
+        if (typeof currentPageURL === 'string' && currentPageURL.startsWith('blob:')) {
+            const sourceHref = doc.body?.dataset?.mnbSourceHref?.trim?.() || '';
+            if (sourceHref) {
+                currentPageURL = processedSectionURLForHref(window.top.location.href, sourceHref) ?? currentPageURL;
+            }
+        }
         if (!currentPageURL) return false;
         const key = `${window.top.location.href}\n${currentPageURL}`;
         if (this.#lastPublishedCurrentContentPageKey === key) return false;
@@ -5894,6 +6259,18 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
+        this.#snapshotPeekGeneration += 1;
+        clearTimeout(this.#navHiddenHarvestRescheduleTimer);
+        this.#navHiddenHarvestRescheduleTimer = null;
+        this.#snapshotPeekSavedState = null;
+        globalThis.__manabiDeferredEBookSlideInvalidation = null;
+        try {
+            getNativeSlideControllerBridge()?.postMessage?.({
+                action: 'invalidate',
+                reason: 'close',
+                reschedule: false,
+            });
+        } catch (_error) {}
         this.#retireMarkReadAdvance();
         // Dispose transport while the original generation still identifies
         // the current chapter. The coordinator compares exact ownership and
@@ -6074,6 +6451,9 @@ class Reader {
             this.#flushPendingNativeLookupHitTargetRefresh('loading-cleared');
             this.#flushPendingBookContentHideNavigationDueToScroll('loading-cleared');
         }
+        if (previousVisible !== nextVisible) {
+            this.navHUD?._postNativeOverlayState?.(nextVisible ? 'loading-started' : 'loading-cleared');
+        }
         manabiTimelineMark('loadingIndicator.state', {
             reason,
             requestedVisible: nextVisible,
@@ -6086,11 +6466,21 @@ class Reader {
     }
     finishRestoreLoading(settleResult, reason) {
         const hasVisibleContent = settleResult?.settled === true;
-        this.setLoadingIndicator(
-            false,
-            `${reason}.${hasVisibleContent ? 'visibleContent' : 'terminal'}`,
-            { terminal: !hasVisibleContent }
-        );
+        if (!hasVisibleContent) {
+            this.setLoadingIndicator(false, `${reason}.terminal`, { terminal: true });
+            return;
+        }
+        const clearReason = `${reason}.visibleContent`;
+        if (!this.loadingPaintPending || this.hasReachedLoadingDidDisplayBoundary === true) {
+            this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
+            return;
+        }
+        requestAnimationFrame(() => {
+            if (this.#closed || !this.loadingPaintPending || this.view?.renderer?.navigationInFlight === true) {
+                return;
+            }
+            this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
+        });
     }
     #tocView
     #bookForSidebarCover = null
@@ -6170,6 +6560,7 @@ class Reader {
         $('#side-bar').removeAttribute('hidden')
         $('#dimming-overlay').classList.add('show')
         $('#side-bar').classList.add('show')
+        window.manabiInvalidateEBookSlideSnapshots?.('openSideBar', false)
         void this.#ensureSidebarCoverLoaded()
         if (this.#tocView?.setCurrentHref && this.view?.renderer?.tocItem?.href) {
             this.#tocView.setCurrentHref(this.view.renderer.tocItem.href)
@@ -6209,6 +6600,7 @@ class Reader {
             if (!$('#side-bar').classList.contains('show')) {
                 $('#dimming-overlay').setAttribute('hidden', '')
                 $('#side-bar').setAttribute('hidden', '')
+                this.#postNativeSlideStateReady('closeSideBar')
             }
         }, 360)
         return true
@@ -6470,7 +6862,8 @@ class Reader {
         }
         const hidden = !!shouldHide;
         const mainBody = document.body;
-        if (mainBody?.classList?.contains?.('nav-hidden-due-to-scroll') !== hidden) {
+        const previousMainHidden = mainBody?.classList?.contains?.('nav-hidden-due-to-scroll') === true;
+        if (previousMainHidden !== hidden) {
             mainBody?.classList?.toggle?.('nav-hidden-due-to-scroll', hidden);
         }
         if (mainBody?.dataset) {
@@ -6480,16 +6873,41 @@ class Reader {
             this.pendingBookContentHideNavigationDueToScroll = { hidden, reason };
             return;
         }
+        const isPageTurnNavigationState = reason.includes('relocate.page-turn')
+            || reason.includes('navHUD.visibilityChange.relocate.page-turn');
         const contents = this.view?.renderer?.getContents?.() || [];
         for (const content of contents) {
             const body = content?.doc?.body;
             if (!body) continue;
-            const isPageTurnNavigationState = reason.includes('relocate.page-turn')
-                || reason.includes('navHUD.visibilityChange.relocate.page-turn');
             applyNavigationHiddenVisualStateToEbookBody(body, hidden, {
                 reason,
                 refreshPaint: !isPageTurnNavigationState,
             });
+        }
+        if (
+            previousMainHidden !== hidden
+            && !isPageTurnNavigationState
+            && !reason.includes('didDisplay')
+            && !reason.includes('updateNavButtons.reapply')
+            && !reason.includes('snapshot-peek')
+        ) {
+            const transitionSettleMs = 380;
+            const untilMs = performanceNowMs() + transitionSettleMs;
+            for (const content of contents) {
+                if (content?.doc?.body) {
+                    content.doc.body.__manabiNavigationTransitionUntilMs = untilMs;
+                }
+            }
+            // Purge stale snapshots immediately without scheduling the 90ms curtain harvest
+            // mid-transition; reschedule harvest only after the 300ms highlight transition finishes.
+            window.manabiInvalidateEBookSlideSnapshots?.('navHiddenChanged', false);
+            clearTimeout(this.#navHiddenHarvestRescheduleTimer);
+            this.#navHiddenHarvestRescheduleTimer = setTimeout(() => {
+                this.#navHiddenHarvestRescheduleTimer = null;
+                if (!this.#closed) {
+                    this.#postNativeSlideStateReady('navHiddenTransitionSettled');
+                }
+            }, transitionSettleMs);
         }
     }
     constructor() {
@@ -6557,6 +6975,7 @@ class Reader {
             },
             postMessage: message => {
                 window.webkit.messageHandlers.markSectionAsRead.postMessage(message);
+                window.manabiInvalidateEBookSlideSnapshots?.('markSectionAsRead', true);
             },
             isOwnerCurrent: owner => this.#ownsMarkReadOwner(owner),
         });
@@ -6873,8 +7292,13 @@ class Reader {
         });
         this.#bindGlobal(window, 'manabiInvalidateVisiblePageSegmentSnapshot', (reason = 'manual') => {
             this.#invalidateVisiblePageSegmentSnapshot(reason);
+            window.manabiInvalidateEBookSlideSnapshots?.(reason, true);
         });
         this.#bindGlobal(window, 'manabiRefreshVisibleTrackingStatuses', async (reason = 'manual') => {
+            if (this.view?.renderer?.snapshotPeekActive === true) {
+                this.#deferredTrackingStatusRefreshReason = String(reason || 'manual');
+                return;
+            }
             const docs = this.#lookupContentWindows().map((view) => view.document).filter(isDocumentLike);
             for (const doc of docs) {
                 const snapshot = this.visiblePageSegmentSnapshot;
@@ -6901,6 +7325,7 @@ class Reader {
                 });
             }
             await this.#syncPageTrackingButtons(`visible-status:${reason}`);
+            this.#postNativeSlideStateReady(`trackingStatuses:${reason}`);
         });
         this.#listen(screen.orientation, 'change', () => {
             this.#invalidateVisiblePageSegmentSnapshot();
@@ -6977,7 +7402,7 @@ class Reader {
         if (!shouldResetNativeLookupTargets && this.hasCompletedLastPositionLoadAttempt === true) {
             this.#scheduleNativeLookupHitTargetRefreshSettle(`invalidation:${sourceReason}`);
         }
-        if (shouldResetVisibleGeometry) {
+        if (shouldResetVisibleGeometry && sourceReason !== 'page-turn-swipe-intent') {
             this.#renderPageTrackingButtons(`invalidation:${sourceReason}`);
         }
     }
@@ -8148,6 +8573,7 @@ class Reader {
                 ignored: true,
                 reason: 'pageTurnQueuedSuperseded',
             });
+            this.view?.renderer?.preemptSlideSettle?.();
             return await new Promise((resolve, reject) => {
                 this.#queuedPageTurnRun = {
                     stage,
@@ -8633,7 +9059,7 @@ class Reader {
     }
     #postVisiblePageLookupTargets(doc, result, reason = 'unspecified', shouldPost = true) {
         if (!shouldPost) return null;
-        if (this.view?.renderer?.pageTurnPreviewActive) return null;
+        if (this.view?.renderer?.pageTurnPreviewActive || this.view?.renderer?.snapshotPeekActive) return null;
         // A delayed callback must never publish after its iframe stops being
         // the renderer's committed displayed document.
         if (getCurrentRendererDocument(this.view?.renderer, doc) !== doc) return null;
@@ -8669,9 +9095,12 @@ class Reader {
         retainHiddenEbookStatusClasses = false,
     } = {}) {
         if (hydrateStatuses && (result?.visibleSegments?.length ?? 0) > 0) {
+            const effectiveAdjacentCount = adjacentSegmentCount > 0
+                ? adjacentSegmentCount
+                : (this.view?.renderer?.getAttribute?.('page-turn') === 'slide' ? 90 : 0);
             hydrateVisibleTrackingStatusesForVisibleSegments(doc, result, reason, {
                 synchronous,
-                adjacentSegmentCount,
+                adjacentSegmentCount: effectiveAdjacentCount,
                 allowPartialTrackedWords,
                 retainHiddenEbookStatusClasses,
             });
@@ -9008,6 +9437,433 @@ class Reader {
             if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
             }
+        }
+    }
+    #nativeSlideThemeBackground() {
+        try {
+            const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+            for (const el of [document.body, document.documentElement, primaryDoc?.body, primaryDoc?.documentElement]) {
+                if (!el) continue;
+                const view = el.ownerDocument?.defaultView ?? globalThis;
+                const bg = view?.getComputedStyle?.(el)?.backgroundColor || '';
+                if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+                    return bg;
+                }
+            }
+        } catch (_error) {}
+        return '';
+    }
+    #nativeSlidePresentationSignature() {
+        const renderer = this.view?.renderer ?? null;
+        const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const metrics = renderer?.settledSlideMetricsSnapshot ?? null;
+        const mainBody = document.body;
+        const docBody = primaryDoc?.body ?? null;
+        return [
+            mainBody?.dataset?.mnbReaderPresentationStateSignature ?? '',
+            docBody?.dataset?.mnbReaderPresentationStateSignature ?? '',
+            mainBody?.getAttribute?.('data-mnb-color-scheme') ?? '',
+            mainBody?.getAttribute?.('data-mnb-light-theme') ?? '',
+            mainBody?.getAttribute?.('data-mnb-dark-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-color-scheme') ?? '',
+            docBody?.getAttribute?.('data-mnb-light-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-dark-theme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-color-scheme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-light-theme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-dark-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-subscription-is-active') ?? '',
+            docBody?.getAttribute?.('data-manabi-subscription-is-active') ?? '',
+            docBody?.getAttribute?.('data-mnb-writing-direction') ?? '',
+            docBody?.dataset?.mnbFoliateWritingMode ?? '',
+            metrics?.vertical ?? '',
+            metrics?.rtl ?? '',
+            docBody?.dataset?.mnbFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbFuriganaOriginalOnly ?? '',
+            docBody?.dataset?.mnbRomajiModeEnabled ?? '',
+            docBody?.dataset?.mnbFamiliarFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbLearningFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbKnownFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbLearningStatusVisibility ?? '',
+            docBody?.dataset?.mnbShowFamiliar ?? '',
+            docBody?.dataset?.mnbShowKnown ?? '',
+            docBody?.dataset?.mnbJlptLevelsEnabled ?? '',
+            globalThis.manabiReaderFontSizeCSS ?? '',
+            docBody?.style?.fontSize ?? '',
+            docBody?.style?.fontWeight ?? '',
+            mainBody?.style?.getPropertyValue?.('--mnb-webview-obscured-top-inset') ?? '',
+            mainBody?.style?.getPropertyValue?.('--mnb-webview-obscured-bottom-inset') ?? '',
+            this.#nativeSlideThemeBackground(),
+        ].join('|');
+    }
+    #nativeSlideTrackingSignature() {
+        const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        const docBody = primaryDoc?.body ?? null;
+        const progress = primaryDoc?.manabi_articleReadingProgress;
+        return [
+            docBody?.dataset?.mnbTrackingEnabled ?? '',
+            primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0',
+            primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0',
+            String(primaryDoc?.manabi_trackingModelVersion ?? 0),
+            String(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0),
+            String(Array.isArray(progress?.readSegmentIdentifiers) ? progress.readSegmentIdentifiers.length : 0),
+            String(Array.isArray(progress?.sentenceIdentifiersRead) ? progress.sentenceIdentifiersRead.length : 0),
+            progress?.articleMarkedAsFinished === true ? '1' : '0',
+        ].join('|');
+    }
+    #liveNavigationHiddenState() {
+        if (this.navHUD && typeof this.navHUD.hideNavigationDueToScroll === 'boolean') {
+            return this.navHUD.hideNavigationDueToScroll === true;
+        }
+        return document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true;
+    }
+    notifyNativeSlideStateReady(reason = 'manual') {
+        this.#postNativeSlideStateReady(reason);
+    }
+    #postNativeSlideStateReady(reason = 'unknown') {
+        const bridge = getNativeSlideControllerBridge();
+        if (!bridge) return;
+        if (this.#closed) {
+            try { bridge.postMessage({ action: 'stateReady', enabled: false, reason: 'closed' }); } catch (_error) {}
+            return;
+        }
+        const renderer = this.view?.renderer;
+        if (!renderer || renderer.snapshotPeekActive === true) return;
+        const slideEnabled = renderer.getAttribute?.('page-turn') === 'slide' && !renderer.scrolled;
+        if (!slideEnabled) {
+            try { bridge.postMessage({ action: 'stateReady', enabled: false, reason }); } catch (_error) {}
+            return;
+        }
+        if (document.body?.classList?.contains?.('loading') === true
+            || document.documentElement?.dataset?.mnbReaderRenderReady !== '1') {
+            return;
+        }
+        const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const activeHydrationCount = typeof primaryDoc?.__manabiVisibleStatusHydrationActiveCount === 'number'
+            ? primaryDoc.__manabiVisibleStatusHydrationActiveCount
+            : (globalThis.__manabiVisibleStatusHydrationActiveCount || 0);
+        if (this.#deferredTrackingStatusRefreshReason != null
+            || activeHydrationCount > 0) {
+            return;
+        }
+        const metrics = renderer.settledSlideMetricsSnapshot;
+        if (!metrics || !Number.isFinite(metrics.page) || !Number.isFinite(metrics.pages) || metrics.pages < 3) {
+            return;
+        }
+        try {
+            bridge.postMessage({
+                action: 'stateReady',
+                enabled: true,
+                reason,
+                packageURL: String(globalThis.manabiLoadEBookURL || ''),
+                sectionIndex: metrics.index,
+                pageIndex: metrics.page,
+                totalPages: metrics.pages,
+                liveNavHidden: this.#liveNavigationHiddenState(),
+                presentationSignature: this.#nativeSlidePresentationSignature(),
+                trackingSignature: this.#nativeSlideTrackingSignature(),
+                themeBackground: this.#nativeSlideThemeBackground(),
+            });
+        } catch (_error) {}
+    }
+    canRunSilentSnapshotHarvest() {
+        if (this.#closed) return { ok: false, reason: 'closed' };
+        const renderer = this.view?.renderer;
+        if (!renderer) return { ok: false, reason: 'noRenderer' };
+        if (renderer.getAttribute?.('page-turn') !== 'slide' || renderer.scrolled) {
+            return { ok: false, reason: 'notSlidePaginated' };
+        }
+        if (
+            renderer.pageTurnPreviewActive
+            || renderer.navigationInFlight
+            || renderer.snapshotPeekActive
+            || this.#pageTurnInFlight
+        ) {
+            return { ok: false, reason: 'busy' };
+        }
+        if (
+            document.body?.classList?.contains?.('loading') === true
+            || document.documentElement?.dataset?.mnbReaderRenderReady !== '1'
+        ) {
+            return { ok: false, reason: 'loading' };
+        }
+        if (
+            document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+            || document.body?.dataset?.mnbEbookLookupPresented === 'true'
+        ) {
+            return { ok: false, reason: 'lookupPresented' };
+        }
+        if ($('#side-bar')?.classList?.contains?.('show') === true) {
+            return { ok: false, reason: 'sidebarOpen' };
+        }
+        if (this.bookEndcap?.visible) {
+            return { ok: false, reason: 'endcapVisible' };
+        }
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if (!isDocumentLike(doc) || !doc.body) {
+            return { ok: false, reason: 'noDocument' };
+        }
+        if (
+            doc.body.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+            || doc.body.dataset?.mnbEbookLookupPresented === 'true'
+        ) {
+            return { ok: false, reason: 'lookupPresented' };
+        }
+        if (doc.body.__manabiPendingEbookNavigationTransition != null) {
+            return { ok: false, reason: 'pendingNavTransition' };
+        }
+        if (
+            typeof doc.body.__manabiNavigationTransitionUntilMs === 'number'
+            && performanceNowMs() < doc.body.__manabiNavigationTransitionUntilMs
+        ) {
+            return { ok: false, reason: 'navTransitionInFlight' };
+        }
+        try {
+            const selection = doc.defaultView?.getSelection?.();
+            if (selection && !selection.isCollapsed) {
+                return { ok: false, reason: 'selectionActive' };
+            }
+        } catch (_error) {}
+        if (this.#deferredTrackingStatusRefreshReason != null) {
+            return { ok: false, reason: 'pendingTrackingRefresh' };
+        }
+        const activeHydrationCount = typeof doc.__manabiVisibleStatusHydrationActiveCount === 'number'
+            ? doc.__manabiVisibleStatusHydrationActiveCount
+            : (globalThis.__manabiVisibleStatusHydrationActiveCount || 0);
+        if (activeHydrationCount > 0) {
+            return { ok: false, reason: 'hydrationInFlight' };
+        }
+        const metrics = renderer.settledSlideMetricsSnapshot;
+        if (
+            !metrics
+            || !Number.isFinite(metrics.page)
+            || !Number.isFinite(metrics.pages)
+            || metrics.pages < 3
+            || metrics.page < 1
+            || metrics.page > metrics.pages - 2
+        ) {
+            return { ok: false, reason: 'unsettledMetrics' };
+        }
+        return {
+            ok: true,
+            packageURL: String(globalThis.manabiLoadEBookURL || ''),
+            sectionIndex: metrics.index,
+            pageIndex: metrics.page,
+            totalPages: metrics.pages,
+            liveNavHidden: this.#liveNavigationHiddenState(),
+            presentationSignature: this.#nativeSlidePresentationSignature(),
+            trackingSignature: this.#nativeSlideTrackingSignature(),
+            themeBackground: this.#nativeSlideThemeBackground(),
+        };
+    }
+    async beginSilentSnapshotPeek({ page, simulatedNavHidden } = {}) {
+        const generation = ++this.#snapshotPeekGeneration;
+        const renderer = this.view?.renderer ?? null;
+        if (this.#closed || !renderer || typeof renderer.beginSnapshotPeek !== 'function') {
+            return { ok: false, reason: 'unavailable' };
+        }
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const body = doc?.body ?? null;
+        if (!isDocumentLike(doc) || !body) {
+            return { ok: false, reason: 'noDocument' };
+        }
+        let pendingSavedState = null;
+        if (!this.#snapshotPeekSavedState) {
+            const docWin = doc.defaultView;
+            const visibleSet = docWin?.__manabiVisibleTrackingStatusSegments;
+            pendingSavedState = {
+                doc,
+                body,
+                liveNavHidden: this.#liveNavigationHiddenState(),
+                previousBodyNavHidden: body.__manabiNavigationHiddenDueToScroll,
+                previousBodyPrevNavHidden: body.__manabiPreviousNavigationHiddenDueToScroll,
+                subPreviewMnb: body.getAttribute('data-mnb-ebook-subscription-preview-page'),
+                subPreviewManabi: body.getAttribute('data-manabi-ebook-subscription-preview-page'),
+                previousTransitionSuppressed: null,
+                savedVisibleTrackingSegments: visibleSet instanceof Set ? new Set(visibleSet) : null,
+                savedHydrationSignature: doc.manabi_lastVisibleTrackingStatusHydrationSignature,
+                savedParentHydrationRequestSignature: doc.__manabiLastVisibleStatusHydrationRequestSignature,
+            };
+        }
+        const peek = renderer.beginSnapshotPeek(page);
+        if (!peek?.ok) {
+            return { ok: false, reason: peek?.reason ?? 'peekFailed' };
+        }
+        if (!this.#snapshotPeekSavedState && pendingSavedState) {
+            this.#snapshotPeekSavedState = pendingSavedState;
+        }
+        try {
+            const isFirstPageInSection = peek.page === 1;
+            const isSubscribed = body.getAttribute('data-mnb-subscription-is-active') === 'true'
+                || body.getAttribute('data-manabi-subscription-is-active') === 'true';
+            const previewValue = !isSubscribed && isFirstPageInSection ? 'true' : 'false';
+            if (body.getAttribute('data-mnb-ebook-subscription-preview-page') !== previewValue) {
+                body.setAttribute('data-mnb-ebook-subscription-preview-page', previewValue);
+            }
+            if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
+                body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
+            }
+            const peekVisible = this.#collectVisiblePageSegmentGeometry(doc, null, 'snapshot-peek', {
+                includeClientRects: false,
+                includeSegmentMetadata: true,
+                useOrderedDocumentWindow: true,
+            });
+            if ((peekVisible?.visibleSegments?.length ?? 0) > 0) {
+                hydrateVisibleTrackingStatusesForVisibleSegments(doc, peekVisible, 'snapshot-peek', {
+                    synchronous: true,
+                    adjacentSegmentCount: 90,
+                    allowPartialTrackedWords: true,
+                    retainHiddenEbookStatusClasses: true,
+                });
+            }
+            const refresh = doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                Boolean(simulatedNavHidden),
+                {
+                    source: 'snapshot-peek',
+                    suppressTransition: true,
+                }
+            );
+            if (
+                this.#snapshotPeekSavedTransitionSuppressed === null
+                && typeof refresh?.previousTransitionSuppressed === 'boolean'
+            ) {
+                this.#snapshotPeekSavedTransitionSuppressed = refresh.previousTransitionSuppressed;
+            }
+            if (
+                this.#snapshotPeekSavedState
+                && this.#snapshotPeekSavedState.previousTransitionSuppressed === null
+                && typeof this.#snapshotPeekSavedTransitionSuppressed === 'boolean'
+            ) {
+                this.#snapshotPeekSavedState.previousTransitionSuppressed = this.#snapshotPeekSavedTransitionSuppressed;
+            }
+            void doc.documentElement?.getBoundingClientRect?.();
+            void body.offsetHeight;
+        } catch (_error) {}
+        const docWin = doc.defaultView;
+        const waitForDocFrame = () => (
+            typeof docWin?.requestAnimationFrame === 'function'
+                ? new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        resolve();
+                    };
+                    const timer = setTimeout(done, 50);
+                    docWin.requestAnimationFrame(() => {
+                        clearTimeout(timer);
+                        done();
+                    });
+                })
+                : Promise.resolve()
+        );
+        for (let frame = 0; frame < 2; frame += 1) {
+            await waitForDocFrame();
+            await this.#waitForAnimationFrames(1);
+            if (
+                this.#closed
+                || this.#snapshotPeekGeneration !== generation
+                || this.view?.renderer !== renderer
+                || renderer.snapshotPeekActive !== true
+            ) {
+                return { ok: false, reason: 'aborted' };
+            }
+        }
+        await this.#waitForAnimationFrames(1);
+        if (
+            this.#closed
+            || this.#snapshotPeekGeneration !== generation
+            || this.view?.renderer !== renderer
+            || renderer.snapshotPeekActive !== true
+        ) {
+            return { ok: false, reason: 'aborted' };
+        }
+        return { ok: true, page: peek.page, totalPages: peek.totalPages };
+    }
+    async endSilentSnapshotPeek() {
+        const generation = ++this.#snapshotPeekGeneration;
+        const renderer = this.view?.renderer ?? null;
+        const saved = this.#snapshotPeekSavedState;
+        this.#snapshotPeekSavedState = null;
+        if (saved?.body) {
+            try {
+                if (saved.subPreviewMnb === null) {
+                    saved.body.removeAttribute('data-mnb-ebook-subscription-preview-page');
+                } else {
+                    saved.body.setAttribute('data-mnb-ebook-subscription-preview-page', saved.subPreviewMnb);
+                }
+                if (saved.subPreviewManabi === null) {
+                    saved.body.removeAttribute('data-manabi-ebook-subscription-preview-page');
+                } else {
+                    saved.body.setAttribute('data-manabi-ebook-subscription-preview-page', saved.subPreviewManabi);
+                }
+                saved.body.__manabiNavigationHiddenDueToScroll = saved.previousBodyNavHidden;
+                saved.body.__manabiPreviousNavigationHiddenDueToScroll = saved.previousBodyPrevNavHidden;
+                const docWin = saved.doc?.defaultView;
+                if (saved.savedVisibleTrackingSegments && docWin) {
+                    docWin.__manabiVisibleTrackingStatusSegments = saved.savedVisibleTrackingSegments;
+                }
+                if (saved.doc) {
+                    saved.doc.manabi_lastVisibleTrackingStatusHydrationSignature = saved.savedHydrationSignature;
+                    saved.doc.__manabiLastVisibleStatusHydrationRequestSignature = saved.savedParentHydrationRequestSignature;
+                }
+                docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(this.#liveNavigationHiddenState(), {
+                    source: 'snapshot-peek-restore',
+                    suppressTransition: true,
+                });
+            } catch (_error) {}
+        }
+        renderer?.endSnapshotPeek?.({ keepSuppressedUntilCleared: true });
+        // Keep tracking transitions suppressed across the 2-rAF paint fence while the opaque
+        // native curtain is still raised; restoring transition synchronously before paint lets
+        // WebKit coalesce style writes and animate a highlight fade-out after the curtain drops.
+        await this.#waitForAnimationFrames(2);
+        if (this.#snapshotPeekGeneration === generation || this.#closed) {
+            const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
+            this.#snapshotPeekSavedTransitionSuppressed = null;
+            if (!this.#closed && saved?.doc?.defaultView && typeof transitionToRestore === 'boolean') {
+                try {
+                    saved.doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState?.(
+                        this.#liveNavigationHiddenState(),
+                        {
+                            source: 'snapshot-peek-restore-flag',
+                            suppressTransition: transitionToRestore,
+                        }
+                    );
+                } catch (_error) {}
+            }
+            renderer?.finishSnapshotPeekSuppression?.();
+            const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
+            if (deferredInvalidation && !this.#closed) {
+                globalThis.__manabiDeferredEBookSlideInvalidation = null;
+                globalThis.manabiInvalidateEBookSlideSnapshots?.(
+                    deferredInvalidation.reason,
+                    deferredInvalidation.reschedule
+                );
+            }
+            const deferredTrackingRefreshReason = this.#deferredTrackingStatusRefreshReason;
+            if (deferredTrackingRefreshReason && !this.#closed) {
+                this.#deferredTrackingStatusRefreshReason = null;
+                void Promise.resolve(
+                    globalThis.manabiRefreshVisibleTrackingStatuses?.(deferredTrackingRefreshReason)
+                ).catch(() => {});
+            }
+        }
+        return { ok: true };
+    }
+    async waitForPendingNativeSlideRelocatePaint(timeoutMs = 400) {
+        const pending = this.#pendingNativeSlideRelocatePaintPromise;
+        if (!pending) return;
+        let timer = null;
+        try {
+            await Promise.race([
+                pending,
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, Math.max(0, Number(timeoutMs) || 0));
+                    timer?.unref?.();
+                }),
+            ]);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
         }
     }
     async #waitForAnimationFrames(count = 1) {
@@ -9530,6 +10386,14 @@ class Reader {
             this.#invalidateVisiblePageSegmentSnapshot('page-turn-swipe-intent');
         });
         this.#listen(this.view.renderer, 'pageturnpreviewend', () => {
+            this.#lastSlidePreviewEndedAtMs = Date.now();
+            globalThis.__manabiLastSlidePreviewEndedAtMs = this.#lastSlidePreviewEndedAtMs;
+            if (this.#slideCoverSuppressedLoadingIndicator) {
+                this.#slideCoverSuppressedLoadingIndicator = false;
+                if (rendererNavigationInFlight(this.view?.renderer)) {
+                    this.setLoadingIndicator(true, 'renderer.slideCoverReleasedWhileLoading');
+                }
+            }
             this.refreshNativeLookupHitTargets('slide-preview-ended');
         });
         this.#listen(this.view.renderer, 'pageturnerror', e => {
@@ -9553,14 +10417,15 @@ class Reader {
                 willLoadNewIndex: detail.willLoadNewIndex === true,
                 reason: detail.reason ?? null,
             });
+            this.#slideCoverSuppressedLoadingIndicator = false;
             if (detail.reason !== 'rendererNavigationSuperseded') {
                 this.setLoadingIndicator(false, 'renderer.goToFailed', { terminal: true });
             }
         })
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
-        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc, sameSection } }) => {
-            this.#prepareDocumentLayout(doc, 'slide-preview', { skipWhitespaceNormalization: sameSection === true });
+        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc } }) => {
+            this.#prepareDocumentLayout(doc, 'slide-preview', { skipWhitespaceNormalization: true });
         })
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
@@ -9906,6 +10771,10 @@ class Reader {
             return (dx * dx + dy * dy) <= (manabiSyntheticTouchMouseDistanceThreshold * manabiSyntheticTouchMouseDistanceThreshold);
         };
         const postNoElementNavigationTouchStart = (event, source, touchstartAtMs = Date.now()) => {
+            if (this.view?.renderer?.pageTurnPreviewActive === true
+                || (Date.now() - this.#lastSlidePreviewEndedAtMs) < 350) {
+                return;
+            }
             if (shouldSuppressMainDocumentSyntheticMouseBlankTap(event)) {
                 return;
             }
@@ -10217,7 +11086,7 @@ class Reader {
                         })
             this.#listen(this.view, 'show-annotation', e => {
                 const annotation = this.annotationsByValue.get(e.detail.value)
-                if (annotation.note) alert(annotation.note)
+                if (annotation?.note) alert(annotation.note)
                     })
         }
     }
@@ -11211,8 +12080,8 @@ class Reader {
             }
         }
     }
-    #settleInitialDisplayFromVisibleContent(reason = 'unspecified') {
-        if (this.initialDisplaySettled) {
+    #settleInitialDisplayFromVisibleContent(reason = 'unspecified', { allowAfterInitialSettle = false } = {}) {
+        if (!allowAfterInitialSettle && this.initialDisplaySettled) {
             return {
                 settled: true,
                 reason: 'already-settled',
@@ -11412,11 +12281,46 @@ class Reader {
             willLoadNewIndex: true,
         });
         if (this.view?.renderer?.pageTurnPreviewCovering !== true) {
+            this.#slideCoverSuppressedLoadingIndicator = false;
             this.setLoadingIndicator(true, 'renderer.goTo');
+        } else {
+            this.#slideCoverSuppressedLoadingIndicator = true;
         }
     }
-    async #onDidDisplay({}) {
-        if (this.#closed) return;
+    async #onDidDisplay(event = {}) {
+        this.#slideCoverSuppressedLoadingIndicator = false;
+        let resolveCoverSettle = null;
+        let coverSettleTimeout = null;
+        let coverSettleDeferred = false;
+        const coverSettlePromise = typeof event?.detail?.waitUntil === 'function'
+            ? new Promise(resolve => { resolveCoverSettle = resolve; })
+            : null;
+        if (coverSettlePromise) {
+            event.detail.waitUntil(coverSettlePromise);
+        }
+        const finishCoverSettle = () => {
+            if (coverSettleTimeout !== null) {
+                clearTimeout(coverSettleTimeout);
+                coverSettleTimeout = null;
+            }
+            if (resolveCoverSettle) {
+                const done = resolveCoverSettle;
+                resolveCoverSettle = null;
+                done();
+            }
+        };
+        const armDeferredCoverSettle = () => {
+            if (!coverSettlePromise || !resolveCoverSettle) return;
+            coverSettleDeferred = true;
+            if (coverSettleTimeout === null) {
+                coverSettleTimeout = setTimeout(() => {
+                    coverSettleTimeout = null;
+                    finishCoverSettle();
+                }, MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS);
+            }
+        };
+        if (this.#closed) { finishCoverSettle(); return; }
+        try {
         const lifecycleGeneration = this.#lifecycleGeneration;
         const renderer = this.view?.renderer ?? null;
         // Font/layout refreshes retire geometry, not the physical display. Its
@@ -11437,6 +12341,7 @@ class Reader {
         if (shouldSkipSameIndexDidDisplay) {
             this.sameIndexGoToDidDisplaySkips = Math.max(0, (this.sameIndexGoToDidDisplaySkips || 0) - 1);
             this.#resolveInitialDisplaySettled('didDisplay.skipSameIndex');
+            finishCoverSettle();
             return;
         }
         let initialSettleResult = null;
@@ -11468,6 +12373,9 @@ class Reader {
                         ? 'initial-settle-stable'
                         : 'post-frame-settle-disabled',
                 };
+            }
+            if (coverSettlePromise) {
+                await this.#waitForAnimationFrames(1);
             }
         } catch (error) {
             postFrameSettleResult = {
@@ -11508,12 +12416,24 @@ class Reader {
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        const hasPendingVisibleImage = didDisplayVisibleContentState?.hasPendingVisibleImage === true;
+        const hasPendingVisibleSVGImage = didDisplayVisibleContentState?.hasPendingVisibleSVGImage === true;
+        let attachedVisibleMediaObserver = false;
         const settleAfterHTMLImage = () => {
             let recoveryPaintFrameScheduled = false;
             const settleAtFrame = () => {
-                if (!isCurrentDidDisplay()) return;
-                const settled = this.#settleInitialDisplayFromVisibleContent('didDisplay.visible-image-settled');
-                if (!isCurrentDidDisplay()) return;
+                if (!isCurrentDidDisplay()) {
+                    finishCoverSettle();
+                    return;
+                }
+                const settled = this.#settleInitialDisplayFromVisibleContent(
+                    'didDisplay.visible-image-settled',
+                    { allowAfterInitialSettle: true }
+                );
+                if (!isCurrentDidDisplay()) {
+                    finishCoverSettle();
+                    return;
+                }
                 if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
                     recoveryPaintFrameScheduled = true;
                     displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
@@ -11524,14 +12444,17 @@ class Reader {
                     this.setLoadingIndicator(false, 'didDisplay.visible-image-settled', { paintCommitted: true });
                     markReaderRenderReady('didDisplay.visible-image-settled');
                 }
+                finishCoverSettle();
+                this.#postNativeSlideStateReady('didDisplay.visible-image-settled');
             };
             displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
         };
-        if (didDisplayVisibleContentState?.hasPendingVisibleImage === true) {
+        if (hasPendingVisibleImage) {
             for (const image of displayDocument?.querySelectorAll?.('img') || []) {
                 if (image.complete && (
                     image.naturalWidth > 0 || image.hasAttribute('src') || image.hasAttribute('srcset')
                 )) continue;
+                attachedVisibleMediaObserver = true;
                 const onImageSettled = () => {
                     image.removeEventListener('load', onImageSettled);
                     image.removeEventListener('error', onImageSettled);
@@ -11542,19 +12465,30 @@ class Reader {
             }
         } else if (didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
             && didDisplayVisibleContentState.hasVisibleRecovery !== true) {
+            armDeferredCoverSettle();
             settleAfterHTMLImage();
         }
-        if (didDisplayVisibleContentState?.hasPendingVisibleSVGImage === true) {
+        if (hasPendingVisibleSVGImage) {
             for (const image of didDisplayVisibleContentState.visibleSVGImagesToObserve || []) {
+                attachedVisibleMediaObserver = true;
                 let expectedResourceKey = visibleSVGImageResourceKey(image);
                 const readiness = displayDocument.defaultView?.__manabiSVGImageReadiness;
                 let completionScheduled = false;
                 const settleAfterSVGImage = (reason = 'didDisplay.visible-svg-image-settled') => {
                     let recoveryPaintFrameScheduled = false;
                     const settleAtFrame = () => {
-                        if (!isCurrentDidDisplay()) return;
-                        const settled = this.#settleInitialDisplayFromVisibleContent(reason);
-                        if (!isCurrentDidDisplay()) return;
+                        if (!isCurrentDidDisplay()) {
+                            finishCoverSettle();
+                            return;
+                        }
+                        const settled = this.#settleInitialDisplayFromVisibleContent(
+                            reason,
+                            { allowAfterInitialSettle: true }
+                        );
+                        if (!isCurrentDidDisplay()) {
+                            finishCoverSettle();
+                            return;
+                        }
                         if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
                             recoveryPaintFrameScheduled = true;
                             displayDocument.defaultView?.requestAnimationFrame?.(settleAtFrame);
@@ -11565,6 +12499,8 @@ class Reader {
                             this.setLoadingIndicator(false, reason, { paintCommitted: true });
                             markReaderRenderReady(reason);
                         }
+                        finishCoverSettle();
+                        this.#postNativeSlideStateReady(reason);
                     };
                     displayDocument.defaultView?.requestAnimationFrame?.(settleAtFrame);
                 };
@@ -11656,19 +12592,27 @@ class Reader {
                     displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
                     continue;
                 }
+                const cleanupDisplayedResourceListeners = () => {
+                    image.removeEventListener('load', handleDisplayedResource);
+                    image.removeEventListener('error', handleDisplayedResource);
+                };
                 const handleDisplayedResource = (event) => {
                     if (event.isTrusted !== true) return;
                     const href = visibleSVGImageResourceKey(image);
                     if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
                     const settled = revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
-                    if (settled && event.type === 'load') {
-                        image.removeEventListener('load', handleDisplayedResource);
-                        image.removeEventListener('error', handleDisplayedResource);
+                    if (settled) {
+                        cleanupDisplayedResourceListeners();
                     }
                 };
                 image.addEventListener('load', handleDisplayedResource);
                 image.addEventListener('error', handleDisplayedResource);
+                displayDocument.defaultView?.addEventListener?.('pagehide', cleanupDisplayedResourceListeners, { once: true });
             }
+        }
+        const hasPendingVisibleMedia = (hasPendingVisibleImage || hasPendingVisibleSVGImage) && attachedVisibleMediaObserver;
+        if (hasPendingVisibleMedia) {
+            armDeferredCoverSettle();
         }
         // Keep the loading cover up through the first paint opportunity after the
         // final paginator settle. Large books can spend another frame (or several
@@ -11734,8 +12678,40 @@ class Reader {
         if (hasRenderableContent) {
             this.#resolveInitialDisplaySettled('didDisplay.loading-cleared');
             this.#resolveDisplaySettledWaiters('didDisplay.loading-cleared');
+            if (!hasPendingVisibleMedia) {
+                finishCoverSettle();
+            }
         } else {
             this.#resolveDisplaySettledWaiters('didDisplay.no-visible-text');
+            const hasTerminalMediaFailure =
+                didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+                || didDisplayVisibleContentState?.hasTerminalVisibleSVGFailure === true;
+            if (!hasPendingVisibleMedia && !hasTerminalMediaFailure) {
+                armDeferredCoverSettle();
+                void this.#waitForAnimationFrames(2).then(() => {
+                    if (!isCurrentDidDisplay()) {
+                        finishCoverSettle();
+                        return;
+                    }
+                    sampleCurrentDisplay();
+                    if (!isCurrentDidDisplay()) {
+                        finishCoverSettle();
+                        return;
+                    }
+                    if (
+                        didDisplayVisibleContentState?.hasPendingVisibleImage !== true
+                        && didDisplayVisibleContentState?.hasPendingVisibleSVGImage !== true
+                        && didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure !== true
+                        && didDisplayVisibleContentState?.hasTerminalVisibleSVGFailure !== true
+                    ) {
+                        this.setLoadingIndicator(false, 'didDisplay.settledEmptySectionFallback', { paintCommitted: true });
+                        markReaderRenderReady('didDisplay.settledEmptySectionFallback');
+                        this.#resolveInitialDisplaySettled('didDisplay.settledEmptySectionFallback');
+                    }
+                    finishCoverSettle();
+                    this.#postNativeSlideStateReady('didDisplay.settledEmptySectionFallback');
+                });
+            }
         }
         if (!isCurrentDidDisplay()) return;
         if (hasRenderableContent) {
@@ -11760,6 +12736,12 @@ class Reader {
         }
         this.#applyHideNavigationDueToScrollToBookContent(this.navHUD?.hideNavigationDueToScroll === true, 'reader.didDisplay');
         this.#scheduleInitialPaginatorSettle('did-display');
+        this.#postNativeSlideStateReady('didDisplay');
+        } finally {
+            if (!coverSettleDeferred) {
+                finishCoverSettle();
+            }
+        }
     }
     #prepareDocumentLayout(doc, reason, { skipWhitespaceNormalization = false } = {}) {
         applyLayoutSettingsToEbookDocument(doc);
@@ -11772,6 +12754,18 @@ class Reader {
         // content. Running visible-segment sampling here forces layout, finds no
         // candidates, and cannot safely clear loading. The didDisplay path performs
         // the real visible-content pass after render.
+        // Same-section slide previews clone the already-styled live chapter.
+        // Never invoke broadcast helpers that also iterate getContents() and
+        // touch the live document while preview.observer is watching it.
+        if (reason === 'slide-preview') {
+            try {
+                const sourceFontStyle = document.getElementById('mnb-custom-fonts-inline');
+                if (sourceFontStyle && doc) {
+                    forwardCustomReaderFontStyleToDocuments(sourceFontStyle, [doc], reason);
+                }
+            } catch {}
+            return;
+        }
         try {
             window.manabiForwardReaderFontToEbookDocuments?.(reason, doc);
         } catch {
@@ -11873,6 +12867,11 @@ class Reader {
                 return null;
             };
             const postContentDocumentBlankPointerTap = (event, source, touchstartAtMs = Date.now()) => {
+                if (this.view?.renderer?.pageTurnPreviewActive === true
+                    || (Date.now() - this.#lastSlidePreviewEndedAtMs) < 350
+                    || (Date.now() - (doc.__manabiBlankTouchEndHandledAtMs || 0)) < 150) {
+                    return;
+                }
                 const target = event.target;
                 const targetElement = target?.nodeType === 1 ? target : target?.parentElement;
                 const excludedTarget = targetElement?.closest?.('a, button, input, textarea, select, [role="button"], [contenteditable="true"], m-m, m-s, m-t, .m-m, .m-sentence, ruby, rt');
@@ -11896,6 +12895,9 @@ class Reader {
                 ].join(':');
                 if (doc.__manabiLastBlankPointerPostKey !== eventKey) {
                     doc.__manabiLastBlankPointerPostKey = eventKey;
+                    if (event.type === 'touchend') {
+                        doc.__manabiBlankTouchEndHandledAtMs = Date.now();
+                    }
                     const ebookNavigationHidden =
                         globalThis.reader?.navHUD?.hideNavigationDueToScroll === true
                         || doc?.body?.__manabiNavigationHiddenDueToScroll === true
@@ -12273,6 +13275,9 @@ class Reader {
             currentDocumentURL,
             currentSectionIndex,
         });
+        if (this.view?.renderer?.snapshotPeekActive === true) {
+            return;
+        }
         if (this.bookEndcap?.visible) {
             globalThis.__manabiRestoreDebugLog?.('ebook.updateReadingProgress.rejected', { stage: 'endcap' });
             return;
@@ -12318,7 +13323,7 @@ class Reader {
     async #onRelocate({
         detail
     }) {
-        if (this.#closed) return;
+        if (this.#closed || this.view?.renderer?.snapshotPeekActive === true) return;
         this.#confirmedTurnAwaitingChapter = null;
         const producerOwner = this.#captureProducerEvidence();
         this.bookReadingRuntime?.updateLocation(true);
@@ -12370,9 +13375,10 @@ class Reader {
             markerReason = 'visible-targets',
         } = {}) => {
             const isPageRelocate = reason === 'page';
+            const isSlidePageTurn = this.view?.renderer?.getAttribute?.('page-turn') === 'slide';
             const pageTurnHydrationOptions = {
                 synchronous: hydrateSynchronously === null ? !isPageRelocate : hydrateSynchronously === true,
-                adjacentSegmentCount: 0,
+                adjacentSegmentCount: isSlidePageTurn ? 90 : 0,
                 allowPartialTrackedWords: isPageRelocate,
                 // The relocated visible page is hydrated in the transition's
                 // previous state before commit. Retaining older pages only
@@ -12523,10 +13529,32 @@ class Reader {
         } else {
             collectRelocatedVisibleTargets();
         }
+        const isNativeSlideCommit = this.view?.renderer?.nativeSlideCommitActive === true;
+        let releaseNativeSlidePaintGate = null;
+        let handedOffNativeSlidePaintGate = false;
+        if (isNativeSlideCommit) {
+            let resolveGate = null;
+            const gatePromise = new Promise((resolve) => {
+                resolveGate = resolve;
+            });
+            this.#pendingNativeSlideRelocatePaintPromise = gatePromise;
+            releaseNativeSlidePaintGate = () => {
+                if (this.#pendingNativeSlideRelocatePaintPromise === gatePromise) {
+                    this.#pendingNativeSlideRelocatePaintPromise = null;
+                }
+                if (resolveGate) {
+                    const done = resolveGate;
+                    resolveGate = null;
+                    done();
+                }
+            };
+        }
+        let relocatedDocument = null;
+        try {
         await this.navHUD?.handleRelocate(detail);
         if (!isCurrentRelocate()) return;
         const relocatedContent = getPrimaryRendererContent(this.view?.renderer);
-        const relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
+        relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
         if (isDocumentLike(relocatedDocument)) {
             const relocatedState = visibleRenderableContentStateForDocument(
                 relocatedDocument, relocatedVisibleSegmentsResult, this
@@ -12549,7 +13577,65 @@ class Reader {
                 removeSVGImageFailureRecovery(relocatedDocument);
             }
         }
-        if (shouldDeferVisibleTargetCollection) {
+        if (shouldDeferVisibleTargetCollection && isNativeSlideCommit) {
+            if (!postedPageTurnDisplayReady) {
+                postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
+                postedPageTurnDisplayReady = true;
+            }
+            // The native slide overlay opaquely covers the viewport during commit, and same-section
+            // neighbor snapshots already show the destination page's final navigation-visibility state.
+            // Hydrate synchronously at the final state with transitions suppressed and hold reveal for
+            // 2 rAFs so neither backward turns nor cross-chapter landings flash the prior state.
+            const doc = relocatedDocument;
+            const body = doc?.body ?? null;
+            const docWin = doc?.defaultView ?? null;
+            const nextHiddenValue = this.#liveNavigationHiddenState();
+            if (body) {
+                body.__manabiPendingEbookNavigationTransition = null;
+                body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+                body.__manabiNavigationHiddenDueToScroll = nextHiddenValue;
+            }
+            const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+            });
+            const previousTransitionSuppressed = typeof preRefresh?.previousTransitionSuppressed === 'boolean'
+                ? preRefresh.previousTransitionSuppressed
+                : null;
+            const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null;
+            collectRelocatedVisibleTargets({
+                postLookupTargets: needsDeferredLookupTargetPost,
+                hydrateStatuses: true,
+                hydrateSynchronously: true,
+                markerReason: 'visible-targets',
+            });
+            docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.post-hydrate.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+            });
+            handedOffNativeSlidePaintGate = true;
+            void this.#waitForAnimationFrames(2).then(() => {
+                if (
+                    !this.#closed
+                    && relocateVisibleTargetGeneration === this.visiblePageCollectionGeneration
+                    && this.view?.renderer?.snapshotPeekActive !== true
+                    && typeof previousTransitionSuppressed === 'boolean'
+                ) {
+                    docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                        this.#liveNavigationHiddenState(),
+                        {
+                            source: `native-slide-commit.restore-flag.${reason ?? 'unknown'}`,
+                            suppressTransition: previousTransitionSuppressed,
+                        }
+                    );
+                }
+                if (!this.#closed) {
+                    this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
+                }
+            }).finally(() => {
+                releaseNativeSlidePaintGate?.();
+            });
+        } else if (shouldDeferVisibleTargetCollection) {
             if (!postedPageTurnDisplayReady) {
                 postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
                 postedPageTurnDisplayReady = true;
@@ -12610,10 +13696,53 @@ class Reader {
                 if (transitionStage?.staged === true) {
                     doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(transitionStage.token);
                 }
+                if (body && typeof nextHiddenValue === 'boolean') {
+                    body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+                }
                 if (body?.__manabiPendingEbookNavigationTransition === pendingNavigationTransition) {
                     body.__manabiPendingEbookNavigationTransition = null;
                 }
+                this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
             });
+        } else if (isDocumentLike(relocatedDocument) && relocatedDocument.body) {
+            const liveHidden = this.#liveNavigationHiddenState();
+            relocatedDocument.body.__manabiPendingEbookNavigationTransition = null;
+            relocatedDocument.body.__manabiPreviousNavigationHiddenDueToScroll = liveHidden;
+            if (isNativeSlideCommit) {
+                const docWin = relocatedDocument.defaultView ?? null;
+                const snapRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
+                    source: `native-slide-commit.non-page.${reason ?? 'unknown'}`,
+                    suppressTransition: true,
+                });
+                const previousTransitionSuppressed = typeof snapRefresh?.previousTransitionSuppressed === 'boolean'
+                    ? snapRefresh.previousTransitionSuppressed
+                    : null;
+                if ((snapRefresh?.mutatedCount ?? 0) > 0 && typeof previousTransitionSuppressed === 'boolean') {
+                    handedOffNativeSlidePaintGate = true;
+                    void this.#waitForAnimationFrames(2).then(() => {
+                        if (
+                            !this.#closed
+                            && relocateVisibleTargetGeneration === this.visiblePageCollectionGeneration
+                            && this.view?.renderer?.snapshotPeekActive !== true
+                        ) {
+                            docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                                this.#liveNavigationHiddenState(),
+                                {
+                                    source: `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`,
+                                    suppressTransition: previousTransitionSuppressed,
+                                }
+                            );
+                        }
+                    }).finally(() => {
+                        releaseNativeSlidePaintGate?.();
+                    });
+                }
+            }
+        }
+        } finally {
+            if (!handedOffNativeSlidePaintGate) {
+                releaseNativeSlidePaintGate?.();
+            }
         }
         await this.clearLoadingForRelocatedVisibleContent?.(reason ?? 'relocate', relocatedVisibleSegmentsResult);
         if (!isCurrentRelocate()) return;
@@ -12855,6 +13984,7 @@ class Reader {
                 percentButton.disabled = true;
             }
         }
+        this.#postNativeSlideStateReady(`relocate:${reason ?? 'unknown'}`);
     }
 
     async #onNavButtonClick(e) {
@@ -12963,10 +14093,16 @@ function applyViewerPageTurnStyle(view, style) {
     // Fixed layout/cache warmers can decline Slide. Only expand paper for a
     // renderer that actually enabled it, including after a new book is opened.
     const slideEnabled = view?.renderer?.getAttribute('page-turn') === 'slide';
+    const nativeSlideEnabled = slideEnabled && Boolean(globalThis.webkit?.messageHandlers?.ebookSlideController);
     view?.toggleAttribute('data-slide-pages', slideEnabled);
+    view?.toggleAttribute('data-native-slide', nativeSlideEnabled);
     document.body?.toggleAttribute?.('data-slide-pages', slideEnabled);
+    document.body?.toggleAttribute?.('data-native-slide', nativeSlideEnabled);
     if (slideEnabled) {
         document.dispatchEvent(new Event('resetSideNavChevrons'));
+        globalThis.reader?.notifyNativeSlideStateReady?.('pageTurnStyleSlide');
+    } else {
+        window.manabiInvalidateEBookSlideSnapshots?.('pageTurnStyleInstant', false);
     }
 }
 
@@ -13252,9 +14388,7 @@ window.loadEBook = ({
     if (url) {
         globalThis.manabiLoadEBookLastState = 'source-start';
         const sourcePromise = ebookSource
-            ? Promise.resolve(ebookSource).then((source) => {
-                return source;
-            })
+            ? Promise.resolve(ebookSource)
             : fetch(url, {
                 headers: {
                     "IS-SWIFTUIWEBVIEW-VIEWER-FILE-REQUEST": "true",

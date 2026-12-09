@@ -847,6 +847,26 @@ export class NavigationHUD {
         const pagesLeftLabel = this.lastPagesLeftLabel || '';
         const relocateBackEnabled = this._relocateButtonEnabled('back');
         const relocateForwardEnabled = this._relocateButtonEnabled('forward');
+        const isLoading = document.body?.classList?.contains?.('loading') === true;
+        const lookupPresented = document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true';
+        const hasLoadedBookLocation = Boolean(
+            this.lastRelocateDetail
+            || (Array.isArray(this.navContext?.sections) && this.navContext.sections.length > 0)
+        );
+        const btnScrollLeft = document.getElementById('btn-scroll-left');
+        const btnScrollRight = document.getElementById('btn-scroll-right');
+        const canGoLeft = !isLoading
+            && !lookupPresented
+            && hasLoadedBookLocation
+            && Boolean(btnScrollLeft)
+            && !btnScrollLeft.disabled
+            && !btnScrollLeft.hidden;
+        const canGoRight = !isLoading
+            && !lookupPresented
+            && hasLoadedBookLocation
+            && Boolean(btnScrollRight)
+            && !btnScrollRight.disabled
+            && !btnScrollRight.hidden;
         const pageSnapshot = this.nativeOverlayPageSnapshot || this.rendererPageSnapshot || null;
         const currentPageNumber = typeof pageSnapshot?.current === 'number'
             ? pageSnapshot.current
@@ -864,6 +884,8 @@ export class NavigationHUD {
                 pagesLeftLabel,
                 relocateBackEnabled,
                 relocateForwardEnabled,
+                canGoLeft,
+                canGoRight,
                 currentPageNumber,
                 totalPages,
                 source,
@@ -1189,7 +1211,7 @@ export class NavigationHUD {
                 };
             }
             const showingCompletion = this.navContext?.showingFinish || this.navContext?.showingRestart;
-            if (this.hideNavigationDueToScroll || showingCompletion) {
+            if (showingCompletion) {
                 this._updateTitleLocationLabel({
                     pagesLeftVisible: false,
                     pagesLeftLabel: '',
@@ -1205,9 +1227,15 @@ export class NavigationHUD {
                 });
                 return;
             }
+            const hasValidTerminalPageNumbers =
+                Number.isFinite(result?.currentPageNumber)
+                && Number.isFinite(result?.totalPages)
+                && result.totalPages > 0;
             if (!pagesLeft || pagesLeft <= 0) {
-                this.lastTerminalPagesLeftSection = sectionResolution.index;
-                this.lastTerminalPagesLeftPageNumber = result?.currentPageNumber ?? null;
+                if (hasValidTerminalPageNumbers && result.currentPageNumber >= result.totalPages) {
+                    this.lastTerminalPagesLeftSection = sectionResolution.index;
+                    this.lastTerminalPagesLeftPageNumber = result.currentPageNumber;
+                }
                 this._updateTitleLocationLabel({
                     pagesLeftVisible: false,
                     pagesLeftLabel: '',
@@ -1221,9 +1249,12 @@ export class NavigationHUD {
                 && this.lastRelocateDetail.pageTurnDirection.toLowerCase() === 'backward';
             const movedBeforeTerminalPage =
                 this.lastTerminalPagesLeftSection === sectionResolution.index
-                && typeof this.lastTerminalPagesLeftPageNumber === 'number'
-                && typeof result?.currentPageNumber === 'number'
-                && result.currentPageNumber < this.lastTerminalPagesLeftPageNumber;
+                && hasValidTerminalPageNumbers
+                && (
+                    (typeof this.lastTerminalPagesLeftPageNumber === 'number'
+                        && result.currentPageNumber < this.lastTerminalPagesLeftPageNumber)
+                    || result.currentPageNumber < result.totalPages
+                );
             if (
                 this.lastTerminalPagesLeftSection === sectionResolution.index
                 && !isExplicitBackwardRelocate
@@ -1249,7 +1280,7 @@ export class NavigationHUD {
                 ? `1 page left in ${progressScope}`
                 : `${pagesLeft} pages left in ${progressScope}`;
             this._updateTitleLocationLabel({
-                pagesLeftVisible: true,
+                pagesLeftVisible: !this.hideNavigationDueToScroll,
                 pagesLeftLabel: label,
                 source,
             });

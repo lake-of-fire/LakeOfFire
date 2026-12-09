@@ -1238,15 +1238,162 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         playbackFailure = nil
         playbackSource = .recordedAudio
         autoplayRequestToken = nil
+        cancelLookupRecordedAudioSuspension()
+        cancelLookupAITTSSuspension()
         cancelReadAloudPreparation()
         stopAITTSPlayback(clearQueue: true)
     }
 }
 
-@MainActor
-extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegate {
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-        guard let index = ttsUtteranceObjectIdentifierToIndex[ObjectIdentifier(utterance)],
+private final class SpeechUtteranceLifetimeBox: @unchecked Sendable {
+    let utterance: AVSpeechUtterance
+    init(_ utterance: AVSpeechUtterance) {
+        self.utterance = utterance
+    }
+}
+
+extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerDidStart(utterance: utterance)
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let textLength = utterance.speechString.count
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerDidStart(key: key, textLength: textLength)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerWillSpeakRange(characterRange, key: ObjectIdentifier(utterance))
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerWillSpeakRange(characterRange, key: key)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerDidPause(key: ObjectIdentifier(utterance))
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerDidPause(key: key)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerDidContinue(key: ObjectIdentifier(utterance))
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerDidContinue(key: key)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerDidFinish(
+                    key: ObjectIdentifier(utterance),
+                    utf16Count: utterance.speechString.utf16.count,
+                    synthesizerIsSpeaking: synthesizer.isSpeaking
+                )
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let utf16Count = utterance.speechString.utf16.count
+            let isSpeaking = synthesizer.isSpeaking
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerDidFinish(
+                            key: key,
+                            utf16Count: utf16Count,
+                            synthesizerIsSpeaking: isSpeaking
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handleSpeechSynthesizerDidCancel(
+                    key: ObjectIdentifier(utterance),
+                    synthesizerIsSpeaking: synthesizer.isSpeaking
+                )
+            }
+        } else {
+            let key = ObjectIdentifier(utterance)
+            let isSpeaking = synthesizer.isSpeaking
+            let utteranceBox = SpeechUtteranceLifetimeBox(utterance)
+            DispatchQueue.main.async { [weak self] in
+                withExtendedLifetime(utteranceBox) {
+                    MainActor.assumeIsolated {
+                        self?.handleSpeechSynthesizerDidCancel(
+                            key: key,
+                            synthesizerIsSpeaking: isSpeaking
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func handleSpeechSynthesizerDidStart(utterance: AVSpeechUtterance) {
+        handleSpeechSynthesizerDidStart(
+            key: ObjectIdentifier(utterance),
+            textLength: utterance.speechString.count
+        )
+    }
+
+    @MainActor
+    private func handleSpeechSynthesizerDidStart(key: ObjectIdentifier, textLength: Int) {
+        guard let index = ttsUtteranceObjectIdentifierToIndex[key],
               readAloudAudioSessionLease != nil else { return }
         ttsCurrentUtteranceIndex = index
         ttsCurrentCharacterRange = nil
@@ -1259,16 +1406,13 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
         mediaDebugPrint(
             "# READALOUD ai.delegate.didStart",
             "index=\(index)",
-            "textLength=\(utterance.speechString.count)"
+            "textLength=\(textLength)"
         )
     }
 
-    public func speechSynthesizer(
-        _ synthesizer: AVSpeechSynthesizer,
-        willSpeakRangeOfSpeechString characterRange: NSRange,
-        utterance: AVSpeechUtterance
-    ) {
-        guard let index = ttsUtteranceObjectIdentifierToIndex[ObjectIdentifier(utterance)],
+    @MainActor
+    private func handleSpeechSynthesizerWillSpeakRange(_ characterRange: NSRange, key: ObjectIdentifier) {
+        guard let index = ttsUtteranceObjectIdentifierToIndex[key],
               readAloudAudioSessionLease != nil else { return }
         ttsCurrentUtteranceIndex = index
         ttsCurrentCharacterRange = characterRange
@@ -1279,22 +1423,29 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
         updateAITTSProgress()
     }
 
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
-        guard ttsUtteranceObjectIdentifierToIndex[ObjectIdentifier(utterance)] != nil else { return }
+    @MainActor
+    private func handleSpeechSynthesizerDidPause(key: ObjectIdentifier) {
+        guard ttsUtteranceObjectIdentifierToIndex[key] != nil,
+              readAloudAudioSessionLease == nil || readAloudController.isPaused else { return }
         isPlaying = false
         mediaDebugPrint("# READALOUD ai.delegate.didPause")
     }
 
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
-        guard ttsUtteranceObjectIdentifierToIndex[ObjectIdentifier(utterance)] != nil,
+    @MainActor
+    private func handleSpeechSynthesizerDidContinue(key: ObjectIdentifier) {
+        guard ttsUtteranceObjectIdentifierToIndex[key] != nil,
               readAloudAudioSessionLease != nil else { return }
         isPlaying = true
         registerPlaybackStart(contentKey: currentContentKey, contentLoadID: currentContentLoadID)
         mediaDebugPrint("# READALOUD ai.delegate.didContinue")
     }
 
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let key = ObjectIdentifier(utterance)
+    @MainActor
+    private func handleSpeechSynthesizerDidFinish(
+        key: ObjectIdentifier,
+        utf16Count: Int,
+        synthesizerIsSpeaking: Bool
+    ) {
         guard let index = ttsUtteranceObjectIdentifierToIndex[key] else { return }
         guard let lease = readAloudAudioSessionLease else {
             // The native queue consumed an utterance that the logical cursor
@@ -1306,7 +1457,7 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
         if index >= (ttsUtterances.count - 1) {
             shouldResumeAITTSAfterAudioInterruption = false
             ttsCurrentUtteranceIndex = max(ttsUtterances.count - 1, 0)
-            ttsCurrentCharacterRange = NSRange(location: utterance.speechString.utf16.count, length: 0)
+            ttsCurrentCharacterRange = NSRange(location: utf16Count, length: 0)
             updateAITTSProgress(forceEndOfUtterance: true)
             isPlaying = false
             deactivateReadAloudAudioSession()
@@ -1336,12 +1487,15 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
             "# READALOUD ai.delegate.didFinish",
             "index=\(index)",
             "remainingQueued=\(ttsUtteranceObjectIdentifierToIndex.count)",
-            "isSpeaking=\(synthesizer.isSpeaking)"
+            "isSpeaking=\(synthesizerIsSpeaking)"
         )
     }
 
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let key = ObjectIdentifier(utterance)
+    @MainActor
+    private func handleSpeechSynthesizerDidCancel(
+        key: ObjectIdentifier,
+        synthesizerIsSpeaking: Bool
+    ) {
         guard ttsUtteranceObjectIdentifierToIndex[key] != nil else {
             return
         }
@@ -1364,7 +1518,7 @@ extension ReaderMediaPlayerViewModel: @preconcurrency AVSpeechSynthesizerDelegat
         mediaDebugPrint(
             "# READALOUD ai.delegate.didCancel",
             "remainingQueued=\(ttsUtteranceObjectIdentifierToIndex.count)",
-            "isSpeaking=\(synthesizer.isSpeaking)"
+            "isSpeaking=\(synthesizerIsSpeaking)"
         )
     }
 }

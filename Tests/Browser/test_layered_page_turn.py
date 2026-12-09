@@ -431,8 +431,8 @@ class LayeredPageTurnTests(unittest.TestCase):
                     }""", progress)
                     sign = 1 if rtl else -1
                     self.assertAlmostEqual(pose['current'], sign * width * progress, delta=.1)
-                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .15 * (1-progress), delta=.1)
-                    self.assertAlmostEqual(pose['shade'], .24 * (1-progress), delta=.001)
+                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .35 * (1-progress), delta=.1)
+                    self.assertAlmostEqual(pose['shade'], .35 * (1-progress), delta=.001)
                     self.assertTrue(pose['inert'])
                     self.assertEqual(pose['sandbox'], 'allow-same-origin')
                     self.assertTrue(pose['sameDocument'])
@@ -523,8 +523,8 @@ class LayeredPageTurnTests(unittest.TestCase):
                     self.assertTrue(pose['hasSpinner'])
                     self.assertEqual(pose['bladeCount'], 8)
                     self.assertAlmostEqual(pose['current'], sign * width * progress, delta=.1)
-                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .15 * (1 - progress), delta=.1)
-                    self.assertAlmostEqual(pose['shade'], .24 * (1 - progress), delta=.001)
+                    self.assertAlmostEqual(pose['neighbor'], -sign * width * .35 * (1 - progress), delta=.1)
+                    self.assertAlmostEqual(pose['shade'], .35 * (1 - progress), delta=.001)
                     self.assertTrue(pose['inert'])
                     self.assertEqual(pose['frameCount'], 1)
                     self.assertEqual(pose['neighborLoads'], 0)
@@ -622,15 +622,22 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.make_multipage_current_section(page)
         page.evaluate("""() => {
             const doc = paginator.getContents()[0].doc;
-            doc.head.insertAdjacentHTML('beforeend', '<script>parent.previewScriptExecuted=true</script>');
+            const parsed = new DOMParser().parseFromString(
+                '<!doctype html><html><head><script>parent.previewScriptExecuted=true</script></head></html>',
+                'text/html'
+            );
+            doc.head.append(doc.importNode(parsed.querySelector('script'), true));
             doc.body.setAttribute('onload', 'parent.previewHandlerExecuted=true');
         }""")
         self.prepare(page)
-        page.evaluate("""() => {
+        script_count = page.evaluate("""() => {
             const doc = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe').contentDocument;
             doc.body.dispatchEvent(new Event('load'));
+            const count = doc.querySelectorAll('script').length;
             turn.cancel();
+            return count;
         }""")
+        self.assertEqual(script_count, 0)
         self.assertFalse(page.evaluate('!!window.previewScriptExecuted || !!window.previewHandlerExecuted'))
 
     def test_source_mutation_during_preparation_is_not_cached_for_the_next_drag(self):
@@ -977,7 +984,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             return {shade:Number(getComputedStyle(root.querySelector('#top:not(.mnb-slide-sheet) > .mnb-slide-shade')).opacity),
                 previousOnTop:Number(root.querySelector('.mnb-slide-sheet').style.zIndex)};
         }""")
-        self.assertAlmostEqual(pose['shade'], .12, delta=.001)
+        self.assertAlmostEqual(pose['shade'], .175, delta=.001)
         self.assertEqual(pose['previousOnTop'], 2)
         page.evaluate('turn.cancel()')
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
@@ -1347,42 +1354,54 @@ class LayeredPageTurnTests(unittest.TestCase):
         result = page.evaluate("""async () => {
             const paginator = view.renderer;
             paginator.setPageTurnStyle('slide');
+            const doc = paginator.getContents()[0].doc;
+            const originalGetElements = doc.getElementsByTagName.bind(doc);
             const before = await paginator.pageMetrics();
             const errors = [];
             paginator.addEventListener('pageturnerror', e => errors.push(e.detail?.message));
-            const failOnce = () => { throw new Error('Same-section preview hook failed'); };
-            paginator.addEventListener('pageturnpreviewload', failOnce, { once: true });
-            const cancelledTurn = await paginator.preparePageTurn(1);
-            const fallbackInstant = cancelledTurn?.instant === true;
-            cancelledTurn.cancel();
-            const movedAfterCancel = await cancelledTurn.commit({allowBookEndcap:false});
-
-            let replacement;
-            paginator.addEventListener('pageturnerror', () => {
-                replacement = paginator.preparePageTurn(1);
-            }, { once: true });
-            paginator.addEventListener('pageturnpreviewload', failOnce, { once: true });
-            const obsolete = await paginator.preparePageTurn(1);
-            const current = await replacement;
-            const movedObsolete = await obsolete.commit({allowBookEndcap:false});
-            const movedCurrent = await current.commit({allowBookEndcap:false});
-            const after = await paginator.pageMetrics();
-            return {
-                fallbackInstant,
-                movedAfterCancel,
-                movedObsolete,
-                movedCurrent,
-                errors,
-                beforePage: before.page,
-                afterPage: after.page,
-                active: paginator.pageTurnPreviewActive,
+            const failNextElementCount = () => {
+                doc.getElementsByTagName = tag => {
+                    doc.getElementsByTagName = originalGetElements;
+                    if (tag === '*') throw new Error('Same-section preview clone failed');
+                    return originalGetElements(tag);
+                };
             };
+            try {
+                failNextElementCount();
+                const cancelledTurn = await paginator.preparePageTurn(1);
+                const fallbackInstant = cancelledTurn?.instant === true;
+                cancelledTurn.cancel();
+                const movedAfterCancel = await cancelledTurn.commit({allowBookEndcap:false});
+
+                let replacement;
+                paginator.addEventListener('pageturnerror', () => {
+                    replacement = paginator.preparePageTurn(1);
+                }, { once: true });
+                failNextElementCount();
+                const obsolete = await paginator.preparePageTurn(1);
+                const current = await replacement;
+                const movedObsolete = await obsolete.commit({allowBookEndcap:false});
+                const movedCurrent = await current.commit({allowBookEndcap:false});
+                const after = await paginator.pageMetrics();
+                return {
+                    fallbackInstant,
+                    movedAfterCancel,
+                    movedObsolete,
+                    movedCurrent,
+                    errors,
+                    beforePage: before.page,
+                    afterPage: after.page,
+                    active: paginator.pageTurnPreviewActive,
+                };
+            } finally {
+                doc.getElementsByTagName = originalGetElements;
+            }
         }""")
         self.assertTrue(result['fallbackInstant'])
         self.assertFalse(result['movedAfterCancel'])
         self.assertFalse(result['movedObsolete'])
         self.assertTrue(result['movedCurrent'])
-        self.assertEqual(result['errors'], ['Same-section preview hook failed', 'Same-section preview hook failed'])
+        self.assertEqual(result['errors'], ['Same-section preview clone failed', 'Same-section preview clone failed'])
         self.assertEqual(result['afterPage'], result['beforePage'] + 1)
         self.assertFalse(result['active'])
 

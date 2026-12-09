@@ -274,7 +274,7 @@ func requestReaderTypographyPaginationRefresh(
     do {
         try await evaluateJavaScript(
             """
-            (async function() {
+            return await (async function() {
                 const renderer = globalThis.reader?.view?.renderer;
                 if (renderer?.renderIfTypographyChanged) {
                     return await renderer.renderIfTypographyChanged('\(reason)');
@@ -435,6 +435,9 @@ public enum ReaderThemeJavaScript {
             };
             let appliedCount = __applyTheme(document) ? 1 : 0;
             appliedCount += globalThis.manabiApplyReaderThemeToEbookDocuments(__reason)?.appliedCount ?? 0;
+            if (appliedCount > 0) {
+                try { globalThis.manabiInvalidateEBookSlideSnapshots?.(`theme:${__reason}`, true); } catch (_) {}
+            }
             return {
                 colorScheme: __colorScheme,
                 lightModeTheme: __lightModeTheme,
@@ -802,8 +805,11 @@ fileprivate struct PageMetadataModifier: ViewModifier {
                 guard contentURL == readerViewModel.state.pageURL else { return }
                 Task { @RealmBackgroundActor in
                     let contents = try await ReaderContentLoader.loadAll(url: contentURL)
-                    for content in contents where content.imageUrl == nil {
+                    for content in contents where !content.isInvalidated && !content.isDeleted && content.imageUrl == nil {
                         try await content.realm?.asyncWritePreservingOwnership {
+                            guard !content.isInvalidated, !content.isDeleted, content.imageUrl == nil else {
+                                return
+                            }
                             content.imageUrl = imageURL
                             content.refreshChangeMetadata(explicitlyModified: true)
                         }
@@ -1352,7 +1358,7 @@ public struct Reader: View {
         )
 #if os(iOS)
         .readerStatusBarFadeForCurrentDevice(
-            top: effectiveSampledTopInset,//    + 8 + 2)
+            top: pageURL.isEBookURL ? 0 : effectiveSampledTopInset,//    + 8 + 2)
             backgroundColor: statusBarFadeBackgroundColor
         )
 #endif

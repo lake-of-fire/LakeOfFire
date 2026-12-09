@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -117,7 +118,10 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         defer { if !committed { try? FileManager.default.removeItem(at: directory) } }
         let outputURL = directory.appendingPathComponent("package.epub", isDirectory: false)
         let fd = outputURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
             return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         }
         guard fd >= 0 else { throw posixError() }
@@ -161,15 +165,240 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         guard url.isFileURL, url.baseURL == nil else {
             throw ReaderEBookPackageSnapshotError.invalidSource
         }
-        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isSymbolicLink != true else { throw ReaderEBookPackageSnapshotError.unsupportedSource }
-        if values.isDirectory == true { return nil }
-        let input = try openRegularFile(url)
-        defer { try? input.close() }
-        let observed = try fileObservation(input.fileDescriptor)
-        return [String(observed.device), String(observed.inode), String(observed.size),
-            String(observed.modifiedSeconds), String(observed.modifiedNanoseconds),
-            String(observed.changedSeconds), String(observed.changedNanoseconds)].joined(separator: ":")
+        var value = stat()
+        let status = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return lstat(path, &value)
+        }
+        guard status == 0 else { throw posixError() }
+        let fileType = value.st_mode & mode_t(S_IFMT)
+        if fileType == mode_t(S_IFLNK) {
+            throw ReaderEBookPackageSnapshotError.unsupportedSource
+        }
+        if fileType == mode_t(S_IFDIR) {
+            return nil
+        }
+        guard fileType == mode_t(S_IFREG), value.st_size >= 0 else {
+            throw ReaderEBookPackageSnapshotError.unsupportedSource
+        }
+#if canImport(Darwin)
+        let modified = value.st_mtimespec
+        let changed = value.st_ctimespec
+#else
+        let modified = value.st_mtim
+        let changed = value.st_ctim
+#endif
+        return [
+            String(UInt64(truncatingIfNeeded: value.st_dev)),
+            String(UInt64(truncatingIfNeeded: value.st_ino)),
+            String(Int64(value.st_size)),
+            String(Int64(modified.tv_sec)),
+            String(Int64(modified.tv_nsec)),
+            String(Int64(changed.tv_sec)),
+            String(Int64(changed.tv_nsec)),
+        ].joined(separator: ":")
+    }
+
+    /// Optimistic source validation for both regular EPUB files and unpacked
+    /// directory packages. Unlike `sourceVersionToken(at:)` (which returns nil
+    /// for directories because parent inode metadata alone cannot detect child
+    /// edits), this computes a bounded recursive `lstat` digest over every
+    /// descendant of a directory package so unchanged directory EPUBs can reuse
+    /// revision hints safely without re-archiving and SHA-256 hashing all media
+    /// on every cold open.
+    public static func candidateVersionToken(
+        at url: URL,
+        maximumEntries: Int = 65_534
+    ) throws -> String? {
+        if let fileToken = try sourceVersionToken(at: url) {
+            return fileToken
+        }
+        try Task.checkCancellation()
+        let rootFD = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard rootFD >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR {
+                throw ReaderEBookPackageSnapshotError.unsupportedSource
+            }
+            throw posixError()
+        }
+        var rootStat = stat()
+        guard fstat(rootFD, &rootStat) == 0 else {
+            let err = posixError()
+            _ = close(rootFD)
+            throw err
+        }
+        guard (rootStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            _ = close(rootFD)
+            throw ReaderEBookPackageSnapshotError.unsupportedSource
+        }
+        var hasher = SHA256()
+        hasher.update(data: Data("manabi-epub-dirver-v3\0".utf8))
+#if canImport(Darwin)
+        let rootModified = rootStat.st_mtimespec
+        let rootChanged = rootStat.st_ctimespec
+#else
+        let rootModified = rootStat.st_mtim
+        let rootChanged = rootStat.st_ctim
+#endif
+        var rootFields = (
+            UInt64(truncatingIfNeeded: rootStat.st_dev).bigEndian,
+            UInt64(truncatingIfNeeded: rootStat.st_ino).bigEndian,
+            Int64(rootModified.tv_sec).bigEndian,
+            Int64(rootModified.tv_nsec).bigEndian,
+            Int64(rootChanged.tv_sec).bigEndian,
+            Int64(rootChanged.tv_nsec).bigEndian
+        )
+        withUnsafeBytes(of: &rootFields) { hasher.update(bufferPointer: $0) }
+        var totalEntries = 0
+        try hashDirectoryFD(
+            rootFD,
+            prefix: [],
+            depth: 0,
+            maximumEntries: maximumEntries,
+            totalEntries: &totalEntries,
+            hasher: &hasher
+        )
+        var countBE = UInt64(totalEntries).bigEndian
+        withUnsafeBytes(of: &countBE) { hasher.update(bufferPointer: $0) }
+        let digest = hasher.finalize()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "dir3:\(hex)"
+    }
+
+    private static func hashDirectoryFD(
+        _ dirFD: Int32,
+        prefix: [UInt8],
+        depth: Int,
+        maximumEntries: Int,
+        totalEntries: inout Int,
+        hasher: inout SHA256
+    ) throws {
+        guard depth < 64 else {
+            _ = close(dirFD)
+            throw ReaderEBookPackageSnapshotError.limitExceeded
+        }
+        guard let dir = fdopendir(dirFD) else {
+            let err = posixError()
+            _ = close(dirFD)
+            throw err
+        }
+        defer { closedir(dir) }
+
+        var childNames = [[UInt8]]()
+        while true {
+            errno = 0
+            guard let entryPtr = readdir(dir) else {
+                if errno != 0 { throw posixError() }
+                break
+            }
+            var entry = entryPtr.pointee
+            let nameCapacity = MemoryLayout.size(ofValue: entry.d_name)
+#if canImport(Darwin)
+            let nameLength = Int(entry.d_namlen)
+#endif
+            let nameBytes: [UInt8] = withUnsafePointer(to: &entry.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: nameCapacity) { cstr in
+#if canImport(Darwin)
+                    let len = nameLength
+#else
+                    let len = strlen(cstr)
+#endif
+                    return cstr.withMemoryRebound(to: UInt8.self, capacity: len) { u8 in
+                        Array(UnsafeBufferPointer(start: u8, count: len))
+                    }
+                }
+            }
+            if nameBytes.count == 1 && nameBytes[0] == 0x2E { continue } // "."
+            if nameBytes.count == 2 && nameBytes[0] == 0x2E && nameBytes[1] == 0x2E { continue } // ".."
+            childNames.append(nameBytes)
+        }
+
+        childNames.sort { $0.lexicographicallyPrecedes($1) }
+
+        var cNameBuffer = [CChar]()
+        for nameBytes in childNames {
+            try Task.checkCancellation()
+            totalEntries += 1
+            guard totalEntries <= maximumEntries else {
+                throw ReaderEBookPackageSnapshotError.limitExceeded
+            }
+
+            cNameBuffer.removeAll(keepingCapacity: true)
+            cNameBuffer.reserveCapacity(nameBytes.count + 1)
+            for b in nameBytes { cNameBuffer.append(CChar(bitPattern: b)) }
+            cNameBuffer.append(0)
+
+            var st = stat()
+            let rc = cNameBuffer.withUnsafeBufferPointer { buf in
+                fstatat(dirFD, buf.baseAddress!, &st, AT_SYMLINK_NOFOLLOW)
+            }
+            guard rc == 0 else { throw posixError() }
+
+            let fileType = st.st_mode & mode_t(S_IFMT)
+            if fileType == mode_t(S_IFLNK) {
+                throw ReaderEBookPackageSnapshotError.unsupportedSource
+            }
+            let isDir = fileType == mode_t(S_IFDIR)
+            guard isDir || (fileType == mode_t(S_IFREG) && st.st_size >= 0) else {
+                throw ReaderEBookPackageSnapshotError.unsupportedSource
+            }
+
+            var relPath = prefix
+            relPath.append(contentsOf: nameBytes)
+            var pathLenBE = UInt64(relPath.count).bigEndian
+            withUnsafeBytes(of: &pathLenBE) { hasher.update(bufferPointer: $0) }
+            relPath.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+            var flags: UInt8 = isDir ? 1 : 0
+            withUnsafeBytes(of: &flags) { hasher.update(bufferPointer: $0) }
+#if canImport(Darwin)
+            let modified = st.st_mtimespec
+            let changed = st.st_ctimespec
+#else
+            let modified = st.st_mtim
+            let changed = st.st_ctim
+#endif
+            var fields = (
+                UInt64(truncatingIfNeeded: st.st_dev).bigEndian,
+                UInt64(truncatingIfNeeded: st.st_ino).bigEndian,
+                (isDir ? Int64(0) : Int64(st.st_size)).bigEndian,
+                Int64(modified.tv_sec).bigEndian,
+                Int64(modified.tv_nsec).bigEndian,
+                Int64(changed.tv_sec).bigEndian,
+                Int64(changed.tv_nsec).bigEndian
+            )
+            withUnsafeBytes(of: &fields) { hasher.update(bufferPointer: $0) }
+
+            if isDir {
+                let childFD = cNameBuffer.withUnsafeBufferPointer { buf in
+                    openat(dirFD, buf.baseAddress!, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+                guard childFD >= 0 else {
+                    if errno == ELOOP || errno == ENOTDIR {
+                        throw ReaderEBookPackageSnapshotError.unsupportedSource
+                    }
+                    throw posixError()
+                }
+                var childPrefix = relPath
+                childPrefix.append(0x2F) // '/'
+                try hashDirectoryFD(
+                    childFD,
+                    prefix: childPrefix,
+                    depth: depth + 1,
+                    maximumEntries: maximumEntries,
+                    totalEntries: &totalEntries,
+                    hasher: &hasher
+                )
+            }
+        }
     }
 
     private struct FileObservation: Equatable, Sendable {
@@ -203,7 +432,10 @@ public final class ReaderEBookPackageSnapshot: Sendable {
     private static func openRegularFile(_ url: URL) throws -> FileHandle {
         guard url.isFileURL else { throw ReaderEBookPackageSnapshotError.invalidSource }
         let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
             // NONBLOCK prevents a malicious special file from hanging before
             // fstat rejects it. NOFOLLOW prevents a final-component symlink race.
             return open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)

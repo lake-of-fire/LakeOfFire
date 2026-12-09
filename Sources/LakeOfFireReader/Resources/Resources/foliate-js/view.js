@@ -513,6 +513,7 @@ export class View extends HTMLElement {
         const scope = this.#documentScope(doc)
         if (!scope) return
         const { book } = this
+        if (!book?.sections) return
         const section = book.sections[index]
         for (const a of doc.querySelectorAll('a[href]'))
             this.#listenInDocumentScope(scope, a, 'click', e => {
@@ -548,8 +549,9 @@ export class View extends HTMLElement {
         const { value } = annotation
         if (value.startsWith(SEARCH_PREFIX)) {
             const cfi = value.replace(SEARCH_PREFIX, '')
-            const { index, anchor } = await this.resolveNavigation(cfi)
-            if (!isCurrent()) return
+            const resolved = await this.resolveNavigation(cfi)
+            if (!isCurrent() || !resolved) return
+            const { index, anchor } = resolved
             const obj = this.#getOverlayer(index)
             if (obj) {
                 const { overlayer, doc } = obj
@@ -557,32 +559,33 @@ export class View extends HTMLElement {
                     overlayer.remove(value)
                     return
                 }
-                const range = doc ? anchor(doc) : anchor
-                overlayer.add(value, range, Overlayer.outline)
+                const range = doc && typeof anchor === 'function' ? anchor(doc) : anchor
+                if (range) overlayer.add(value, range, Overlayer.outline)
             }
             return
         }
-        const { index, anchor } = await this.resolveNavigation(value)
-        if (!isCurrent()) return
+        const resolved = await this.resolveNavigation(value)
+        if (!isCurrent() || !resolved) return
+        const { index, anchor } = resolved
         const obj = this.#getOverlayer(index)
         if (obj) {
             const { overlayer, doc } = obj
             overlayer.remove(value)
             if (!remove) {
-                const range = doc ? anchor(doc) : anchor
+                const range = doc && typeof anchor === 'function' ? anchor(doc) : anchor
                 const draw = (func, opts) => overlayer.add(value, range, func, opts)
                 this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
-        const label = this.#tocProgress.getProgress(index)?.label ?? ''
+        const label = this.#tocProgress?.getProgress(index)?.label ?? ''
         return { index, label }
     }
     deleteAnnotation(annotation) {
         return this.addAnnotation(annotation, true)
     }
     #getOverlayer(index) {
-        return this.renderer.getContents()
-        .find(x => x.index === index && x.overlayer)
+        return this.renderer?.getContents?.()
+        ?.find(x => x.index === index && x.overlayer)
     }
     #createOverlayer({ doc, index }) {
         const scope = this.#documentScope(doc)
@@ -608,13 +611,16 @@ export class View extends HTMLElement {
         const resolved = await this.goTo(value)
         if (resolved) {
             const { index, anchor } = resolved
-            const { doc } =  this.#getOverlayer(index)
-            const range = anchor(doc)
+            const entry = this.#getOverlayer(index)
+                ?? this.renderer?.getContents?.()?.find(x => x.index === index)
+            const doc = entry?.doc
+            if (!doc) return
+            const range = typeof anchor === 'function' ? anchor(doc) : anchor
             this.#emit('show-annotation', { value, range })
         }
     }
     getCFI(index, range) {
-        const baseCFI = this.book.sections[index].cfi ?? CFI.fake.fromIndex(index)
+        const baseCFI = this.book?.sections?.[index]?.cfi ?? CFI.fake.fromIndex(index)
         if (!range) return baseCFI
             return CFI.joinIndir(baseCFI, CFI.fromRange(range))
             }
@@ -684,8 +690,8 @@ export class View extends HTMLElement {
         }
     }
     deselect() {
-        for (const { doc } of this.renderer.getContents())
-            doc.defaultView.getSelection().removeAllRanges()
+        for (const { doc } of this.renderer?.getContents?.() ?? [])
+            doc?.defaultView?.getSelection?.()?.removeAllRanges()
             }
     async getTOCItemOf(target) {
         try {
@@ -837,7 +843,7 @@ export class View extends HTMLElement {
                     if (!isCurrent()) return
                 }
                 yield {
-                    label: this.#tocProgress.getProgress(result.index)?.label ?? '',
+                    label: this.#tocProgress?.getProgress(result.index)?.label ?? '',
                     subitems: result.subitems,
                 }
             } else {

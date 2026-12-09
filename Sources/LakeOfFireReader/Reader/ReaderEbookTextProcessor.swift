@@ -15,16 +15,12 @@ private let ebookTextProcessorReplaceTextDetailedLoggingEnabled: Bool = {
 }()
 
 @inline(__always)
-private func bodyStartsWithReaderSentinel(_ body: Element) -> Bool {
+private func bodyHasDirectReaderSentinel(_ body: Element) -> Bool {
     for index in 0..<body.childNodeSize() {
-        let node = body.childNode(index)
-        if let textNode = node as? TextNode, textNode.isBlank() {
-            continue
+        if let element = body.childNode(index) as? Element,
+           element.tagName() == "reader-sentinel" {
+            return true
         }
-        guard let element = node as? Element else {
-            return false
-        }
-        return element.tagName() == "reader-sentinel"
     }
     return false
 }
@@ -46,7 +42,7 @@ internal func preprocessEbookContent(doc: SwiftSoup.Document) -> SwiftSoup.Docum
     // Apply visibility sentinels. In the ebook pipeline this must run after
     // reader tags are injected, so sentinels never split text before MeCab sees it.
     guard let body = doc.body() else { return doc }
-    if bodyStartsWithReaderSentinel(body) {
+    if bodyHasDirectReaderSentinel(body) {
         _ = try? body.getElementsByTag("reader-sentinel").remove()
     }
     do {
@@ -179,6 +175,10 @@ public func ebookTextProcessor(
             )
         }
         
+#if DEBUG
+        let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+        let tAfterReadability = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try processForReaderMode(
             doc: doc,
             url: sectionLocationURL, //nil,
@@ -191,6 +191,9 @@ public func ebookTextProcessor(
             defaultFontSize: 20 // TODO: Pass this in from ReaderViewModel...
         )
         doc = preprocessEbookContent(doc: doc)
+#if DEBUG
+        let tAfterReaderMode = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         
         var payload: EbookProcessedSectionPayload
         if let processHTMLDocument {
@@ -202,9 +205,19 @@ public func ebookTextProcessor(
                     segmentSidecar: Data()
                 )
             }
+#if DEBUG
+            let tAfterProofInit = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
             let processedPayload: EbookProcessedSectionPayload = try await EbookHTMLProcessingContext.$isEbookHTML.withValue(true) {
                 try await processHTMLDocument(doc, isCacheWarmer, completionProof)
             }
+#if DEBUG
+            if coldTrace {
+                let tAfterDocProc = CFAbsoluteTimeGetCurrent()
+                let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                print("[COLD-PERF] ebookTextProc.post section=\(sectionLocation) warmer=\(isCacheWarmer) readerMode=\(ms(tAfterReaderMode - tAfterReadability))ms proofInit=\(ms(tAfterProofInit - tAfterReaderMode))ms docProc=\(ms(tAfterDocProc - tAfterProofInit))ms")
+            }
+#endif
             try Task.checkCancellation()
             payload = processedPayload
         } else {
@@ -249,8 +262,8 @@ public func ebookTextProcessor(
                 )
             }
             try Task.checkCancellation()
-            let transformedDocumentHTML = Data(html.utf8)
-            if transformedDocumentHTML != payload.documentHTML {
+            if !html.utf8.elementsEqual(payload.documentHTML) {
+                let transformedDocumentHTML = Data(html.utf8)
                 // A downstream transform has no morphology coverage proof for
                 // text it may have introduced. Preserve the sidecar only as
                 // nonauthoritative diagnostic data and require reprocessing.
