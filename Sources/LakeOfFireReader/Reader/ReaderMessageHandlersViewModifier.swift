@@ -1216,12 +1216,39 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
-                            let ready = try await caller.evaluateJavaScript(
+                            let ready: Any?
+#if DEBUG
+                            if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                                let traceResult = try await caller.evaluateJavaScript(
+                                    ReaderEBookInitialization.loadViewerScriptWithColdTrace,
+                                    arguments: loadArguments,
+                                    in: message.frameInfo,
+                                    requiring: bindingToken
+                                )
+                                if let dict = traceResult as? [String: Any] {
+                                    ready = dict["ready"]
+                                    if let perf = dict["perf"] as? String {
+                                        print("[COLD-PERF] webview.loadEBook \(perf)")
+                                    }
+                                } else {
+                                    ready = traceResult
+                                }
+                            } else {
+                                ready = try await caller.evaluateJavaScript(
+                                    ReaderEBookInitialization.loadViewerScript,
+                                    arguments: loadArguments,
+                                    in: message.frameInfo,
+                                    requiring: bindingToken
+                                )
+                            }
+#else
+                            ready = try await caller.evaluateJavaScript(
                                 ReaderEBookInitialization.loadViewerScript,
                                 arguments: loadArguments,
                                 in: message.frameInfo,
                                 requiring: bindingToken
                             )
+#endif
                             guard ready as? Bool == true else {
                                 throw ReaderEBookInitializationError.viewerDidNotOpen
                             }

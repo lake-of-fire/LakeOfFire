@@ -5830,12 +5830,17 @@ const getView = async (source, {
     onViewCreated = null,
 } = {}) => {
     let book
+    const perf = globalThis.__manabiLoadEBookPerf
     if (source?.kind === 'native' && source.url) {
+        const t0 = perf ? performance.now() : 0
         const [{ EPUB }, loader] = await Promise.all([
             import('./epub.js'),
             makeNativeEpubLoader(source, { isCurrent }),
         ])
+        if (perf) perf.loaderMs = Math.round(performance.now() - t0)
+        const t1 = perf ? performance.now() : 0
         book = await initializeEPUBBook(EPUB, loader)
+        if (perf) perf.bookInitMs = Math.round(performance.now() - t1)
     } else if (source?.kind === 'file' && source.file?.size) {
         const file = source.file
         if (await isZip(file)) {
@@ -5899,7 +5904,9 @@ const getView = async (source, {
     (readerStage || document.body).append(view);
     forwardShadowErrors(view.shadowRoot);
     try {
+        const tViewOpen = perf ? performance.now() : 0
         const opened = await view.open(book)
+        if (perf) perf.viewOpenMs = Math.round(performance.now() - tViewOpen)
         if (opened !== true || !isCurrent()) {
             throw readerOpenSupersededError()
         }
@@ -11055,7 +11062,10 @@ class Reader {
         $('#side-bar-cover')?.removeAttribute?.('src')
 
         applyStoredChromeInsets('reader.open.beforeInitialDisplay');
+        const perf = globalThis.__manabiLoadEBookPerf;
+        const tDisplay = perf ? performance.now() : 0;
         await this.#displayInitialSection('reader.open', initialRestore);
+        if (perf) perf.displayMs = Math.round(performance.now() - tDisplay);
         if (!isCurrent()) throw readerOpenSupersededError()
         this.#schedulePostInitialOpenWork(book, lifecycleGeneration);
     }
@@ -14361,6 +14371,7 @@ window.loadEBook = ({
     globalThis.manabiLoadEBookStarted = true;
     globalThis.manabiLoadEBookStartedAt = Date.now();
     globalThis.manabiLoadEBookReady = false;
+    globalThis.__manabiLoadEBookPerf = { tStart: performance.now() };
     globalThis.manabiLoadEBookLastState = 'start';
     globalThis.__manabiInitialRestoreResult = null;
     resetRestoreTransactionGlobals({ clearHandled: true });

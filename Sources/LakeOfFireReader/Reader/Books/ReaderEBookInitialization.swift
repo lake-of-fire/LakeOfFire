@@ -45,6 +45,28 @@ enum ReaderEBookInitialization {
             && window.manabiLoadEBookPackageSessionID === packageSessionID;
         """
 
+#if DEBUG
+    static let loadViewerScriptWithColdTrace = """
+        await window.loadEBook({
+            url,
+            packageSessionID,
+            layoutMode,
+            pageTurnStyle,
+            initialRestore,
+            readerPresentationState
+        });
+        const ready = window.manabiLoadEBookReady === true
+            && window.manabiLoadEBookURL === url
+            && window.manabiLoadEBookPackageSessionID === packageSessionID;
+        const p = globalThis.__manabiLoadEBookPerf || {};
+        const totalMs = typeof p.tStart === 'number' ? Math.round(performance.now() - p.tStart) : -1;
+        return {
+            ready,
+            perf: `loader=${p.loaderMs ?? -1}ms bookInit=${p.bookInitMs ?? -1}ms viewOpen=${p.viewOpenMs ?? -1}ms display=${p.displayMs ?? -1}ms total=${totalMs}ms`
+        };
+        """
+#endif
+
     static func perform<Binding: Equatable & Sendable, Prepared: Sendable, Restore: Sendable>(
         receiptBinding: Binding?,
         currentBinding: () -> Binding?,
