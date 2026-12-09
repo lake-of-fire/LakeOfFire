@@ -9541,11 +9541,12 @@ class Reader {
         const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
         const docBody = primaryDoc?.body ?? null;
         const progress = primaryDoc?.manabi_articleReadingProgress;
+        const hasServerPrepaint = Boolean(primaryDoc?.getElementById?.('manabi-ebook-initial-paint-css'));
         return [
-            docBody?.dataset?.mnbTrackingEnabled ?? '',
-            primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0',
-            primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0',
-            String(primaryDoc?.manabi_trackingModelVersion ?? 0),
+            hasServerPrepaint ? 'prepaint' : (docBody?.dataset?.mnbTrackingEnabled ?? ''),
+            hasServerPrepaint ? '1' : (primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0'),
+            hasServerPrepaint ? '1' : (primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0'),
+            hasServerPrepaint ? '0' : String(primaryDoc?.manabi_trackingModelVersion ?? 0),
             String(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0),
             String(Array.isArray(progress?.readSegmentIdentifiers) ? progress.readSegmentIdentifiers.length : 0),
             String(Array.isArray(progress?.sentenceIdentifiersRead) ? progress.sentenceIdentifiersRead.length : 0),

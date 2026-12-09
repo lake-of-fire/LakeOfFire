@@ -709,6 +709,7 @@ public typealias EbookProcessedTextCacheReader = @Sendable (URL, String, String)
 public typealias EbookProcessedTextCacheWriter = @Sendable (URL, String, String, EbookProcessedSectionPayload) async -> Void
 public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () async throws -> EbookProcessedSectionPayload) async throws -> EbookProcessedSectionPayload
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
+public typealias EbookResponseTrackingStatusDecorator = @Sendable (URL, String, Data, EbookSectionPresentation?) async -> Data
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
 struct EbookProcessedSectionCacheProbeResult: Sendable {
@@ -810,6 +811,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     nonisolated(unsafe) var ebookTextProcessor: EbookTextProcessor?
     nonisolated(unsafe) var ebookProcessingVariantProvider: EbookProcessingVariantProvider?
     nonisolated(unsafe) var ebookSectionPresentationProvider: EbookSectionPresentationProvider?
+    nonisolated(unsafe) var ebookResponseTrackingStatusDecorator: EbookResponseTrackingStatusDecorator?
     public var readerFileManager: ReaderFileManager?
     nonisolated(unsafe) var processReadabilityContent: EbookReadabilityContentProcessor?
     nonisolated(unsafe) var processHTMLDocument: EbookHTMLDocumentProcessor?
@@ -944,6 +946,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let ebookTextProcessor = self.ebookTextProcessor
         let ebookProcessingVariantProvider = self.ebookProcessingVariantProvider
         let ebookSectionPresentationProvider = self.ebookSectionPresentationProvider
+        let ebookResponseTrackingStatusDecorator = self.ebookResponseTrackingStatusDecorator
         let processReadabilityContent = self.processReadabilityContent
         let processHTMLDocument = self.processHTMLDocument
         let processHTMLBytes = self.processHTMLBytes
@@ -1127,10 +1130,24 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         "data-mnb-native-sidecar-publish-ms": "\(sidecarPublishElapsedMs)",
                     ]
                     let responseDecorationStartedAt = Date()
+                    let decoratedDocumentHTML: Data
+                    let paintDecorateStartedAt = Date()
+                    if isDirectSectionLoad, let ebookResponseTrackingStatusDecorator {
+                        decoratedDocumentHTML = await ebookResponseTrackingStatusDecorator(
+                            mainDocumentURL,
+                            sectionHref,
+                            publishedSidecar.documentHTML,
+                            sectionPresentation
+                        )
+                    } else {
+                        decoratedDocumentHTML = publishedSidecar.documentHTML
+                    }
+                    let paintDecorateElapsedMs = Int(Date().timeIntervalSince(paintDecorateStartedAt) * 1000)
+                    try Task.checkCancellation()
                     var sectionHeadMarkup = publishedSidecar.headDescriptor ?? Data()
                     sectionHeadMarkup.append(ebookProcessedSectionMediaBootstrapMarkup())
                     let responseData = ebookHTMLDataWithInjectedResponseMetadata(
-                        publishedSidecar.documentHTML,
+                        decoratedDocumentHTML,
                         baseURL: ebookProcessedSectionBaseURL(
                             sourceURL: mainDocumentURL,
                             sectionHref: sectionHref,
@@ -1147,7 +1164,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     let responseReadyElapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
 #if DEBUG
                     if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
-                        print("[COLD-PERF] scheme.section subpath=\(sectionHref) direct=\(isDirectSectionLoad) cache=\(cacheOutcome) srcReady=\(sourceReadyElapsedMs)ms srcRead=\(sourceReadElapsedMs)ms cacheProbe=\(cacheProbeElapsedMs)ms proc=\(processingElapsedMs)ms sidecar=\(sidecarPublishElapsedMs)ms encode=\(responseEncodeElapsedMs)ms total=\(responseReadyElapsedMs)ms srcBytes=\(sourceData.count) respBytes=\(responseData.count)")
+                        print("[COLD-PERF] scheme.section subpath=\(sectionHref) direct=\(isDirectSectionLoad) cache=\(cacheOutcome) srcReady=\(sourceReadyElapsedMs)ms srcRead=\(sourceReadElapsedMs)ms cacheProbe=\(cacheProbeElapsedMs)ms proc=\(processingElapsedMs)ms sidecar=\(sidecarPublishElapsedMs)ms paint=\(paintDecorateElapsedMs)ms encode=\(responseEncodeElapsedMs)ms total=\(responseReadyElapsedMs)ms srcBytes=\(sourceData.count) respBytes=\(responseData.count)")
                     }
 #endif
                     let response = HTTPURLResponse(

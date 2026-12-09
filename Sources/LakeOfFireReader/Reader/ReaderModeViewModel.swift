@@ -1692,6 +1692,9 @@ public class ReaderModeViewModel: ObservableObject {
     public var ebookSectionPresentationProvider: EbookSectionPresentationProvider? = nil {
         willSet { processingDependencyWillChange() }
     }
+    public var ebookResponseTrackingStatusDecorator: EbookResponseTrackingStatusDecorator? = nil {
+        willSet { processingDependencyWillChange() }
+    }
     public var nativeEbookSectionPrewarmer: ((URL, String, Bool) async throws -> EBookNativeSectionPrewarmResult)? = nil {
         willSet { processingDependencyWillChange() }
     }
