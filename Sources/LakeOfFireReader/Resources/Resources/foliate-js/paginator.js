@@ -7006,13 +7006,17 @@ export class Paginator extends HTMLElement {
         this.#pageMetricsCache = saved.pageMetricsCache
         this.#settledSlideMetrics = saved.settledSlideMetrics
         if (!keepSuppressedUntilCleared) {
+            const wasActive = this.#snapshotPeekActive
             this.#snapshotPeekActive = false
+            if (wasActive) this.dispatchEvent(new Event('snapshotpeekend'))
         }
         return { ok: true, restored: true }
     }
     finishSnapshotPeekSuppression() {
         if (!this.#snapshotPeekSaved) {
+            const wasActive = this.#snapshotPeekActive
             this.#snapshotPeekActive = false
+            if (wasActive) this.dispatchEvent(new Event('snapshotpeekend'))
         }
     }
     #resolvedSlideThemeBackground() {

@@ -246,6 +246,7 @@ actor EBookSectionProcessingDeduper {
 
     private struct InFlightOperation {
         let id: UInt64
+        var isSpeculative: Bool
         var producer: Task<Void, Never>?
         var waiters: [UInt64: Waiter]
     }
@@ -310,6 +311,7 @@ actor EBookSectionProcessingDeduper {
 
     func process(
         key: EBookSectionProcessingRequestKey,
+        isSpeculative: Bool = false,
         operation: @Sendable @escaping () async throws -> EbookProcessedSectionPayload
     ) async throws -> (payload: EbookProcessedSectionPayload, didCoalesce: Bool) {
         try Task.checkCancellation()
@@ -319,15 +321,50 @@ actor EBookSectionProcessingDeduper {
         let operationID: UInt64
         let didCoalesce: Bool
 
-        if let existingOperation = inFlightOperationByKey[key] {
+        if var existingOperation = inFlightOperationByKey[key] {
+            if !isSpeculative && existingOperation.isSpeculative {
+                existingOperation.isSpeculative = false
+                inFlightOperationByKey[key] = existingOperation
+            }
             operationID = existingOperation.id
             didCoalesce = true
         } else {
+            if isSpeculative {
+                let hasAuthoritativeInFlight = inFlightOperationByKey.contains { existingKey, op in
+                    !op.isSpeculative
+                        && existingKey.contentURLString == key.contentURLString
+                        && existingKey.location == key.location
+                }
+                if hasAuthoritativeInFlight {
+                    throw CancellationError()
+                }
+            } else {
+                // Cancel any mismatched speculative prewarm for the same section
+                // so it cannot race with the authoritative WebKit request over
+                // foreground runtime publication and trigger retry ping-pong.
+                let staleSpeculativeKeys = inFlightOperationByKey.compactMap { existingKey, op in
+                    (op.isSpeculative
+                        && existingKey != key
+                        && existingKey.contentURLString == key.contentURLString
+                        && existingKey.location == key.location)
+                        ? existingKey
+                        : nil
+                }
+                for staleKey in staleSpeculativeKeys {
+                    if let staleOperation = inFlightOperationByKey.removeValue(forKey: staleKey) {
+                        for waiter in staleOperation.waiters.values {
+                            waiter.continuation.resume(returning: .cancelled)
+                        }
+                        staleOperation.producer?.cancel()
+                    }
+                }
+            }
             nextOperationID &+= 1
             operationID = nextOperationID
             didCoalesce = false
             inFlightOperationByKey[key] = InFlightOperation(
                 id: operationID,
+                isSpeculative: isSpeculative,
                 producer: nil,
                 waiters: [:]
             )
@@ -672,6 +709,7 @@ public typealias EbookProcessedTextCacheReader = @Sendable (URL, String, String)
 public typealias EbookProcessedTextCacheWriter = @Sendable (URL, String, String, EbookProcessedSectionPayload) async -> Void
 public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () async throws -> EbookProcessedSectionPayload) async throws -> EbookProcessedSectionPayload
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
+public typealias EbookResponseTrackingStatusDecorator = @Sendable (URL, String, Data, EbookSectionPresentation?) async -> Data
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
 struct EbookProcessedSectionCacheProbeResult: Sendable {
@@ -773,6 +811,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     nonisolated(unsafe) var ebookTextProcessor: EbookTextProcessor?
     nonisolated(unsafe) var ebookProcessingVariantProvider: EbookProcessingVariantProvider?
     nonisolated(unsafe) var ebookSectionPresentationProvider: EbookSectionPresentationProvider?
+    nonisolated(unsafe) var ebookResponseTrackingStatusDecorator: EbookResponseTrackingStatusDecorator?
     public var readerFileManager: ReaderFileManager?
     nonisolated(unsafe) var processReadabilityContent: EbookReadabilityContentProcessor?
     nonisolated(unsafe) var processHTMLDocument: EbookHTMLDocumentProcessor?
@@ -803,9 +842,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func processSectionForRequest(
         key: EBookSectionProcessingRequestKey,
+        isSpeculative: Bool = false,
         operation: @Sendable @escaping () async throws -> EbookProcessedSectionPayload
     ) async throws -> (payload: EbookProcessedSectionPayload, didCoalesce: Bool) {
-        try await sectionProcessingDeduper.process(key: key, operation: operation)
+        try await sectionProcessingDeduper.process(
+            key: key,
+            isSpeculative: isSpeculative,
+            operation: operation
+        )
     }
 
     @discardableResult
@@ -902,6 +946,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let ebookTextProcessor = self.ebookTextProcessor
         let ebookProcessingVariantProvider = self.ebookProcessingVariantProvider
         let ebookSectionPresentationProvider = self.ebookSectionPresentationProvider
+        let ebookResponseTrackingStatusDecorator = self.ebookResponseTrackingStatusDecorator
         let processReadabilityContent = self.processReadabilityContent
         let processHTMLDocument = self.processHTMLDocument
         let processHTMLBytes = self.processHTMLBytes
@@ -1085,10 +1130,24 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         "data-mnb-native-sidecar-publish-ms": "\(sidecarPublishElapsedMs)",
                     ]
                     let responseDecorationStartedAt = Date()
+                    let decoratedDocumentHTML: Data
+                    let paintDecorateStartedAt = Date()
+                    if isDirectSectionLoad, let ebookResponseTrackingStatusDecorator {
+                        decoratedDocumentHTML = await ebookResponseTrackingStatusDecorator(
+                            mainDocumentURL,
+                            sectionHref,
+                            publishedSidecar.documentHTML,
+                            sectionPresentation
+                        )
+                    } else {
+                        decoratedDocumentHTML = publishedSidecar.documentHTML
+                    }
+                    let paintDecorateElapsedMs = Int(Date().timeIntervalSince(paintDecorateStartedAt) * 1000)
+                    try Task.checkCancellation()
                     var sectionHeadMarkup = publishedSidecar.headDescriptor ?? Data()
                     sectionHeadMarkup.append(ebookProcessedSectionMediaBootstrapMarkup())
                     let responseData = ebookHTMLDataWithInjectedResponseMetadata(
-                        publishedSidecar.documentHTML,
+                        decoratedDocumentHTML,
                         baseURL: ebookProcessedSectionBaseURL(
                             sourceURL: mainDocumentURL,
                             sectionHref: sectionHref,
@@ -1105,7 +1164,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     let responseReadyElapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
 #if DEBUG
                     if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
-                        print("[COLD-PERF] scheme.section subpath=\(sectionHref) direct=\(isDirectSectionLoad) cache=\(cacheOutcome) srcReady=\(sourceReadyElapsedMs)ms srcRead=\(sourceReadElapsedMs)ms cacheProbe=\(cacheProbeElapsedMs)ms proc=\(processingElapsedMs)ms sidecar=\(sidecarPublishElapsedMs)ms encode=\(responseEncodeElapsedMs)ms total=\(responseReadyElapsedMs)ms srcBytes=\(sourceData.count) respBytes=\(responseData.count)")
+                        print("[COLD-PERF] scheme.section subpath=\(sectionHref) direct=\(isDirectSectionLoad) cache=\(cacheOutcome) srcReady=\(sourceReadyElapsedMs)ms srcRead=\(sourceReadElapsedMs)ms cacheProbe=\(cacheProbeElapsedMs)ms proc=\(processingElapsedMs)ms sidecar=\(sidecarPublishElapsedMs)ms paint=\(paintDecorateElapsedMs)ms encode=\(responseEncodeElapsedMs)ms total=\(responseReadyElapsedMs)ms srcBytes=\(sourceData.count) respBytes=\(responseData.count)")
                     }
 #endif
                     let response = HTTPURLResponse(
@@ -1546,7 +1605,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 #endif
                         let sourceText = ReaderPackageEntrySource.decodeText(sourceData)
                         _ = try await self.processSectionForRequest(
-                            key: processRequestKey
+                            key: processRequestKey,
+                            isSpeculative: true
                         ) {
                             let runProcessing: @Sendable () async throws -> EbookProcessedSectionPayload = {
                                 let processingActor = EBookProcessingActor(
@@ -1638,8 +1698,20 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     nonisolated static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {
-        // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`
         let trimmed = cfi.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Synthetic Manabi restore locator: `mnb-loc-v1:<sectionIndex>:<localSectionIndex>:<rendererTotal>`
+        if trimmed.hasPrefix("mnb-loc-v1:") {
+            let payload = trimmed.dropFirst("mnb-loc-v1:".count)
+            let parts = payload.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                  let sectionIndex = Int(parts[0]), sectionIndex >= 0,
+                  let localIndex = Int(parts[1]), localIndex >= 0,
+                  let rendererTotal = Int(parts[2]), rendererTotal >= 1 else {
+                return nil
+            }
+            return sectionIndex
+        }
+        // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`
         var cursor: String.Index
         if trimmed.hasPrefix("epubcfi(/6/") {
             cursor = trimmed.index(trimmed.startIndex, offsetBy: "epubcfi(/6/".count)

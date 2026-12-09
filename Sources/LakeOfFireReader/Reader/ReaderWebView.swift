@@ -625,6 +625,7 @@ public struct ReaderWebView: View {
         ebookURLSchemeHandler.ebookForegroundSectionGate = readerModeViewModel.ebookForegroundSectionGate
         ebookURLSchemeHandler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
         ebookURLSchemeHandler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
+        ebookURLSchemeHandler.ebookResponseTrackingStatusDecorator = readerModeViewModel.ebookResponseTrackingStatusDecorator
         ebookURLSchemeHandler.ebookTextProcessor = ebookTextProcessor
         ebookURLSchemeHandler.processReadabilityContent = readerModeViewModel.processReadabilityContent
         ebookURLSchemeHandler.processHTMLDocument = readerModeViewModel.processHTMLDocument

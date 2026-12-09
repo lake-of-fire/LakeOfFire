@@ -173,6 +173,32 @@ test('canRunSilentSnapshotHarvest blocks while hydrationInFlight and updates sig
     assert.equal(reader.canRunSilentSnapshotHarvest().reason, 'hydrationInFlight')
 })
 
+test('server-prepainted ebook keeps stable snapshot signature across no-op tracking init until paint version bumps', () => {
+    const { reader, doc } = loadReaderForHarvest()
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.body.dataset.mnbTrackingEnabled = ''
+    doc.manabi_trackedWordsInitialized = false
+    doc.manabi_ebookTrackingInitialized = false
+    doc.manabi_trackingModelVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+
+    const initial = reader.canRunSilentSnapshotHarvest()
+    assert.equal(initial.ok, true)
+
+    // Priming tracked words with zero visual diff must not invalidate slide snapshots.
+    doc.body.dataset.mnbTrackingEnabled = 'true'
+    doc.manabi_trackedWordsInitialized = true
+    doc.manabi_ebookTrackingInitialized = true
+    doc.manabi_trackingModelVersion = 2
+    const afterNoopPrime = reader.canRunSilentSnapshotHarvest()
+    assert.equal(afterNoopPrime.trackingSignature, initial.trackingSignature)
+
+    // Actual visual highlight change must still invalidate slide snapshots.
+    doc.manabi_visibleTrackingPaintVersion = 1
+    const afterPaintChange = reader.canRunSilentSnapshotHarvest()
+    assert.notEqual(afterPaintChange.trackingSignature, initial.trackingSignature)
+})
+
 test('prepareVisibleSegmentsResult replaces renderabilityOnly bootstrap with real segment metadata', () => {
     const start = source.indexOf('const prepareVisibleSegmentsResult =')
     const end = source.indexOf('\nconst visibleSegmentPreparedEntrySignature =', start)

@@ -459,7 +459,83 @@ private func inspectReaderDocument(
 private func deeplyValidatesEbookProcessedSectionPayload(
     _ payload: EbookProcessedSectionPayload
 ) -> Bool {
+#if DEBUG
+    let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+    let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
     guard payload.isAuthoritativelyProcessed else { return false }
+    if !payload.segmentSidecar.isEmpty {
+        // Overlap JSON sidecar decoding + structural validation with single-pass UTF-8
+        // HTML inspection (~35ms total instead of ~250ms SwiftSoup parse + DOM walk).
+        // On any ambiguity or mismatch, fall through to SwiftSoup as the authoritative oracle.
+        final class PrevalidatedSidecarBox: @unchecked Sendable {
+            var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
+        }
+        let sidecarGroup: DispatchGroup?
+        let sidecarBox: PrevalidatedSidecarBox?
+        if payload.documentHTML.count >= 4096 {
+            let group = DispatchGroup()
+            let box = PrevalidatedSidecarBox()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.result = prevalidatedReaderSegmentSidecarIdentityProjections(payload.segmentSidecar)
+                group.leave()
+            }
+            sidecarGroup = group
+            sidecarBox = box
+        } else {
+            sidecarGroup = nil
+            sidecarBox = nil
+        }
+        defer { sidecarGroup?.wait() }
+
+        if let fast = fastInspectProcessedDocumentHTML(payload.documentHTML, allowTransportMarker: true),
+           let marker = fast.transportMarker,
+           fast.hasCompleteJapaneseCoverage,
+           !fast.segmentIdentifiers.isEmpty,
+           fast.sentenceOwnershipValid,
+           marker.isPretransformedEbook == "true",
+           marker.sidecarSchemaVersion == String(ReaderCompactSegmentSidecarSchema.currentVersion),
+           marker.sidecarContractVersion == String(ReaderPretransformedEbookSidecarContract.contractVersion),
+           marker.coverageDigest == fast.coverageDigest,
+           marker.sidecarRevision == String(stableHash(data: payload.segmentSidecar), radix: 16, uppercase: true),
+           let expectedSegmentCount = marker.segmentCount.flatMap(exactPositiveDecimalInteger),
+           expectedSegmentCount == fast.segmentIdentifiers.count,
+           let expectedSentenceCount = marker.sentenceCount.flatMap(exactPositiveDecimalInteger),
+           expectedSentenceCount == fast.sentenceCount {
+            let prevalidated: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
+            if let sidecarGroup, let sidecarBox {
+                sidecarGroup.wait()
+                prevalidated = sidecarBox.result
+            } else {
+                prevalidated = prevalidatedReaderSegmentSidecarIdentityProjections(payload.segmentSidecar)
+            }
+            if let prevalidated,
+               prevalidated.projections.count == fast.segmentRecords.count,
+               prevalidated.identifiers == Set(fast.segmentIdentifiers) {
+                var allMatch = true
+                for (record, projection) in zip(fast.segmentRecords, prevalidated.projections) {
+                    if record.runtimeIdentifier != projection.runtimeIdentifier
+                        || record.sentenceIdentifier != projection.sentenceIdentifier
+                        || !record.sentenceOwned
+                        || record.paragraphIdentifier != projection.paragraphIdentifier
+                        || record.surfaceText != projection.surfaceText {
+                        allMatch = false
+                        break
+                    }
+                }
+                if allMatch {
+#if DEBUG
+                    if coldTrace {
+                        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+                        print("[COLD-PERF] deepValidate fast=true ms=\(ms) segs=\(fast.segmentRecords.count)")
+                    }
+#endif
+                    return true
+                }
+            }
+        }
+    }
     guard let html = String(data: payload.documentHTML, encoding: .utf8),
           let document = try? SwiftSoup.parse(html) else {
         return false
@@ -491,6 +567,12 @@ private func deeplyValidatesEbookProcessedSectionPayload(
           ) else {
         return false
     }
+#if DEBUG
+    if coldTrace {
+        let ms = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+        print("[COLD-PERF] deepValidate fast=false ms=\(ms) segs=\(documentSegmentIdentifiers.count)")
+    }
+#endif
     return true
 }
 
@@ -500,6 +582,16 @@ private struct FastReaderSegmentRecord {
     let sentenceOwned: Bool
     let paragraphIdentifier: String?
     let surfaceText: String
+}
+
+private struct FastTransportMarkerAttributes {
+    let isPretransformedEbook: String?
+    let sidecarSchemaVersion: String?
+    let sidecarContractVersion: String?
+    let coverageDigest: String?
+    let sidecarRevision: String?
+    let segmentCount: String?
+    let sentenceCount: String?
 }
 
 private struct FastReaderDocumentInspection {
@@ -512,6 +604,7 @@ private struct FastReaderDocumentInspection {
     let hasCompleteJapaneseCoverage: Bool
     let coverageDigest: String
     let sourceVisibleTextDigest: String
+    let transportMarker: FastTransportMarkerAttributes?
 }
 
 /// Strict single-pass UTF-8 verifier for freshly serialized processed ebook HTML.
@@ -521,7 +614,8 @@ private struct FastReaderDocumentInspection {
 /// Returns `nil` on any ambiguous, malformed, or HTML5-tricky construct so the
 /// caller falls back to `SwiftSoup.parse` as the authoritative oracle.
 private func fastInspectProcessedDocumentHTML(
-    _ documentHTML: Data
+    _ documentHTML: Data,
+    allowTransportMarker: Bool = false
 ) -> FastReaderDocumentInspection? {
     let count = documentHTML.count
     guard count >= 32 else { return nil }
@@ -739,6 +833,7 @@ private func fastInspectProcessedDocumentHTML(
         var sawHTMLOpen = false
         var sawDocType = false
         var sawXMLDeclaration = false
+        var foundTransportMarker: FastTransportMarkerAttributes? = nil
 
         while index < count {
             while index < count && isWS(base[index]) { index += 1 }
@@ -801,7 +896,27 @@ private func fastInspectProcessedDocumentHTML(
             if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "meta") {
                 guard let nameAttr = parseUniqueAttribute(named: "name", from: cursor, to: tagEnd) else { return nil }
                 if nameAttr == ReaderPretransformedEbookSidecarContract.transportMarkerName {
-                    return nil
+                    guard allowTransportMarker, foundTransportMarker == nil else {
+                        return nil
+                    }
+                    guard let isPretransformed = parseUniqueAttribute(named: "data-mnb-pretransformed-ebook", from: cursor, to: tagEnd),
+                          let schemaVersion = parseUniqueAttribute(named: "data-mnb-sidecar-schema-version", from: cursor, to: tagEnd),
+                          let contractVersion = parseUniqueAttribute(named: "data-mnb-sidecar-contract-version", from: cursor, to: tagEnd),
+                          let coverageDigest = parseUniqueAttribute(named: "data-mnb-reader-coverage-digest", from: cursor, to: tagEnd),
+                          let sidecarRevision = parseUniqueAttribute(named: "data-mnb-sidecar-revision", from: cursor, to: tagEnd),
+                          let segmentCount = parseUniqueAttribute(named: "data-mnb-sidecar-segment-count", from: cursor, to: tagEnd),
+                          let sentenceCount = parseUniqueAttribute(named: "data-mnb-sidecar-sentence-count", from: cursor, to: tagEnd) else {
+                        return nil
+                    }
+                    foundTransportMarker = FastTransportMarkerAttributes(
+                        isPretransformedEbook: isPretransformed,
+                        sidecarSchemaVersion: schemaVersion,
+                        sidecarContractVersion: contractVersion,
+                        coverageDigest: coverageDigest,
+                        sidecarRevision: sidecarRevision,
+                        segmentCount: segmentCount,
+                        sentenceCount: sentenceCount
+                    )
                 }
                 index = tagEnd + 1
                 continue
@@ -1391,7 +1506,8 @@ private func fastInspectProcessedDocumentHTML(
             sentenceOwnershipValid: sentenceOwnershipValid,
             hasCompleteJapaneseCoverage: hasCompleteJapaneseCoverage,
             coverageDigest: readerSHA256Hex(coverageHasher.finalize()),
-            sourceVisibleTextDigest: readerSHA256Hex(sourceHasher.finalize())
+            sourceVisibleTextDigest: readerSHA256Hex(sourceHasher.finalize()),
+            transportMarker: foundTransportMarker
         )
     }
 }
@@ -2607,165 +2723,631 @@ private func exactNonnegativeDecimalInteger(_ value: String) -> Int? {
     return integer
 }
 
-private struct CompactSidecarSkippedJSONValue: Decodable {
-    init(from _: Decoder) throws {}
-}
+/// Direct zero-`Codable` UTF-8 validator and identity extractor for canonical
+/// compact segment sidecars. Validates all required tables (`j`, `n`, `s`, `ns`,
+/// `p`, `h`, `x`, `sid`, `pid`, optional `res`/`f`), skips `"a"` aggregates and
+/// `res` payloads iteratively at the byte level without allocating `[[Int]]` or
+/// unused `[String]` tables, and returns `nil` on any escape/edge case so callers
+/// fall back to `JSONSerialization` as the authoritative oracle.
+private struct FastSidecarIdentityValidator {
+    let base: UnsafePointer<UInt8>
+    let count: Int
+    var pos: Int = 0
 
-private struct CompactSidecarDecodedTables: Decodable {
-    let j: [[Int]]
-    let n: [[Int]]
-    let s: [String]
-    let ns: [String]
-    let p: [String]
-    let h: [String]
-    let x: [String]
-    let sid: [String]
-    let pid: [String]
-    let res: [CompactSidecarSkippedJSONValue]?
-    let f: [String]?
-}
+    @inline(__always)
+    mutating func skipWS() {
+        while pos < count {
+            let b = base[pos]
+            if b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 {
+                pos &+= 1
+            } else {
+                break
+            }
+        }
+    }
 
-private struct CompactSidecarDecodedSegmentRow: Decodable {
-    let token: String
-    let h: Int
-    let j: Int?
-    let n: Int?
-    let s: Int?
-    let ns: Int?
-    let p: Int?
-    let jlpt: Int?
-    let x: Int
-    let sid: Int
-    let pid: Int
-    let res: Int?
-    let s12: Int?
-    let s13: Int?
-    let tupleCount: Int
+    @inline(__always)
+    mutating func consumeByte(_ expected: UInt8) -> Bool {
+        skipWS()
+        guard pos < count, base[pos] == expected else { return false }
+        pos &+= 1
+        return true
+    }
 
-    init(from decoder: Decoder) throws {
-        var c = try decoder.unkeyedContainer()
-        token = try c.decode(String.self)
-        h = try c.decode(Int.self)
-        j = try c.decodeIfPresent(Int.self)
-        n = try c.decodeIfPresent(Int.self)
-        s = try c.decodeIfPresent(Int.self)
-        ns = try c.decodeIfPresent(Int.self)
-        p = try c.decodeIfPresent(Int.self)
-        jlpt = try c.decodeIfPresent(Int.self)
-        x = try c.decode(Int.self)
-        sid = try c.decode(Int.self)
-        pid = try c.decode(Int.self)
-        var count = 11
-        if !c.isAtEnd {
-            res = try c.decodeIfPresent(Int.self)
-            count = 12
-        } else {
-            res = nil
+    @inline(__always)
+    mutating func consumeNull() -> Bool {
+        skipWS()
+        guard pos &+ 4 <= count,
+              base[pos] == 0x6E,
+              base[pos &+ 1] == 0x75,
+              base[pos &+ 2] == 0x6C,
+              base[pos &+ 3] == 0x6C else { return false }
+        pos &+= 4
+        return true
+    }
+
+    /// Scans a JSON string without escapes (returns `nil` on `\` or control bytes
+    /// so any escaped string falls back cleanly to `JSONSerialization`).
+    @inline(__always)
+    mutating func parseUnescapedStringRange() -> Range<Int>? {
+        skipWS()
+        guard pos < count, base[pos] == 0x22 else { return nil }
+        pos &+= 1
+        let start = pos
+        while pos < count {
+            let b = base[pos]
+            if b == 0x22 {
+                let end = pos
+                pos &+= 1
+                return start..<end
+            }
+            if b == 0x5C || b < 0x20 { return nil }
+            pos &+= 1
         }
-        if !c.isAtEnd {
-            s12 = try c.decodeIfPresent(Int.self)
-            count = 13
-        } else {
-            s12 = nil
+        return nil
+    }
+
+    @inline(__always)
+    func rangeEquals(_ range: Range<Int>, _ literal: StaticString) -> Bool {
+        let len = range.count
+        guard len == literal.utf8CodeUnitCount else { return false }
+        return memcmp(base.advanced(by: range.lowerBound), literal.utf8Start, len) == 0
+    }
+
+    @inline(__always)
+    func decodeString(_ range: Range<Int>) -> String {
+        String(
+            decoding: UnsafeBufferPointer(
+                start: base.advanced(by: range.lowerBound),
+                count: range.count
+            ),
+            as: UTF8.self
+        )
+    }
+
+    @inline(__always)
+    mutating func parseNonnegativeInt() -> Int? {
+        skipWS()
+        guard pos < count else { return nil }
+        let first = base[pos]
+        guard first >= 0x30 && first <= 0x39 else { return nil }
+        if first == 0x30 {
+            pos &+= 1
+            if pos < count {
+                let next = base[pos]
+                if (next >= 0x30 && next <= 0x39) || next == 0x2E || next == 0x65 || next == 0x45 {
+                    return nil
+                }
+            }
+            return 0
         }
-        if !c.isAtEnd {
-            s13 = try c.decodeIfPresent(Int.self)
-            count = 14
-        } else {
-            s13 = nil
+        var acc = Int(first &- 0x30)
+        pos &+= 1
+        var digits = 1
+        while pos < count {
+            let b = base[pos]
+            if b >= 0x30 && b <= 0x39 {
+                digits &+= 1
+                guard digits <= 16 else { return nil }
+                acc = acc &* 10 &+ Int(b &- 0x30)
+                pos &+= 1
+            } else if b == 0x2E || b == 0x65 || b == 0x45 {
+                return nil
+            } else {
+                break
+            }
         }
-        guard c.isAtEnd else {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: c.codingPath, debugDescription: "Unexpected trailing tuple element")
-            )
+        return acc <= maximumExactJSONInteger ? acc : nil
+    }
+
+    /// Strict iterative JSON value skipper (handles arbitrarily nested objects/arrays
+    /// without recursion overhead).
+    mutating func skipValue() -> Bool {
+        skipWS()
+        guard pos < count else { return false }
+        let b = base[pos]
+        if b == 0x22 { // string
+            pos &+= 1
+            while pos < count {
+                let ch = base[pos]
+                if ch == 0x22 { pos &+= 1; return true }
+                if ch == 0x5C {
+                    pos &+= 2
+                    if pos > count { return false }
+                    continue
+                }
+                if ch < 0x20 { return false }
+                pos &+= 1
+            }
+            return false
         }
-        tupleCount = count
+        if b == 0x7B || b == 0x5B { // object or array
+            // 64-bit nesting stack: bit=1 for '{', bit=0 for '['.
+            var depth = 0
+            var stack: UInt64 = 0
+            while pos < count {
+                let ch = base[pos]
+                if ch == 0x22 {
+                    pos &+= 1
+                    var closed = false
+                    while pos < count {
+                        let s = base[pos]
+                        if s == 0x22 { pos &+= 1; closed = true; break }
+                        if s == 0x5C {
+                            pos &+= 2
+                            if pos > count { return false }
+                            continue
+                        }
+                        if s < 0x20 { return false }
+                        pos &+= 1
+                    }
+                    if !closed { return false }
+                    continue
+                }
+                if ch == 0x7B || ch == 0x5B {
+                    guard depth < 64 else { return false }
+                    if ch == 0x7B {
+                        stack |= (UInt64(1) << depth)
+                    } else {
+                        stack &= ~(UInt64(1) << depth)
+                    }
+                    depth &+= 1
+                } else if ch == 0x7D || ch == 0x5D {
+                    guard depth > 0 else { return false }
+                    depth &-= 1
+                    let expectedClose: UInt8 = ((stack >> depth) & 1) == 1 ? 0x7D : 0x5D
+                    guard ch == expectedClose else { return false }
+                    if depth == 0 {
+                        pos &+= 1
+                        return true
+                    }
+                }
+                pos &+= 1
+            }
+            return false
+        }
+        if b == 0x74 { // true
+            guard pos &+ 4 <= count, base[pos &+ 1] == 0x72, base[pos &+ 2] == 0x75, base[pos &+ 3] == 0x65 else { return false }
+            pos &+= 4
+            return true
+        }
+        if b == 0x66 { // false
+            guard pos &+ 5 <= count, base[pos &+ 1] == 0x61, base[pos &+ 2] == 0x6C, base[pos &+ 3] == 0x73, base[pos &+ 4] == 0x65 else { return false }
+            pos &+= 5
+            return true
+        }
+        if b == 0x6E { return consumeNull() }
+        if b == 0x2D { pos &+= 1 }
+        guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
+        while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        if pos < count && base[pos] == 0x2E {
+            pos &+= 1
+            guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
+            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        }
+        if pos < count && (base[pos] == 0x65 || base[pos] == 0x45) {
+            pos &+= 1
+            if pos < count && (base[pos] == 0x2B || base[pos] == 0x2D) { pos &+= 1 }
+            guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
+            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        }
+        return true
+    }
+
+    mutating func countAndValidateEntryIDTable() -> Int? {
+        guard consumeByte(0x5B) else { return nil }
+        skipWS()
+        if pos < count && base[pos] == 0x5D {
+            pos &+= 1
+            return 0
+        }
+        var rowCount = 0
+        while true {
+            guard consumeByte(0x5B) else { return nil }
+            skipWS()
+            if pos < count && base[pos] == 0x5D {
+                pos &+= 1
+            } else {
+                while true {
+                    guard let id = parseNonnegativeInt(), id > 0 else { return nil }
+                    skipWS()
+                    guard pos < count else { return nil }
+                    if base[pos] == 0x2C { pos &+= 1; continue }
+                    if base[pos] == 0x5D { pos &+= 1; break }
+                    return nil
+                }
+            }
+            rowCount &+= 1
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x5D { pos &+= 1; return rowCount }
+            return nil
+        }
+    }
+
+    mutating func countAndValidateNonEmptyStringTable() -> Int? {
+        guard consumeByte(0x5B) else { return nil }
+        skipWS()
+        if pos < count && base[pos] == 0x5D {
+            pos &+= 1
+            return 0
+        }
+        var itemCount = 0
+        while true {
+            guard let r = parseUnescapedStringRange(), !r.isEmpty else { return nil }
+            itemCount &+= 1
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x5D { pos &+= 1; return itemCount }
+            return nil
+        }
+    }
+
+    mutating func parseNonEmptyStringTable() -> [String]? {
+        guard consumeByte(0x5B) else { return nil }
+        var out = [String]()
+        skipWS()
+        if pos < count && base[pos] == 0x5D {
+            pos &+= 1
+            return out
+        }
+        while true {
+            guard let r = parseUnescapedStringRange(), !r.isEmpty else { return nil }
+            out.append(decodeString(r))
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x5D { pos &+= 1; return out }
+            return nil
+        }
+    }
+
+    mutating func countJSONArrayElements() -> Int? {
+        guard consumeByte(0x5B) else { return nil }
+        skipWS()
+        if pos < count && base[pos] == 0x5D {
+            pos &+= 1
+            return 0
+        }
+        var itemCount = 0
+        while true {
+            guard skipValue() else { return nil }
+            itemCount &+= 1
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x5D { pos &+= 1; return itemCount }
+            return nil
+        }
+    }
+
+    struct ValidatedTables {
+        var jCount: Int?
+        var nCount: Int?
+        var sCount: Int?
+        var nsCount: Int?
+        var pCount: Int?
+        var resCount: Int?
+        var h: [String]?
+        var x: [String]?
+        var sid: [String]?
+        var pid: [String]?
+    }
+
+    mutating func parseTables() -> ValidatedTables? {
+        guard consumeByte(0x7B) else { return nil }
+        var tables = ValidatedTables()
+        var seenF = false
+        skipWS()
+        if pos < count && base[pos] == 0x7D { return nil }
+        while true {
+            guard let key = parseUnescapedStringRange(), consumeByte(0x3A) else { return nil }
+            let len = key.count
+            if len == 1 {
+                switch base[key.lowerBound] {
+                case 0x6A: // j
+                    guard tables.jCount == nil, let c = countAndValidateEntryIDTable() else { return nil }
+                    tables.jCount = c
+                case 0x6E: // n
+                    guard tables.nCount == nil, let c = countAndValidateEntryIDTable() else { return nil }
+                    tables.nCount = c
+                case 0x73: // s
+                    guard tables.sCount == nil, let c = countAndValidateNonEmptyStringTable() else { return nil }
+                    tables.sCount = c
+                case 0x70: // p
+                    guard tables.pCount == nil, let c = countAndValidateNonEmptyStringTable() else { return nil }
+                    tables.pCount = c
+                case 0x68: // h
+                    guard tables.h == nil, let arr = parseNonEmptyStringTable() else { return nil }
+                    tables.h = arr
+                case 0x78: // x
+                    guard tables.x == nil, let arr = parseNonEmptyStringTable() else { return nil }
+                    tables.x = arr
+                case 0x66: // f
+                    guard !seenF else { return nil }
+                    seenF = true
+                    if !consumeNull() {
+                        guard countAndValidateNonEmptyStringTable() != nil else { return nil }
+                    }
+                default:
+                    guard skipValue() else { return nil }
+                }
+            } else if len == 2, base[key.lowerBound] == 0x6E, base[key.lowerBound &+ 1] == 0x73 { // ns
+                guard tables.nsCount == nil, let c = countAndValidateNonEmptyStringTable() else { return nil }
+                tables.nsCount = c
+            } else if len == 3 {
+                if rangeEquals(key, "sid") {
+                    guard tables.sid == nil, let arr = parseNonEmptyStringTable() else { return nil }
+                    tables.sid = arr
+                } else if rangeEquals(key, "pid") {
+                    guard tables.pid == nil, let arr = parseNonEmptyStringTable() else { return nil }
+                    tables.pid = arr
+                } else if rangeEquals(key, "res") {
+                    guard tables.resCount == nil, let c = countJSONArrayElements() else { return nil }
+                    tables.resCount = c
+                } else {
+                    guard skipValue() else { return nil }
+                }
+            } else {
+                guard skipValue() else { return nil }
+            }
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x7D { pos &+= 1; break }
+            return nil
+        }
+        guard tables.jCount != nil, tables.nCount != nil,
+              tables.sCount != nil, tables.nsCount != nil, tables.pCount != nil,
+              tables.h != nil, tables.x != nil, tables.sid != nil, tables.pid != nil else {
+            return nil
+        }
+        return tables
+    }
+
+    @inline(__always)
+    mutating func consumeOptionalBoundedIndex(limit: Int) -> Bool {
+        if consumeNull() { return true }
+        guard let idx = parseNonnegativeInt(), idx < limit else { return false }
+        return true
+    }
+
+    mutating func parseSegments(
+        tables: ValidatedTables
+    ) -> (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)? {
+        guard let tableH = tables.h,
+              let tableX = tables.x,
+              let tableSID = tables.sid,
+              let tablePID = tables.pid,
+              let jCount = tables.jCount,
+              let nCount = tables.nCount,
+              let sCount = tables.sCount,
+              let nsCount = tables.nsCount,
+              let pCount = tables.pCount else {
+            return nil
+        }
+        let hCount = tableH.count
+        let xCount = tableX.count
+        let sidCount = tableSID.count
+        let pidCount = tablePID.count
+        let resCount = tables.resCount
+
+        guard consumeByte(0x5B) else { return nil }
+        var identifiers = Set<String>(minimumCapacity: hCount)
+        var projections = [ReaderSegmentSidecarIdentityProjection]()
+        projections.reserveCapacity(hCount)
+        skipWS()
+        if pos < count && base[pos] == 0x5D {
+            pos &+= 1
+            return (projections, identifiers)
+        }
+        while true {
+            guard consumeByte(0x5B),
+                  let tokenRange = parseUnescapedStringRange(),
+                  let identifier = expandedReaderSegmentIdentifier(from: decodeString(tokenRange)),
+                  identifiers.insert(identifier).inserted,
+                  consumeByte(0x2C),
+                  let hIdx = parseNonnegativeInt(), hIdx < hCount,
+                  consumeByte(0x2C), consumeOptionalBoundedIndex(limit: jCount),
+                  consumeByte(0x2C), consumeOptionalBoundedIndex(limit: nCount),
+                  consumeByte(0x2C), consumeOptionalBoundedIndex(limit: sCount),
+                  consumeByte(0x2C), consumeOptionalBoundedIndex(limit: nsCount),
+                  consumeByte(0x2C), consumeOptionalBoundedIndex(limit: pCount),
+                  consumeByte(0x2C) else {
+                return nil
+            }
+            // index 7: jlpt (null or 1...5)
+            if !consumeNull() {
+                guard let jlpt = parseNonnegativeInt(), jlpt >= 1 && jlpt <= 5 else { return nil }
+            }
+            guard consumeByte(0x2C),
+                  let xIdx = parseNonnegativeInt(), xIdx < xCount,
+                  consumeByte(0x2C),
+                  let sidIdx = parseNonnegativeInt(), sidIdx < sidCount,
+                  consumeByte(0x2C),
+                  let pidIdx = parseNonnegativeInt(), pidIdx < pidCount else {
+                return nil
+            }
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C {
+                // index 11: res (optional)
+                pos &+= 1
+                let resWasNull = consumeNull()
+                if !resWasNull {
+                    guard let rc = resCount, let resIdx = parseNonnegativeInt(), resIdx < rc else { return nil }
+                }
+                skipWS()
+                guard pos < count else { return nil }
+                if base[pos] == 0x2C {
+                    // index 12: s12
+                    pos &+= 1
+                    guard consumeOptionalBoundedIndex(limit: xCount) else { return nil }
+                    skipWS()
+                    guard pos < count else { return nil }
+                    if base[pos] == 0x2C {
+                        // index 13: s13
+                        pos &+= 1
+                        guard consumeOptionalBoundedIndex(limit: xCount) else { return nil }
+                        skipWS()
+                    }
+                } else if resWasNull {
+                    // tupleCount == 12 with res == null is invalid per contract
+                    return nil
+                }
+            }
+            guard pos < count && base[pos] == 0x5D else { return nil }
+            pos &+= 1
+
+            projections.append(ReaderSegmentSidecarIdentityProjection(
+                runtimeIdentifier: identifier,
+                segmentHash: tableH[hIdx],
+                surfaceText: tableX[xIdx],
+                sentenceIdentifier: tableSID[sidIdx],
+                paragraphIdentifier: tablePID[pidIdx]
+            ))
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x5D { pos &+= 1; return (projections, identifiers) }
+            return nil
+        }
+    }
+
+    mutating func parseRoot() -> (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)? {
+        guard consumeByte(0x7B) else { return nil }
+        var version: Int?
+        var tables: ValidatedTables?
+        var segmentsStartPos: Int?
+        var parsedSegments: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
+
+        skipWS()
+        if pos < count && base[pos] == 0x7D { return nil }
+        while true {
+            guard let key = parseUnescapedStringRange(), consumeByte(0x3A) else { return nil }
+            if key.count == 1 {
+                switch base[key.lowerBound] {
+                case 0x76: // v
+                    guard version == nil,
+                          let v = parseNonnegativeInt(),
+                          v == ReaderCompactSegmentSidecarSchema.currentVersion else { return nil }
+                    version = v
+                case 0x74: // t
+                    guard tables == nil, let t = parseTables() else { return nil }
+                    tables = t
+                case 0x73: // s
+                    guard parsedSegments == nil, segmentsStartPos == nil else { return nil }
+                    if let t = tables {
+                        guard let segs = parseSegments(tables: t) else { return nil }
+                        parsedSegments = segs
+                    } else {
+                        skipWS()
+                        segmentsStartPos = pos
+                        guard skipValue() else { return nil }
+                    }
+                default:
+                    guard skipValue() else { return nil }
+                }
+            } else {
+                guard skipValue() else { return nil }
+            }
+            skipWS()
+            guard pos < count else { return nil }
+            if base[pos] == 0x2C { pos &+= 1; continue }
+            if base[pos] == 0x7D { pos &+= 1; break }
+            return nil
+        }
+        skipWS()
+        guard pos == count, version != nil, let tables else { return nil }
+        if let parsedSegments {
+            return parsedSegments
+        }
+        if let segmentsStartPos {
+            pos = segmentsStartPos
+            return parseSegments(tables: tables)
+        }
+        return nil
     }
 }
 
-private struct CompactSidecarDecodedRoot: Decodable {
-    let v: Int
-    let t: CompactSidecarDecodedTables
-    let s: [CompactSidecarDecodedSegmentRow]
+private func isValidUTF8Bytes(_ base: UnsafePointer<UInt8>, count: Int) -> Bool {
+    var i = 0
+    while i &+ 8 <= count {
+        let word = UnsafeRawPointer(base.advanced(by: i)).loadUnaligned(as: UInt64.self)
+        if (word & 0x8080_8080_8080_8080) == 0 {
+            i &+= 8
+            continue
+        }
+        let b0 = base[i]
+        if b0 < 0x80 {
+            i &+= 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            guard i &+ 1 < count, (base[i &+ 1] & 0xC0) == 0x80 else { return false }
+            i &+= 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            guard i &+ 2 < count else { return false }
+            let b1 = base[i &+ 1], b2 = base[i &+ 2]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 >= 0xA0 { return false }
+            i &+= 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            guard i &+ 3 < count else { return false }
+            let b1 = base[i &+ 1], b2 = base[i &+ 2], b3 = base[i &+ 3]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 >= 0x90 { return false }
+            i &+= 4
+        } else {
+            return false
+        }
+    }
+    while i < count {
+        let b0 = base[i]
+        if b0 < 0x80 {
+            i &+= 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            guard i &+ 1 < count, (base[i &+ 1] & 0xC0) == 0x80 else { return false }
+            i &+= 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            guard i &+ 2 < count else { return false }
+            let b1 = base[i &+ 1], b2 = base[i &+ 2]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 >= 0xA0 { return false }
+            i &+= 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            guard i &+ 3 < count else { return false }
+            let b1 = base[i &+ 1], b2 = base[i &+ 2], b3 = base[i &+ 3]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 >= 0x90 { return false }
+            i &+= 4
+        } else {
+            return false
+        }
+    }
+    return true
 }
 
-/// Fast typed `JSONDecoder` path for canonical compact segment sidecars.
-/// Uses Foundation's release-optimized native scanner without `JSONSerialization`'s
-/// ~50k ObjC `NSArray`/`NSNumber`/`NSString` bridges; returns `nil` on any edge case
-/// so callers fall back to `JSONSerialization` as the authoritative oracle.
+/// Fast raw-UTF-8 path for canonical compact segment sidecars.
+/// Avoids both `JSONSerialization` ObjC bridging and `JSONDecoder` `Codable`
+/// container overhead; returns `nil` on any edge case so callers fall back to
+/// `JSONSerialization` as the authoritative oracle.
 private func fastPrevalidatedReaderSegmentSidecarIdentityProjections(
     _ sidecar: Data
 ) -> (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)? {
-    guard let root = try? JSONDecoder().decode(CompactSidecarDecodedRoot.self, from: sidecar),
-          root.v == ReaderCompactSegmentSidecarSchema.currentVersion else {
-        return nil
-    }
-    let tables = root.t
-    @inline(__always)
-    func isValidPositiveID(_ id: Int) -> Bool {
-        id > 0 && id <= maximumExactJSONInteger
-    }
-    for row in tables.j {
-        for id in row where !isValidPositiveID(id) { return nil }
-    }
-    for row in tables.n {
-        for id in row where !isValidPositiveID(id) { return nil }
-    }
-    for v in tables.s where v.isEmpty { return nil }
-    for v in tables.ns where v.isEmpty { return nil }
-    for v in tables.p where v.isEmpty { return nil }
-    for v in tables.h where v.isEmpty { return nil }
-    for v in tables.x where v.isEmpty { return nil }
-    for v in tables.sid where v.isEmpty { return nil }
-    for v in tables.pid where v.isEmpty { return nil }
-    if let fingerprints = tables.f {
-        for v in fingerprints where v.isEmpty { return nil }
-    }
-
-    let jCount = tables.j.count
-    let nCount = tables.n.count
-    let sCount = tables.s.count
-    let nsCount = tables.ns.count
-    let pCount = tables.p.count
-    let hCount = tables.h.count
-    let xCount = tables.x.count
-    let sidCount = tables.sid.count
-    let pidCount = tables.pid.count
-    let resCount = tables.res?.count
-
-    var identifiers = Set<String>(minimumCapacity: root.s.count)
-    var projections = [ReaderSegmentSidecarIdentityProjection]()
-    projections.reserveCapacity(root.s.count)
-
-    for row in root.s {
-        guard let identifier = expandedReaderSegmentIdentifier(from: row.token),
-              identifiers.insert(identifier).inserted,
-              row.h >= 0 && row.h < hCount,
-              row.j.map({ $0 >= 0 && $0 < jCount }) ?? true,
-              row.n.map({ $0 >= 0 && $0 < nCount }) ?? true,
-              row.s.map({ $0 >= 0 && $0 < sCount }) ?? true,
-              row.ns.map({ $0 >= 0 && $0 < nsCount }) ?? true,
-              row.p.map({ $0 >= 0 && $0 < pCount }) ?? true,
-              row.jlpt.map({ $0 >= 1 && $0 <= 5 }) ?? true,
-              row.x >= 0 && row.x < xCount,
-              row.sid >= 0 && row.sid < sidCount,
-              row.pid >= 0 && row.pid < pidCount,
-              (row.tupleCount == 11
-                || (row.res != nil && resCount != nil && row.res! >= 0 && row.res! < resCount!)
-                || (row.tupleCount >= 13 && row.res == nil)),
-              row.s12.map({ $0 >= 0 && $0 < xCount }) ?? true,
-              row.s13.map({ $0 >= 0 && $0 < xCount }) ?? true else {
+    sidecar.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress,
+              rawBuf.count > 0,
+              isValidUTF8Bytes(base, count: rawBuf.count) else {
             return nil
         }
-        projections.append(ReaderSegmentSidecarIdentityProjection(
-            runtimeIdentifier: identifier,
-            segmentHash: tables.h[row.h],
-            surfaceText: tables.x[row.x],
-            sentenceIdentifier: tables.sid[row.sid],
-            paragraphIdentifier: tables.pid[row.pid]
-        ))
+        var validator = FastSidecarIdentityValidator(base: base, count: rawBuf.count)
+        return validator.parseRoot()
     }
-    return (projections, identifiers)
 }
 
 private func prevalidatedReaderSegmentSidecarIdentityProjections(
@@ -3364,9 +3946,9 @@ public func encodedEbookProcessedSectionCacheValue(
     return bytes
 }
 
-public func decodedEbookProcessedSectionCacheValue(
+public func decodedEbookProcessedSectionCacheRawParts(
     _ bytes: [UInt8]
-) -> EbookProcessedSectionPayload? {
+) -> (documentHTML: Data, segmentSidecar: Data, isAuthoritative: Bool)? {
     let headerByteCount = readerProcessedSegmentSidecarEnvelopePrefix.count
         + (readerProcessedSegmentSidecarEnvelopeLengthByteCount * 2)
         + readerProcessedSegmentSidecarEnvelopeAuthorityByteCount
@@ -3394,15 +3976,24 @@ public func decodedEbookProcessedSectionCacheValue(
     let documentEnd = cursor + documentByteCount
     let documentHTML = Data(bytes[cursor..<documentEnd])
     let segmentSidecar = Data(bytes[documentEnd...])
-    if authorityByte == 1 {
+    return (documentHTML: documentHTML, segmentSidecar: segmentSidecar, isAuthoritative: authorityByte == 1)
+}
+
+public func decodedEbookProcessedSectionCacheValue(
+    _ bytes: [UInt8]
+) -> EbookProcessedSectionPayload? {
+    guard let parts = decodedEbookProcessedSectionCacheRawParts(bytes) else {
+        return nil
+    }
+    if parts.isAuthoritative {
         return EbookProcessedSectionPayload.revalidatedCachedReaderProcessing(
-            documentHTML: documentHTML,
-            segmentSidecar: segmentSidecar
+            documentHTML: parts.documentHTML,
+            segmentSidecar: parts.segmentSidecar
         )
     }
     return EbookProcessedSectionPayload(
-        documentHTML: documentHTML,
-        segmentSidecar: segmentSidecar
+        documentHTML: parts.documentHTML,
+        segmentSidecar: parts.segmentSidecar
     )
 }
 

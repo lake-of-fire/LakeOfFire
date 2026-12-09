@@ -2792,7 +2792,73 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
     func testParseSpineIndexAnchorsToEPUBCFISpinePrefix() {
         XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/2[cover]!/4/2)"), 0)
         XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/4[chap1]!/4/6/2)"), 1)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:1:9:43"), 1)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:0:0:1"), 0)
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:1:9:0"))
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:-1:0:5"))
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/4/6/2)"))
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/3!/4/2)"))
+    }
+
+    func testAuthoritativeSectionRequestCancelsMismatchedSpeculativePrewarm() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: EbookProcessingVariant(
+                availableDictionaryIDs: ["jmdict"],
+                includeJLPTClasses: false,
+                romajiModeEnabled: false
+            )
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: EbookProcessingVariant(
+                availableDictionaryIDs: ["jmdict"],
+                includeJLPTClasses: true,
+                romajiModeEnabled: false
+            )
+        )
+
+        let startedExpectation = expectation(description: "speculative prewarm started")
+        let cancelledExpectation = expectation(description: "speculative prewarm cancelled")
+        let speculativeTask = Task {
+            try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                startedExpectation.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<speculative/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    cancelledExpectation.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        let authoritativeResult = try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<authoritative/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+
+        await fulfillment(of: [cancelledExpectation], timeout: 2.0)
+        do {
+            _ = try await speculativeTask.value
+            XCTFail("Expected mismatched speculative prewarm to be cancelled")
+        } catch is CancellationError {
+            // Expected.
+        }
     }
 }

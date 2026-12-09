@@ -620,4 +620,40 @@ extension ReaderDocumentMutationAdmissionTests {
             XCTAssertEqual(probe.calls, change == "live" ? 1 : 0, change)
         }
     }
+
+    @MainActor
+    func testRepeatedReadabilityFramePingUpdatesFrameWithoutDuplicateSettingsRefresh() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/repeat-frame-ping")!
+        let (webViewA, frameA) = try await capturedFrame(for: url)
+        defer { webViewA.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        let (webViewB, frameB) = try await capturedFrame(for: url)
+        defer { webViewB.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        XCTAssertTrue(frameA !== frameB)
+
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityFramePing"])
+        let uuid = "repeat-ping-frame"
+
+        await handler(WebViewMessage(
+            frameInfo: frameA, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": uuid, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        ))
+        // Allow the MainActor Task inside refreshSettingsInWebView to execute.
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: uuid) === frameA)
+        let callsAfterFirstPing = probe.calls
+        XCTAssertGreaterThan(callsAfterFirstPing, 0)
+
+        await handler(WebViewMessage(
+            frameInfo: frameB, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": uuid, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        ))
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: uuid) === frameB)
+        XCTAssertEqual(probe.calls, callsAfterFirstPing)
+    }
 }

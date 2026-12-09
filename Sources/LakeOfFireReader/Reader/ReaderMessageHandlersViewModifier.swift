@@ -713,7 +713,12 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       ), let content = try? await contentForWindowURL(windowURL, source: "readabilityFramePing"),
                       receipt.isCurrent(), !content.isInvalidated,
                       readerViewModel.scriptCaller === receipt.caller else { return }
-                if receipt.caller.addMultiTargetFrame(message.frameInfo, uuid: uuid) {
+                let previousFrame = receipt.caller.frame(forUUID: uuid)
+                let frameIdentityChanged = previousFrame == nil
+                    || previousFrame?.isMainFrame != message.frameInfo.isMainFrame
+                    || previousFrame?.request.url != message.frameInfo.request.url
+                let registrationChanged = receipt.caller.addMultiTargetFrame(message.frameInfo, uuid: uuid)
+                if registrationChanged && frameIdentityChanged {
                     readerViewModel.refreshSettingsInWebView(
                         content: content, reason: "readability-frame-ping",
                         documentIsCurrent: receipt.isCurrent
