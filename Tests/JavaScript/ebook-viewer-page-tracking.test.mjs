@@ -18,6 +18,71 @@ const classStart = source.indexOf('class Reader {')
 const classEnd = source.indexOf('\n}\n', classStart)
 const readerClass = source.slice(classStart, classEnd)
 
+function productionVisibleTrackingSignature() {
+    function declaration(marker, ending) {
+        const start = source.indexOf(marker)
+        assert.ok(start >= 0, 'Missing production declaration: ' + marker)
+        const end = source.indexOf(ending, start)
+        assert.ok(end >= 0, 'Missing production declaration end: ' + marker)
+        return source.slice(start, end + ending.length)
+    }
+    const context = vm.createContext({})
+    const production = [
+        declaration('const visibleSegmentPreparedEntrySignature =', '\n);'),
+        declaration('const isEbookContentDocument =', '\n};'),
+        declaration('const visibleTrackingSignatureForResult =', '\n};'),
+        'globalThis.__visibleTrackingSignature = visibleTrackingSignatureForResult;',
+    ].join('\n')
+    vm.runInContext(production, context)
+    return context.__visibleTrackingSignature
+}
+
+test('shipping EPUB status signature tracks visibility preferences', () => {
+    const signature = productionVisibleTrackingSignature()
+    const doc = {
+        location: { href: 'ebook://fixture/chapter.xhtml' },
+        defaultView: { manabi_isEbook: true },
+        body: { dataset: {
+            mnbTrackingHighlightsEnabled: 'true',
+            mnbLearningStatusVisibility: 'automatic',
+            mnbShowFamiliar: 'true',
+            mnbShowKnown: 'false',
+        } },
+    }
+    const result = { visibleSegments: [{
+        segmentIdentifier: 'fixture-segment',
+        primaryEntryIDs: ['fixture-entry'],
+    }] }
+    const baseline = signature(doc, result)
+    assert.equal(signature(doc, result), baseline, 'stable preferences should reuse the signature')
+
+    doc.body.dataset.mnbTrackingHighlightsEnabled = 'false'
+    const highlightsDisabled = signature(doc, result)
+    assert.notEqual(highlightsDisabled, baseline, 'highlight toggle should change the signature')
+    assert.equal(signature(doc, result), highlightsDisabled, 'stable disabled preference should reuse the signature')
+    doc.body.dataset.mnbTrackingHighlightsEnabled = 'true'
+    assert.equal(signature(doc, result), baseline, 'restoring highlights should restore the signature')
+
+    doc.body.dataset.mnbLearningStatusVisibility = 'hidden'
+    const learningHidden = signature(doc, result)
+    assert.notEqual(learningHidden, baseline, 'learning-status visibility toggle should change the signature')
+    assert.equal(signature(doc, result), learningHidden, 'stable hidden preference should reuse the signature')
+    doc.body.dataset.mnbLearningStatusVisibility = 'automatic'
+    assert.equal(signature(doc, result), baseline, 'restoring learning visibility should restore the signature')
+
+    doc.body.dataset.mnbShowKnown = 'true'
+    const knownShown = signature(doc, result)
+    assert.notEqual(knownShown, baseline, 'known-word visibility toggle should change the signature')
+    doc.body.dataset.mnbShowKnown = 'false'
+    assert.equal(signature(doc, result), baseline, 'restoring known visibility should restore the signature')
+
+    doc.body.dataset.mnbShowFamiliar = 'false'
+    const familiarHidden = signature(doc, result)
+    assert.notEqual(familiarHidden, baseline, 'familiar-word visibility toggle should change the signature')
+    doc.body.dataset.mnbShowFamiliar = 'true'
+    assert.equal(signature(doc, result), baseline, 'restoring familiar visibility should restore the signature')
+})
+
 function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false } = {}) {
     const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = [], fractionSchedulers = []
     const userInputMarks = []

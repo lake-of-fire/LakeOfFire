@@ -13,7 +13,13 @@ enum ReaderSVGImageReadinessBridge {
     (() => {
         let url;
         try { url = new URL(window.location.href); } catch { return; }
-        if (url.protocol !== 'ebook:' || url.hostname !== 'ebook' || url.pathname !== '/processed-section') return;
+        const isEbookURL = value => value.protocol === 'ebook:' && value.hostname === 'ebook';
+        const isProcessedSection = isEbookURL(url) && url.pathname === '/processed-section';
+        // Standalone SVG spine pages keep their SVG MIME type and use a blob URL.
+        const frame = url.protocol === 'blob:' && document.contentType === 'image/svg+xml' ? window.frameElement : null;
+        const isFixedLayoutSVG = frame?.getRootNode()?.host?.localName === 'foliate-fxl'
+            && isEbookURL(frame.ownerDocument.location);
+        if (!isProcessedSection && !isFixedLayoutSVG) return;
 
         const svgNamespace = 'http://www.w3.org/2000/svg';
         const states = new WeakMap();
@@ -72,6 +78,9 @@ enum ReaderSVGImageReadinessBridge {
             if (!image || image.localName !== 'image' || image.namespaceURI !== svgNamespace || observedImages.has(image)) return;
             observedImages.add(image);
             observedHrefs.set(image, keyFor(image));
+            // An attributeFilter would exclude namespaced XLink hrefs. Limit
+            // unfiltered attribute observation to SVG images in this document.
+            mutationObserver.observe(image, { attributes: true });
             image.addEventListener('load', capture);
             image.addEventListener('error', capture);
         };
@@ -96,9 +105,7 @@ enum ReaderSVGImageReadinessBridge {
                 for (const node of record.addedNodes) observeSubtree(node);
             }
         });
-        mutationObserver.observe(document, {
-            childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'xlink:href'],
-        });
+        mutationObserver.observe(document, { childList: true, subtree: true });
         observeSubtree(document);
         document.addEventListener('load', capture, true);
         document.addEventListener('error', capture, true);

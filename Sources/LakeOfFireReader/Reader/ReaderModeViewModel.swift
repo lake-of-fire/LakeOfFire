@@ -1165,16 +1165,24 @@ struct ReaderArticleTitleEvidence: Sendable {
     }
 }
 
+private func legacyFlattenedReadabilityTitle(
+    in element: SwiftSoup.Element?, differingFrom heading: String
+) -> String? {
+    guard let element,
+          let flattened = normalisedReadabilityTitle(try? element.text()),
+          flattened != heading,
+          (try? element.select("ruby rt, ruby rtc").first()) != nil else { return nil }
+    return flattened
+}
+
 func readerArticleTitleEvidence(from html: String) -> ReaderArticleTitleEvidence? {
     guard let doc = try? SwiftSoup.parse(html) else { return nil }
     let headings = [try? doc.getElementById("reader-title"), try? doc.getElementsByTag("h1").first()]
     for case let element? in headings {
         guard let heading = normalisedReadabilityTitle(readerHeadingTextWithoutRuby(element)) else { continue }
-        let flattened = normalisedReadabilityTitle(try? element.text())
-        let legacyFlattenedTitle = flattened != heading
-            && (try? element.select("ruby rt, ruby rtc").first()) != nil
-            ? flattened : nil
-        return ReaderArticleTitleEvidence(heading: heading, legacyFlattenedTitle: legacyFlattenedTitle)
+        return ReaderArticleTitleEvidence(
+            heading: heading, legacyFlattenedTitle: legacyFlattenedReadabilityTitle(in: element, differingFrom: heading)
+        )
     }
     return nil
 }
@@ -1337,9 +1345,8 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     guard let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let extractedTitle = trimmedNonEmptyReadabilityText(
-        readerHeadingTextWithoutRuby(try? document.getElementById("reader-title"))
-    )
+    let titleElement = try? document.getElementById("reader-title")
+    let extractedTitle = trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby(titleElement))
     let extractedByline = (try? document.getElementById("reader-byline")?.text(trimAndNormaliseWhitespace: false))
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let extractedPublicationDate = (try? document.getElementById("reader-publication-date")?.text(trimAndNormaliseWhitespace: false))
@@ -1350,15 +1357,24 @@ private func rebuildCanonicalSnippetReadabilityHTML(
         return nil
     }
 
-    // A requested title wins, then the saved record title. Use saved HTML
-    // headings and document metadata when the record has no meaningful title.
+    // A generated list title can be truncated or contain legacy ruby readings.
+    // Rebuild either from the full heading while preserving a distinct saved title.
+    let savedTitle = trimmedNonEmptyReadabilityText(fallbackTitle)
+    let savedDisplayTitle: String?
+    if let savedTitle, let heading = normalisedReadabilityTitle(extractedTitle),
+       savedTitle == heading || savedTitle == legacyFlattenedReadabilityTitle(in: titleElement, differingFrom: heading) {
+        savedDisplayTitle = extractedTitle
+    } else {
+        savedDisplayTitle = savedTitle
+    }
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? savedDisplayTitle
         ?? extractedTitle
         ?? {
-            let alternateHeadingTitle = trimmedNonEmptyReadabilityText(
-                readerHeadingTextWithoutRuby(try? document.getElementsByTag("h1").first())
-            )
+            let alternateHeadingTitle = (try? document.getElementsByTag("h1"))?.lazy
+                .filter { $0 !== titleElement }
+                .compactMap { trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby($0)) }
+                .first
             return alternateHeadingTitle ?? trimmedNonEmptyReadabilityText(try? document.title())
         }()
         ?? ""
