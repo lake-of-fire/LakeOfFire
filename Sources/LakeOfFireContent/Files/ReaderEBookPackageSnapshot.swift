@@ -208,7 +208,8 @@ public final class ReaderEBookPackageSnapshot: Sendable {
     /// edits), this computes a bounded recursive `lstat` digest over every
     /// descendant of a directory package so unchanged directory EPUBs can reuse
     /// revision hints safely without re-archiving and SHA-256 hashing all media
-    /// on every cold open.
+    /// on every cold open. Packages deeper than the digest can scan return nil
+    /// so callers still use coordinated capture and validate the complete package.
     public static func candidateVersionToken(
         at url: URL,
         maximumEntries: Int = 65_534
@@ -259,14 +260,14 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         )
         withUnsafeBytes(of: &rootFields) { hasher.update(bufferPointer: $0) }
         var totalEntries = 0
-        try hashDirectoryFD(
+        guard try hashDirectoryFD(
             rootFD,
             prefix: [],
             depth: 0,
             maximumEntries: maximumEntries,
             totalEntries: &totalEntries,
             hasher: &hasher
-        )
+        ) else { return nil }
         var countBE = UInt64(totalEntries).bigEndian
         withUnsafeBytes(of: &countBE) { hasher.update(bufferPointer: $0) }
         let digest = hasher.finalize()
@@ -281,10 +282,10 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         maximumEntries: Int,
         totalEntries: inout Int,
         hasher: inout SHA256
-    ) throws {
+    ) throws -> Bool {
         guard depth < 64 else {
             _ = close(dirFD)
-            throw ReaderEBookPackageSnapshotError.limitExceeded
+            return false
         }
         guard let dir = fdopendir(dirFD) else {
             let err = posixError()
@@ -389,16 +390,17 @@ public final class ReaderEBookPackageSnapshot: Sendable {
                 }
                 var childPrefix = relPath
                 childPrefix.append(0x2F) // '/'
-                try hashDirectoryFD(
+                guard try hashDirectoryFD(
                     childFD,
                     prefix: childPrefix,
                     depth: depth + 1,
                     maximumEntries: maximumEntries,
                     totalEntries: &totalEntries,
                     hasher: &hasher
-                )
+                ) else { return false }
             }
         }
+        return true
     }
 
     private struct FileObservation: Equatable, Sendable {
