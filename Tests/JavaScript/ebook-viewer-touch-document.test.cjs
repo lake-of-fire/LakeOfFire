@@ -36,10 +36,19 @@ function fixture({ timeOrigin = 12345 } = {}) {
         manabiEventScreenPoint: event => event,
         touchPointForBlankPointer: event => event,
         segmentTargetForBlankPointerEvent: () => null })
-    vm.runInContext(clockSource + posting + motion + main + content + `
+    vm.runInContext(clockSource + posting + motion + `
         window.publishMotion = requestLookupCloseForPageMotion
-        window.publishMain = postNoElementNavigationTouchStart
-        window.publishContent = postContentDocumentBlankPointerTap`, context)
+        class BlankTapReader {
+            #lastSlidePreviewEndedAtMs = 0
+
+            install() {
+                ${main}
+                ${content}
+                window.publishMain = postNoElementNavigationTouchStart
+                window.publishContent = postContentDocumentBlankPointerTap
+            }
+        }
+        new BlankTapReader().install()`, context)
     return { posts, document, childDocument, window }
 }
 
