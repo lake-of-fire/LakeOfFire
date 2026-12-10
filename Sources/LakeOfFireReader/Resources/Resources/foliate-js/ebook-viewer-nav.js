@@ -310,11 +310,18 @@ export class NavigationHUD {
         this._updateRelocateButtons();
     }
     
+    _isSnapshotPeekActive() {
+        return this.getRenderer?.()?.snapshotPeekActive === true;
+    }
+
     setHideNavigationDueToScroll(shouldHide, source = 'unknown', context = null) {
         if (this.destroyed) return this.hideNavigationDueToScroll;
         const previous = this.hideNavigationDueToScroll;
         const next = !!shouldHide;
-        const previousClass = this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false;
+        const snapshotPeekActive = this._isSnapshotPeekActive();
+        const previousClass = snapshotPeekActive
+            ? previous
+            : (this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false);
         if (!next && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) {
             this.onHideNavigationDueToScrollChange?.(this.hideNavigationDueToScroll, {
                 source,
@@ -338,13 +345,17 @@ export class NavigationHUD {
             return this.hideNavigationDueToScroll;
         }
         this.hideNavigationDueToScroll = next;
-        this.navBar?.classList.toggle('nav-hidden-due-to-scroll', this.hideNavigationDueToScroll);
+        if (!snapshotPeekActive) {
+            this.navBar?.classList.toggle('nav-hidden-due-to-scroll', this.hideNavigationDueToScroll);
+        }
         this.onHideNavigationDueToScrollChange?.(this.hideNavigationDueToScroll, {
             source,
             previous,
             context,
         });
-        this._applyLabelVariant();
+        if (!snapshotPeekActive) {
+            this._applyLabelVariant();
+        }
         if (this.progressWrapper) {
             this.progressWrapper.setAttribute('aria-hidden', this.hideNavigationDueToScroll ? 'true' : 'false');
         }
@@ -373,7 +384,9 @@ export class NavigationHUD {
     setNavHiddenState(shouldHide) {
         if (this.destroyed) return;
         this.navHidden = !!shouldHide;
-        this._applyLabelVariant();
+        if (!this._isSnapshotPeekActive()) {
+            this._applyLabelVariant();
+        }
         const descriptor = this.lastRelocateDetail || this.currentLocationDescriptor;
         if (descriptor) {
             this._updatePrimaryLine(descriptor);
@@ -822,6 +835,7 @@ export class NavigationHUD {
     }
 
     _syncLabelVariantFromDOM() {
+        if (this._isSnapshotPeekActive()) return;
         const barHidden = this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false;
         const desiredHide = barHidden || this.hideNavigationDueToScroll || this.navHidden;
         if (this.navPrimaryText?.dataset) {

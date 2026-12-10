@@ -317,6 +317,12 @@
                 #nav-bar.nav-hidden-due-to-scroll {
                     --mnb-floating-mark-read-current-height: var(--mnb-floating-mark-read-hidden-height);
                 }
+                html.mnb-snapshot-peek-no-transition #nav-bar,
+                html.mnb-snapshot-peek-no-transition #nav-bar *,
+                html.mnb-snapshot-peek-no-transition #nav-title-location-label,
+                html.mnb-snapshot-peek-no-transition #nav-title-location-label * {
+                    transition: none !important;
+                }
                 #reader-stage {
                     position: absolute;
                     top: var(--mnb-reader-stage-top-inset, 0px);

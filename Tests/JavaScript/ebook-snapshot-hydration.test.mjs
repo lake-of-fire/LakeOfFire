@@ -405,6 +405,420 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
     assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
 })
 
+test('beginSilentSnapshotPeek temporarily simulates nav-hidden-due-to-scroll on #nav-bar without mutating live HUD state', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const attrs = new Map()
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    const makeClassList = (initial = []) => {
+        const names = new Set(initial)
+        return {
+            add: (...xs) => xs.forEach(x => names.add(x)),
+            remove: (...xs) => xs.forEach(x => names.delete(x)),
+            contains: x => names.has(x),
+            toggle: (x, force) => {
+                const next = force === undefined ? !names.has(x) : Boolean(force)
+                if (next) names.add(x)
+                else names.delete(x)
+                return next
+            },
+        }
+    }
+    const navBar = { classList: makeClassList([]) }
+    context.document.documentElement.classList = makeClassList([])
+    context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+
+    const pendingRafs = []
+    let pauseRafs = false
+    context.requestAnimationFrame = cb => {
+        if (pauseRafs) {
+            pendingRafs.push(cb)
+            return pendingRafs.length
+        }
+        queueMicrotask(cb)
+        return 1
+    }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // Forward peek simulates nav-hidden-due-to-scroll on #nav-bar with transitions suppressed.
+    const fwd = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(fwd.ok, true)
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    assert.equal(reader.navHUD.hideNavigationDueToScroll, false, 'live navHUD state must remain untouched during peek')
+
+    // Subsequent backward peek switches #nav-bar back to visible while keeping no-transition active.
+    const bwd = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
+    assert.equal(bwd.ok, true)
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+
+    // Restore: #nav-bar returns to original (false) before 2-rAF fence; no-transition stays set until fence completes.
+    pauseRafs = true
+    const endPromise = reader.endSilentSnapshotPeek()
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    pauseRafs = false
+    while (pendingRafs.length > 0) {
+        pendingRafs.shift()()
+        await Promise.resolve()
+    }
+    await endPromise
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+    assert.equal(typeof reader.getNativeSlideTrackingSignature(), 'string')
+})
+
+test('notifyNativeSlideStateReady during snapshotPeekActive is deferred and flushed with bumped trackingSignature on endSilentSnapshotPeek', async () => {
+    const { reader, doc, context, posted } = loadReaderForHarvest()
+    const attrs = new Map()
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    const beforeSig = reader.getNativeSlideTrackingSignature()
+    const peek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(peek.ok, true)
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+
+    // Off-page tracked word/kanji mutation fires while snapshot peek is active.
+    doc.manabi_trackingModelVersion = 2
+    reader.notifyNativeSlideStateReady('trackedWordsUpdated')
+    assert.equal(
+        posted.filter(m => m.action === 'stateReady').length,
+        0,
+        'stateReady must not post while snapshotPeekActive is true'
+    )
+
+    await reader.endSilentSnapshotPeek()
+    const stateReadyMessages = posted.filter(m => m.action === 'stateReady')
+    assert.equal(stateReadyMessages.length, 1, 'deferred stateReady must flush after peek suppression ends')
+    assert.equal(stateReadyMessages[0].reason, 'deferred:trackedWordsUpdated')
+    assert.notEqual(stateReadyMessages[0].trackingSignature, beforeSig)
+    assert.equal(stateReadyMessages[0].trackingSignature, reader.getNativeSlideTrackingSignature())
+})
+
+test('reader.close() during active peek and endSilentSnapshotPeek() body error both restore #nav-bar and clear no-transition', async () => {
+    const makeClassList = (initial = []) => {
+        const names = new Set(initial)
+        return {
+            add: (...xs) => xs.forEach(x => names.add(x)),
+            remove: (...xs) => xs.forEach(x => names.delete(x)),
+            contains: x => names.has(x),
+            toggle: (x, force) => {
+                const next = force === undefined ? !names.has(x) : Boolean(force)
+                if (next) names.add(x)
+                else names.delete(x)
+                return next
+            },
+        }
+    }
+
+    // 1. close() while peek is active restores #nav-bar and removes mnb-snapshot-peek-no-transition.
+    {
+        const { reader, doc, context } = loadReaderForHarvest()
+        const attrs = new Map()
+        doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+        doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+        doc.body.removeAttribute = name => attrs.delete(name)
+        doc.documentElement = { getBoundingClientRect: () => ({}) }
+        doc.querySelectorAll = () => []
+        doc.body.querySelectorAll = () => []
+        doc.defaultView = {
+            Set,
+            getSelection: () => ({ isCollapsed: true }),
+            requestAnimationFrame: cb => { cb(); return 1 },
+            manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+        }
+        const navBar = { classList: makeClassList([]) }
+        context.document.documentElement.classList = makeClassList([])
+        context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+        context.lastPositionRestoreCoordinator = { current: null }
+        context.resetReaderTransientState = () => {}
+        reader.bookEndcap = { visible: false, destroy() {} }
+        reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+        context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+        context.setTimeout = fn => { fn(); return 1 }
+        context.clearTimeout = () => {}
+        context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+        context.prepareVisibleSegmentsResult = result => result
+        context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+        reader.view.renderer.beginSnapshotPeek = page => {
+            reader.view.renderer.snapshotPeekActive = true
+            return { ok: true, page, totalPages: 6 }
+        }
+
+        const peek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+        assert.equal(peek.ok, true)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+        assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+
+        reader.close('test-close')
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
+        assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+    }
+
+    // 2. endSilentSnapshotPeek() still restores #nav-bar to live navHUD state even if saved.body throws.
+    {
+        const { reader, doc, context } = loadReaderForHarvest()
+        const attrs = new Map()
+        doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+        doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+        doc.body.removeAttribute = name => attrs.delete(name)
+        doc.documentElement = { getBoundingClientRect: () => ({}) }
+        doc.querySelectorAll = () => []
+        doc.body.querySelectorAll = () => []
+        doc.defaultView = {
+            Set,
+            getSelection: () => ({ isCollapsed: true }),
+            requestAnimationFrame: cb => { cb(); return 1 },
+            manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+        }
+        const navBar = { classList: makeClassList([]) }
+        context.document.documentElement.classList = makeClassList([])
+        context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+        reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+        context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+        context.setTimeout = fn => { fn(); return 1 }
+        context.clearTimeout = () => {}
+        context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+        context.prepareVisibleSegmentsResult = result => result
+        context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+        reader.view.renderer.beginSnapshotPeek = page => {
+            reader.view.renderer.snapshotPeekActive = true
+            return { ok: true, page, totalPages: 6 }
+        }
+        reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+            if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+            return { ok: true, restored: true }
+        }
+        reader.view.renderer.finishSnapshotPeekSuppression = () => {
+            reader.view.renderer.snapshotPeekActive = false
+        }
+
+        const peek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+        assert.equal(peek.ok, true)
+        // Simulate detached iframe body throwing on attribute restore + live HUD toggling mid-peek.
+        doc.body.removeAttribute = () => { throw new Error('detached iframe') }
+        doc.body.setAttribute = () => { throw new Error('detached iframe') }
+        reader.navHUD.hideNavigationDueToScroll = true
+
+        await reader.endSilentSnapshotPeek()
+        assert.equal(
+            navBar.classList.contains('nav-hidden-due-to-scroll'),
+            true,
+            '#nav-bar must still restore to live navHUD state when saved.body throws'
+        )
+        assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+    }
+})
+
+test('deferred navHiddenChanged during snapshotPeekActive does not downgrade a deferred full invalidation', () => {
+    const start = source.indexOf('window.manabiInvalidateEBookSlideSnapshots =')
+    const end = source.indexOf('\nclass Reader {', start)
+    assert.ok(start > 0 && end > start, 'expected manabiInvalidateEBookSlideSnapshots in ebook-viewer.js')
+    const snippet = source.slice(start, end)
+    const posted = []
+    const context = vm.createContext({
+        String,
+        Boolean,
+        window: {},
+        getNativeSlideControllerBridge: () => ({ postMessage: msg => posted.push(msg) }),
+    })
+    context.globalThis = context
+    context.reader = { view: { renderer: { snapshotPeekActive: true } } }
+    vm.runInContext(snippet, context)
+
+    assert.equal(context.window.manabiInvalidateEBookSlideSnapshots('themeChanged', true), false)
+    assert.equal(context.window.manabiInvalidateEBookSlideSnapshots('navHiddenChanged', false), false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation.reason, 'themeChanged')
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation.reschedule, true)
+
+    // Conversely, a full invalidation arriving after navHiddenChanged DOES upgrade it.
+    context.__manabiDeferredEBookSlideInvalidation = null
+    assert.equal(context.window.manabiInvalidateEBookSlideSnapshots('navHiddenChanged', false), false)
+    assert.equal(context.window.manabiInvalidateEBookSlideSnapshots('fontSizeChanged', true), false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation.reason, 'fontSizeChanged')
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation.reschedule, true)
+    assert.equal(posted.length, 0)
+})
+
+test('beginSilentSnapshotPeek uses server-prepaint fast path and deduplicates same-navHidden wave toggles under strict guards', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbJlptLevelsEnabled: 'false',
+        mnbStatusFilter: '',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+
+    const refreshCalls = []
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: (navHidden, opts) => {
+            refreshCalls.push({ navHidden, opts })
+            return { previousTransitionSuppressed: false }
+        },
+    }
+    let navToggleCount = 0
+    const navBarNames = new Set()
+    const navBar = {
+        classList: {
+            contains: x => navBarNames.has(x),
+            toggle: (x, force) => {
+                navToggleCount += 1
+                const next = force === undefined ? !navBarNames.has(x) : Boolean(force)
+                if (next) navBarNames.add(x)
+                else navBarNames.delete(x)
+                return next
+            },
+        },
+    }
+    const htmlNames = new Set()
+    context.document.documentElement.classList = {
+        add: (...xs) => xs.forEach(x => htmlNames.add(x)),
+        remove: (...xs) => xs.forEach(x => htmlNames.delete(x)),
+        contains: x => htmlNames.has(x),
+    }
+    context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+
+    let hydrationCalls = 0
+    context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [{ id: 'seg-1' }] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {
+        hydrationCalls += 1
+    }
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // Fast path: server-prepainted chapter with clean versions + default flags skips hydration.
+    // Peek #1 applies navHidden = true once.
+    assert.equal((await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })).ok, true)
+    assert.equal(hydrationCalls, 0)
+    assert.equal(refreshCalls.length, 1)
+    assert.equal(navToggleCount, 1)
+    assert.equal(navBarNames.has('nav-hidden-due-to-scroll'), true)
+
+    // Peek #2 with identical simulatedNavHidden = true skips BOTH hydration and redundant paint/navBar toggles.
+    assert.equal((await reader.beginSilentSnapshotPeek({ page: 4, simulatedNavHidden: true })).ok, true)
+    assert.equal(hydrationCalls, 0)
+    assert.equal(refreshCalls.length, 1)
+    assert.equal(navToggleCount, 1)
+
+    // Peek #3 switching simulatedNavHidden -> false applies the new nav state without running hydration.
+    assert.equal((await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })).ok, true)
+    assert.equal(hydrationCalls, 0)
+    assert.equal(refreshCalls.length, 2)
+    assert.equal(refreshCalls[1].navHidden, false)
+    assert.equal(navToggleCount, 2)
+    assert.equal(navBarNames.has('nav-hidden-due-to-scroll'), false)
+    await reader.endSilentSnapshotPeek()
+
+    // Guard check: ANY active JS-only feature or mutation disables the fast path and runs hydration.
+    for (const mutateGuard of [
+        () => { doc.body.dataset.mnbJlptLevelsEnabled = 'true' },
+        () => { doc.body.dataset.mnbStatusFilter = 'learning' },
+        () => { doc.body.dataset.mnbShowKnown = 'true' },
+        () => { doc.body.dataset.mnbShowFamiliar = 'true' },
+        () => { doc.manabi_trackingMutationVersion = 1 },
+        () => { doc.manabi_visibleTrackingPaintVersion = 1 },
+        () => { attrs.set('data-mnb-subscription-is-active', 'false') },
+    ]) {
+        doc.body.dataset.mnbJlptLevelsEnabled = 'false'
+        doc.body.dataset.mnbStatusFilter = ''
+        doc.body.dataset.mnbShowKnown = 'false'
+        doc.body.dataset.mnbShowFamiliar = 'false'
+        doc.manabi_trackingMutationVersion = 0
+        doc.manabi_visibleTrackingPaintVersion = 0
+        attrs.set('data-mnb-subscription-is-active', 'true')
+        hydrationCalls = 0
+
+        mutateGuard()
+        assert.equal((await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })).ok, true)
+        assert.equal(hydrationCalls, 1, 'guard violation must fall back to synchronous hydration')
+        await reader.endSilentSnapshotPeek()
+    }
+})
+
 test('prepareVisibleSegmentsResult replaces renderabilityOnly bootstrap with real segment metadata', () => {
     const start = source.indexOf('const prepareVisibleSegmentsResult =')
     const end = source.indexOf('\nconst visibleSegmentPreparedEntrySignature =', start)
@@ -691,4 +1105,349 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
             else globalThis[key] = value
         }
     }
+})
+
+test('NavHUD.setHideNavigationDueToScroll mid-peek wave preserves #nav-bar for subsequent peeks and reconciles on endSilentSnapshotPeek', async () => {
+    const savedGlobals = {
+        document: globalThis.document,
+        window: globalThis.window,
+        requestAnimationFrame: globalThis.requestAnimationFrame,
+        cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    }
+    class FakeClassList {
+        constructor() { this.names = new Set() }
+        add(...names) { for (const name of names) this.names.add(name) }
+        remove(...names) { for (const name of names) this.names.delete(name) }
+        contains(name) { return this.names.has(name) }
+        toggle(name, force) {
+            const next = force === undefined ? !this.names.has(name) : !!force
+            if (next) this.names.add(name)
+            else this.names.delete(name)
+            return next
+        }
+    }
+    const navBar = { classList: new FakeClassList() }
+    const navPrimaryText = { dataset: { labelVariant: 'full' }, textContent: '' }
+    const elementsById = new Map([
+        ['nav-bar', navBar],
+        ['nav-primary-text', navPrimaryText],
+    ])
+    globalThis.document = {
+        body: { dataset: {}, classList: new FakeClassList(), getAttribute: () => null },
+        documentElement: { classList: new FakeClassList() },
+        getElementById: id => elementsById.get(id) ?? null,
+    }
+    globalThis.window = globalThis
+    globalThis.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+    globalThis.cancelAnimationFrame = () => {}
+
+    try {
+        const { NavigationHUD } = await import(
+            '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
+        )
+        const { reader, doc, context } = loadReaderForHarvest()
+        const attrs = new Map()
+        doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+        doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+        doc.body.removeAttribute = name => attrs.delete(name)
+        doc.documentElement = { getBoundingClientRect: () => ({}) }
+        doc.querySelectorAll = () => []
+        doc.body.querySelectorAll = () => []
+        doc.defaultView = {
+            Set,
+            getSelection: () => ({ isCollapsed: true }),
+            requestAnimationFrame: cb => { cb(); return 1 },
+            manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+        }
+        context.document.documentElement.classList = new FakeClassList()
+        context.document.getElementById = id => elementsById.get(id) ?? null
+        context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+        context.setTimeout = fn => { fn(); return 1 }
+        context.clearTimeout = () => {}
+        context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+        context.prepareVisibleSegmentsResult = result => result
+        context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+
+        reader.view.renderer.beginSnapshotPeek = page => {
+            reader.view.renderer.snapshotPeekActive = true
+            return { ok: true, page, totalPages: 6 }
+        }
+        reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+            if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+            return { ok: true, restored: true }
+        }
+        reader.view.renderer.finishSnapshotPeekSuppression = () => {
+            reader.view.renderer.snapshotPeekActive = false
+        }
+
+        const visibilityEvents = []
+        const navHUD = new NavigationHUD({
+            getRenderer: () => reader.view.renderer,
+            onHideNavigationDueToScrollChange: (hidden, details) => visibilityEvents.push({ hidden, details }),
+        })
+        reader.navHUD = navHUD
+
+        // Live nav is visible (false), peek page 3 simulates nav hidden (true).
+        assert.equal(navHUD.hideNavigationDueToScroll, false)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'full')
+
+        const peek1 = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+        assert.equal(peek1.ok, true)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+
+        // 1. No-op call with false during active peek must NOT let peeked #nav-bar defeat noop guard
+        //    or strip nav-hidden-due-to-scroll / peeked labelVariant from #nav-bar.
+        navHUD.setHideNavigationDueToScroll(false, 'mid-peek-noop')
+        assert.equal(visibilityEvents.at(-1)?.details?.context?.resyncReason, 'noop')
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+
+        // 2. _syncLabelVariantFromDOM during active peek must NOT mutate labelVariant mid-peek.
+        navHUD._syncLabelVariantFromDOM()
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+
+        // 3. Even if something external mutates #nav-bar mid-wave while lastAppliedNavHidden === true,
+        //    the next beginSilentSnapshotPeek in the wave checks DOM class state and restores targetNavHidden.
+        navBar.classList.remove('nav-hidden-due-to-scroll')
+        const peek2 = await reader.beginSilentSnapshotPeek({ page: 4, simulatedNavHidden: true })
+        assert.equal(peek2.ok, true)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+
+        // 4. Genuine state flip (false -> true) during active peek updates logical state without
+        //    mutating peeked DOM prematurely; peeking backward (simulatedNavHidden: false) updates
+        //    #nav-bar + labelVariant to 'full' for the snapshot, and endSilentSnapshotPeek
+        //    reconciles both #nav-bar and labelVariant to true ('compact').
+        navHUD.setHideNavigationDueToScroll(true, 'mid-peek-user-hide')
+        assert.equal(navHUD.hideNavigationDueToScroll, true)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+        const peek3 = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: false })
+        assert.equal(peek3.ok, true)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'full')
+
+        await reader.endSilentSnapshotPeek()
+        assert.equal(reader.view.renderer.snapshotPeekActive, false)
+        assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+        assert.equal(navPrimaryText.dataset.labelVariant, 'compact')
+    } finally {
+        for (const [key, value] of Object.entries(savedGlobals)) {
+            if (value === undefined) delete globalThis[key]
+            else globalThis[key] = value
+        }
+    }
+})
+
+test('manabi_refreshVisibleTrackingStatusesForCurrentEbookFrame defers via top window during snapshotPeekActive and flushes after endSilentSnapshotPeek', async () => {
+    const trackingUISource = readFileSync(
+        new URL('../../../ManabiReaderCore/Sources/ManabiReaderCore/Resources/JS/manabi_reader_tracking_ui.js', import.meta.url),
+        'utf8',
+    )
+    const start = trackingUISource.indexOf('window.manabi_refreshVisibleTrackingStatusesForCurrentEbookFrame = function(')
+    const end = trackingUISource.indexOf('window.manabi_applyTrackedWord = function (', start)
+    assert.ok(start > 0 && end > start, 'expected manabi_refreshVisibleTrackingStatusesForCurrentEbookFrame in manabi_reader_tracking_ui.js')
+    const refreshFnSnippet = trackingUISource.slice(start, end)
+
+    const { reader, doc, context, posted } = loadReaderForHarvest()
+    const attrs = new Map()
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+    doc.defaultView = {
+        Set,
+        document: doc,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+    context.reader = reader
+
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // Wrap Reader's real bound top-window manabiRefreshVisibleTrackingStatuses handler so we observe
+    // both the deferred call during snapshotPeekActive and Reader's real #flushDeferredSnapshotPeekWork flush.
+    const realTopRefresh = context.manabiRefreshVisibleTrackingStatuses
+    assert.equal(typeof realTopRefresh, 'function')
+    const observedTopRefreshCalls = []
+    context.manabiRefreshVisibleTrackingStatuses = async reason => {
+        observedTopRefreshCalls.push({ reason, peekActive: reader.view.renderer.snapshotPeekActive })
+        if (reader.view.renderer.snapshotPeekActive === true) {
+            return realTopRefresh(reason)
+        }
+        // When flushed after endSilentSnapshotPeek, let real handler run and post stateReady.
+        return realTopRefresh(reason)
+    }
+
+    const iframeHydrateCalls = []
+    const iframeWindow = {
+        top: context,
+        __manabiVisibleTrackingStatusSegments: new Set([{ id: 'peeked-seg-1', isConnected: true }]),
+        manabi_hydrateVisibleTrackingStatuses: (segments, reason) => {
+            iframeHydrateCalls.push({ segments, reason })
+        },
+    }
+    const iframeContext = vm.createContext({ window: iframeWindow, Set, Array })
+    vm.runInContext(refreshFnSnippet, iframeContext)
+
+    // Enter snapshot peek: calling frame refresh must NOT hydrate the peeked page's segments;
+    // it must delegate to topWindow.manabiRefreshVisibleTrackingStatuses so Reader defers it.
+    const begin = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(begin.ok, true)
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+
+    const handled = iframeWindow.manabi_refreshVisibleTrackingStatusesForCurrentEbookFrame('tracked-words-updated')
+    assert.equal(handled, true)
+    assert.equal(iframeHydrateCalls.length, 0, 'must not hydrate peeked page segments during snapshotPeekActive')
+    assert.deepEqual(observedTopRefreshCalls, [{ reason: 'tracked-words-updated', peekActive: true }])
+    assert.equal(posted.length, 0)
+
+    // Ending the peek must flush Reader's #deferredTrackingStatusRefreshReason after snapshotPeekActive clears.
+    await reader.endSilentSnapshotPeek()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.deepEqual(observedTopRefreshCalls, [
+        { reason: 'tracked-words-updated', peekActive: true },
+        { reason: 'tracked-words-updated', peekActive: false },
+    ])
+
+    // Outside snapshot peek, frame refresh hydrates visible segments directly as usual.
+    const handledIdle = iframeWindow.manabi_refreshVisibleTrackingStatusesForCurrentEbookFrame('tracked-words-updated')
+    assert.equal(handledIdle, true)
+    assert.equal(iframeHydrateCalls.length, 1)
+    assert.equal(iframeHydrateCalls[0].reason, 'tracked-words-updated')
+})
+
+test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visibility guards, suppresses transitions on matching first peek, and flushes outer rAF on #nav-bar change', async () => {
+    const makeClassList = (initial = []) => {
+        const names = new Set(initial)
+        return {
+            add: (...xs) => xs.forEach(x => names.add(x)),
+            remove: (...xs) => xs.forEach(x => names.delete(x)),
+            contains: x => names.has(x),
+            toggle: (x, force) => {
+                const next = force === undefined ? !names.has(x) : Boolean(force)
+                if (next) names.add(x)
+                else names.delete(x)
+                return next
+            },
+        }
+    }
+    const { reader, doc, context } = loadReaderForHarvest()
+    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+
+    const refreshCalls = []
+    let docRafCalls = 0
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { docRafCalls += 1; cb(); return docRafCalls },
+        manabi_refreshEbookTrackingPaintNavigationState: (navHidden, opts) => {
+            refreshCalls.push({ navHidden, opts })
+            return { previousTransitionSuppressed: false }
+        },
+    }
+    let navBarOffsetReads = 0
+    const navBar = {
+        classList: makeClassList([]),
+        get offsetHeight() { navBarOffsetReads += 1; return 44 },
+    }
+    context.document.documentElement.classList = makeClassList([])
+    context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+
+    let outerRafCalls = 0
+    context.requestAnimationFrame = cb => { outerRafCalls += 1; queueMicrotask(cb); return outerRafCalls }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    let hydrateCalls = 0
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [{ id: 'seg-1' }] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => { hydrateCalls += 1 }
+
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // 1. Server-prepainted fast path skips JS hydration, still suppresses transitions on first peek
+    //    even when simulatedNavHidden === liveNavHidden === false, and skips outer rAF when #nav-bar didn't change.
+    const first = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
+    assert.equal(first.ok, true)
+    assert.equal(hydrateCalls, 0, 'fast path must skip redundant JS hydration when server prepaint is valid')
+    assert.equal(refreshCalls.length, 1, 'first peek must still suppress tracking transitions and capture previous flag')
+    assert.equal(refreshCalls[0].opts.suppressTransition, true)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    assert.equal(navBarOffsetReads, 0)
+    assert.equal(outerRafCalls, 0)
+
+    // 2. Subsequent peek in the same wave that toggles #nav-bar flushes #nav-bar layout + awaits outer rAF in parallel.
+    const second = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(second.ok, true)
+    assert.equal(hydrateCalls, 0)
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+    assert.equal(navBarOffsetReads, 1)
+    assert.equal(outerRafCalls, 1)
+
+    // 3. Disabling highlights or hiding learning status visibility must disable the fast path and run hydration.
+    doc.body.dataset.mnbTrackingHighlightsEnabled = 'false'
+    const highlightsOff = await reader.beginSilentSnapshotPeek({ page: 4, simulatedNavHidden: true })
+    assert.equal(highlightsOff.ok, true)
+    assert.equal(hydrateCalls, 1, 'mnbTrackingHighlightsEnabled=false must fall back to hydration')
+
+    doc.body.dataset.mnbTrackingHighlightsEnabled = 'true'
+    doc.body.dataset.mnbLearningStatusVisibility = 'hidden'
+    const visibilityHidden = await reader.beginSilentSnapshotPeek({ page: 5, simulatedNavHidden: true })
+    assert.equal(visibilityHidden.ok, true)
+    assert.equal(hydrateCalls, 2, 'mnbLearningStatusVisibility=hidden must fall back to hydration')
+
+    // 4. End peek restores previousTransitionSuppressed=false cleanly.
+    await reader.endSilentSnapshotPeek()
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
 })
