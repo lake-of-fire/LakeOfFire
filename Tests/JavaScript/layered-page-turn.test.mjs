@@ -886,6 +886,30 @@ test('a pan inside a chapter scroller stays native through release in either eve
     }
 })
 
+test('a pan inside a chapter scroller is not deferred while navigation is in flight', async () => {
+    const f = fixture()
+    const scroller = { ownerDocument: f.doc, nodeType: 1, style: { overflowX: 'auto' },
+        clientWidth: 200, scrollWidth: 600, scrollLeft: 0 }
+    f.doc.defaultView = { getComputedStyle: computedStyle }
+    f.renderer.navigationInFlight = true
+    try {
+        f.pointer('pointerdown', 700, 0, {
+            composedPath: () => [scroller, f.doc], timeStamp: 0,
+        }, f.doc)
+        f.touch('touchstart', [[1, 700, 0]])
+        assert.equal(f.touch('touchmove', [[1, 620, 0]]).defaultPrevented, false)
+        assert.equal(f.pointer('pointermove', 620, 0, { timeStamp: 20 }, f.doc).defaultPrevented, false)
+        f.pointer('pointerup', 620, 0, { timeStamp: 30 }, f.doc)
+
+        f.renderer.navigationInFlight = false
+        f.renderer.dispatchEvent(new Event('snapshotpeekend'))
+        await f.flush()
+        assert.equal(f.turns.length, 0)
+    } finally {
+        f.controller.destroy()
+    }
+})
+
 test('nested wheel scrolling uses the authored axis and remaining travel', () => {
     const f = fixture()
     f.doc.defaultView = { getComputedStyle: computedStyle }
