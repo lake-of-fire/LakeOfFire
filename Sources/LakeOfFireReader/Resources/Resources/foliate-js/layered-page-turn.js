@@ -436,6 +436,12 @@ export class LayeredPageTurnController {
         const dx = point.x - pointer.x
         const dy = point.y - pointer.y
         if (Math.hypot(dx, dy) < 8) return false
+        // A finger moves in the opposite direction to the content scroll offset.
+        // Respect the chapter's pan even when a page turn is settling.
+        if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {
+            this.pointer = undefined
+            return false
+        }
         const blockedByCommit = this.committing
             || this.renderer.navigationInFlight
             || this.renderer.snapshotPeekActive === true
@@ -463,12 +469,6 @@ export class LayeredPageTurnController {
             return false
         }
         if (timeStamp - pointer.time > MAX_TOUCH_CLAIM_DELAY_MS || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
-            this.pointer = undefined
-            return false
-        }
-        // A finger moves in the opposite direction to the content scroll offset.
-        // Once the chapter owns a pan, leave it there through release.
-        if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {
             this.pointer = undefined
             return false
         }
