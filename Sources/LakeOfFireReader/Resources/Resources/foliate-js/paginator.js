@@ -5896,6 +5896,10 @@ export class Paginator extends HTMLElement {
         localPage,
         select
     }, navigationOwner = null) {
+        this.clearLiveSlideJumpTarget()
+        if (this.#snapshotPeekActive) {
+            this.endSnapshotPeek({ keepSuppressedUntilCleared: false, skipScrollRestore: true })
+        }
         const lifecycleGeneration = navigationOwner?.lifecycleGeneration
             ?? this.#lifecycleGeneration
         const goToStartedAt = manabiPerfNow();
@@ -6999,8 +7003,10 @@ export class Paginator extends HTMLElement {
         const blockedBySlidePreview = !allowDuringCovering && Boolean(
             this.#slidePreview && (!this.#slidePreview.nativeManaged || this.#slidePreview.covering)
         )
-        const blockedByNavigation = !allowDuringCovering && this.navigationInFlight
-        if (this.#destroyed || this.scrolled || this.#isLoading || blockedByNavigation
+        if (this.navigationInFlight) {
+            return { ok: false, reason: 'navigationInFlight' }
+        }
+        if (this.#destroyed || this.scrolled || this.#isLoading
             || blockedBySlidePreview || !this.#view?.document || !this.#container) {
             return { ok: false, reason: 'unavailable' }
         }
@@ -7046,6 +7052,9 @@ export class Paginator extends HTMLElement {
         return { ok: true, page: normalizedTarget, totalPages: metrics.pages, doc: this.#view.document }
     }
     endSnapshotPeek({ keepSuppressedUntilCleared = false, skipScrollRestore = false } = {}) {
+        if (!skipScrollRestore) {
+            this.clearLiveSlideJumpTarget()
+        }
         const saved = this.#snapshotPeekSaved
         this.#snapshotPeekSaved = null
         if (!saved) {
@@ -7342,7 +7351,7 @@ export class Paginator extends HTMLElement {
                     return { ok: false, committed: false, moved: false, reason: 'invalidTargetPage', ...buildSnapshotFields() }
                 }
                 const clampedPage = Math.max(1, Math.min(metrics.pages - 2, Math.trunc(parsedTargetPage)))
-                if (clampedPage === metrics.page && liveJumpMatchedPage !== clampedPage) {
+                if (clampedPage === metrics.page && liveJumpMatchedPage === null) {
                     return { ok: true, committed: true, moved: false, ...buildSnapshotFields() }
                 }
                 this.#dispatchForegroundPageTurnActivity(normalizedDir > 0 ? 'forward' : 'backward', {

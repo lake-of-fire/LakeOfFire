@@ -1072,6 +1072,34 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         await new Promise(resolve => setTimeout(resolve, 25))
         assert.ok(prefetchedNextSectionCalls >= 1, 'same-section chained commit must schedule neighbor prefetch')
 
+        // Cancelled chained live-jump rollback: #container jumped to page 3 for seq=-7 while settled metrics
+        // remain on page 2; rolling back to targetPage=2 must NOT short-circuit and must scroll back to page 2.
+        const page2ScrollLeft = container.scrollLeft
+        assert.equal(paginator.beginSnapshotPeek(3, { allowDuringCovering: true, liveSlideJumpSeq: -7 }).ok, true)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), true)
+        const jumpedScrollLeft = container.scrollLeft
+        assert.notEqual(jumpedScrollLeft, page2ScrollLeft, 'live jump must move #container to page 3')
+        paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false, skipScrollRestore: true })
+        const rollback = await paginator.commitNativeChainedTurn({
+            sectionIndex: 0,
+            targetPage: 2,
+            direction: 1,
+            kind: 'sameSection',
+            seq: -7,
+        })
+        assert.equal(rollback.ok, true)
+        assert.equal(rollback.committed, true)
+        assert.equal(rollback.moved, true, 'rollback after live jump must scroll #container back to targetPage=2')
+        assert.equal(rollback.pageIndex, 2)
+        assert.equal(container.scrollLeft, page2ScrollLeft)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), false)
+
+        // Normal endSnapshotPeek({ skipScrollRestore: false }) must clear any liveSlideJumpTarget.
+        assert.equal(paginator.beginSnapshotPeek(3, { allowDuringCovering: true, liveSlideJumpSeq: -8 }).ok, true)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), true)
+        paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false, skipScrollRestore: false })
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), false)
+
         // Cross-chapter chained commit succeeding must report moved: true and updated sectionIndex.
         failCh3Load = true
         const crossMoved = await paginator.commitNativeChainedTurn({ sectionIndex: 0, direction: 1, kind: 'crossChapter' })
@@ -1692,4 +1720,119 @@ test('superseded native slide turns preserve newer live-jump peek state and clea
     assert.equal(reader.view.renderer.snapshotPeekActive, false)
     assert.equal(context.__manabiDeferredEBookSlideInvalidation, null, 'cleanup after committed peek must flush deferred invalidation')
     assert.ok(posted.some(m => m.action === 'invalidate' && m.reason === 'trackedWords'))
+})
+
+test('beginLiveSlideMissJump does not record liveSlideJumpTarget when beginSnapshotPeek rejects navigationInFlight', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    doc.body.getAttribute = () => null
+    doc.body.setAttribute = () => {}
+    doc.body.removeAttribute = () => {}
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.defaultView = { Set, requestAnimationFrame: cb => { cb(); return 1 } }
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    let setJumpCalls = 0
+    reader.view.renderer.beginSnapshotPeek = () => ({ ok: false, reason: 'navigationInFlight' })
+    reader.view.renderer.setLiveSlideJumpTarget = () => { setJumpCalls += 1 }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {}
+
+    const res = await reader.beginLiveSlideMissJump({ seq: -9, page: 6, simulatedNavHidden: true })
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, 'navigationInFlight')
+    assert.equal(setJumpCalls, 0, 'rejected navigationInFlight jump must not set liveSlideJumpTarget')
+})
+
+test('external snapshotpeekend (e.g. paginator #goTo during peek) restores Reader DOM/navBar/transition suppression without breaking finalizePeekForCommittedTurn', async () => {
+    const { reader, doc, context, posted } = loadReaderForHarvest()
+    const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')
+    const helpersEnd = source.indexOf('class Reader {', helpersStart)
+    assert.ok(helpersStart > 0 && helpersEnd > helpersStart, 'expected native slide window helpers before Reader class')
+    context.globalThis = context
+    context.reader = reader
+    vm.runInContext(source.slice(helpersStart, helpersEnd), context)
+    const makeClassList = (initial = []) => {
+        const set = new Set(initial)
+        return {
+            contains: cls => set.has(cls),
+            add: cls => set.add(cls),
+            remove: cls => set.delete(cls),
+            toggle: (cls, force) => {
+                const next = typeof force === 'boolean' ? force : !set.has(cls)
+                if (next) set.add(cls)
+                else set.delete(cls)
+                return next
+            },
+        }
+    }
+    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.__manabiNavigationHiddenDueToScroll = false
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => attrs.set(name, String(val))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    const refreshCalls = []
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: (hidden, opts) => {
+            refreshCalls.push({ hidden, opts })
+            return { previousTransitionSuppressed: false }
+        },
+    }
+    const navBar = { classList: makeClassList([]), offsetHeight: 44 }
+    context.document.documentElement.classList = makeClassList([])
+    context.document.getElementById = id => (id === 'nav-bar' ? navBar : null)
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar }
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => {
+        reader.view.renderer.snapshotPeekActive = false
+        reader.handleRendererSnapshotPeekEnd()
+        return { ok: true, restored: false }
+    }
+
+    // 1. Start a forward peek (simulatedNavHidden=true) while live nav is visible (false).
+    const peek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(peek.ok, true)
+    assert.equal(doc.body.__manabiNavigationHiddenDueToScroll, true)
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    context.__manabiDeferredEBookSlideInvalidation = { reason: 'trackedWords', reschedule: true }
+
+    // 2. Simulate paginator.#goTo calling endSnapshotPeek externally (fires snapshotpeekend).
+    posted.length = 0
+    reader.view.renderer.endSnapshotPeek({ keepSuppressedUntilCleared: false, skipScrollRestore: true })
+    assert.equal(doc.body.__manabiNavigationHiddenDueToScroll, false, 'external peek end must restore body nav-hidden flag')
+    assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false, 'external peek end must restore navBar visibility')
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false, 'external peek end must remove peek transition suppression')
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-aborted')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation, null)
+    assert.ok(posted.some(m => m.action === 'invalidate' && m.reason === 'trackedWords'))
+
+    // 3. Contrast with Reader-owned finalizePeekForCommittedTurn: snapshotpeekend must NOT
+    //    prematurely strip mnb-snapshot-peek-no-transition before cleanupPendingPeekTransitionSuppression.
+    const peek2 = await reader.beginSilentSnapshotPeek({ page: 4, simulatedNavHidden: true })
+    assert.equal(peek2.ok, true)
+    reader.finalizePeekForCommittedTurn()
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true, 'finalizePeekForCommittedTurn must keep transition suppression until commit cleanup')
+    reader.cleanupPendingPeekTransitionSuppression()
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
 })
