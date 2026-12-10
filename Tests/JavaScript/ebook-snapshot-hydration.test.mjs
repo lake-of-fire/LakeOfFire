@@ -185,18 +185,138 @@ test('server-prepainted ebook keeps stable snapshot signature across no-op track
     const initial = reader.canRunSilentSnapshotHarvest()
     assert.equal(initial.ok, true)
 
-    // Priming tracked words with zero visual diff must not invalidate slide snapshots.
+    // Initial JS bootstrap (0 -> 1) with zero visual diff must not invalidate slide snapshots.
     doc.body.dataset.mnbTrackingEnabled = 'true'
     doc.manabi_trackedWordsInitialized = true
     doc.manabi_ebookTrackingInitialized = true
-    doc.manabi_trackingModelVersion = 2
+    doc.manabi_trackingModelVersion = 1
     const afterNoopPrime = reader.canRunSilentSnapshotHarvest()
     assert.equal(afterNoopPrime.trackingSignature, initial.trackingSignature)
 
+    // Subsequent model mutation (1 -> 2) must invalidate even when current page paint version is unchanged.
+    doc.manabi_trackingModelVersion = 2
+    const afterModelChange = reader.canRunSilentSnapshotHarvest()
+    assert.notEqual(afterModelChange.trackingSignature, initial.trackingSignature)
+
+    // Explicitly disabling tracking must not be masked by server prepaint.
+    doc.manabi_trackingModelVersion = 1
+    doc.body.dataset.mnbTrackingEnabled = 'false'
+    const afterTrackingDisabled = reader.canRunSilentSnapshotHarvest()
+    assert.notEqual(afterTrackingDisabled.trackingSignature, initial.trackingSignature)
+
     // Actual visual highlight change must still invalidate slide snapshots.
+    doc.body.dataset.mnbTrackingEnabled = 'true'
     doc.manabi_visibleTrackingPaintVersion = 1
     const afterPaintChange = reader.canRunSilentSnapshotHarvest()
     assert.notEqual(afterPaintChange.trackingSignature, initial.trackingSignature)
+
+    // Presentation signature must track highlights enabled, status filter, and subscription preview page.
+    const basePres = reader.canRunSilentSnapshotHarvest().presentationSignature
+    doc.body.dataset.mnbTrackingHighlightsEnabled = 'false'
+    assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
+    doc.body.dataset.mnbTrackingHighlightsEnabled = ''
+    doc.body.dataset.mnbStatusFilter = 'learning'
+    assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
+    doc.body.dataset.mnbStatusFilter = ''
+    doc.body.dataset.mnbEbookSubscriptionPreviewPage = 'true'
+    assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
+})
+
+test('beginSilentSnapshotPeek clears stale suppression on early failure and endSilentSnapshotPeek restores all tracking segment sets', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const attrs = new Map()
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    doc.querySelectorAll = () => []
+    doc.body.querySelectorAll = () => []
+
+    const initialStatusSet = new Set(['seg-status-1'])
+    const initialVisualSet = new Set(['seg-visual-1'])
+    const initialJLPTSet = new Set(['seg-jlpt-1'])
+    const refreshCalls = []
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: (navHidden, opts) => {
+            refreshCalls.push({ navHidden, opts })
+            return { previousTransitionSuppressed: false }
+        },
+    }
+    doc.defaultView.__manabiVisibleTrackingStatusSegments = initialStatusSet
+    doc.defaultView.__manabiVisibleTrackingVisualStatusSegments = initialVisualSet
+    doc.defaultView.__manabiVisibleJLPTLevelSegments = initialJLPTSet
+
+    const pendingRafs = []
+    let pauseRafs = false
+    context.requestAnimationFrame = cb => {
+        if (pauseRafs) {
+            pendingRafs.push(cb)
+            return pendingRafs.length
+        }
+        queueMicrotask(cb)
+        return 1
+    }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [{ id: 'seg-peek' }] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {
+        doc.defaultView.__manabiVisibleTrackingStatusSegments = new Set(['seg-peek-status'])
+        doc.defaultView.__manabiVisibleTrackingVisualStatusSegments = new Set(['seg-peek-visual'])
+        doc.defaultView.__manabiVisibleJLPTLevelSegments = new Set(['seg-peek-jlpt'])
+    }
+
+    let finishSuppressionCalls = 0
+    let failNextPeek = false
+    reader.view.renderer.beginSnapshotPeek = page => {
+        if (failNextPeek) return { ok: false, reason: 'invalidPage' }
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = ({ keepSuppressedUntilCleared = false } = {}) => {
+        if (!keepSuppressedUntilCleared) reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        finishSuppressionCalls += 1
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // 1. Run a full peek -> end cycle and verify all 3 segment sets are restored.
+    const beginResult = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(beginResult.ok, true)
+    // Simulate peek hydration mutating all three segment sets.
+    doc.defaultView.__manabiVisibleTrackingStatusSegments = new Set(['seg-peek-status'])
+    doc.defaultView.__manabiVisibleTrackingVisualStatusSegments = new Set(['seg-peek-visual'])
+    doc.defaultView.__manabiVisibleJLPTLevelSegments = new Set(['seg-peek-jlpt'])
+
+    // Start endSilentSnapshotPeek, which pauses across 2 rAFs with snapshotPeekSavedState == null.
+    pauseRafs = true
+    const endPromise = reader.endSilentSnapshotPeek()
+    assert.deepEqual([...doc.defaultView.__manabiVisibleTrackingStatusSegments], ['seg-status-1'])
+    assert.deepEqual([...doc.defaultView.__manabiVisibleTrackingVisualStatusSegments], ['seg-visual-1'])
+    assert.deepEqual([...doc.defaultView.__manabiVisibleJLPTLevelSegments], ['seg-jlpt-1'])
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+
+    // 2. While endSilentSnapshotPeek is still inside its 2-rAF tail, a failing beginSilentSnapshotPeek
+    // bumps generation (cancelling endSilentSnapshotPeek's tail) and MUST still clear suppression.
+    failNextPeek = true
+    const failedBegin = await reader.beginSilentSnapshotPeek({ page: 99, simulatedNavHidden: true })
+    assert.equal(failedBegin.ok, false)
+    assert.equal(finishSuppressionCalls, 1)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
+
+    pauseRafs = false
+    while (pendingRafs.length > 0) {
+        pendingRafs.shift()()
+        await Promise.resolve()
+    }
+    await endPromise
 })
 
 test('prepareVisibleSegmentsResult replaces renderabilityOnly bootstrap with real segment metadata', () => {

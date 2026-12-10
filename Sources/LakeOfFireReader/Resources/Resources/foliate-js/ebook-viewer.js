@@ -9536,6 +9536,9 @@ class Reader {
             docBody?.dataset?.mnbShowFamiliar ?? '',
             docBody?.dataset?.mnbShowKnown ?? '',
             docBody?.dataset?.mnbJlptLevelsEnabled ?? '',
+            docBody?.dataset?.mnbTrackingHighlightsEnabled ?? '',
+            docBody?.dataset?.mnbStatusFilter ?? '',
+            docBody?.dataset?.mnbEbookSubscriptionPreviewPage ?? '',
             globalThis.manabiReaderFontSizeCSS ?? '',
             docBody?.style?.fontSize ?? '',
             docBody?.style?.fontWeight ?? '',
@@ -9549,11 +9552,18 @@ class Reader {
         const docBody = primaryDoc?.body ?? null;
         const progress = primaryDoc?.manabi_articleReadingProgress;
         const hasServerPrepaint = Boolean(primaryDoc?.getElementById?.('manabi-ebook-initial-paint-css'));
+        const trackingEnabledRaw = docBody?.dataset?.mnbTrackingEnabled ?? '';
+        const trackingEnabledToken = hasServerPrepaint && (trackingEnabledRaw === '' || trackingEnabledRaw === 'true')
+            ? 'prepaint'
+            : trackingEnabledRaw;
+        const trackingModelVersion = hasServerPrepaint
+            ? String(Math.max(1, Number(primaryDoc?.manabi_trackingModelVersion ?? 0) || 0))
+            : String(primaryDoc?.manabi_trackingModelVersion ?? 0);
         return [
-            hasServerPrepaint ? 'prepaint' : (docBody?.dataset?.mnbTrackingEnabled ?? ''),
+            trackingEnabledToken,
             hasServerPrepaint ? '1' : (primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0'),
             hasServerPrepaint ? '1' : (primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0'),
-            hasServerPrepaint ? '0' : String(primaryDoc?.manabi_trackingModelVersion ?? 0),
+            trackingModelVersion,
             String(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0),
             String(Array.isArray(progress?.readSegmentIdentifiers) ? progress.readSegmentIdentifiers.length : 0),
             String(Array.isArray(progress?.sentenceIdentifiersRead) ? progress.sentenceIdentifiersRead.length : 0),
@@ -9708,18 +9718,45 @@ class Reader {
     async beginSilentSnapshotPeek({ page, simulatedNavHidden } = {}) {
         const generation = ++this.#snapshotPeekGeneration;
         const renderer = this.view?.renderer ?? null;
+        const clearStalePeekSuppressionIfIdle = (targetDoc = null) => {
+            if (this.#snapshotPeekSavedState != null) return;
+            const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
+            this.#snapshotPeekSavedTransitionSuppressed = null;
+            if (!this.#closed && typeof transitionToRestore === 'boolean') {
+                const resolvedDoc = targetDoc ?? getPrimaryRendererContent(renderer)?.doc ?? null;
+                try {
+                    resolvedDoc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                        this.#liveNavigationHiddenState(),
+                        {
+                            source: 'snapshot-peek-restore-flag',
+                            suppressTransition: transitionToRestore,
+                        }
+                    );
+                } catch (_error) {}
+            }
+            renderer?.finishSnapshotPeekSuppression?.();
+        };
         if (this.#closed || !renderer || typeof renderer.beginSnapshotPeek !== 'function') {
+            clearStalePeekSuppressionIfIdle();
             return { ok: false, reason: 'unavailable' };
         }
         const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
         const body = doc?.body ?? null;
         if (!isDocumentLike(doc) || !body) {
+            clearStalePeekSuppressionIfIdle(doc);
             return { ok: false, reason: 'noDocument' };
         }
         let pendingSavedState = null;
         if (!this.#snapshotPeekSavedState) {
             const docWin = doc.defaultView;
-            const visibleSet = docWin?.__manabiVisibleTrackingStatusSegments;
+            const cloneSegmentSet = (value) => {
+                if (!value) return null;
+                if (value instanceof Set || (typeof docWin?.Set === 'function' && value instanceof docWin.Set)) {
+                    const SetCtor = typeof docWin?.Set === 'function' ? docWin.Set : Set;
+                    return new SetCtor(value);
+                }
+                return null;
+            };
             pendingSavedState = {
                 doc,
                 body,
@@ -9729,13 +9766,16 @@ class Reader {
                 subPreviewMnb: body.getAttribute('data-mnb-ebook-subscription-preview-page'),
                 subPreviewManabi: body.getAttribute('data-manabi-ebook-subscription-preview-page'),
                 previousTransitionSuppressed: null,
-                savedVisibleTrackingSegments: visibleSet instanceof Set ? new Set(visibleSet) : null,
+                savedVisibleTrackingSegments: cloneSegmentSet(docWin?.__manabiVisibleTrackingStatusSegments),
+                savedVisibleTrackingVisualSegments: cloneSegmentSet(docWin?.__manabiVisibleTrackingVisualStatusSegments),
+                savedVisibleJLPTLevelSegments: cloneSegmentSet(docWin?.__manabiVisibleJLPTLevelSegments),
                 savedHydrationSignature: doc.manabi_lastVisibleTrackingStatusHydrationSignature,
                 savedParentHydrationRequestSignature: doc.__manabiLastVisibleStatusHydrationRequestSignature,
             };
         }
         const peek = renderer.beginSnapshotPeek(page);
         if (!peek?.ok) {
+            clearStalePeekSuppressionIfIdle(doc);
             return { ok: false, reason: peek?.reason ?? 'peekFailed' };
         }
         if (!this.#snapshotPeekSavedState && pendingSavedState) {
@@ -9849,8 +9889,16 @@ class Reader {
                 saved.body.__manabiNavigationHiddenDueToScroll = saved.previousBodyNavHidden;
                 saved.body.__manabiPreviousNavigationHiddenDueToScroll = saved.previousBodyPrevNavHidden;
                 const docWin = saved.doc?.defaultView;
-                if (saved.savedVisibleTrackingSegments && docWin) {
-                    docWin.__manabiVisibleTrackingStatusSegments = saved.savedVisibleTrackingSegments;
+                if (docWin) {
+                    if (saved.savedVisibleTrackingSegments) {
+                        docWin.__manabiVisibleTrackingStatusSegments = saved.savedVisibleTrackingSegments;
+                    }
+                    if (saved.savedVisibleTrackingVisualSegments) {
+                        docWin.__manabiVisibleTrackingVisualStatusSegments = saved.savedVisibleTrackingVisualSegments;
+                    }
+                    if (saved.savedVisibleJLPTLevelSegments) {
+                        docWin.__manabiVisibleJLPTLevelSegments = saved.savedVisibleJLPTLevelSegments;
+                    }
                 }
                 if (saved.doc) {
                     saved.doc.manabi_lastVisibleTrackingStatusHydrationSignature = saved.savedHydrationSignature;

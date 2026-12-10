@@ -130,3 +130,51 @@ test('schema 14 accepts scope text tuples and rejects malformed or old layouts',
     assert.equal(compactEbookSegmentMetadataPayloadIsCurrent({ ...payload,
         s: [[...payload.s[0], null]] }), false)
 })
+
+test('ManabiLazySegmentMetadataMap.ensureStableAliasesIndexed does not clobber already-materialized entries', async () => {
+    const previousSchemaVersion = globalThis.manabi_compactSegmentSidecarSchemaVersion
+    globalThis.manabi_compactSegmentSidecarSchemaVersion = compactEbookSegmentSidecarVersion
+    try {
+        const { ManabiLazySegmentMetadataMap } = await import(
+            '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-segment-sidecar-runtime.js?ensure-stable-aliases'
+        )
+        const payload = {
+            v: compactEbookSegmentSidecarVersion,
+            t: {
+                h: ['hash1', 'hash2'],
+                j: [[1001], [1002]],
+                n: [],
+                s: ['読む', '書く'],
+                ns: [],
+                p: ['動詞'],
+                x: ['読む', '書く'],
+                sid: ['sen-1'],
+                pid: ['par-1'],
+                res: [
+                    { se: { namespace: 'jmdict', entryID: 1001 }, s: '読む' },
+                    { se: { namespace: 'jmdict', entryID: 1002 }, s: '書く' },
+                ],
+            },
+            s: [
+                ['!seg-1', 0, 0, null, 0, null, 0, null, 0, 0, 0, 0],
+                ['!seg-2', 1, 1, null, 1, null, 0, null, 1, 0, 0, 1],
+            ],
+        }
+        const map = new ManabiLazySegmentMetadataMap(payload)
+        const first = map.get('seg-1')
+        assert.ok(first)
+        assert.equal(map.materializedSegmentCount, 1)
+        assert.equal(map.stableAliasesIndexed, false)
+
+        // Looking up an unknown ID triggers ensureStableAliasesIndexed().
+        assert.equal(map.get('missing-id'), undefined)
+        assert.equal(map.stableAliasesIndexed, true)
+
+        // Already-materialized stable alias for seg-1 must remain the exact object without re-materializing.
+        const sameFirst = map.get(first.sid)
+        assert.equal(sameFirst, first)
+        assert.equal(map.materializedSegmentCount, 1)
+    } finally {
+        globalThis.manabi_compactSegmentSidecarSchemaVersion = previousSchemaVersion
+    }
+})

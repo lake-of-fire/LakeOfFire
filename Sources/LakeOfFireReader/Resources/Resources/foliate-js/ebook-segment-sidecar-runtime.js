@@ -136,7 +136,7 @@ export class ManabiLazySegmentMetadataMap extends Map {
             const segmentHash = manabiSidecarTableValue(this.tables.h, compactSegment?.[1], null);
             const sentenceID = manabiSidecarTableValue(this.tables.sid, compactSegment?.[9], null);
             const stableID = stableSegmentID(sentenceID, segmentHash);
-            if (stableID) super.set(stableID, tupleIndex + 1);
+            if (stableID && !super.has(stableID)) super.set(stableID, tupleIndex + 1);
         }
     }
 

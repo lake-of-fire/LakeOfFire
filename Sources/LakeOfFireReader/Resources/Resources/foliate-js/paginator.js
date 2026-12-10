@@ -6983,7 +6983,11 @@ export class Paginator extends HTMLElement {
         const saved = this.#snapshotPeekSaved
         this.#snapshotPeekSaved = null
         if (!saved) {
-            if (!keepSuppressedUntilCleared) this.#snapshotPeekActive = false
+            if (!keepSuppressedUntilCleared) {
+                const wasActive = this.#snapshotPeekActive
+                this.#snapshotPeekActive = false
+                if (wasActive) this.dispatchEvent(new Event('snapshotpeekend'))
+            }
             return { ok: true, restored: false }
         }
         if (this.#container) {

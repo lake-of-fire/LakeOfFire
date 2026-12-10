@@ -939,6 +939,7 @@ private func fastInspectProcessedDocumentHTML(
             if next == 0x3F { // '?' -> allow leading lowercase <?xml ...?> only (matches SwiftSoup.looksLikeXml)
                 guard !sawDocType, !sawXMLDeclaration, !sawHTMLOpen, !inHead, index + 5 < count,
                       base[index + 2] == 0x78 && base[index + 3] == 0x6D && base[index + 4] == 0x6C,
+                      (isWS(base[index + 5]) || base[index + 5] == 0x3F || base[index + 5] == 0x3E),
                       let tagEnd = scanTagEnd(from: index + 5) else { return nil }
                 sawXMLDeclaration = true
                 index = tagEnd + 1
@@ -983,6 +984,7 @@ private func fastInspectProcessedDocumentHTML(
             guard inHead else { return nil }
             // Only safe head elements: meta, link, base, title, style
             if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "meta") {
+                guard !sawXMLDeclaration || isSelfClosing else { return nil }
                 guard let nameAttr = parseUniqueAttribute(named: "name", from: cursor, to: tagEnd) else { return nil }
                 if nameAttr == ReaderPretransformedEbookSidecarContract.transportMarkerName {
                     guard allowTransportMarker, foundTransportMarker == nil else {
@@ -1012,6 +1014,7 @@ private func fastInspectProcessedDocumentHTML(
             }
             if !isClosing && ((nameLen == 4 && bytesMatchLower(nameStart, 4, "link"))
                 || (nameLen == 4 && bytesMatchLower(nameStart, 4, "base"))) {
+                guard !sawXMLDeclaration || isSelfClosing else { return nil }
                 index = tagEnd + 1
                 continue
             }
@@ -1577,6 +1580,7 @@ private func fastInspectProcessedDocumentHTML(
                 }
 
                 if tag == .br || (tag == .other && isVoidBodyTag(nameStart, nameLen)) {
+                    guard !sawXMLDeclaration || isSelfClosing else { return nil }
                     if tag != .other {
                         covAppendKnownTag(tag, closing: false)
                         covAppendKnownTag(tag, closing: true)
@@ -2298,6 +2302,10 @@ private func readerFastHashGeneratedDataNodeVisibleText(
     guard count > 0 else { return true }
     return bytes.withUnsafeBufferPointer { buf -> Bool in
         guard let base = buf.baseAddress else { return true }
+        // Match SwiftSoup's HTML5 input stream preprocessing (NUL handling & CR/CRLF normalization).
+        if memchr(base, 0x00, count) != nil || memchr(base, 0x0D, count) != nil {
+            return false
+        }
         var candidateHasher = hasher
         var index = 0
         var textRunStart = 0
@@ -2311,6 +2319,14 @@ private func readerFastHashGeneratedDataNodeVisibleText(
         @inline(__always)
         func matchTag2(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8) -> Bool {
             len == 2 && lowerASCII(base[start]) == c0 && lowerASCII(base[start + 1]) == c1
+        }
+
+        @inline(__always)
+        func matchTag3(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8) -> Bool {
+            len == 3
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
         }
 
         @inline(__always)
@@ -2344,6 +2360,18 @@ private func readerFastHashGeneratedDataNodeVisibleText(
         }
 
         @inline(__always)
+        func matchTag7(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8, _ c5: UInt8, _ c6: UInt8) -> Bool {
+            len == 7
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+                && lowerASCII(base[start + 4]) == c4
+                && lowerASCII(base[start + 5]) == c5
+                && lowerASCII(base[start + 6]) == c6
+        }
+
+        @inline(__always)
         func matchTag8(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8, _ c5: UInt8, _ c6: UInt8, _ c7: UInt8) -> Bool {
             len == 8
                 && lowerASCII(base[start]) == c0
@@ -2354,6 +2382,20 @@ private func readerFastHashGeneratedDataNodeVisibleText(
                 && lowerASCII(base[start + 5]) == c5
                 && lowerASCII(base[start + 6]) == c6
                 && lowerASCII(base[start + 7]) == c7
+        }
+
+        @inline(__always)
+        func matchTag9(_ start: Int, _ len: Int, _ c0: UInt8, _ c1: UInt8, _ c2: UInt8, _ c3: UInt8, _ c4: UInt8, _ c5: UInt8, _ c6: UInt8, _ c7: UInt8, _ c8: UInt8) -> Bool {
+            len == 9
+                && lowerASCII(base[start]) == c0
+                && lowerASCII(base[start + 1]) == c1
+                && lowerASCII(base[start + 2]) == c2
+                && lowerASCII(base[start + 3]) == c3
+                && lowerASCII(base[start + 4]) == c4
+                && lowerASCII(base[start + 5]) == c5
+                && lowerASCII(base[start + 6]) == c6
+                && lowerASCII(base[start + 7]) == c7
+                && lowerASCII(base[start + 8]) == c8
         }
 
         enum GeneratedRubyClassification {
@@ -2613,6 +2655,8 @@ private func readerFastHashGeneratedDataNodeVisibleText(
                             }
                         }
                     }
+                } else if nameLen == 3 {
+                    if matchTag3(nameStart, 3, 0x78, 0x6D, 0x70) { return false } // xmp
                 } else if nameLen == 4 {
                     if matchTag4(nameStart, 4, 0x72, 0x75, 0x62, 0x79) { // ruby
                         if isClosing {
@@ -2655,14 +2699,26 @@ private func readerFastHashGeneratedDataNodeVisibleText(
                         }
                     }
                 } else if nameLen == 5 {
-                    if matchTag5(nameStart, 5, 0x73, 0x74, 0x79, 0x6C, 0x65) { return false } // style
-                } else if nameLen == 6 {
-                    if matchTag6(nameStart, 6, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) { return false } // script
-                } else if nameLen == 8 {
-                    if matchTag8(nameStart, 8, 0x74, 0x65, 0x6D, 0x70, 0x6C, 0x61, 0x74, 0x65) // template
-                        || matchTag8(nameStart, 8, 0x6E, 0x6F, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) { // noscript
+                    if matchTag5(nameStart, 5, 0x73, 0x74, 0x79, 0x6C, 0x65) // style
+                        || matchTag5(nameStart, 5, 0x74, 0x69, 0x74, 0x6C, 0x65) { // title
                         return false
                     }
+                } else if nameLen == 6 {
+                    if matchTag6(nameStart, 6, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) // script
+                        || matchTag6(nameStart, 6, 0x69, 0x66, 0x72, 0x61, 0x6D, 0x65) { // iframe
+                        return false
+                    }
+                } else if nameLen == 7 {
+                    if matchTag7(nameStart, 7, 0x6E, 0x6F, 0x65, 0x6D, 0x62, 0x65, 0x64) { return false } // noembed
+                } else if nameLen == 8 {
+                    if matchTag8(nameStart, 8, 0x74, 0x65, 0x6D, 0x70, 0x6C, 0x61, 0x74, 0x65) // template
+                        || matchTag8(nameStart, 8, 0x6E, 0x6F, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) // noscript
+                        || matchTag8(nameStart, 8, 0x74, 0x65, 0x78, 0x74, 0x61, 0x72, 0x65, 0x61) // textarea
+                        || matchTag8(nameStart, 8, 0x6E, 0x6F, 0x66, 0x72, 0x61, 0x6D, 0x65, 0x73) { // noframes
+                        return false
+                    }
+                } else if nameLen == 9 {
+                    if matchTag9(nameStart, 9, 0x70, 0x6C, 0x61, 0x69, 0x6E, 0x74, 0x65, 0x78, 0x74) { return false } // plaintext
                 }
                 index = tagEnd + 1
                 textRunStart = index
@@ -3103,86 +3159,87 @@ private struct FastSidecarIdentityValidator {
         return acc <= maximumExactJSONInteger ? acc : nil
     }
 
-    /// Strict iterative JSON value skipper (handles arbitrarily nested objects/arrays
-    /// without recursion overhead).
-    mutating func skipValue() -> Bool {
-        skipWS()
-        guard pos < count else { return false }
-        let b = base[pos]
-        if b == 0x22 { // string
-            pos &+= 1
-            while pos < count {
-                let ch = base[pos]
-                if ch == 0x22 { pos &+= 1; return true }
-                if ch == 0x5C {
-                    pos &+= 2
-                    if pos > count { return false }
-                    continue
-                }
-                if ch < 0x20 { return false }
-                pos &+= 1
-            }
-            return false
+    @inline(__always)
+    private static func hexDigitValue(_ b: UInt8) -> UInt16? {
+        if b >= 0x30 && b <= 0x39 { return UInt16(b &- 0x30) }
+        if b >= 0x41 && b <= 0x46 { return UInt16(b &- 0x41 &+ 10) }
+        if b >= 0x61 && b <= 0x66 { return UInt16(b &- 0x61 &+ 10) }
+        return nil
+    }
+
+    @inline(__always)
+    private func parseHex4(at offset: Int) -> UInt16? {
+        guard offset &+ 4 <= count,
+              let h0 = Self.hexDigitValue(base[offset]),
+              let h1 = Self.hexDigitValue(base[offset &+ 1]),
+              let h2 = Self.hexDigitValue(base[offset &+ 2]),
+              let h3 = Self.hexDigitValue(base[offset &+ 3]) else {
+            return nil
         }
-        if b == 0x7B || b == 0x5B { // object or array
-            // 64-bit nesting stack: bit=1 for '{', bit=0 for '['.
-            var depth = 0
-            var stack: UInt64 = 0
-            while pos < count {
-                let ch = base[pos]
-                if ch == 0x22 {
+        return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+    }
+
+    @inline(__always)
+    mutating func skipString() -> Bool {
+        guard pos < count, base[pos] == 0x22 else { return false }
+        pos &+= 1
+        while pos < count {
+            let ch = base[pos]
+            if ch == 0x22 {
+                pos &+= 1
+                return true
+            }
+            if ch == 0x5C {
+                pos &+= 1
+                guard pos < count else { return false }
+                switch base[pos] {
+                case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74: // " \ / b f n r t
                     pos &+= 1
-                    var closed = false
-                    while pos < count {
-                        let s = base[pos]
-                        if s == 0x22 { pos &+= 1; closed = true; break }
-                        if s == 0x5C {
-                            pos &+= 2
-                            if pos > count { return false }
-                            continue
+                case 0x75: // uXXXX
+                    guard let codeUnit = parseHex4(at: pos &+ 1) else { return false }
+                    pos &+= 5
+                    if codeUnit >= 0xD800 && codeUnit <= 0xDBFF {
+                        guard pos &+ 6 <= count,
+                              base[pos] == 0x5C,
+                              base[pos &+ 1] == 0x75,
+                              let low = parseHex4(at: pos &+ 2),
+                              low >= 0xDC00 && low <= 0xDFFF else {
+                            return false
                         }
-                        if s < 0x20 { return false }
-                        pos &+= 1
+                        pos &+= 6
+                    } else if codeUnit >= 0xDC00 && codeUnit <= 0xDFFF {
+                        return false
                     }
-                    if !closed { return false }
-                    continue
+                default:
+                    return false
                 }
-                if ch == 0x7B || ch == 0x5B {
-                    guard depth < 64 else { return false }
-                    if ch == 0x7B {
-                        stack |= (UInt64(1) << depth)
-                    } else {
-                        stack &= ~(UInt64(1) << depth)
-                    }
-                    depth &+= 1
-                } else if ch == 0x7D || ch == 0x5D {
-                    guard depth > 0 else { return false }
-                    depth &-= 1
-                    let expectedClose: UInt8 = ((stack >> depth) & 1) == 1 ? 0x7D : 0x5D
-                    guard ch == expectedClose else { return false }
-                    if depth == 0 {
-                        pos &+= 1
-                        return true
-                    }
-                }
-                pos &+= 1
+                continue
             }
+            if ch < 0x20 { return false }
+            pos &+= 1
+        }
+        return false
+    }
+
+    @inline(__always)
+    mutating func skipNumber() -> Bool {
+        guard pos < count else { return false }
+        if base[pos] == 0x2D {
+            pos &+= 1
+            guard pos < count else { return false }
+        }
+        let first = base[pos]
+        if first == 0x30 {
+            pos &+= 1
+            if pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 {
+                return false
+            }
+        } else if first >= 0x31 && first <= 0x39 {
+            pos &+= 1
+            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        } else {
             return false
         }
-        if b == 0x74 { // true
-            guard pos &+ 4 <= count, base[pos &+ 1] == 0x72, base[pos &+ 2] == 0x75, base[pos &+ 3] == 0x65 else { return false }
-            pos &+= 4
-            return true
-        }
-        if b == 0x66 { // false
-            guard pos &+ 5 <= count, base[pos &+ 1] == 0x61, base[pos &+ 2] == 0x6C, base[pos &+ 3] == 0x73, base[pos &+ 4] == 0x65 else { return false }
-            pos &+= 5
-            return true
-        }
-        if b == 0x6E { return consumeNull() }
-        if b == 0x2D { pos &+= 1 }
-        guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
-        while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
         if pos < count && base[pos] == 0x2E {
             pos &+= 1
             guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
@@ -3195,6 +3252,90 @@ private struct FastSidecarIdentityValidator {
             while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
         }
         return true
+    }
+
+    /// Strict iterative RFC 8259 JSON value skipper (handles nested objects/arrays
+    /// without recursion overhead, returning `false` on any malformed escape,
+    /// token, or delimiter so callers fall back to `JSONSerialization`).
+    mutating func skipValue() -> Bool {
+        // 64-bit nesting stack: bit=1 for '{', bit=0 for '['.
+        var depth = 0
+        var stack: UInt64 = 0
+
+        while true {
+            skipWS()
+            guard pos < count else { return false }
+            let b = base[pos]
+            if b == 0x7B { // '{'
+                guard depth < 64 else { return false }
+                pos &+= 1
+                skipWS()
+                guard pos < count else { return false }
+                if base[pos] == 0x7D {
+                    pos &+= 1
+                } else {
+                    guard skipString() else { return false }
+                    guard consumeByte(0x3A) else { return false }
+                    stack |= (UInt64(1) << depth)
+                    depth &+= 1
+                    continue
+                }
+            } else if b == 0x5B { // '['
+                guard depth < 64 else { return false }
+                pos &+= 1
+                skipWS()
+                guard pos < count else { return false }
+                if base[pos] == 0x5D {
+                    pos &+= 1
+                } else {
+                    stack &= ~(UInt64(1) << depth)
+                    depth &+= 1
+                    continue
+                }
+            } else if b == 0x22 { // string
+                guard skipString() else { return false }
+            } else if b == 0x74 { // true
+                guard pos &+ 4 <= count,
+                      base[pos &+ 1] == 0x72,
+                      base[pos &+ 2] == 0x75,
+                      base[pos &+ 3] == 0x65 else { return false }
+                pos &+= 4
+            } else if b == 0x66 { // false
+                guard pos &+ 5 <= count,
+                      base[pos &+ 1] == 0x61,
+                      base[pos &+ 2] == 0x6C,
+                      base[pos &+ 3] == 0x73,
+                      base[pos &+ 4] == 0x65 else { return false }
+                pos &+= 5
+            } else if b == 0x6E { // null
+                guard consumeNull() else { return false }
+            } else {
+                guard skipNumber() else { return false }
+            }
+
+            while depth > 0 {
+                skipWS()
+                guard pos < count else { return false }
+                let sep = base[pos]
+                let inObject = ((stack >> (depth &- 1)) & 1) == 1
+                if sep == 0x2C { // ','
+                    pos &+= 1
+                    if inObject {
+                        skipWS()
+                        guard skipString() else { return false }
+                        guard consumeByte(0x3A) else { return false }
+                    }
+                    break
+                }
+                let expectedClose: UInt8 = inObject ? 0x7D : 0x5D
+                guard sep == expectedClose else { return false }
+                pos &+= 1
+                depth &-= 1
+            }
+            if depth == 0 {
+                return true
+            }
+        }
     }
 
     mutating func countAndValidateEntryIDTable() -> Int? {

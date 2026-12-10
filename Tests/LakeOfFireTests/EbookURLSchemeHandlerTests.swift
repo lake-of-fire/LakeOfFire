@@ -2861,4 +2861,63 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             // Expected.
         }
     }
+
+    func testAuthoritativeSectionRequestCancelsSpeculativePrewarmForDifferentLocation() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let startedExpectation = expectation(description: "different-location speculative prewarm started")
+        let cancelledExpectation = expectation(description: "different-location speculative prewarm cancelled")
+        let speculativeTask = Task {
+            try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                startedExpectation.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<speculative-other/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    cancelledExpectation.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        let authoritativeResult = try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<authoritative/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+
+        await fulfillment(of: [cancelledExpectation], timeout: 2.0)
+        do {
+            _ = try await speculativeTask.value
+            XCTFail("Expected different-location speculative prewarm to be cancelled")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
 }

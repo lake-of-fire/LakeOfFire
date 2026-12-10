@@ -131,3 +131,17 @@ test('epubcfi.toElement resolves string and parsed CFIs and returns null when mi
     assert.equal(CFI.toElement(doc, CFI.parse('epubcfi(/2/2)')), p)
     assert.equal(CFI.toElement(doc, 'epubcfi(/2/98)'), null)
 })
+
+test('epubcfi.toRange resolves offset-less text chunk CFI to offset 0 of first text node', () => {
+    const t1 = makeNode({ nodeType: 3, nodeValue: 'abc' })
+    const t2 = makeNode({ nodeType: 3, nodeValue: 'def' })
+    const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [t1, t2] })
+    const doc = makeDocument([p])
+
+    const range = CFI.toRange(doc, CFI.parse('epubcfi(/2/2/1)'))
+    assert.ok(range)
+    assert.equal(range.startContainer, t1)
+    assert.equal(range.startOffset, 0)
+    assert.equal(range.endContainer, t1)
+    assert.equal(range.endOffset, 0)
+})

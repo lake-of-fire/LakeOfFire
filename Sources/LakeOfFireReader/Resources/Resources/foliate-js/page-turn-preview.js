@@ -29,7 +29,7 @@ export const synchronizePageTurnPreviewTheme = (source, preview) => {
 }
 
 const PREVIEW_SYNC_SEGMENT_TAGS = new Set(['m-m', 'm-t'])
-const PREVIEW_SYNC_SEGMENT_ATTRS = new Set(['style', 'class'])
+const PREVIEW_SYNC_SEGMENT_ATTRS = new Set(['style', 'class', 'data-p'])
 const PREVIEW_SYNC_IGNORED_SOURCE_BODY_ATTRS = new Set([
     'data-mnb-tracking-status-applying',
     'data-mnb-reader-presentation-state-signature',
@@ -40,6 +40,8 @@ const PREVIEW_SYNC_MIRRORED_SOURCE_BODY_ATTRS = new Set([
     'data-mnb-jlpt-levels-enabled',
     'data-mnb-ebook-subscription-preview-page',
     'data-manabi-ebook-subscription-preview-page',
+    'data-mnb-ebook-nav-paint',
+    'data-mnb-ebook-paint-no-transition',
     'data-manabi-color-scheme',
     'data-manabi-light-theme',
     'data-manabi-dark-theme',
@@ -109,12 +111,12 @@ export const syncPageTurnPreviewSegmentMutations = (
         }
         const mirror = previewDocument.getElementById(id)
         if (!mirror || (mirror.localName?.toLowerCase?.() ?? '') !== tag) return false
-        let attrs = pendingSegments.get(target)
-        if (!attrs) {
-            attrs = { mirror, style: false, class: false }
-            pendingSegments.set(target, attrs)
+        let entry = pendingSegments.get(target)
+        if (!entry) {
+            entry = { mirror, attrs: new Set() }
+            pendingSegments.set(target, entry)
         }
-        attrs[attr] = true
+        entry.attrs.add(attr)
     }
     if (syncTheme) synchronizePageTurnPreviewTheme(viewerDocument, previewDocument)
     for (const [attr, sourceBody] of pendingBodyAttrs) {
@@ -122,16 +124,11 @@ export const syncPageTurnPreviewSegmentMutations = (
         if (value == null) previewDocument.body.removeAttribute(attr)
         else if (previewDocument.body.getAttribute(attr) !== value) previewDocument.body.setAttribute(attr, value)
     }
-    for (const [source, { mirror, style, class: syncClass }] of pendingSegments) {
-        if (style) {
-            const cssText = source.getAttribute('style')
-            if (cssText == null) mirror.removeAttribute('style')
-            else if (mirror.getAttribute('style') !== cssText) mirror.setAttribute('style', cssText)
-        }
-        if (syncClass) {
-            const className = source.getAttribute('class')
-            if (className == null) mirror.removeAttribute('class')
-            else if (mirror.getAttribute('class') !== className) mirror.setAttribute('class', className)
+    for (const [source, { mirror, attrs }] of pendingSegments) {
+        for (const attr of attrs) {
+            const value = source.getAttribute(attr)
+            if (value == null) mirror.removeAttribute(attr)
+            else if (mirror.getAttribute(attr) !== value) mirror.setAttribute(attr, value)
         }
     }
     return true

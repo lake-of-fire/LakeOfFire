@@ -1009,6 +1009,21 @@ test('beginSnapshotPeek and endSnapshotPeek silence scroll/relocate and restore 
 
         paginator.finishSnapshotPeekSuppression()
         assert.equal(paginator.snapshotPeekActive, false)
+
+        // When saved state is already cleared while suppression is still active, calling
+        // endSnapshotPeek({ keepSuppressedUntilCleared: false }) must clear snapshotPeekActive
+        // and dispatch snapshotpeekend.
+        let peekEndEvents = 0
+        paginator.addEventListener('snapshotpeekend', () => { peekEndEvents += 1 })
+        assert.equal(paginator.beginSnapshotPeek(2).ok, true)
+        assert.equal(paginator.endSnapshotPeek({ keepSuppressedUntilCleared: true }).restored, true)
+        assert.equal(paginator.snapshotPeekActive, true)
+        assert.equal(peekEndEvents, 0)
+        const cleared = paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false })
+        assert.equal(cleared.ok, true)
+        assert.equal(cleared.restored, false)
+        assert.equal(paginator.snapshotPeekActive, false)
+        assert.equal(peekEndEvents, 1)
     } finally {
         paginator.destroy()
         document.createElement = originalCreateElement
