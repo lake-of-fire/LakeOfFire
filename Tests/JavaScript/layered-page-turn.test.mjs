@@ -2390,3 +2390,112 @@ test('explicit turn() clears stale queuedDeferredFlickDirection and stale clearD
     assert.equal(preparedTurns.length, 2)
     controller.destroy()
 })
+
+test('nestedScrollOwnsInput reversal after deferredCommit clears deferredCommit and does not preventDefault', async () => {
+    const { controller, renderer, doc, pointer, touch } = fixture()
+    doc.defaultView = { getComputedStyle: computedStyle }
+    const scroller = {
+        nodeType: 1,
+        ownerDocument: doc,
+        scrollWidth: 1200,
+        clientWidth: 400,
+        scrollHeight: 200,
+        clientHeight: 200,
+        scrollLeft: 0, // at left edge: moving finger right cannot scroll left, moving finger left CAN scroll right
+        scrollTop: 0,
+        style: { overflowX: 'auto', overflowY: 'hidden', overscrollBehaviorX: 'auto', overscrollBehaviorY: 'auto' },
+    }
+    renderer.navigationInFlight = true
+    try {
+        touch('touchstart', [[1, 500, 200]])
+        const down = new Event('pointerdown', { cancelable: true })
+        Object.assign(down, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true, clientX: 500, clientY: 200 })
+        down.composedPath = () => [scroller, doc]
+        doc.dispatchEvent(down)
+
+        // Move right (+20px -> -dx = -20 -> cannot scroll left at scrollLeft=0): sets pointer.deferredCommit = true.
+        const moveAgainstEdge = new Event('pointermove', { cancelable: true })
+        Object.assign(moveAgainstEdge, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true, clientX: 520, clientY: 200 })
+        Object.defineProperty(moveAgainstEdge, 'timeStamp', { value: 16 })
+        doc.dispatchEvent(moveAgainstEdge)
+        assert.equal(moveAgainstEdge.defaultPrevented, true)
+        assert.equal(controller.pointer?.deferredCommit, true)
+
+        // Reverse left (-20px from start -> -dx = +20 -> scroller CAN scroll right):
+        // claimDrag must release pointer AND clear deferredCommit so touchmove/pointermove is NOT preventDefaulted.
+        const touchReverse = touch('touchmove', [[1, 480, 200]])
+        assert.equal(touchReverse.defaultPrevented, false)
+        assert.equal(controller.pointer, undefined)
+
+        // Same check when a deferredCommit pointer switches to vertical movement.
+        const down2 = new Event('pointerdown', { cancelable: true })
+        Object.assign(down2, { pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: 500, clientY: 200 })
+        down2.composedPath = () => [doc]
+        doc.dispatchEvent(down2)
+
+        const moveHoriz = new Event('pointermove', { cancelable: true })
+        Object.assign(moveHoriz, { pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: 520, clientY: 200 })
+        Object.defineProperty(moveHoriz, 'timeStamp', { value: 40 })
+        doc.dispatchEvent(moveHoriz)
+        assert.equal(moveHoriz.defaultPrevented, true)
+        assert.equal(controller.pointer?.deferredCommit, true)
+
+        const moveVert = new Event('pointermove', { cancelable: true })
+        Object.assign(moveVert, { pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: 505, clientY: 240 })
+        Object.defineProperty(moveVert, 'timeStamp', { value: 56 })
+        doc.dispatchEvent(moveVert)
+        assert.equal(moveVert.defaultPrevented, false)
+        assert.equal(controller.pointer, undefined)
+    } finally {
+        controller.destroy()
+    }
+})
+
+test('stale suppressedByNativeChain pointer after dropped pointerup does not block wheel or cancel explicit turn()', async () => {
+    const { controller, renderer, doc, pointer, flush } = fixture()
+    let cancelCount = 0
+    renderer.cancelPageTurn = () => { cancelCount += 1 }
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        let resolveFinish
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(resolve => { resolveFinish = resolve }) },
+            resolveFinish: value => resolveFinish(value),
+            cancel() { cancelCount += 1 },
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 is suppressed by native chaining and its pointerup is dropped.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 }, doc)
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+    cancelCount = 0
+
+    // Explicit turn() must release the stale suppressed pointer cleanly without calling cancel().
+    const turnPromise = controller.turn(1)
+    assert.equal(controller.pointer, undefined)
+    assert.equal(cancelCount, 0)
+    assert.equal(preparedTurns.length, 1)
+    preparedTurns[0].resolveFinish(true)
+    await turnPromise
+    await flush()
+
+    // Repeat with another stale suppressed pointer and verify wheel input still triggers a turn.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 100 }, doc)
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+
+    const wheelEvent = new Event('wheel', { cancelable: true })
+    Object.assign(wheelEvent, { deltaX: 120, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false })
+    wheelEvent.composedPath = () => [doc]
+    doc.dispatchEvent(wheelEvent)
+    assert.equal(wheelEvent.defaultPrevented, true)
+    assert.equal(controller.pointer, undefined)
+    assert.equal(preparedTurns.length, 2)
+    controller.destroy()
+})

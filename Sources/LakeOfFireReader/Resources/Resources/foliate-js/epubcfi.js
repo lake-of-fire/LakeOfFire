@@ -257,7 +257,7 @@ const partsToNode = (node, parts) => {
 
 const pointInChunk = (node, offset) => {
     if (!Array.isArray(node)) return { node, offset }
-    const targetOffset = Number.isFinite(offset) ? offset : 0
+    const targetOffset = Number.isFinite(offset) ? Math.max(0, offset) : 0
     // get underlying text node and offset from the chunk
     let sum = 0
     for (const n of node) {

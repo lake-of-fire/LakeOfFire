@@ -2920,4 +2920,263 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             // Expected.
         }
     }
+
+    func testSpeculativePrewarmForDifferentLocationYieldsWhileAuthoritativeInFlight() async throws {
+        actor Gate {
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                guard !opened else { return }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+            func open() {
+                opened = true
+                let toResume = waiters
+                waiters.removeAll()
+                for waiter in toResume { waiter.resume() }
+            }
+        }
+
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let startedExpectation = expectation(description: "authoritative request started")
+        let gate = Gate()
+        let authoritativeTask = Task {
+            try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+                startedExpectation.fulfill()
+                await gate.wait()
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<authoritative/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        do {
+            _ = try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                XCTFail("Expected speculative prewarm body not to run while authoritative is in flight")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<speculative-other/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+            XCTFail("Expected speculative prewarm for different location to yield while authoritative is in flight")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.open()
+        let authoritativeResult = try await authoritativeTask.value
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+    }
+
+    func testAuthoritativeCoalesceCancelsSiblingSpeculativePrewarmForSameBook() async throws {
+        actor Gate {
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                guard !opened else { return }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+            func open() {
+                opened = true
+                let toResume = waiters
+                waiters.removeAll()
+                for waiter in toResume { waiter.resume() }
+            }
+        }
+
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let sectionAKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let sectionBKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let sectionAStarted = expectation(description: "speculative section A started")
+        let sectionBStarted = expectation(description: "speculative section B started")
+        let sectionBCancelled = expectation(description: "speculative section B cancelled")
+        let gateA = Gate()
+
+        let speculativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: true) {
+                sectionAStarted.fulfill()
+                await gateA.wait()
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<section-a/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+        let speculativeBTask = Task {
+            try await deduper.process(key: sectionBKey, isSpeculative: true) {
+                sectionBStarted.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<section-b/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    sectionBCancelled.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [sectionAStarted, sectionBStarted], timeout: 2.0)
+
+        let authoritativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: false) {
+                XCTFail("Expected authoritative request for section A to coalesce with speculative A")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<unexpected/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+
+        await fulfillment(of: [sectionBCancelled], timeout: 2.0)
+        do {
+            _ = try await speculativeBTask.value
+            XCTFail("Expected sibling speculative prewarm for section B to be cancelled when authoritative coalesces on A")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gateA.open()
+        let authoritativeResult = try await authoritativeATask.value
+        XCTAssertTrue(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<section-a/>".utf8))
+        _ = try await speculativeATask.value
+    }
+
+    func testCancellingCoalescedAuthoritativeWaiterRestoresSpeculativeStatusForSiblingCancellation() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let sectionAKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let sectionBKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let sectionAStarted = expectation(description: "speculative section A started")
+        let sectionACancelled = expectation(description: "speculative section A cancelled after authoritative waiter cancels")
+
+        let speculativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: true) {
+                sectionAStarted.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<section-a/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    sectionACancelled.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [sectionAStarted], timeout: 2.0)
+
+        let authoritativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: false) {
+                XCTFail("Expected authoritative request for section A to coalesce with speculative A")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<unexpected/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+        for _ in 0..<1_000 {
+            if await deduper.inFlightWaiterCountForTesting(key: sectionAKey) == 1 {
+                break
+            }
+            await Task.yield()
+        }
+        let coalescedCount = await deduper.inFlightWaiterCountForTesting(key: sectionAKey)
+        XCTAssertEqual(coalescedCount, 1)
+
+        // Cancel the coalesced authoritative waiter; only the speculative waiter remains,
+        // so section A must revert to speculative and be cancellable by an authoritative section B request.
+        authoritativeATask.cancel()
+        do {
+            _ = try await authoritativeATask.value
+            XCTFail("Expected cancelled authoritative waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        for _ in 0..<1_000 {
+            if await deduper.inFlightWaiterCountForTesting(key: sectionAKey) == 0 {
+                break
+            }
+            await Task.yield()
+        }
+        let remainingCoalescedCount = await deduper.inFlightWaiterCountForTesting(key: sectionAKey)
+        XCTAssertEqual(remainingCoalescedCount, 0)
+
+        let sectionBResult = try await deduper.process(key: sectionBKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<section-b/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(sectionBResult.didCoalesce)
+        XCTAssertEqual(sectionBResult.payload.documentHTML, Data("<section-b/>".utf8))
+
+        await fulfillment(of: [sectionACancelled], timeout: 2.0)
+        do {
+            _ = try await speculativeATask.value
+            XCTFail("Expected speculative section A to be cancelled once authoritative waiter departed")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
 }

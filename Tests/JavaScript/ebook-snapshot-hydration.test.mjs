@@ -180,26 +180,31 @@ test('server-prepainted ebook keeps stable snapshot signature across no-op track
     doc.manabi_trackedWordsInitialized = false
     doc.manabi_ebookTrackingInitialized = false
     doc.manabi_trackingModelVersion = 0
+    doc.manabi_trackingMutationVersion = 0
     doc.manabi_visibleTrackingPaintVersion = 0
 
     const initial = reader.canRunSilentSnapshotHarvest()
     assert.equal(initial.ok, true)
 
-    // Initial JS bootstrap (0 -> 1) with zero visual diff must not invalidate slide snapshots.
+    // Multi-step cold-open JS bootstrap (0 -> 1 -> 2 -> 3 across prime, tracked-words batch, and kanji init)
+    // with zero non-bootstrap mutations must not invalidate slide snapshots.
     doc.body.dataset.mnbTrackingEnabled = 'true'
     doc.manabi_trackedWordsInitialized = true
     doc.manabi_ebookTrackingInitialized = true
     doc.manabi_trackingModelVersion = 1
-    const afterNoopPrime = reader.canRunSilentSnapshotHarvest()
-    assert.equal(afterNoopPrime.trackingSignature, initial.trackingSignature)
-
-    // Subsequent model mutation (1 -> 2) must invalidate even when current page paint version is unchanged.
+    assert.equal(reader.canRunSilentSnapshotHarvest().trackingSignature, initial.trackingSignature)
     doc.manabi_trackingModelVersion = 2
-    const afterModelChange = reader.canRunSilentSnapshotHarvest()
-    assert.notEqual(afterModelChange.trackingSignature, initial.trackingSignature)
+    assert.equal(reader.canRunSilentSnapshotHarvest().trackingSignature, initial.trackingSignature)
+    doc.manabi_trackingModelVersion = 3
+    assert.equal(reader.canRunSilentSnapshotHarvest().trackingSignature, initial.trackingSignature)
+
+    // First real non-bootstrap mutation (0 -> 1) must invalidate immediately even when paint version is unchanged.
+    doc.manabi_trackingMutationVersion = 1
+    const afterMutation = reader.canRunSilentSnapshotHarvest()
+    assert.notEqual(afterMutation.trackingSignature, initial.trackingSignature)
 
     // Explicitly disabling tracking must not be masked by server prepaint.
-    doc.manabi_trackingModelVersion = 1
+    doc.manabi_trackingMutationVersion = 0
     doc.body.dataset.mnbTrackingEnabled = 'false'
     const afterTrackingDisabled = reader.canRunSilentSnapshotHarvest()
     assert.notEqual(afterTrackingDisabled.trackingSignature, initial.trackingSignature)
@@ -210,7 +215,19 @@ test('server-prepainted ebook keeps stable snapshot signature across no-op track
     const afterPaintChange = reader.canRunSilentSnapshotHarvest()
     assert.notEqual(afterPaintChange.trackingSignature, initial.trackingSignature)
 
-    // Presentation signature must track highlights enabled, status filter, and subscription preview page.
+    // Without server prepaint, trackingModelVersion remains authoritative.
+    doc.getElementById = () => null
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.manabi_trackingModelVersion = 1
+    const nonPrepaintBase = reader.canRunSilentSnapshotHarvest().trackingSignature
+    doc.manabi_trackingModelVersion = 2
+    assert.notEqual(reader.canRunSilentSnapshotHarvest().trackingSignature, nonPrepaintBase)
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+
+    // Presentation signature must track highlights enabled, status filter, and subscription active state,
+    // while ignoring per-page mnbEbookSubscriptionPreviewPage so unsubscribed users don't purge on page 1 <-> 2 turns.
+    const bodyAttrs = new Map()
+    doc.body.getAttribute = name => bodyAttrs.get(name) ?? null
     const basePres = reader.canRunSilentSnapshotHarvest().presentationSignature
     doc.body.dataset.mnbTrackingHighlightsEnabled = 'false'
     assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
@@ -219,6 +236,9 @@ test('server-prepainted ebook keeps stable snapshot signature across no-op track
     assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
     doc.body.dataset.mnbStatusFilter = ''
     doc.body.dataset.mnbEbookSubscriptionPreviewPage = 'true'
+    assert.equal(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
+    doc.body.dataset.mnbEbookSubscriptionPreviewPage = ''
+    bodyAttrs.set('data-mnb-subscription-is-active', 'true')
     assert.notEqual(reader.canRunSilentSnapshotHarvest().presentationSignature, basePres)
 })
 
@@ -285,7 +305,30 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
         reader.view.renderer.snapshotPeekActive = false
     }
 
-    // 1. Run a full peek -> end cycle and verify all 3 segment sets are restored.
+    // 0. When pre-peek tracking segment sets are undefined, endSilentSnapshotPeek must delete
+    // peek-populated sets instead of leaving peeked-page IDs leaked on docWin.
+    delete doc.defaultView.__manabiVisibleTrackingStatusSegments
+    delete doc.defaultView.__manabiVisibleTrackingVisualStatusSegments
+    delete doc.defaultView.__manabiVisibleJLPTLevelSegments
+    const coldBegin = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
+    assert.equal(coldBegin.ok, true)
+    assert.deepEqual([...doc.defaultView.__manabiVisibleTrackingStatusSegments], ['seg-peek-status'])
+    assert.deepEqual([...doc.defaultView.__manabiVisibleTrackingVisualStatusSegments], ['seg-peek-visual'])
+    assert.deepEqual([...doc.defaultView.__manabiVisibleJLPTLevelSegments], ['seg-peek-jlpt'])
+    await reader.endSilentSnapshotPeek()
+    assert.equal(doc.defaultView.__manabiVisibleTrackingStatusSegments, undefined)
+    assert.equal(doc.defaultView.__manabiVisibleTrackingVisualStatusSegments, undefined)
+    assert.equal(doc.defaultView.__manabiVisibleJLPTLevelSegments, undefined)
+    assert.equal('__manabiVisibleTrackingStatusSegments' in doc.defaultView, false)
+    assert.equal('__manabiVisibleTrackingVisualStatusSegments' in doc.defaultView, false)
+    assert.equal('__manabiVisibleJLPTLevelSegments' in doc.defaultView, false)
+    finishSuppressionCalls = 0
+    refreshCalls.length = 0
+
+    // 1. Run a full peek -> end cycle with pre-existing sets and verify all 3 are restored.
+    doc.defaultView.__manabiVisibleTrackingStatusSegments = initialStatusSet
+    doc.defaultView.__manabiVisibleTrackingVisualStatusSegments = initialVisualSet
+    doc.defaultView.__manabiVisibleJLPTLevelSegments = initialJLPTSet
     const beginResult = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
     assert.equal(beginResult.ok, true)
     // Simulate peek hydration mutating all three segment sets.
@@ -301,9 +344,9 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
     assert.deepEqual([...doc.defaultView.__manabiVisibleJLPTLevelSegments], ['seg-jlpt-1'])
     assert.equal(reader.view.renderer.snapshotPeekActive, true)
 
-    // 2. While endSilentSnapshotPeek is still inside its 2-rAF tail, a failing beginSilentSnapshotPeek
-    // bumps generation (cancelling endSilentSnapshotPeek's tail) and MUST still clear suppression
-    // and flush deferred snapshot-peek work.
+    // 2. While endSilentSnapshotPeek is still inside its 2-rAF paint fence, a failing
+    // beginSilentSnapshotPeek MUST NOT prematurely clear suppression or re-enable transitions;
+    // endSilentSnapshotPeek's own 2-rAF tail finishes and flushes deferred work cleanly.
     const invalidated = []
     context.manabiInvalidateEBookSlideSnapshots = (reason, reschedule) => {
         invalidated.push({ reason, reschedule })
@@ -312,12 +355,10 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
     failNextPeek = true
     const failedBegin = await reader.beginSilentSnapshotPeek({ page: 99, simulatedNavHidden: true })
     assert.equal(failedBegin.ok, false)
-    assert.equal(finishSuppressionCalls, 1)
-    assert.equal(reader.view.renderer.snapshotPeekActive, false)
-    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
-    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
-    assert.equal(context.__manabiDeferredEBookSlideInvalidation, null)
-    assert.deepEqual(invalidated, [{ reason: 'tracking-change', reschedule: true }])
+    assert.equal(finishSuppressionCalls, 0)
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, true)
 
     pauseRafs = false
     while (pendingRafs.length > 0) {
@@ -325,6 +366,43 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
         await Promise.resolve()
     }
     await endPromise
+    assert.equal(finishSuppressionCalls, 1)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation, null)
+    assert.deepEqual(invalidated, [{ reason: 'tracking-change', reschedule: true }])
+
+    // 3. When no endSilentSnapshotPeek tail is pending, an orphaned stale suppression is still
+    // cleared immediately on a failing beginSilentSnapshotPeek.
+    reader.view.renderer.snapshotPeekActive = true
+    const orphanedFailedBegin = await reader.beginSilentSnapshotPeek({ page: 99, simulatedNavHidden: true })
+    assert.equal(orphanedFailedBegin.ok, false)
+    assert.equal(finishSuppressionCalls, 2)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+
+    // 4. Overlapping back-to-back endSilentSnapshotPeek() calls must still restore transition
+    // suppression via the primary renderer content window even though the second call sees saved === null.
+    failNextPeek = false
+    finishSuppressionCalls = 0
+    refreshCalls.length = 0
+    const overlapBegin = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(overlapBegin.ok, true)
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, true)
+
+    pauseRafs = true
+    const firstEnd = reader.endSilentSnapshotPeek()
+    const secondEnd = reader.endSilentSnapshotPeek()
+    pauseRafs = false
+    while (pendingRafs.length > 0) {
+        pendingRafs.shift()()
+        await Promise.resolve()
+    }
+    await Promise.all([firstEnd, secondEnd])
+    assert.equal(finishSuppressionCalls, 1)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
+    assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
 })
 
 test('prepareVisibleSegmentsResult replaces renderabilityOnly bootstrap with real segment metadata', () => {
@@ -499,6 +577,7 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
     container.scrollWidth = 4800 // 6 pages: 0 sentinel, 1..4 readable, 5 sentinel
 
     let prefetchedNextSectionCalls = 0
+    let failCh3Load = false
     paginator.open({
         dir: 'ltr',
         sections: [
@@ -509,6 +588,15 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
                 load: async () => {
                     prefetchedNextSectionCalls += 1
                     return 'ch2-doc'
+                },
+                unload() {},
+            },
+            {
+                id: 'ch3.xhtml',
+                linear: 'yes',
+                load: async () => {
+                    if (failCh3Load) throw new Error('ch3LoadFailed')
+                    return 'ch3-doc'
                 },
                 unload() {},
             },
@@ -542,6 +630,25 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
 
         // Same-section chained commit succeeds when endcap is hidden and triggers neighbor prefetch.
         paginator.bookEndcap.visible = false
+        // Active snapshot peek must cause commitNativeChainedTurn to refuse as busy.
+        assert.equal(paginator.beginSnapshotPeek(3).ok, true)
+        const peekBusy = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
+        assert.equal(peekBusy.ok, false)
+        assert.equal(peekBusy.moved, false)
+        assert.equal(peekBusy.reason, 'busy')
+        paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false })
+
+        // Active slide preview must also cause commitNativeChainedTurn to refuse as busy.
+        globalThis.webkit = { messageHandlers: { ebookSlideController: { postMessage() {} } } }
+        const activeTurn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.1 })
+        assert.ok(activeTurn)
+        const previewBusy = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
+        assert.equal(previewBusy.ok, false)
+        assert.equal(previewBusy.moved, false)
+        assert.equal(previewBusy.reason, 'busy')
+        activeTurn.cancel()
+        delete globalThis.webkit
+
         const committed = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
         assert.equal(committed.ok, true)
         assert.equal(committed.committed, true)
@@ -550,6 +657,33 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal(committed.pageIndex, 2)
         await new Promise(resolve => setTimeout(resolve, 25))
         assert.ok(prefetchedNextSectionCalls >= 1, 'same-section chained commit must schedule neighbor prefetch')
+
+        // Cross-chapter chained commit succeeding must report moved: true and updated sectionIndex.
+        failCh3Load = true
+        const crossMoved = await paginator.commitNativeChainedTurn({ sectionIndex: 0, direction: 1, kind: 'crossChapter' })
+        assert.equal(crossMoved.ok, true)
+        assert.equal(crossMoved.committed, true)
+        assert.equal(crossMoved.moved, true)
+        assert.equal(crossMoved.sectionIndex, 1)
+
+        // Cross-chapter chained commit where #goTo fails to load must report moved: false and keep sectionIndex.
+        const crossFailed = await paginator.commitNativeChainedTurn({ sectionIndex: 1, direction: 1, kind: 'crossChapter' })
+        assert.equal(crossFailed.ok, false)
+        assert.equal(crossFailed.moved, false)
+        assert.equal(crossFailed.sectionIndex, 1)
+
+        // Cross-chapter chained commit past the final section must cleanly report committed: false, moved: false.
+        failCh3Load = false
+        const crossToEnd = await paginator.commitNativeChainedTurn({ sectionIndex: 1, direction: 1, kind: 'crossChapter' })
+        assert.equal(crossToEnd.ok, true)
+        assert.equal(crossToEnd.committed, true)
+        assert.equal(crossToEnd.moved, true)
+        assert.equal(crossToEnd.sectionIndex, 2)
+        const crossPastEnd = await paginator.commitNativeChainedTurn({ sectionIndex: 2, direction: 1, kind: 'crossChapter' })
+        assert.equal(crossPastEnd.ok, true)
+        assert.equal(crossPastEnd.committed, false)
+        assert.equal(crossPastEnd.moved, false)
+        assert.equal(crossPastEnd.sectionIndex, 2)
     } finally {
         paginator.destroy()
         for (const [key, value] of Object.entries(savedGlobals)) {

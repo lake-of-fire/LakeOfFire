@@ -440,6 +440,7 @@ export class LayeredPageTurnController {
         // A finger moves in the opposite direction to the content scroll offset.
         // Respect the chapter's pan even when a page turn is settling.
         if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {
+            pointer.deferredCommit = false
             this.pointer = undefined
             return false
         }
@@ -451,6 +452,7 @@ export class LayeredPageTurnController {
             && this.settlingCommit
         if (blockedByCommit || blockedByNativeCommitSettle) {
             if (Math.abs(dy) >= Math.abs(dx) || this.selected()) {
+                pointer.deferredCommit = false
                 this.pointer = undefined
                 return false
             }
@@ -470,6 +472,7 @@ export class LayeredPageTurnController {
             return false
         }
         if (timeStamp - pointer.time > MAX_TOUCH_CLAIM_DELAY_MS || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
+            pointer.deferredCommit = false
             this.pointer = undefined
             return false
         }
@@ -579,7 +582,7 @@ export class LayeredPageTurnController {
             if (pointer.suppressedByNativeChain) return
             const movePoint = this.point(event, pointer)
             if (!this.claimDrag(pointer, movePoint, event.timeStamp)) {
-                if (pointer.deferredCommit) event.preventDefault()
+                if (this.pointer === pointer && pointer.deferredCommit) event.preventDefault()
                 return
             }
             event.preventDefault()
@@ -660,8 +663,7 @@ export class LayeredPageTurnController {
             // pointermove cancellation. Use the same axis lock here because a
             // touchmove can arrive before its corresponding pointermove.
             if (this.claimDrag(pointer, this.point(touch, pointer), event.timeStamp)
-                || pointer.deferredCommit
-                || pointer.suppressedByNativeChain) {
+                || (this.pointer === pointer && (pointer.deferredCommit || pointer.suppressedByNativeChain))) {
                 event.preventDefault()
             }
         }, { signal, passive: false })
@@ -672,9 +674,11 @@ export class LayeredPageTurnController {
         target.addEventListener('touchcancel', clearTouch, { signal, passive: true })
         target.addEventListener('wheel', event => {
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
-                || this.selected() || this.pointer || this.explicitTurn || this.committing
+                || this.selected() || (this.pointer && !this.pointer.suppressedByNativeChain)
+                || this.explicitTurn || this.committing
                 || this.renderer.scrolled || this.renderer.navigationInFlight
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
+            if (this.pointer?.suppressedByNativeChain) this.releasePointer()
             const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
             if (!Number.isFinite(delta) || delta === 0) return
             if (nestedScrollOwnsInput(event.composedPath(), this.renderer.getContents()[0]?.doc,
@@ -868,7 +872,8 @@ export class LayeredPageTurnController {
         // originating command and its options together.
         if ((this.committing || this.renderer.navigationInFlight) && direct) return direct()
         if (this.explicitTurn || this.committing) return { ignored: true, reason: 'pageTurnInFlight' }
-        if (this.active || this.pointer) this.cancel()
+        if (this.active || (this.pointer && !this.pointer.suppressedByNativeChain)) this.cancel()
+        else if (this.pointer?.suppressedByNativeChain) this.releasePointer()
         // Explicit reduced-motion turns need no paint copy. A hidden viewer
         // also cannot rely on requestAnimationFrame to commit navigation.
         if (direct && (this.env.document.hidden || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
