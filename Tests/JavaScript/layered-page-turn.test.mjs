@@ -1313,12 +1313,15 @@ test('syncPageTurnPreviewSegmentMutations mirrors tracking segment style/class w
         getElementById: id => (id === 'seg-1' ? dstSeg : null),
     }
 
+    srcSeg.setAttribute('data-p', '1')
     assert.equal(syncPageTurnPreviewSegmentMutations([
         { type: 'attributes', target: srcSeg, attributeName: 'style' },
         { type: 'attributes', target: srcSeg, attributeName: 'class' },
+        { type: 'attributes', target: srcSeg, attributeName: 'data-p' },
     ], viewerDoc, previewDoc), true)
     assert.equal(dstSeg.getAttribute('style'), 'background-image: linear-gradient(blue, blue);')
     assert.equal(dstSeg.getAttribute('class'), 'mnb-fam')
+    assert.equal(dstSeg.getAttribute('data-p'), '1')
 
     // Removing style attribute clears mirror style too.
     srcSeg.removeAttribute('style')
@@ -1349,6 +1352,8 @@ test('syncPageTurnPreviewSegmentMutations mirrors tracking segment style/class w
     // Subscription preview & theme/popover attrs mirror; presentation state signature/reason are ignored.
     sourceDoc.body.setAttribute('data-mnb-ebook-subscription-preview-page', 'true')
     sourceDoc.body.setAttribute('data-manabi-ebook-subscription-preview-page', 'false')
+    sourceDoc.body.setAttribute('data-mnb-ebook-nav-paint', 'hidden')
+    sourceDoc.body.setAttribute('data-mnb-ebook-paint-no-transition', 'true')
     sourceDoc.body.setAttribute('data-manabi-light-theme', 'beige')
     sourceDoc.body.setAttribute('data-mnb-lookup-popover-presented', 'true')
     sourceDoc.body.setAttribute('data-mnb-reader-presentation-state-signature', '{"sig":1}')
@@ -1356,6 +1361,8 @@ test('syncPageTurnPreviewSegmentMutations mirrors tracking segment style/class w
     const extraRecs = [
         'data-mnb-ebook-subscription-preview-page',
         'data-manabi-ebook-subscription-preview-page',
+        'data-mnb-ebook-nav-paint',
+        'data-mnb-ebook-paint-no-transition',
         'data-manabi-light-theme',
         'data-mnb-lookup-popover-presented',
         'data-mnb-reader-presentation-state-signature',
@@ -1367,6 +1374,8 @@ test('syncPageTurnPreviewSegmentMutations mirrors tracking segment style/class w
     assert.equal(syncPageTurnPreviewSegmentMutations(extraRecs, viewerDoc, previewDoc, sourceDoc), true)
     assert.equal(previewDoc.body.getAttribute('data-mnb-ebook-subscription-preview-page'), 'true')
     assert.equal(previewDoc.body.getAttribute('data-manabi-ebook-subscription-preview-page'), 'false')
+    assert.equal(previewDoc.body.getAttribute('data-mnb-ebook-nav-paint'), 'hidden')
+    assert.equal(previewDoc.body.getAttribute('data-mnb-ebook-paint-no-transition'), 'true')
     assert.equal(previewDoc.body.getAttribute('data-manabi-light-theme'), 'beige')
     assert.equal(previewDoc.body.getAttribute('data-mnb-lookup-popover-presented'), 'true')
     assert.equal(previewDoc.body.getAttribute('data-mnb-reader-presentation-state-signature'), null)

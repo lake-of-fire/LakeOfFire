@@ -339,14 +339,13 @@ actor EBookSectionProcessingDeduper {
                     throw CancellationError()
                 }
             } else {
-                // Cancel any mismatched speculative prewarm for the same section
-                // so it cannot race with the authoritative WebKit request over
-                // foreground runtime publication and trigger retry ping-pong.
+                // Cancel any in-flight speculative prewarm for the same book (even for a
+                // different section) so it cannot keep holding ebookForegroundSectionGate
+                // or race with the authoritative WebKit request over foreground publication.
                 let staleSpeculativeKeys = inFlightOperationByKey.compactMap { existingKey, op in
                     (op.isSpeculative
                         && existingKey != key
-                        && existingKey.contentURLString == key.contentURLString
-                        && existingKey.location == key.location)
+                        && existingKey.contentURLString == key.contentURLString)
                         ? existingKey
                         : nil
                 }
