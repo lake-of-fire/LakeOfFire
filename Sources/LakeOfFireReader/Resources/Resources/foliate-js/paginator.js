@@ -1856,6 +1856,7 @@ export class Paginator extends HTMLElement {
     #snapshotPeekActive = false
     #nativeChainedCommitActive = false
     #snapshotPeekSaved = null
+    #liveSlideJumpTarget = null
     #top
     #transitioning = false;
     //    #background
@@ -6676,15 +6677,31 @@ export class Paginator extends HTMLElement {
             this.#pendingPageTurnRequestedPage = null
             this.#pendingPageTurnPageCount = null
             let beforeMetrics = null
-            try {
-                beforeMetrics = await this.#waitForNavigationBoundary(
-                    null,
-                    () => this.pageMetrics(),
-                    { lifecycleGeneration }
-                )
-            } catch (error) {
-                if (error instanceof PaginatorDirectNavigationCancelled) throw error
-                beforeMetrics = null
+            const knownBefore = options.knownBeforeMetrics
+            if (
+                knownBefore
+                && knownBefore.index === this.#index
+                && knownBefore.doc === this.#view?.document
+                && knownBefore.scrolled === this.scrolled
+                && knownBefore.vertical === this.#vertical
+                && knownBefore.rtl === this.#rtl
+                && Number.isFinite(knownBefore.page)
+                && Number.isFinite(knownBefore.pages)
+                && Number.isFinite(knownBefore.size)
+                && knownBefore.size > 0
+            ) {
+                beforeMetrics = knownBefore
+            } else {
+                try {
+                    beforeMetrics = await this.#waitForNavigationBoundary(
+                        null,
+                        () => this.pageMetrics(),
+                        { lifecycleGeneration }
+                    )
+                } catch (error) {
+                    if (error instanceof PaginatorDirectNavigationCancelled) throw error
+                    beforeMetrics = null
+                }
             }
             this.#requireLifecycleCurrent(lifecycleGeneration)
             const beforeIndex = this.#index
@@ -6952,11 +6969,38 @@ export class Paginator extends HTMLElement {
     clearDeferredSlideSwipe(options) {
         this.#slideController?.clearDeferredSwipe?.(options)
     }
-    beginSnapshotPeek(targetPage) {
-        const blockedBySlidePreview = Boolean(
+    isNativeSlideTurnSupersededByLiveJump(seq, kind = 'sameSection') {
+        return Boolean(
+            kind === 'sameSection'
+            && this.#liveSlideJumpTarget
+            && this.#liveSlideJumpTarget.sectionIndex === this.#index
+            && this.#liveSlideJumpTarget.seq !== null
+            && this.#liveSlideJumpTarget.seq !== seq
+        )
+    }
+    setLiveSlideJumpTarget(seq, page) {
+        const normalizedPage = Math.trunc(Number(page))
+        if (!Number.isFinite(normalizedPage)) {
+            this.#liveSlideJumpTarget = null
+            return
+        }
+        this.#liveSlideJumpTarget = {
+            seq: seq ?? null,
+            sectionIndex: this.#index,
+            page: normalizedPage,
+        }
+    }
+    clearLiveSlideJumpTarget(seq = null) {
+        if (seq === null || this.#liveSlideJumpTarget?.seq === seq) {
+            this.#liveSlideJumpTarget = null
+        }
+    }
+    beginSnapshotPeek(targetPage, { allowDuringCovering = false, liveSlideJumpSeq = null } = {}) {
+        const blockedBySlidePreview = !allowDuringCovering && Boolean(
             this.#slidePreview && (!this.#slidePreview.nativeManaged || this.#slidePreview.covering)
         )
-        if (this.#destroyed || this.scrolled || this.#isLoading || this.navigationInFlight
+        const blockedByNavigation = !allowDuringCovering && this.navigationInFlight
+        if (this.#destroyed || this.scrolled || this.#isLoading || blockedByNavigation
             || blockedBySlidePreview || !this.#view?.document || !this.#container) {
             return { ok: false, reason: 'unavailable' }
         }
@@ -6996,9 +7040,12 @@ export class Paginator extends HTMLElement {
         if (this.#header?.style) {
             this.#header.style.visibility = !this.#vertical && normalizedTarget > 1 ? 'visible' : 'hidden'
         }
+        if (liveSlideJumpSeq !== null) {
+            this.setLiveSlideJumpTarget(liveSlideJumpSeq, normalizedTarget)
+        }
         return { ok: true, page: normalizedTarget, totalPages: metrics.pages, doc: this.#view.document }
     }
-    endSnapshotPeek({ keepSuppressedUntilCleared = false } = {}) {
+    endSnapshotPeek({ keepSuppressedUntilCleared = false, skipScrollRestore = false } = {}) {
         const saved = this.#snapshotPeekSaved
         this.#snapshotPeekSaved = null
         if (!saved) {
@@ -7010,30 +7057,41 @@ export class Paginator extends HTMLElement {
             return { ok: true, restored: false }
         }
         if (this.#container) {
-            if (this.#container.style) this.#container.style.scrollBehavior = 'auto'
-            this.#container[saved.scrollProp] = saved.scrollOffset
-            if (this.#container[saved.orthoProp] !== saved.orthoOffset) {
-                this.#container[saved.orthoProp] = saved.orthoOffset
+            if (!skipScrollRestore) {
+                if (this.#container.style) this.#container.style.scrollBehavior = 'auto'
+                this.#container[saved.scrollProp] = saved.scrollOffset
+                if (this.#container[saved.orthoProp] !== saved.orthoOffset) {
+                    this.#container[saved.orthoProp] = saved.orthoOffset
+                }
             }
             if (this.#container.style) this.#container.style.scrollBehavior = saved.scrollBehavior ?? ''
         }
-        if (this.#header) {
-            if (this.#header.innerHTML !== saved.headerHTML) this.#header.innerHTML = saved.headerHTML
-            this.#header.style.visibility = saved.headerVisibility
+        if (!skipScrollRestore) {
+            if (this.#header) {
+                if (this.#header.innerHTML !== saved.headerHTML) this.#header.innerHTML = saved.headerHTML
+                this.#header.style.visibility = saved.headerVisibility
+            }
+            if (this.#footer) {
+                if (this.#footer.innerHTML !== saved.footerHTML) this.#footer.innerHTML = saved.footerHTML
+                this.#footer.style.visibility = saved.footerVisibility
+            }
+            this.#cachedStart = saved.cachedStart
+            this.#pageMetricsCache = saved.pageMetricsCache
+            this.#settledSlideMetrics = saved.settledSlideMetrics
+        } else {
+            if (!this.#pageMetricsCache && saved.pageMetricsCache) {
+                this.#pageMetricsCache = saved.pageMetricsCache
+            }
+            if (!this.#settledSlideMetrics && saved.settledSlideMetrics) {
+                this.#settledSlideMetrics = saved.settledSlideMetrics
+            }
         }
-        if (this.#footer) {
-            if (this.#footer.innerHTML !== saved.footerHTML) this.#footer.innerHTML = saved.footerHTML
-            this.#footer.style.visibility = saved.footerVisibility
-        }
-        this.#cachedStart = saved.cachedStart
-        this.#pageMetricsCache = saved.pageMetricsCache
-        this.#settledSlideMetrics = saved.settledSlideMetrics
         if (!keepSuppressedUntilCleared) {
             const wasActive = this.#snapshotPeekActive
             this.#snapshotPeekActive = false
             if (wasActive) this.dispatchEvent(new Event('snapshotpeekend'))
         }
-        return { ok: true, restored: true }
+        return { ok: true, restored: !skipScrollRestore }
     }
     finishSnapshotPeekSuppression() {
         if (!this.#snapshotPeekSaved) {
@@ -7063,7 +7121,7 @@ export class Paginator extends HTMLElement {
             return { ok: false, moved: false }
         }
         entry.completing = true
-        const { preview, cleanup, commitTurn, kind, resolveFinish, rejectFinish, getOptions, onCommitStart } = entry
+        const { preview, cleanup, commitTurn, kind, beforeMetrics, resolveFinish, rejectFinish, getOptions, onCommitStart } = entry
         try {
             if (!committed || this.#destroyed || this.#slidePreview !== preview) {
                 if (options?.clearDeferredSwipe === true) {
@@ -7074,9 +7132,34 @@ export class Paginator extends HTMLElement {
                 resolveFinish(false)
                 return { ok: true, committed: false, moved: false }
             }
+            if (this.isNativeSlideTurnSupersededByLiveJump(seq, kind)) {
+                if (options?.clearDeferredSwipe === true) {
+                    this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+                }
+                preview.nativeCompleted = true
+                cleanup(false)
+                resolveFinish(false)
+                return {
+                    ok: true,
+                    committed: true,
+                    moved: false,
+                    supersededByChainedJump: true,
+                    sectionIndex: this.#index,
+                    pageIndex: this.#liveSlideJumpTarget.page,
+                    totalPages: this.#settledSlideMetrics?.pages ?? null,
+                    liveNavHidden: document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true,
+                    reading: this.pageTurnDirection,
+                    hasPrevSection: this.#adjacentIndex(-1) != null,
+                    hasNextSection: this.#adjacentIndex(1) != null,
+                }
+            }
+            this.clearLiveSlideJumpTarget(seq)
             onCommitStart?.()
             preview.covering = true
-            const turnOptions = getOptions?.() ?? {}
+            const turnOptions = {
+                ...(getOptions?.() ?? {}),
+                ...(kind === 'sameSection' && beforeMetrics ? { knownBeforeMetrics: beforeMetrics } : {}),
+            }
             const result = await commitTurn(turnOptions)
             if (kind === 'crossChapter') {
                 const settle = this.#lastDisplaySettlePromise
@@ -7127,7 +7210,7 @@ export class Paginator extends HTMLElement {
             }
         }
     }
-    async commitNativeChainedTurn({ sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection' } = {}) {
+    async commitNativeChainedTurn({ sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection', seq = null } = {}) {
         const normalizedDir = direction < 0 ? -1 : 1
         this.clearDeferredSlideSwipe({ suppressActivePointer: false })
         const buildSnapshotFields = () => {
@@ -7157,9 +7240,26 @@ export class Paginator extends HTMLElement {
         if (this.bookEndcap?.visible) {
             return { ok: false, committed: false, moved: false, reason: 'endcap', ...buildSnapshotFields() }
         }
+        if (this.isNativeSlideTurnSupersededByLiveJump(seq, kind)) {
+            return {
+                ok: true,
+                committed: true,
+                moved: false,
+                supersededByChainedJump: true,
+                ...buildSnapshotFields(),
+                pageIndex: this.#liveSlideJumpTarget.page,
+            }
+        }
         if (this.#locked || this.#directNavigationOwner !== null || this.#snapshotPeekActive || this.#slidePreview) {
             return { ok: false, committed: false, moved: false, reason: 'busy', ...buildSnapshotFields() }
         }
+        const liveJumpMatchedPage = (
+            kind === 'sameSection'
+            && this.#liveSlideJumpTarget
+            && this.#liveSlideJumpTarget.sectionIndex === this.#index
+            && (seq === null || this.#liveSlideJumpTarget.seq === seq)
+        ) ? this.#liveSlideJumpTarget.page : null
+        this.clearLiveSlideJumpTarget(seq)
         const lifecycleGeneration = this.#lifecycleGeneration
         const requireCurrent = () => this.#requireLifecycleCurrent(lifecycleGeneration)
         this.#nativeChainedCommitActive = true
@@ -7242,7 +7342,7 @@ export class Paginator extends HTMLElement {
                     return { ok: false, committed: false, moved: false, reason: 'invalidTargetPage', ...buildSnapshotFields() }
                 }
                 const clampedPage = Math.max(1, Math.min(metrics.pages - 2, Math.trunc(parsedTargetPage)))
-                if (clampedPage === metrics.page) {
+                if (clampedPage === metrics.page && liveJumpMatchedPage !== clampedPage) {
                     return { ok: true, committed: true, moved: false, ...buildSnapshotFields() }
                 }
                 this.#dispatchForegroundPageTurnActivity(normalizedDir > 0 ? 'forward' : 'backward', {
@@ -7272,7 +7372,7 @@ export class Paginator extends HTMLElement {
             this.#nativeChainedCommitActive = false
         }
     }
-    #buildNativeSlideTurn({ preview, sequence, direction, activeIndex, currentPage = null, page, pages, kind, current, cleanup, commitTurn, bridge, meta }) {
+    #buildNativeSlideTurn({ preview, sequence, direction, activeIndex, currentPage = null, beforeMetrics = null, page, pages, kind, current, cleanup, commitTurn, bridge, meta }) {
         let resolveFinish = () => {}
         let rejectFinish = () => {}
         let finishOptions = {}
@@ -7302,6 +7402,9 @@ export class Paginator extends HTMLElement {
             cleanup,
             commitTurn,
             kind,
+            beforeMetrics: beforeMetrics
+                ? { ...beforeMetrics, doc: beforeMetrics.doc ?? this.#view?.document ?? null }
+                : null,
             resolveFinish,
             rejectFinish,
             completing: false,
@@ -7837,7 +7940,7 @@ export class Paginator extends HTMLElement {
         if (bridge) {
             const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
             return this.#buildNativeSlideTurn({
-                preview, sequence, direction, activeIndex, currentPage: settled.page, page, pages: settled.pages,
+                preview, sequence, direction, activeIndex, currentPage: settled.page, beforeMetrics: settled, page, pages: settled.pages,
                 kind, current, cleanup, commitTurn, bridge, meta,
             })
         }
@@ -7920,7 +8023,7 @@ export class Paginator extends HTMLElement {
                 if (index == null && direction > 0) return fallback()
                 const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
                 return this.#buildNativeSlideTurn({
-                    preview, sequence, direction, activeIndex, currentPage: metrics.page, page, pages: metrics.pages,
+                    preview, sequence, direction, activeIndex, currentPage: metrics.page, beforeMetrics: metrics, page, pages: metrics.pages,
                     kind, current, cleanup, commitTurn, bridge, meta,
                 })
             }

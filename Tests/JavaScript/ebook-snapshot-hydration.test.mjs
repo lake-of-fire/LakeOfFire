@@ -1414,21 +1414,24 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
         reader.view.renderer.snapshotPeekActive = false
     }
 
-    // 1. Server-prepainted fast path skips JS hydration, still suppresses transitions on first peek
-    //    even when simulatedNavHidden === liveNavHidden === false, and skips outer rAF when #nav-bar didn't change.
+    // 1. Server-prepainted fast path skips JS hydration, skips redundant full-chapter navPaint
+    //    style recalc when simulatedNavHidden === liveNavHidden === false, and skips outer rAF.
     const first = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
     assert.equal(first.ok, true)
     assert.equal(hydrateCalls, 0, 'fast path must skip redundant JS hydration when server prepaint is valid')
-    assert.equal(refreshCalls.length, 1, 'first peek must still suppress tracking transitions and capture previous flag')
-    assert.equal(refreshCalls[0].opts.suppressTransition, true)
-    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    assert.equal(refreshCalls.length, 0, 'matching navHidden with zero hydration must skip full-chapter navPaint recalc')
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
     assert.equal(navBarOffsetReads, 0)
     assert.equal(outerRafCalls, 0)
 
-    // 2. Subsequent peek in the same wave that toggles #nav-bar flushes #nav-bar layout + awaits outer rAF in parallel.
+    // 2. Subsequent peek in the same wave that toggles #nav-bar suppresses transitions,
+    //    flushes #nav-bar layout, and awaits outer rAF in parallel.
     const second = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
     assert.equal(second.ok, true)
     assert.equal(hydrateCalls, 0)
+    assert.equal(refreshCalls.length, 1, 'navHidden transition must suppress tracking transitions and capture previous flag')
+    assert.equal(refreshCalls[0].opts.suppressTransition, true)
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
     assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
     assert.equal(navBarOffsetReads, 1)
     assert.equal(outerRafCalls, 1)
@@ -1450,4 +1453,243 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
     assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
     assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+})
+
+test('beginLiveSlideMissJump jumps with allowDuringCovering and finalizePeekForCommittedTurn preserves scroll without restoring', async () => {
+    const { reader, doc, context, posted } = loadReaderForHarvest()
+    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => attrs.set(name, String(val))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    let outerRafCalls = 0
+    context.requestAnimationFrame = cb => {
+        outerRafCalls += 1
+        cb()
+        return outerRafCalls
+    }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    let lastJumpTarget = null
+    let lastEndOpts = null
+    let lastBeginOpts = null
+    reader.navHUD = { hideNavigationDueToScroll: true, navBar: null }
+    reader.view.renderer.beginSnapshotPeek = (page, opts) => {
+        lastBeginOpts = opts
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.setLiveSlideJumpTarget = (seq, page) => {
+        lastJumpTarget = { seq, page }
+    }
+    reader.view.renderer.endSnapshotPeek = opts => {
+        lastEndOpts = opts
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: !opts?.skipScrollRestore }
+    }
+
+    // 1. stateReady deduplicates identical payloads while allowing force reasons.
+    posted.length = 0
+    reader.notifyNativeSlideStateReady('relocate:page')
+    reader.notifyNativeSlideStateReady('relocate:page')
+    assert.equal(posted.length, 1, 'identical stateReady payload must be deduplicated')
+    reader.notifyNativeSlideStateReady('didDisplay')
+    assert.equal(posted.length, 2, 'explicit recovery reasons must bypass stateReady dedupe')
+
+    // 2. beginLiveSlideMissJump passes allowDuringCovering=true, awaits outer rAF, and records live jump target.
+    const jump = await reader.beginLiveSlideMissJump({ seq: -5, page: 4, simulatedNavHidden: true })
+    assert.equal(jump.ok, true)
+    assert.equal(lastBeginOpts?.allowDuringCovering, true)
+    assert.deepEqual(lastJumpTarget, { seq: -5, page: 4 })
+    assert.equal(outerRafCalls, 1, 'live miss jump must sync outer #container rAF before revealing live WebView')
+
+    // 3. finalizePeekForCommittedTurn clears peek state with skipScrollRestore=true while preserving
+    //    any active transition suppression until cleanupPendingPeekTransitionSuppression runs after commit.
+    let restoreCalls = []
+    doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = (hidden, opts) => {
+        restoreCalls.push({ hidden, opts })
+        return { previousTransitionSuppressed: false }
+    }
+    // Simulate a peek that modified navHidden (from true -> false) so transition suppression is active.
+    const navFlipJump = await reader.beginLiveSlideMissJump({ seq: -6, page: 3, simulatedNavHidden: false })
+    assert.equal(navFlipJump.ok, true)
+    assert.equal(restoreCalls.at(-1)?.opts?.suppressTransition, true)
+    reader.finalizePeekForCommittedTurn()
+    assert.equal(lastEndOpts?.skipScrollRestore, true)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.equal(restoreCalls.length, 1, 'finalizePeekForCommittedTurn must keep suppression active until relocate/cleanup')
+    reader.cleanupPendingPeekTransitionSuppression()
+    assert.equal(restoreCalls.at(-1)?.opts?.source, 'snapshot-peek-commit-cleanup')
+    assert.equal(restoreCalls.at(-1)?.opts?.suppressTransition, false)
+})
+
+test('beginSilentSnapshotPeek applies nav-paint suppression before hydration and isolates non-subscribed preview hydration to the peeked page', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const attrs = new Map([['data-mnb-subscription-is-active', 'false']])
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => attrs.set(name, String(val))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    const events = []
+    let hydrateOpts = null
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: (hidden, opts) => {
+            events.push({ type: 'navPaint', hidden, suppress: opts?.suppressTransition })
+            return { previousTransitionSuppressed: false }
+        },
+    }
+    context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [{ id: 'seg-p2' }] })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = (_doc, _vis, _reason, opts) => {
+        hydrateOpts = opts
+        events.push({ type: 'hydrate', bodyHidden: doc.body.__manabiNavigationHiddenDueToScroll })
+    }
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar: null }
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => {
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    const res = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
+    assert.equal(res.ok, true)
+    assert.equal(attrs.get('data-mnb-ebook-subscription-preview-page'), 'false')
+    assert.equal(hydrateOpts?.adjacentSegmentCount, 0, 'non-subscribed peek must not bleed adjacent hydration across Page 1 <-> Page 2')
+    assert.deepEqual(
+        events,
+        [
+            { type: 'navPaint', hidden: true, suppress: true },
+            { type: 'hydrate', bodyHidden: true },
+        ],
+        'nav-paint suppression must run before synchronous hydration so newly painted segments never animate'
+    )
+    await reader.endSilentSnapshotPeek()
+})
+
+test('superseded native slide turns preserve newer live-jump peek state and cleanup flushes deferred peek work', async () => {
+    const { reader, doc, context, posted } = loadReaderForHarvest()
+    const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')
+    const helpersEnd = source.indexOf('class Reader {', helpersStart)
+    assert.ok(helpersStart > 0 && helpersEnd > helpersStart, 'expected native slide window helpers before Reader class')
+    context.globalThis = context
+    context.reader = reader
+    vm.runInContext(source.slice(helpersStart, helpersEnd), context)
+    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => attrs.set(name, String(val))
+    doc.body.removeAttribute = name => attrs.delete(name)
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    let activeJumpSeq = null
+    let endPeekCalls = 0
+    reader.navHUD = { hideNavigationDueToScroll: true, navBar: null }
+    reader.view.renderer.beginSnapshotPeek = (page, opts) => {
+        reader.view.renderer.snapshotPeekActive = true
+        if (opts?.liveSlideJumpSeq !== undefined && opts?.liveSlideJumpSeq !== null) {
+            activeJumpSeq = opts.liveSlideJumpSeq
+        }
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.setLiveSlideJumpTarget = (seq) => {
+        activeJumpSeq = seq
+    }
+    reader.view.renderer.isNativeSlideTurnSupersededByLiveJump = (seq, kind = 'sameSection') => (
+        kind === 'sameSection' && activeJumpSeq !== null && activeJumpSeq !== seq
+    )
+    reader.view.renderer.endSnapshotPeek = () => {
+        endPeekCalls += 1
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: false }
+    }
+    reader.view.renderer.completeNativeSlideTurn = async (seq) => {
+        if (reader.view.renderer.isNativeSlideTurnSupersededByLiveJump(seq, 'sameSection')) {
+            return { ok: true, committed: true, moved: false, supersededByChainedJump: true, pageIndex: 5 }
+        }
+        return { ok: true, committed: true, moved: true, pageIndex: 5 }
+    }
+    reader.view.renderer.commitNativeChainedTurn = async (payload) => {
+        if (reader.view.renderer.isNativeSlideTurnSupersededByLiveJump(payload?.seq ?? null, payload?.kind ?? 'sameSection')) {
+            return { ok: true, committed: true, moved: false, supersededByChainedJump: true, pageIndex: 5 }
+        }
+        return { ok: true, committed: true, moved: true, pageIndex: 5 }
+    }
+
+    // Start a live miss jump for seq=-2 (page 5).
+    const jump = await reader.beginLiveSlideMissJump({ seq: -2, page: 5, simulatedNavHidden: true })
+    assert.equal(jump.ok, true)
+    assert.equal(activeJumpSeq, -2)
+
+    // Queue a deferred invalidation while peek is active.
+    context.__manabiDeferredEBookSlideInvalidation = { reason: 'trackedWords', reschedule: true }
+
+    // An older initial turn (seq=1) and older chained turn (seq=-1) must NOT finalize the newer peek!
+    const oldInit = await context.window.manabiCompleteNativeSlideTurn(1, true)
+    assert.equal(oldInit.supersededByChainedJump, true)
+    assert.equal(endPeekCalls, 0, 'superseded initial turn must not finalize newer live-jump peek')
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+
+    const oldChain = await context.window.manabiCommitNativeChainedTurn({ seq: -1, targetPage: 4, kind: 'sameSection' })
+    assert.equal(oldChain.supersededByChainedJump, true)
+    assert.equal(endPeekCalls, 0, 'superseded chained turn must not finalize newer live-jump peek')
+    assert.equal(reader.view.renderer.snapshotPeekActive, true)
+
+    // Committing the owning seq=-2 DOES finalize the peek and flushes deferred peek invalidations.
+    posted.length = 0
+    const ownerCommit = await context.window.manabiCommitNativeChainedTurn({ seq: -2, targetPage: 5, kind: 'sameSection' })
+    assert.equal(ownerCommit.moved, true)
+    assert.equal(endPeekCalls, 1)
+    assert.equal(reader.view.renderer.snapshotPeekActive, false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation, null, 'cleanup after committed peek must flush deferred invalidation')
+    assert.ok(posted.some(m => m.action === 'invalidate' && m.reason === 'trackedWords'))
 })
