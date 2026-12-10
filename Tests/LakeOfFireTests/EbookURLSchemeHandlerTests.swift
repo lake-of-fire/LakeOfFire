@@ -2758,6 +2758,108 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(roundTripped))
     }
 
+    func testFastInspectRejectsUppercaseXMLAttributeNamesAndMatchesSwiftSoupOracle() throws {
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+
+        let validXMLChapter = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><title>c1</title><meta charset="utf-8"/></head>
+        <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+        </html>
+        """
+        XCTAssertTrue(
+            fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(validXMLChapter.utf8)),
+            "Lowercase XML attributes must remain on the fast path"
+        )
+
+        let uppercaseCases: [(label: String, html: String)] = [
+            (
+                "ID",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m ID="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "SID",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s SID="s1" o="true"><m-m id="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "NAME",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta NAME="mnb-pretransformed-ebook-sidecar" content="1"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "CLASS",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby CLASS="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "DATA-MNB-GENERATED",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby DATA-MNB-GENERATED="true">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+        ]
+
+        for testCase in uppercaseCases {
+            let xmlData = Data(testCase.html.utf8)
+            XCTAssertFalse(
+                fastInspectProcessedDocumentHTMLDidMatchForTesting(xmlData),
+                "XML mode must bail out to SwiftSoup for uppercase \(testCase.label) attribute"
+            )
+            // Verify end-to-end proof completion matches SwiftSoup's case-sensitive XML parser oracle.
+            let oracleHTML = testCase.html.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
+            let xmlDoc = try SwiftSoup.parse(testCase.html, "", SwiftSoup.Parser.xmlParser())
+            let oracleDoc = try SwiftSoup.parse(oracleHTML, "", SwiftSoup.Parser.xmlParser())
+            let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: xmlDoc))
+            let oracleProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: oracleDoc))
+            let payload = proof.complete(documentHTML: xmlData, segmentSidecar: sidecar)
+            let oraclePayload = oracleProof.complete(documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar)
+            XCTAssertEqual(
+                payload.isAuthoritativelyProcessed,
+                oraclePayload.isAuthoritativelyProcessed,
+                "Uppercase XML attribute \(testCase.label) must match SwiftSoup XML oracle"
+            )
+        }
+    }
+
     func testParseOPFManifestAndSpineHandlesCommentsCDATASelfClosingAndEntities() throws {
         let opf = """
         <?xml version="1.0" encoding="utf-8"?>

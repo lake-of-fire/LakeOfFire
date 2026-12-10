@@ -805,7 +805,8 @@ private func fastInspectProcessedDocumentHTML(
         func parseUniqueAttribute(
             named target: StaticString,
             from start: Int,
-            to end: Int
+            to end: Int,
+            xmlMode: Bool
         ) -> String?? {
             if end > start,
                (memchr(base + start, 0x26, end - start) != nil || memchr(base + start, 0x3C, end - start) != nil) {
@@ -821,6 +822,9 @@ private func fastInspectProcessedDocumentHTML(
                 let aLen = pos - aStart
                 guard aLen > 0 else { return .none }
                 let matches = bytesMatchLower(aStart, aLen, target)
+                if matches && xmlMode && hasUppercaseASCII(aStart, aLen) {
+                    return .none
+                }
                 while pos < end && isWS(base[pos]) { pos += 1 }
                 var vStart = pos
                 var vEnd = pos
@@ -854,7 +858,7 @@ private func fastInspectProcessedDocumentHTML(
 
         enum RubyKind { case generated, source, ambiguous }
 
-        func classifyRubyAttributes(from start: Int, to end: Int) -> RubyKind {
+        func classifyRubyAttributes(from start: Int, to end: Int, xmlMode: Bool) -> RubyKind {
             if end > start,
                (memchr(base + start, 0x26, end - start) != nil || memchr(base + start, 0x3C, end - start) != nil) {
                 return .ambiguous
@@ -872,6 +876,9 @@ private func fastInspectProcessedDocumentHTML(
                 guard aLen > 0 else { return .ambiguous }
                 let isClass = aLen == 5 && bytesMatchLower(aStart, 5, "class")
                 let isDataGen = aLen == 18 && bytesMatchLower(aStart, 18, "data-mnb-generated")
+                if (isClass || isDataGen) && xmlMode && hasUppercaseASCII(aStart, aLen) {
+                    return .ambiguous
+                }
                 while pos < end && isWS(base[pos]) { pos += 1 }
                 var vStart = pos
                 var vEnd = pos
@@ -998,18 +1005,18 @@ private func fastInspectProcessedDocumentHTML(
             // Only safe head elements: meta, link, base, title, style
             if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "meta") {
                 guard !sawXMLDeclaration || isSelfClosing else { return nil }
-                guard let nameAttr = parseUniqueAttribute(named: "name", from: cursor, to: tagEnd) else { return nil }
+                guard let nameAttr = parseUniqueAttribute(named: "name", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else { return nil }
                 if nameAttr == ReaderPretransformedEbookSidecarContract.transportMarkerName {
                     guard allowTransportMarker, foundTransportMarker == nil else {
                         return nil
                     }
-                    guard let isPretransformed = parseUniqueAttribute(named: "data-mnb-pretransformed-ebook", from: cursor, to: tagEnd),
-                          let schemaVersion = parseUniqueAttribute(named: "data-mnb-sidecar-schema-version", from: cursor, to: tagEnd),
-                          let contractVersion = parseUniqueAttribute(named: "data-mnb-sidecar-contract-version", from: cursor, to: tagEnd),
-                          let coverageDigest = parseUniqueAttribute(named: "data-mnb-reader-coverage-digest", from: cursor, to: tagEnd),
-                          let sidecarRevision = parseUniqueAttribute(named: "data-mnb-sidecar-revision", from: cursor, to: tagEnd),
-                          let segmentCount = parseUniqueAttribute(named: "data-mnb-sidecar-segment-count", from: cursor, to: tagEnd),
-                          let sentenceCount = parseUniqueAttribute(named: "data-mnb-sidecar-sentence-count", from: cursor, to: tagEnd) else {
+                    guard let isPretransformed = parseUniqueAttribute(named: "data-mnb-pretransformed-ebook", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let schemaVersion = parseUniqueAttribute(named: "data-mnb-sidecar-schema-version", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let contractVersion = parseUniqueAttribute(named: "data-mnb-sidecar-contract-version", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let coverageDigest = parseUniqueAttribute(named: "data-mnb-reader-coverage-digest", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let sidecarRevision = parseUniqueAttribute(named: "data-mnb-sidecar-revision", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let segmentCount = parseUniqueAttribute(named: "data-mnb-sidecar-segment-count", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let sentenceCount = parseUniqueAttribute(named: "data-mnb-sidecar-sentence-count", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else {
                         return nil
                     }
                     foundTransportMarker = FastTransportMarkerAttributes(
@@ -1454,7 +1461,7 @@ private func fastInspectProcessedDocumentHTML(
                 // (its raw JSON payload is a single DataNode hashed as "#data" + bytes in coverageHasher).
                 if tag == .script {
                     guard !isClosing, !isSelfClosing, !inSegment, !inRuby, activeSentenceID == nil,
-                          let scriptID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd),
+                          let scriptID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
                           scriptID == "mnb-segment-metadata-aggregate" else {
                         return nil
                     }
@@ -1633,7 +1640,7 @@ private func fastInspectProcessedDocumentHTML(
                         if clean && p < tagEnd && p + 1 == tagEnd && p > cursor + 5 {
                             id = String(decoding: UnsafeBufferPointer(start: base + cursor + 5, count: p - (cursor + 5)), as: UTF8.self)
                         } else {
-                            guard let parsedID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd) else {
+                            guard let parsedID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else {
                                 return nil
                             }
                             let resolved = parsedID ?? ""
@@ -1641,7 +1648,7 @@ private func fastInspectProcessedDocumentHTML(
                             id = resolved
                         }
                     } else {
-                        guard let parsedID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd) else {
+                        guard let parsedID = parseUniqueAttribute(named: "id", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else {
                             return nil
                         }
                         let resolved = parsedID ?? ""
@@ -1657,8 +1664,8 @@ private func fastInspectProcessedDocumentHTML(
                     currentSegmentSurfaceBytes.removeAll(keepingCapacity: true)
                 case .mS:
                     guard activeSentenceID == nil else { return nil }
-                    guard let parsedSID = parseUniqueAttribute(named: "sid", from: cursor, to: tagEnd),
-                          let parsedOwned = parseUniqueAttribute(named: "o", from: cursor, to: tagEnd) else {
+                    guard let parsedSID = parseUniqueAttribute(named: "sid", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration),
+                          let parsedOwned = parseUniqueAttribute(named: "o", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else {
                         return nil
                     }
                     let sid = parsedSID ?? ""
@@ -1678,13 +1685,13 @@ private func fastInspectProcessedDocumentHTML(
                         }
                     }
                 case .mC:
-                    guard let parsedPID = parseUniqueAttribute(named: "pid", from: cursor, to: tagEnd) else {
+                    guard let parsedPID = parseUniqueAttribute(named: "pid", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) else {
                         return nil
                     }
                     paragraphStack.append(parsedPID ?? "")
                 case .ruby:
                     guard !inRuby, rubyAnnotationDepth == 0 else { return nil }
-                    switch classifyRubyAttributes(from: cursor, to: tagEnd) {
+                    switch classifyRubyAttributes(from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) {
                     case .ambiguous:
                         return nil
                     case .generated:
@@ -1790,6 +1797,16 @@ private func fastInspectProcessedDocumentHTML(
             transportMarker: foundTransportMarker
         )
     }
+}
+
+internal func fastInspectProcessedDocumentHTMLDidMatchForTesting(
+    _ documentHTML: Data,
+    allowTransportMarker: Bool = false
+) -> Bool {
+    fastInspectProcessedDocumentHTML(
+        documentHTML,
+        allowTransportMarker: allowTransportMarker
+    ) != nil
 }
 
 private func readerDocumentHTMLByInstallingOwnershipMarker(
