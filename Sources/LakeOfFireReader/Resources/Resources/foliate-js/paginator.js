@@ -1854,6 +1854,7 @@ export class Paginator extends HTMLElement {
     #currentSlideTopTranslateX = 0
     #pendingNativeSlideTurns = new Map()
     #snapshotPeekActive = false
+    #nativeChainedCommitActive = false
     #snapshotPeekSaved = null
     #top
     #transitioning = false;
@@ -2643,7 +2644,7 @@ export class Paginator extends HTMLElement {
         }
     }
     #scheduleNeighborPrefetch(reason = 'unknown', delayMs = MANABI_NEIGHBOR_PREFETCH_DELAY_MS) {
-        if (!MANABI_ENABLE_NEIGHBOR_PREFETCH || this.#isCacheWarmer) return
+        if ((!MANABI_ENABLE_NEIGHBOR_PREFETCH && globalThis.__manabiEnableNeighborPrefetchForTest !== true) || this.#isCacheWarmer) return
         const index = this.#index
         clearTimeout(this.#prefetchTimer)
         this.#prefetchTimer = setTimeout(() => {
@@ -6928,10 +6929,28 @@ export class Paginator extends HTMLElement {
     get settledSlideMetricsSnapshot() {
         const s = this.#settledSlideMetrics
         if (!s || s.index !== this.#index || s.doc !== this.#view?.document || s.scrolled) return null
-        return { index: s.index, page: s.page, pages: s.pages, size: s.size, start: s.start, scrollProp: s.scrollProp, vertical: s.vertical, rtl: s.rtl }
+        return {
+            index: s.index,
+            page: s.page,
+            pages: s.pages,
+            size: s.size,
+            start: s.start,
+            scrollProp: s.scrollProp,
+            vertical: s.vertical,
+            rtl: s.rtl,
+            reading: this.pageTurnDirection,
+            hasPrevSection: this.#adjacentIndex(-1) != null,
+            hasNextSection: this.#adjacentIndex(1) != null,
+        }
     }
     get nativeSlideCommitActive() {
-        return Boolean(this.#slidePreview?.nativeManaged && this.#slidePreview?.covering)
+        return Boolean(
+            (this.#slidePreview?.nativeManaged && this.#slidePreview?.covering)
+            || this.#nativeChainedCommitActive
+        )
+    }
+    clearDeferredSlideSwipe(options) {
+        this.#slideController?.clearDeferredSwipe?.(options)
     }
     beginSnapshotPeek(targetPage) {
         const blockedBySlidePreview = Boolean(
@@ -7065,7 +7084,13 @@ export class Paginator extends HTMLElement {
             if (result && typeof requestAnimationFrame === 'function') {
                 await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
             }
-            const settled = this.#settledSlideMetrics
+            const settledRaw = this.#settledSlideMetrics
+            const settled = (
+                settledRaw
+                && settledRaw.index === this.#index
+                && settledRaw.doc === this.#view?.document
+                && !settledRaw.scrolled
+            ) ? settledRaw : null
             const liveNavHidden = document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true
             preview.nativeCompleted = true
             resolveFinish(result)
@@ -7077,6 +7102,9 @@ export class Paginator extends HTMLElement {
                 pageIndex: settled?.page ?? null,
                 totalPages: settled?.pages ?? null,
                 liveNavHidden,
+                reading: this.pageTurnDirection,
+                hasPrevSection: this.#adjacentIndex(-1) != null,
+                hasNextSection: this.#adjacentIndex(1) != null,
             }
         } catch (error) {
             preview.nativeCompleted = true
@@ -7088,6 +7116,145 @@ export class Paginator extends HTMLElement {
                 preview.nativeCompleted = true
                 cleanup(false)
             }
+        }
+    }
+    async commitNativeChainedTurn({ sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection' } = {}) {
+        const normalizedDir = direction < 0 ? -1 : 1
+        this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+        const buildSnapshotFields = () => {
+            const settledRaw = this.#settledSlideMetrics
+            const settled = (
+                settledRaw
+                && settledRaw.index === this.#index
+                && settledRaw.doc === this.#view?.document
+                && !settledRaw.scrolled
+            ) ? settledRaw : null
+            const liveNavHidden = typeof document !== 'undefined'
+                && document?.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true
+            const hasSections = Array.isArray(this.sections) && this.sections.length > 0
+            return {
+                sectionIndex: this.#index,
+                pageIndex: settled?.page ?? null,
+                totalPages: settled?.pages ?? null,
+                liveNavHidden,
+                reading: this.pageTurnDirection,
+                hasPrevSection: hasSections && this.#adjacentIndex(-1) != null,
+                hasNextSection: hasSections && this.#adjacentIndex(1) != null,
+            }
+        }
+        if (this.#destroyed || this.scrolled || this.#isLoading || !this.#view?.document) {
+            return { ok: false, committed: false, moved: false, reason: 'unavailable', ...buildSnapshotFields() }
+        }
+        if (this.bookEndcap?.visible) {
+            return { ok: false, committed: false, moved: false, reason: 'endcap', ...buildSnapshotFields() }
+        }
+        if (this.#locked || this.#directNavigationOwner !== null) {
+            return { ok: false, committed: false, moved: false, reason: 'busy', ...buildSnapshotFields() }
+        }
+        const lifecycleGeneration = this.#lifecycleGeneration
+        const requireCurrent = () => this.#requireLifecycleCurrent(lifecycleGeneration)
+        this.#nativeChainedCommitActive = true
+        try {
+            if (Number.isInteger(sectionIndex) && this.#index !== sectionIndex) {
+                return { ok: true, committed: false, moved: false, reason: 'sectionChanged', ...buildSnapshotFields() }
+            }
+            if (kind === 'crossChapter') {
+                const adjacentIndex = this.#adjacentIndex(normalizedDir)
+                if (!Number.isInteger(adjacentIndex)) {
+                    return { ok: true, committed: false, moved: false, ...buildSnapshotFields() }
+                }
+                this.#dispatchForegroundPageTurnActivity(normalizedDir > 0 ? 'forward' : 'backward', {
+                    input: 'slide', source: 'paginator.slide',
+                })
+                this.#locked = true
+                this.#pendingPageTurnDirection = normalizedDir > 0 ? 'forward' : 'backward'
+                this.#pastContentCorrectionSequence += 1
+                try {
+                    await this.#waitForNavigationBoundary(
+                        null,
+                        () => this.#goTo({
+                            index: adjacentIndex,
+                            anchor: normalizedDir < 0 ? () => 1 : () => 0,
+                        }),
+                        { lifecycleGeneration }
+                    )
+                    requireCurrent()
+                    const settle = this.#lastDisplaySettlePromise
+                    if (settle && !this.#destroyed) {
+                        await settle
+                    }
+                    if (typeof requestAnimationFrame === 'function') {
+                        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+                    }
+                    const fields = buildSnapshotFields()
+                    this.#lastSettledPageTurn = {
+                        direction: normalizedDir > 0 ? 'forward' : 'backward',
+                        settledAt: manabiPerfNow(),
+                        index: this.#index,
+                        page: fields.pageIndex,
+                    }
+                    return { ok: true, committed: true, moved: true, ...fields }
+                } finally {
+                    this.#pendingPageTurnDirection = null
+                    this.#locked = false
+                }
+            }
+            this.#locked = true
+            this.#pendingPageTurnDirection = normalizedDir > 0 ? 'forward' : 'backward'
+            this.#pastContentCorrectionSequence += 1
+            try {
+                const cached = this.#settledSlideMetrics
+                const metrics = (
+                    cached
+                    && cached.index === this.#index
+                    && cached.doc === this.#view?.document
+                    && !cached.scrolled
+                    && Number.isFinite(cached.pages)
+                    && cached.pages >= 3
+                )
+                    ? cached
+                    : await this.#waitForNavigationBoundary(
+                        null,
+                        () => this.pageMetrics(),
+                        { lifecycleGeneration }
+                    )
+                requireCurrent()
+                if (!metrics || !Number.isFinite(metrics.pages) || metrics.pages < 3) {
+                    return { ok: false, committed: false, moved: false, reason: 'unsettledMetrics', ...buildSnapshotFields() }
+                }
+                const parsedTargetPage = Number(targetPage)
+                if (targetPage == null || targetPage === '' || !Number.isFinite(parsedTargetPage)) {
+                    return { ok: false, committed: false, moved: false, reason: 'invalidTargetPage', ...buildSnapshotFields() }
+                }
+                const clampedPage = Math.max(1, Math.min(metrics.pages - 2, Math.trunc(parsedTargetPage)))
+                if (clampedPage === metrics.page) {
+                    return { ok: true, committed: true, moved: false, ...buildSnapshotFields() }
+                }
+                this.#dispatchForegroundPageTurnActivity(normalizedDir > 0 ? 'forward' : 'backward', {
+                    input: 'slide', source: 'paginator.slide',
+                })
+                await this.#scrollToPage(clampedPage, 'page', false, metrics, requireCurrent)
+                requireCurrent()
+                if (typeof requestAnimationFrame === 'function') {
+                    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+                }
+                const fields = buildSnapshotFields()
+                this.#lastSettledPageTurn = {
+                    direction: normalizedDir > 0 ? 'forward' : 'backward',
+                    settledAt: manabiPerfNow(),
+                    index: this.#index,
+                    page: fields.pageIndex ?? clampedPage,
+                }
+                this.#scheduleNeighborPrefetch('page-turn.within-section')
+                return { ok: true, committed: true, moved: true, ...fields }
+            } finally {
+                this.#pendingPageTurnDirection = null
+                this.#locked = false
+            }
+        } catch (error) {
+            return { ok: false, committed: true, moved: false, error: error?.message ?? String(error), ...buildSnapshotFields() }
+        } finally {
+            this.#nativeChainedCommitActive = false
         }
     }
     #buildNativeSlideTurn({ preview, sequence, direction, activeIndex, currentPage = null, page, pages, kind, current, cleanup, commitTurn, bridge, meta }) {
@@ -7139,8 +7306,11 @@ export class Paginator extends HTMLElement {
             reading: this.pageTurnDirection,
             kind,
             isTouch,
+            deferredTouchFlick: meta?.deferredTouchFlick === true,
             progress: initialProgress,
             themeBackground: this.#resolvedSlideThemeBackground(),
+            hasPrevSection: this.#adjacentIndex(-1) != null,
+            hasNextSection: this.#adjacentIndex(1) != null,
         })
         return {
             nativeManaged: true,

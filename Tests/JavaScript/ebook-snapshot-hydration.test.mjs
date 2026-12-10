@@ -302,7 +302,13 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
     assert.equal(reader.view.renderer.snapshotPeekActive, true)
 
     // 2. While endSilentSnapshotPeek is still inside its 2-rAF tail, a failing beginSilentSnapshotPeek
-    // bumps generation (cancelling endSilentSnapshotPeek's tail) and MUST still clear suppression.
+    // bumps generation (cancelling endSilentSnapshotPeek's tail) and MUST still clear suppression
+    // and flush deferred snapshot-peek work.
+    const invalidated = []
+    context.manabiInvalidateEBookSlideSnapshots = (reason, reschedule) => {
+        invalidated.push({ reason, reschedule })
+    }
+    context.__manabiDeferredEBookSlideInvalidation = { reason: 'tracking-change', reschedule: true }
     failNextPeek = true
     const failedBegin = await reader.beginSilentSnapshotPeek({ page: 99, simulatedNavHidden: true })
     assert.equal(failedBegin.ok, false)
@@ -310,6 +316,8 @@ test('beginSilentSnapshotPeek clears stale suppression on early failure and endS
     assert.equal(reader.view.renderer.snapshotPeekActive, false)
     assert.equal(refreshCalls.at(-1)?.opts?.source, 'snapshot-peek-restore-flag')
     assert.equal(refreshCalls.at(-1)?.opts?.suppressTransition, false)
+    assert.equal(context.__manabiDeferredEBookSlideInvalidation, null)
+    assert.deepEqual(invalidated, [{ reason: 'tracking-change', reschedule: true }])
 
     pauseRafs = false
     while (pendingRafs.length > 0) {
@@ -351,4 +359,202 @@ test('prepareVisibleSegmentsResult replaces renderabilityOnly bootstrap with rea
     assert.equal(result.segmentMetadataBootstrap, realBootstrap)
     assert.deepEqual(result.visibleSegments[0].primaryEntryIDs, [12345])
     assert.equal(preparedCalls.length, 1)
+})
+
+test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snapshot fields on early returns, and triggers neighbor prefetch on same-section commit', async () => {
+    const savedGlobals = {
+        NodeFilter: globalThis.NodeFilter,
+        Range: globalThis.Range,
+        HTMLElement: globalThis.HTMLElement,
+        ResizeObserver: globalThis.ResizeObserver,
+        IntersectionObserver: globalThis.IntersectionObserver,
+        MutationObserver: globalThis.MutationObserver,
+        customElements: globalThis.customElements,
+        document: globalThis.document,
+        window: globalThis.window,
+        getComputedStyle: globalThis.getComputedStyle,
+        requestAnimationFrame: globalThis.requestAnimationFrame,
+        cancelAnimationFrame: globalThis.cancelAnimationFrame,
+        CSS: globalThis.CSS,
+        __manabiEnableNeighborPrefetchForTest: globalThis.__manabiEnableNeighborPrefetchForTest,
+    }
+    class FakeClassList {
+        constructor() { this.names = new Set() }
+        add(...names) { for (const name of names) this.names.add(name) }
+        remove(...names) { for (const name of names) this.names.delete(name) }
+        contains(name) { return this.names.has(name) }
+        toggle(name, force) {
+            const next = force === undefined ? !this.names.has(name) : !!force
+            if (next) this.names.add(name)
+            else this.names.delete(name)
+            return next
+        }
+    }
+    class FakeNode extends EventTarget {
+        constructor() {
+            super()
+            this.style = { setProperty() {}, removeProperty() {}, getPropertyValue: () => '', getPropertyPriority: () => '' }
+            this.classList = new FakeClassList()
+            this.children = []
+            this.dataset = {}
+            this.scrollLeft = 0
+            this.scrollTop = 0
+            this.scrollWidth = 4800
+            this.scrollHeight = 1000
+            this.clientWidth = 800
+            this.clientHeight = 1000
+            this.attributes = new Map()
+            this.isConnected = true
+        }
+        setAttribute(name, value) { this.attributes.set(name, String(value)) }
+        getAttribute(name) { return this.attributes.get(name) ?? null }
+        hasAttribute(name) { return this.attributes.has(name) }
+        removeAttribute(name) { this.attributes.delete(name) }
+        cloneNode() { return new FakeNode() }
+        append(...nodes) { this.children.push(...nodes) }
+        appendChild(node) { this.children.push(node); return node }
+        replaceChildren(...nodes) { this.children = [...nodes] }
+        prepend(node) { this.children.unshift(node); return node }
+        remove() {}
+        matches() { return false }
+        getElementsByTagName() { return [] }
+        querySelector() { return null }
+        querySelectorAll() { return [] }
+        getBoundingClientRect() { return { width: 800, height: 1000, top: 0, left: 0 } }
+    }
+    class FakeShadowRoot extends FakeNode {
+        constructor() {
+            super()
+            this.nodes = new Map([
+                ['top', new FakeNode()],
+                ['container', new FakeNode()],
+                ['header', new FakeNode()],
+                ['footer', new FakeNode()],
+            ])
+        }
+        set innerHTML(_value) {}
+        getElementById(id) { return this.nodes.get(id) ?? null }
+    }
+    class FakeHTMLElement extends FakeNode {
+        attachShadow() {
+            this.shadowRoot = new FakeShadowRoot()
+            return this.shadowRoot
+        }
+    }
+    const contentDoc = new EventTarget()
+    contentDoc.body = new FakeHTMLElement()
+    contentDoc.documentElement = new FakeHTMLElement()
+    contentDoc.body.setAttribute('data-mnb-writing-direction', 'horizontal')
+    contentDoc.location = { href: 'ebook://ebook/processed-section?subpath=ch1.xhtml' }
+    contentDoc.querySelector = () => null
+    contentDoc.querySelectorAll = () => []
+    contentDoc.getElementById = () => null
+    contentDoc.hasFocus = () => false
+    contentDoc.defaultView = {
+        getComputedStyle: () => ({ getPropertyValue: () => '', direction: 'ltr', writingMode: 'horizontal-tb' }),
+    }
+    contentDoc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 3200, height: 1000, left: 0, top: 0 }),
+    })
+
+    globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }
+    globalThis.Range = class {}
+    globalThis.HTMLElement = FakeHTMLElement
+    globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+    globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} }
+    globalThis.MutationObserver = class { observe() {} disconnect() {} }
+    globalThis.customElements = { define() {} }
+    globalThis.document = Object.assign(new EventTarget(), {
+        body: new FakeNode(),
+        documentElement: new FakeNode(),
+        visibilityState: 'visible',
+        createRange: contentDoc.createRange,
+        implementation: { createHTMLDocument: () => ({}) },
+        createElement: name => {
+            const node = new FakeHTMLElement()
+            if (name === 'iframe') {
+                node.contentDocument = contentDoc
+                Object.defineProperty(node, 'src', {
+                    set() { setImmediate(() => node.dispatchEvent(new Event('load'))) },
+                })
+            }
+            return node
+        },
+    })
+    globalThis.window = globalThis
+    globalThis.getComputedStyle = contentDoc.defaultView.getComputedStyle
+    globalThis.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0)
+    globalThis.cancelAnimationFrame = clearTimeout
+    globalThis.CSS = { escape: value => String(value) }
+    globalThis.__manabiEnableNeighborPrefetchForTest = true
+
+    const { Paginator } = await import(
+        '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/paginator.js'
+    )
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    container.scrollWidth = 4800 // 6 pages: 0 sentinel, 1..4 readable, 5 sentinel
+
+    let prefetchedNextSectionCalls = 0
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            { id: 'ch1.xhtml', linear: 'yes', load: async () => 'ch1-doc', unload() {} },
+            {
+                id: 'ch2.xhtml',
+                linear: 'yes',
+                load: async () => {
+                    prefetchedNextSectionCalls += 1
+                    return 'ch2-doc'
+                },
+                unload() {},
+            },
+        ],
+    })
+
+    try {
+        // Early unavailable return (before initial load) must include snapshot fields.
+        const unavailable = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
+        assert.equal(unavailable.ok, false)
+        assert.equal(unavailable.reason, 'unavailable')
+        assert.equal(unavailable.reading, 'ltr')
+        assert.equal(typeof unavailable.hasNextSection, 'boolean')
+        assert.equal(typeof unavailable.hasPrevSection, 'boolean')
+
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        await new Promise(resolve => setTimeout(resolve, 20))
+        prefetchedNextSectionCalls = 0
+
+        // Endcap visible guard must refuse without moving.
+        paginator.bookEndcap = { visible: true, leave() {}, enter() { return true } }
+        const scrollBeforeEndcap = container.scrollLeft
+        const endcapBlocked = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
+        assert.equal(endcapBlocked.ok, false)
+        assert.equal(endcapBlocked.moved, false)
+        assert.equal(endcapBlocked.reason, 'endcap')
+        assert.equal(endcapBlocked.sectionIndex, 0)
+        assert.equal(endcapBlocked.hasNextSection, true)
+        assert.equal(endcapBlocked.hasPrevSection, false)
+        assert.equal(container.scrollLeft, scrollBeforeEndcap)
+
+        // Same-section chained commit succeeds when endcap is hidden and triggers neighbor prefetch.
+        paginator.bookEndcap.visible = false
+        const committed = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
+        assert.equal(committed.ok, true)
+        assert.equal(committed.committed, true)
+        assert.equal(committed.moved, true)
+        assert.equal(committed.sectionIndex, 0)
+        assert.equal(committed.pageIndex, 2)
+        await new Promise(resolve => setTimeout(resolve, 25))
+        assert.ok(prefetchedNextSectionCalls >= 1, 'same-section chained commit must schedule neighbor prefetch')
+    } finally {
+        paginator.destroy()
+        for (const [key, value] of Object.entries(savedGlobals)) {
+            if (value === undefined) delete globalThis[key]
+            else globalThis[key] = value
+        }
+    }
 })

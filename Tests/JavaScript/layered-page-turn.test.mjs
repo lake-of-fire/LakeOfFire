@@ -1974,3 +1974,419 @@ test('swipe started during snapshotPeekActive defers and auto-claims cleanly on 
     assert.equal(preparedTurns[0].direction, 1)
     controller.destroy()
 })
+
+test('clearDeferredSwipe prevents double turn after native-chained swipe and allows next fresh touch', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    renderer.snapshotPeekActive = true
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        if (renderer.snapshotPeekActive) return null
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(() => {}) },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 starts during peek; native claims it via chaining and calls clearDeferredSwipe({ suppressActivePointer: true }).
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 })
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    pointer('pointermove', 540, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 40 })
+    pointer('pointerup', 540, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 50 })
+
+    // When peek ends, JS must NOT replay a queued flick or claim Touch #1.
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(preparedTurns.length, 0)
+
+    // Subsequent fresh Touch #2 drags normally.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 100 })
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 120 })
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].direction, 1)
+    controller.destroy()
+})
+
+test('pointercancel or dropped pointerup on native-chained suppressed touch never cancels in-flight commit or blocks next touch', async () => {
+    const { controller, renderer, doc, pointer, touch, flush } = fixture()
+    let cancelCount = 0
+    renderer.cancelPageTurn = () => { cancelCount += 1 }
+
+    let resolveNativeFinish
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish({ onCommitStart }) {
+                onCommitStart?.()
+                return new Promise(resolve => { resolveNativeFinish = resolve })
+            },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Start and commit Turn #1 so controller enters committing phase.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 }, doc)
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 10 }, doc)
+    pointer('pointerup', 560, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 20 }, doc)
+    await flush()
+    assert.equal(controller.committing, true)
+    cancelCount = 0
+
+    // Touch #2 starts during commit, is suppressed by native chaining, receives touchmove
+    // (must remain defaultPrevented) and then pointercancel (must NOT call cancel() on Turn #1).
+    touch('touchstart', [[20, 700, 200]])
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 30 }, doc)
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    const touchMoveEvent = touch('touchmove', [[20, 620, 200]])
+    assert.equal(touchMoveEvent.defaultPrevented, true)
+
+    pointer('pointercancel', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 40 }, doc)
+    touch('touchcancel', [])
+    assert.equal(cancelCount, 0)
+    assert.equal(controller.committing, true)
+    assert.equal(controller.pointer, undefined)
+
+    // Finish Turn #1 cleanly.
+    resolveNativeFinish(true)
+    await flush()
+    assert.equal(controller.committing, false)
+
+    // Touch #3 is suppressed by native chaining and its pointerup/pointercancel is dropped;
+    // a fresh primary Touch #4 must automatically release the stale suppressed pointer and drag.
+    pointer('pointerdown', 700, 200, { pointerId: 3, pointerType: 'touch', timeStamp: 100 }, doc)
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+
+    pointer('pointerdown', 700, 200, { pointerId: 4, pointerType: 'touch', timeStamp: 200 }, doc)
+    pointer('pointermove', 620, 200, { pointerId: 4, pointerType: 'touch', timeStamp: 210 }, doc)
+    assert.equal(controller.pointer?.id, 4)
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 2)
+    controller.destroy()
+})
+
+test('clearDeferredSwipe({ suppressActivePointer: false }) clears queued flick without suppressing fresh unowned pointer', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    renderer.snapshotPeekActive = true
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction, meta) => {
+        if (renderer.snapshotPeekActive) return null
+        const turn = {
+            nativeManaged: true,
+            direction,
+            meta,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(() => {}) },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 flicks during peek and queues a deferred flick.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 15 })
+    pointer('pointerup', 560, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 25 })
+
+    // Fresh Touch #2 lands right as an unconditional commit-side clearDeferredSwipe({ suppressActivePointer: false }) runs.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 40 })
+    controller.clearDeferredSwipe({ suppressActivePointer: false })
+    assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
+
+    // Peek ends: queued flick must NOT replay, and Touch #2 must still claim and drag normally.
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(preparedTurns.length, 0)
+
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 55 })
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].direction, 1)
+    controller.destroy()
+})
+
+test('clearDeferredSwipe({ suppressActivePointer: true }) suppresses already-claimed touch pointer and cancels local preview', async () => {
+    const { controller, renderer, doc, pointer, touch, flush } = fixture()
+    let cancelCount = 0
+    renderer.cancelPageTurn = () => { cancelCount += 1 }
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction, meta) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            meta,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(() => {}) },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 is already claimed in JS before native chaining takes over.
+    touch('touchstart', [[10, 700, 200]])
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 }, doc)
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 16 }, doc)
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 1)
+
+    // Native explicit suppression cancels local preview and marks pointer suppressed without releasing it.
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.equal(controller.pointer?.claimed, false)
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+    assert.equal(cancelCount, 1)
+
+    // Subsequent moves and lostpointercapture must not re-claim or emit another begin/cancel storm.
+    pointer('lostpointercapture', 600, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 24 }, doc)
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+    const touchMoveEvent = touch('touchmove', [[10, 540, 200]])
+    assert.equal(touchMoveEvent.defaultPrevented, true)
+    pointer('pointermove', 540, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 32 }, doc)
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(controller.pointer?.claimed, false)
+
+    pointer('pointerup', 520, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 48 }, doc)
+    touch('touchend', [])
+    await flush()
+    assert.equal(controller.pointer, undefined)
+
+    // Fresh Touch #2 drags normally.
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 100 }, doc)
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 116 }, doc)
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 2)
+    controller.destroy()
+})
+
+test('deferred touch flick replay tags preparePageTurnSync with deferredTouchFlick', async () => {
+    const { controller, renderer, pointer, flush } = fixture()
+    renderer.snapshotPeekActive = true
+    const preparedMeta = []
+    renderer.preparePageTurnSync = (direction, meta) => {
+        if (renderer.snapshotPeekActive) return null
+        preparedMeta.push({ direction, meta })
+        return {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return Promise.resolve(true) },
+            cancel() {},
+        }
+    }
+
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 15 })
+    pointer('pointerup', 540, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 25 })
+
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+
+    assert.equal(preparedMeta.length, 1)
+    assert.equal(preparedMeta[0].direction, 1)
+    assert.equal(preparedMeta[0].meta?.deferredTouchFlick, true)
+    assert.equal(preparedMeta[0].meta?.isTouch, false)
+    controller.destroy()
+})
+
+test('nestedScrollOwnsInput still wins before blockedByCommit and blockedByNativeCommitSettle', async () => {
+    const { controller, renderer, doc, pointer, flush } = fixture()
+    doc.defaultView = { getComputedStyle: computedStyle }
+    const scroller = {
+        nodeType: 1,
+        ownerDocument: doc,
+        scrollWidth: 1200,
+        clientWidth: 400,
+        scrollHeight: 200,
+        clientHeight: 200,
+        scrollLeft: 200,
+        scrollTop: 0,
+        style: { overflowX: 'auto', overflowY: 'hidden', overscrollBehaviorX: 'auto', overscrollBehaviorY: 'auto' },
+    }
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            preemptNativeSettle() {},
+            awaitNativeFinish(args) {
+                this.finishArgs = args
+                return new Promise(resolve => { this.resolveFinish = resolve })
+            },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Enter committing phase from Turn #1.
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 }, doc)
+    pointer('pointermove', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 15 }, doc)
+    pointer('pointerup', 300, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 25 }, doc)
+    await flush()
+    preparedTurns[0].finishArgs.onCommitStart()
+    assert.equal(controller.committing, true)
+
+    // Touch #2 starts inside a horizontally scrollable nested container while Turn #1 is committing.
+    // nestedScrollOwnsInput MUST release the pointer before blockedByCommit marks deferredCommit.
+    const down = new Event('pointerdown', { cancelable: true })
+    Object.assign(down, { pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: 500, clientY: 200 })
+    down.composedPath = () => [scroller, doc]
+    doc.dispatchEvent(down)
+    assert.ok(controller.pointer)
+
+    const move = new Event('pointermove', { cancelable: true })
+    Object.assign(move, { pointerId: 2, pointerType: 'touch', button: 0, isPrimary: true, clientX: 460, clientY: 200 })
+    Object.defineProperty(move, 'timeStamp', { value: 40 })
+    doc.dispatchEvent(move)
+    assert.equal(move.defaultPrevented, false)
+    assert.equal(controller.pointer, undefined, 'nested scroller must win over deferredCommit during commit')
+
+    // Finish Turn #1 and verify no stray turn was queued.
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+    assert.equal(preparedTurns.length, 1)
+    controller.destroy()
+})
+
+test('stale clearDeferredSwipe with earlier maxTouchStartEpochMs does not suppress a newer touch, and non-touch pointers are never suppressed', async () => {
+    const { controller, renderer, env, pointer } = fixture()
+    let fakeEpochMs = 1_000_000
+    env.Date = { now: () => fakeEpochMs }
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction) => {
+        const turn = {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return new Promise(() => {}) },
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 starts at epoch 1_000_000, ends, and Touch #2 starts at epoch 1_000_300.
+    const touch1Epoch = fakeEpochMs
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
+    pointer('pointerup', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 10 })
+
+    fakeEpochMs = touch1Epoch + 300
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 300 })
+
+    // Late async IPC from Touch #1 carries Touch #1's start epoch; it MUST NOT suppress Touch #2.
+    controller.clearDeferredSwipe({ suppressActivePointer: true, maxTouchStartEpochMs: touch1Epoch })
+    assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
+    pointer('pointermove', 600, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 320 })
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(preparedTurns.length, 1)
+    controller.cancel()
+
+    // Reused pointerId after dropped pointerup on a suppressed touch must be released on primary pointerdown.
+    fakeEpochMs += 500
+    pointer('pointerdown', 700, 200, { pointerId: 7, pointerType: 'touch', timeStamp: 800 })
+    controller.clearDeferredSwipe({ suppressActivePointer: true, maxTouchStartEpochMs: fakeEpochMs })
+    assert.equal(controller.pointer?.suppressedByNativeChain, true)
+    fakeEpochMs += 200
+    pointer('pointerdown', 700, 200, { pointerId: 7, pointerType: 'touch', timeStamp: 1000 })
+    assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
+    assert.equal(controller.pointer?.id, 7)
+    pointer('pointerup', 700, 200, { pointerId: 7, pointerType: 'touch', timeStamp: 1010 })
+
+    // Non-touch (mouse/pen) pointers must never be suppressed by clearDeferredSwipe.
+    pointer('pointerdown', 700, 200, { pointerId: 9, pointerType: 'mouse', timeStamp: 1100 })
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
+    pointer('pointermove', 600, 200, { pointerId: 9, pointerType: 'mouse', timeStamp: 1120 })
+    assert.equal(controller.pointer?.claimed, true)
+    controller.clearDeferredSwipe({ suppressActivePointer: true })
+    assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
+    assert.equal(controller.pointer?.claimed, true)
+    controller.destroy()
+})
+
+test('explicit turn() clears stale queuedDeferredFlickDirection and stale clearDeferredSwipe preserves newer queued flick', async () => {
+    const { controller, renderer, env, pointer, flush } = fixture()
+    let fakeEpochMs = 2_000_000
+    env.Date = { now: () => fakeEpochMs }
+    const preparedTurns = []
+    renderer.preparePageTurnSync = (direction, meta) => {
+        if (renderer.snapshotPeekActive) return null
+        let resolveFinish
+        const turn = {
+            nativeManaged: true,
+            direction,
+            meta,
+            update() { return true },
+            awaitNativeFinish() {
+                return new Promise(resolve => { resolveFinish = resolve })
+            },
+            resolveFinish: value => resolveFinish(value),
+            cancel() {},
+        }
+        preparedTurns.push(turn)
+        return turn
+    }
+
+    // Touch #1 starts earlier; Touch #2 flicks during snapshotPeekActive and queues a deferred flick.
+    const touch1Epoch = fakeEpochMs
+    renderer.snapshotPeekActive = true
+    fakeEpochMs = touch1Epoch + 300
+    pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 300 })
+    pointer('pointermove', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 315 })
+    pointer('pointerup', 560, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 325 })
+    assert.equal(controller.queuedDeferredFlickDirection, 1)
+    assert.equal(controller.queuedDeferredFlickStartEpochMs, touch1Epoch + 300)
+
+    // Stale async IPC from Touch #1 MUST NOT wipe Touch #2's newer queued deferred flick.
+    controller.clearDeferredSwipe({ suppressActivePointer: true, maxTouchStartEpochMs: touch1Epoch })
+    assert.equal(controller.queuedDeferredFlickDirection, 1)
+    assert.equal(controller.queuedDeferredFlickStartEpochMs, touch1Epoch + 300)
+
+    // Peek ends: Touch #2's preserved deferred flick replays once.
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(preparedTurns.length, 1)
+    assert.equal(preparedTurns[0].direction, 1)
+    assert.equal(preparedTurns[0].meta?.deferredTouchFlick, true)
+    preparedTurns[0].resolveFinish(true)
+    await flush()
+
+    // Queue another deferred flick during peek, then run an explicit (non-deferred) turn().
+    renderer.snapshotPeekActive = true
+    fakeEpochMs += 500
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 800 })
+    pointer('pointermove', 620, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 815 })
+    pointer('pointerup', 560, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 825 })
+    assert.equal(controller.queuedDeferredFlickDirection, 1)
+
+    renderer.snapshotPeekActive = false
+    const explicitTurnPromise = controller.turn(-1)
+    assert.equal(controller.queuedDeferredFlickDirection, null)
+    assert.equal(controller.queuedDeferredFlickIsTouch, false)
+    assert.equal(controller.queuedDeferredFlickStartEpochMs, null)
+    assert.equal(preparedTurns.length, 2)
+    assert.equal(preparedTurns[1].direction, -1)
+    preparedTurns[1].resolveFinish(true)
+    await explicitTurnPromise
+    await flush()
+
+    // Completing the explicit turn MUST NOT replay the cleared stale deferred flick.
+    assert.equal(preparedTurns.length, 2)
+    controller.destroy()
+})
