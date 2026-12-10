@@ -5983,14 +5983,33 @@ const getNativeSlideControllerBridge = () => {
     return typeof handler?.postMessage === 'function' ? handler : null;
 };
 
-window.manabiCompleteNativeSlideTurn = async (seq, committed) => {
+window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) => {
     const reader = globalThis.reader;
     const renderer = reader?.view?.renderer;
     if (!renderer || typeof renderer.completeNativeSlideTurn !== 'function') {
         return { ok: false, moved: false };
     }
+    if (options?.clearDeferredSwipe === true) {
+        renderer.clearDeferredSlideSwipe?.({ suppressActivePointer: false });
+    }
     const result = await renderer.completeNativeSlideTurn(seq, committed);
     if (committed && result?.moved && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function') {
+        await reader.waitForPendingNativeSlideRelocatePaint();
+    }
+    if (result && typeof result === 'object' && reader?.navHUD && typeof reader.navHUD.hideNavigationDueToScroll === 'boolean') {
+        result.liveNavHidden = reader.navHUD.hideNavigationDueToScroll === true;
+    }
+    return result;
+};
+
+window.manabiCommitNativeChainedTurn = async (payload = {}) => {
+    const reader = globalThis.reader;
+    const renderer = reader?.view?.renderer;
+    if (!renderer || typeof renderer.commitNativeChainedTurn !== 'function') {
+        return { ok: false, committed: false, moved: false };
+    }
+    const result = await renderer.commitNativeChainedTurn(payload);
+    if (result?.moved && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function') {
         await reader.waitForPendingNativeSlideRelocatePaint();
     }
     if (result && typeof result === 'object' && reader?.navHUD && typeof reader.navHUD.hideNavigationDueToScroll === 'boolean') {
@@ -9622,6 +9641,9 @@ class Reader {
                 presentationSignature: this.#nativeSlidePresentationSignature(),
                 trackingSignature: this.#nativeSlideTrackingSignature(),
                 themeBackground: this.#nativeSlideThemeBackground(),
+                reading: metrics.reading ?? renderer.pageTurnDirection,
+                hasPrevSection: metrics.hasPrevSection === true,
+                hasNextSection: metrics.hasNextSection === true,
             });
         } catch (_error) {}
     }
@@ -9713,6 +9735,9 @@ class Reader {
             presentationSignature: this.#nativeSlidePresentationSignature(),
             trackingSignature: this.#nativeSlideTrackingSignature(),
             themeBackground: this.#nativeSlideThemeBackground(),
+            reading: metrics.reading ?? renderer.pageTurnDirection,
+            hasPrevSection: metrics.hasPrevSection === true,
+            hasNextSection: metrics.hasNextSection === true,
         };
     }
     async beginSilentSnapshotPeek({ page, simulatedNavHidden } = {}) {
@@ -9735,6 +9760,9 @@ class Reader {
                 } catch (_error) {}
             }
             renderer?.finishSnapshotPeekSuppression?.();
+            if (!this.#closed) {
+                this.#flushDeferredSnapshotPeekWork();
+            }
         };
         if (this.#closed || !renderer || typeof renderer.beginSnapshotPeek !== 'function') {
             clearStalePeekSuppressionIfIdle();
@@ -9846,18 +9874,7 @@ class Reader {
                 })
                 : Promise.resolve()
         );
-        for (let frame = 0; frame < 2; frame += 1) {
-            await waitForDocFrame();
-            await this.#waitForAnimationFrames(1);
-            if (
-                this.#closed
-                || this.#snapshotPeekGeneration !== generation
-                || this.view?.renderer !== renderer
-                || renderer.snapshotPeekActive !== true
-            ) {
-                return { ok: false, reason: 'aborted' };
-            }
-        }
+        await waitForDocFrame();
         await this.#waitForAnimationFrames(1);
         if (
             this.#closed
@@ -9930,30 +9947,34 @@ class Reader {
                 } catch (_error) {}
             }
             renderer?.finishSnapshotPeekSuppression?.();
-            const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
-            if (deferredInvalidation && !this.#closed) {
-                globalThis.__manabiDeferredEBookSlideInvalidation = null;
-                globalThis.manabiInvalidateEBookSlideSnapshots?.(
-                    deferredInvalidation.reason,
-                    deferredInvalidation.reschedule
-                );
-            }
-            const deferredTrackingRefreshReason = this.#deferredTrackingStatusRefreshReason;
-            if (deferredTrackingRefreshReason && !this.#closed) {
-                this.#deferredTrackingStatusRefreshReason = null;
-                void Promise.resolve(
-                    globalThis.manabiRefreshVisibleTrackingStatuses?.(deferredTrackingRefreshReason)
-                ).catch(() => {});
-            }
-            const deferredLookupRefreshReason = this.#deferredNativeLookupHitTargetRefreshReason;
-            if (deferredLookupRefreshReason && !this.#closed) {
-                this.#deferredNativeLookupHitTargetRefreshReason = null;
-                this.refreshNativeLookupHitTargets(`deferred:${deferredLookupRefreshReason}`);
-            } else if (!this.#closed) {
-                this.#flushPendingNativeLookupHitTargetRefresh('snapshot-peek-ended');
-            }
+            this.#flushDeferredSnapshotPeekWork();
         }
         return { ok: true };
+    }
+    #flushDeferredSnapshotPeekWork() {
+        if (this.#closed) return;
+        const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
+        if (deferredInvalidation) {
+            globalThis.__manabiDeferredEBookSlideInvalidation = null;
+            globalThis.manabiInvalidateEBookSlideSnapshots?.(
+                deferredInvalidation.reason,
+                deferredInvalidation.reschedule
+            );
+        }
+        const deferredTrackingRefreshReason = this.#deferredTrackingStatusRefreshReason;
+        if (deferredTrackingRefreshReason) {
+            this.#deferredTrackingStatusRefreshReason = null;
+            void Promise.resolve(
+                globalThis.manabiRefreshVisibleTrackingStatuses?.(deferredTrackingRefreshReason)
+            ).catch(() => {});
+        }
+        const deferredLookupRefreshReason = this.#deferredNativeLookupHitTargetRefreshReason;
+        if (deferredLookupRefreshReason) {
+            this.#deferredNativeLookupHitTargetRefreshReason = null;
+            this.refreshNativeLookupHitTargets(`deferred:${deferredLookupRefreshReason}`);
+        } else {
+            this.#flushPendingNativeLookupHitTargetRefresh('snapshot-peek-ended');
+        }
     }
     async waitForPendingNativeSlideRelocatePaint(timeoutMs = 400) {
         const pending = this.#pendingNativeSlideRelocatePaintPromise;
