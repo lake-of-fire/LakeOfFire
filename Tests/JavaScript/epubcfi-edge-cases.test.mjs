@@ -144,4 +144,14 @@ test('epubcfi.toRange resolves offset-less text chunk CFI to offset 0 of first t
     assert.equal(range.startOffset, 0)
     assert.equal(range.endContainer, t1)
     assert.equal(range.endOffset, 0)
+
+    // Negative finite offsets must clamp to 0 instead of returning a negative Range offset.
+    const parsedNegative = CFI.parse('epubcfi(/2/2/1:0)')
+    parsedNegative[0][parsedNegative[0].length - 1].offset = -5
+    const clampedRange = CFI.toRange(doc, parsedNegative)
+    assert.ok(clampedRange)
+    assert.equal(clampedRange.startContainer, t1)
+    assert.equal(clampedRange.startOffset, 0)
+    assert.equal(clampedRange.endContainer, t1)
+    assert.equal(clampedRange.endOffset, 0)
 })

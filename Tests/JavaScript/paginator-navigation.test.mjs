@@ -1124,6 +1124,125 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
         assert.equal(outcome.committed, true)
         assert.equal(outcome.moved, true)
         assert.equal(paginator.settledSlideMetricsSnapshot?.page, 2)
+
+        // completeNativeSlideTurn with { clearDeferredSwipe: true } must clear deferred swipes
+        // queued during the async commit right before resolveFinish runs.
+        const turn2 = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn2)
+        const beginMsg2 = messages.filter(m => m.action === 'begin').at(-1)
+        const clearCalls = []
+        const originalClear = paginator.clearDeferredSlideSwipe.bind(paginator)
+        let clearCountWhenFinishResolved = 0
+        paginator.clearDeferredSlideSwipe = opts => {
+            clearCalls.push(opts)
+            originalClear(opts)
+        }
+        const finishPromise = turn2.awaitNativeFinish({ commit: true, velocity: 0, fromTouch: true }).then(() => {
+            clearCountWhenFinishResolved = clearCalls.length
+        })
+        const outcome2 = await paginator.completeNativeSlideTurn(beginMsg2.seq, true, { clearDeferredSwipe: true })
+        await finishPromise
+        assert.equal(outcome2.ok, true)
+        assert.equal(outcome2.moved, true)
+        assert.equal(clearCalls.length, 1)
+        assert.deepEqual(clearCalls[0], { suppressActivePointer: false })
+        assert.equal(clearCountWhenFinishResolved, 1)
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('completeNativeSlideTurn clears deferred swipe before rejecting when commitTurn throws', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const messages = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { messages.push(payload) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'ch1.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=ch1.xhtml',
+                unload() {},
+            },
+            {
+                id: 'ch2.xhtml',
+                linear: 'yes',
+                load: async () => { throw new Error('crossChapterLoadFailed') },
+                unload() {},
+            },
+        ],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const turn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn, 'Expected native cross-chapter turn preparation')
+        const beginMsg = messages.find(m => m.action === 'begin')
+        assert.equal(beginMsg?.kind, 'crossChapter')
+
+        const clearCalls = []
+        const originalClear = paginator.clearDeferredSlideSwipe.bind(paginator)
+        let clearCountWhenFinishRejected = 0
+        paginator.clearDeferredSlideSwipe = opts => {
+            clearCalls.push(opts)
+            originalClear(opts)
+        }
+        let caughtError = null
+        const finishPromise = turn.awaitNativeFinish({ commit: true, velocity: 0, fromTouch: true }).catch(err => {
+            clearCountWhenFinishRejected = clearCalls.length
+            caughtError = err
+        })
+
+        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true, { clearDeferredSwipe: true })
+        await finishPromise
+
+        assert.equal(outcome.ok, false)
+        assert.equal(outcome.committed, true)
+        assert.equal(outcome.moved, false)
+        assert.equal(outcome.error, 'crossChapterLoadFailed')
+        assert.equal(caughtError?.message, 'crossChapterLoadFailed')
+        assert.equal(clearCalls.length, 1)
+        assert.deepEqual(clearCalls[0], { suppressActivePointer: false })
+        assert.equal(clearCountWhenFinishRejected, 1)
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit

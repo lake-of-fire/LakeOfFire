@@ -788,6 +788,18 @@ private func fastInspectProcessedDocumentHTML(
             UTF8MarkupScanner.bytesMatchLowercased(base, at: start, count: len, expected: expected)
         }
 
+        @inline(__always)
+        func hasUppercaseASCII(_ start: Int, _ len: Int) -> Bool {
+            var i = start
+            let end = start + len
+            while i < end {
+                let b = base[i]
+                if b >= 0x41 && b <= 0x5A { return true }
+                i += 1
+            }
+            return false
+        }
+
         // Parse simple attribute value (no entities, no duplicate target attrs).
         // Returns `.some(value)` if found, `.some(nil)` if absent, `.none` if ambiguous.
         func parseUniqueAttribute(
@@ -953,6 +965,7 @@ private func fastInspectProcessedDocumentHTML(
             }
             let nameLen = cursor - nameStart
             guard nameLen > 0, let tagEnd = scanTagEnd(from: cursor) else { return nil }
+            if sawXMLDeclaration && hasUppercaseASCII(nameStart, nameLen) { return nil }
             let isSelfClosing = !isClosing && tagEnd > cursor && base[tagEnd - 1] == 0x2F
 
             if !isClosing && nameLen == 4 && bytesMatchLower(nameStart, 4, "html") {
@@ -1032,10 +1045,12 @@ private func fastInspectProcessedDocumentHTML(
                     if c1 == 0x2F, lt + 7 < count,
                        (isStyle ? bytesMatchLower(lt + 2, 5, "style") : bytesMatchLower(lt + 2, 5, "title")),
                        (base[lt + 7] == 0x3E || isWS(base[lt + 7])) {
+                        if sawXMLDeclaration && hasUppercaseASCII(lt + 2, 5) { return nil }
                         guard let closeEnd = scanTagEnd(from: lt + 7) else { return nil }
                         foundClose = closeEnd + 1
                         break
                     }
+                    if sawXMLDeclaration { return nil }
                     // Bail if raw text contains anything `readerHeadSliceAllowsIsolatedMarkerVerification` forbids.
                     if c1 == 0x21 { return nil }
                     let lc1 = lowerASCII(c1)
@@ -1357,6 +1372,7 @@ private func fastInspectProcessedDocumentHTML(
                 }
                 let nameLen = cursor - nameStart
                 guard nameLen > 0, let tagEnd = scanTagEnd(from: cursor) else { return nil }
+                if sawXMLDeclaration && hasUppercaseASCII(nameStart, nameLen) { return nil }
                 let isSelfClosing = !isClosing && tagEnd > cursor && base[tagEnd - 1] == 0x2F
 
                 // Classify tag directly into FastHTMLTag enum to avoid String allocation
@@ -1448,6 +1464,7 @@ private func fastInspectProcessedDocumentHTML(
                     guard ltPos + 8 < count,
                           base[ltPos + 1] == 0x2F,
                           bytesMatchLower(ltPos + 2, 6, "script"),
+                          (!sawXMLDeclaration || !hasUppercaseASCII(ltPos + 2, 6)),
                           (base[ltPos + 8] == 0x3E || isWS(base[ltPos + 8])),
                           let closeEnd = scanTagEnd(from: ltPos + 8) else {
                         return nil
@@ -1746,6 +1763,7 @@ private func fastInspectProcessedDocumentHTML(
             }
             if !sawHTMLClose && b == 0x3C && index + 6 < count && base[index + 1] == 0x2F
                 && bytesMatchLower(index + 2, 4, "html")
+                && (!sawXMLDeclaration || !hasUppercaseASCII(index + 2, 4))
                 && (base[index + 6] == 0x3E || isWS(base[index + 6])) {
                 guard let closeEnd = scanTagEnd(from: index + 6) else { return nil }
                 sawHTMLClose = true
@@ -2656,7 +2674,10 @@ private func readerFastHashGeneratedDataNodeVisibleText(
                         }
                     }
                 } else if nameLen == 3 {
-                    if matchTag3(nameStart, 3, 0x78, 0x6D, 0x70) { return false } // xmp
+                    if matchTag3(nameStart, 3, 0x78, 0x6D, 0x70) // xmp
+                        || matchTag3(nameStart, 3, 0x70, 0x72, 0x65) { // pre
+                        return false
+                    }
                 } else if nameLen == 4 {
                     if matchTag4(nameStart, 4, 0x72, 0x75, 0x62, 0x79) { // ruby
                         if isClosing {
@@ -2709,7 +2730,10 @@ private func readerFastHashGeneratedDataNodeVisibleText(
                         return false
                     }
                 } else if nameLen == 7 {
-                    if matchTag7(nameStart, 7, 0x6E, 0x6F, 0x65, 0x6D, 0x62, 0x65, 0x64) { return false } // noembed
+                    if matchTag7(nameStart, 7, 0x6E, 0x6F, 0x65, 0x6D, 0x62, 0x65, 0x64) // noembed
+                        || matchTag7(nameStart, 7, 0x6C, 0x69, 0x73, 0x74, 0x69, 0x6E, 0x67) { // listing
+                        return false
+                    }
                 } else if nameLen == 8 {
                     if matchTag8(nameStart, 8, 0x74, 0x65, 0x6D, 0x70, 0x6C, 0x61, 0x74, 0x65) // template
                         || matchTag8(nameStart, 8, 0x6E, 0x6F, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74) // noscript
@@ -3229,6 +3253,7 @@ private struct FastSidecarIdentityValidator {
             guard pos < count else { return false }
         }
         let first = base[pos]
+        var intDigits = 0
         if first == 0x30 {
             pos &+= 1
             if pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 {
@@ -3236,7 +3261,12 @@ private struct FastSidecarIdentityValidator {
             }
         } else if first >= 0x31 && first <= 0x39 {
             pos &+= 1
-            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+            intDigits = 1
+            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 {
+                intDigits &+= 1
+                if intDigits > 308 { return false }
+                pos &+= 1
+            }
         } else {
             return false
         }
@@ -3247,9 +3277,22 @@ private struct FastSidecarIdentityValidator {
         }
         if pos < count && (base[pos] == 0x65 || base[pos] == 0x45) {
             pos &+= 1
-            if pos < count && (base[pos] == 0x2B || base[pos] == 0x2D) { pos &+= 1 }
+            var isNegativeExp = false
+            if pos < count && (base[pos] == 0x2B || base[pos] == 0x2D) {
+                isNegativeExp = base[pos] == 0x2D
+                pos &+= 1
+            }
             guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { return false }
-            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+            while pos < count && base[pos] == 0x30 { pos &+= 1 }
+            var expValue = 0
+            while pos < count && base[pos] >= 0x30 && base[pos] <= 0x39 {
+                expValue = expValue &* 10 &+ Int(base[pos] &- 0x30)
+                if expValue > 308 { return false }
+                pos &+= 1
+            }
+            if !isNegativeExp && intDigits &+ expValue > 308 {
+                return false
+            }
         }
         return true
     }

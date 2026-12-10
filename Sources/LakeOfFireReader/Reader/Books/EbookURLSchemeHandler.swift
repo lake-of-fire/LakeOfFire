@@ -242,6 +242,7 @@ actor EBookSectionProcessingDeduper {
     private struct Waiter {
         let continuation: CheckedContinuation<SectionProcessingOutcome, Never>
         let didCoalesce: Bool
+        let isSpeculative: Bool
     }
 
     private struct InFlightOperation {
@@ -302,6 +303,7 @@ actor EBookSectionProcessingDeduper {
             inFlightOperationByKey.removeValue(forKey: key)
             producerToCancel = operation.producer
         } else {
+            operation.isSpeculative = operation.waiters.values.allSatisfy(\.isSpeculative)
             inFlightOperationByKey[key] = operation
             producerToCancel = nil
         }
@@ -321,6 +323,28 @@ actor EBookSectionProcessingDeduper {
         let operationID: UInt64
         let didCoalesce: Bool
 
+        if !isSpeculative {
+            // Cancel any in-flight speculative prewarm for the same book (even for a
+            // different section, and even when coalescing with another operation) so it
+            // cannot keep holding ebookForegroundSectionGate or race with the
+            // authoritative WebKit request over foreground publication.
+            let staleSpeculativeKeys = inFlightOperationByKey.compactMap { existingKey, op in
+                (op.isSpeculative
+                    && existingKey != key
+                    && existingKey.contentURLString == key.contentURLString)
+                    ? existingKey
+                    : nil
+            }
+            for staleKey in staleSpeculativeKeys {
+                if let staleOperation = inFlightOperationByKey.removeValue(forKey: staleKey) {
+                    for waiter in staleOperation.waiters.values {
+                        waiter.continuation.resume(returning: .cancelled)
+                    }
+                    staleOperation.producer?.cancel()
+                }
+            }
+        }
+
         if var existingOperation = inFlightOperationByKey[key] {
             if !isSpeculative && existingOperation.isSpeculative {
                 existingOperation.isSpeculative = false
@@ -333,29 +357,9 @@ actor EBookSectionProcessingDeduper {
                 let hasAuthoritativeInFlight = inFlightOperationByKey.contains { existingKey, op in
                     !op.isSpeculative
                         && existingKey.contentURLString == key.contentURLString
-                        && existingKey.location == key.location
                 }
                 if hasAuthoritativeInFlight {
                     throw CancellationError()
-                }
-            } else {
-                // Cancel any in-flight speculative prewarm for the same book (even for a
-                // different section) so it cannot keep holding ebookForegroundSectionGate
-                // or race with the authoritative WebKit request over foreground publication.
-                let staleSpeculativeKeys = inFlightOperationByKey.compactMap { existingKey, op in
-                    (op.isSpeculative
-                        && existingKey != key
-                        && existingKey.contentURLString == key.contentURLString)
-                        ? existingKey
-                        : nil
-                }
-                for staleKey in staleSpeculativeKeys {
-                    if let staleOperation = inFlightOperationByKey.removeValue(forKey: staleKey) {
-                        for waiter in staleOperation.waiters.values {
-                            waiter.continuation.resume(returning: .cancelled)
-                        }
-                        staleOperation.producer?.cancel()
-                    }
                 }
             }
             nextOperationID &+= 1
@@ -402,14 +406,19 @@ actor EBookSectionProcessingDeduper {
                     if currentOperation.waiters.isEmpty {
                         inFlightOperationByKey.removeValue(forKey: key)
                         currentOperation.producer?.cancel()
+                    } else {
+                        currentOperation.isSpeculative = currentOperation.waiters.values.allSatisfy(\.isSpeculative)
+                        inFlightOperationByKey[key] = currentOperation
                     }
                     continuation.resume(returning: .cancelled)
                     return
                 }
                 currentOperation.waiters[waiterID] = Waiter(
                     continuation: continuation,
-                    didCoalesce: didCoalesce
+                    didCoalesce: didCoalesce,
+                    isSpeculative: isSpeculative
                 )
+                currentOperation.isSpeculative = currentOperation.waiters.values.allSatisfy(\.isSpeculative)
                 inFlightOperationByKey[key] = currentOperation
             }
         } onCancel: {

@@ -5992,7 +5992,7 @@ window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) =>
     if (options?.clearDeferredSwipe === true) {
         renderer.clearDeferredSlideSwipe?.({ suppressActivePointer: false });
     }
-    const result = await renderer.completeNativeSlideTurn(seq, committed);
+    const result = await renderer.completeNativeSlideTurn(seq, committed, options);
     if (committed && result?.moved && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function') {
         await reader.waitForPendingNativeSlideRelocatePaint();
     }
@@ -6054,6 +6054,7 @@ class Reader {
     #navHiddenHarvestRescheduleTimer = null;
     #snapshotPeekSavedState = null;
     #snapshotPeekSavedTransitionSuppressed = null;
+    #snapshotPeekEndTailPending = false;
     #deferredTrackingStatusRefreshReason = null;
     #deferredNativeLookupHitTargetRefreshReason = null;
     #pendingNativeSlideRelocatePaintPromise = null;
@@ -6314,6 +6315,7 @@ class Reader {
         clearTimeout(this.#navHiddenHarvestRescheduleTimer);
         this.#navHiddenHarvestRescheduleTimer = null;
         this.#snapshotPeekSavedState = null;
+        this.#snapshotPeekEndTailPending = false;
         globalThis.__manabiDeferredEBookSlideInvalidation = null;
         try {
             getNativeSlideControllerBridge()?.postMessage?.({
@@ -9557,7 +9559,6 @@ class Reader {
             docBody?.dataset?.mnbJlptLevelsEnabled ?? '',
             docBody?.dataset?.mnbTrackingHighlightsEnabled ?? '',
             docBody?.dataset?.mnbStatusFilter ?? '',
-            docBody?.dataset?.mnbEbookSubscriptionPreviewPage ?? '',
             globalThis.manabiReaderFontSizeCSS ?? '',
             docBody?.style?.fontSize ?? '',
             docBody?.style?.fontWeight ?? '',
@@ -9576,8 +9577,8 @@ class Reader {
             ? 'prepaint'
             : trackingEnabledRaw;
         const trackingModelVersion = hasServerPrepaint
-            ? String(Math.max(1, Number(primaryDoc?.manabi_trackingModelVersion ?? 0) || 0))
-            : String(primaryDoc?.manabi_trackingModelVersion ?? 0);
+            ? String(Number(primaryDoc?.manabi_trackingMutationVersion ?? 0) || 0)
+            : String(Number(primaryDoc?.manabi_trackingModelVersion ?? 0) || 0);
         return [
             trackingEnabledToken,
             hasServerPrepaint ? '1' : (primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0'),
@@ -9741,10 +9742,9 @@ class Reader {
         };
     }
     async beginSilentSnapshotPeek({ page, simulatedNavHidden } = {}) {
-        const generation = ++this.#snapshotPeekGeneration;
         const renderer = this.view?.renderer ?? null;
         const clearStalePeekSuppressionIfIdle = (targetDoc = null) => {
-            if (this.#snapshotPeekSavedState != null) return;
+            if (this.#snapshotPeekSavedState != null || this.#snapshotPeekEndTailPending) return;
             const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
             this.#snapshotPeekSavedTransitionSuppressed = null;
             if (!this.#closed && typeof transitionToRestore === 'boolean') {
@@ -9806,6 +9806,8 @@ class Reader {
             clearStalePeekSuppressionIfIdle(doc);
             return { ok: false, reason: peek?.reason ?? 'peekFailed' };
         }
+        const generation = ++this.#snapshotPeekGeneration;
+        this.#snapshotPeekEndTailPending = false;
         if (!this.#snapshotPeekSavedState && pendingSavedState) {
             this.#snapshotPeekSavedState = pendingSavedState;
         }
@@ -9909,12 +9911,18 @@ class Reader {
                 if (docWin) {
                     if (saved.savedVisibleTrackingSegments) {
                         docWin.__manabiVisibleTrackingStatusSegments = saved.savedVisibleTrackingSegments;
+                    } else {
+                        delete docWin.__manabiVisibleTrackingStatusSegments;
                     }
                     if (saved.savedVisibleTrackingVisualSegments) {
                         docWin.__manabiVisibleTrackingVisualStatusSegments = saved.savedVisibleTrackingVisualSegments;
+                    } else {
+                        delete docWin.__manabiVisibleTrackingVisualStatusSegments;
                     }
                     if (saved.savedVisibleJLPTLevelSegments) {
                         docWin.__manabiVisibleJLPTLevelSegments = saved.savedVisibleJLPTLevelSegments;
+                    } else {
+                        delete docWin.__manabiVisibleJLPTLevelSegments;
                     }
                 }
                 if (saved.doc) {
@@ -9931,13 +9939,23 @@ class Reader {
         // Keep tracking transitions suppressed across the 2-rAF paint fence while the opaque
         // native curtain is still raised; restoring transition synchronously before paint lets
         // WebKit coalesce style writes and animate a highlight fade-out after the curtain drops.
-        await this.#waitForAnimationFrames(2);
+        this.#snapshotPeekEndTailPending = true;
+        try {
+            await this.#waitForAnimationFrames(2);
+        } finally {
+            if (this.#snapshotPeekGeneration === generation || this.#closed) {
+                this.#snapshotPeekEndTailPending = false;
+            }
+        }
         if (this.#snapshotPeekGeneration === generation || this.#closed) {
             const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
             this.#snapshotPeekSavedTransitionSuppressed = null;
-            if (!this.#closed && saved?.doc?.defaultView && typeof transitionToRestore === 'boolean') {
+            const targetDocWin = saved?.doc?.defaultView
+                ?? getPrimaryRendererContent(renderer)?.doc?.defaultView
+                ?? null;
+            if (!this.#closed && targetDocWin && typeof transitionToRestore === 'boolean') {
                 try {
-                    saved.doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState?.(
+                    targetDocWin.manabi_refreshEbookTrackingPaintNavigationState?.(
                         this.#liveNavigationHiddenState(),
                         {
                             source: 'snapshot-peek-restore-flag',
