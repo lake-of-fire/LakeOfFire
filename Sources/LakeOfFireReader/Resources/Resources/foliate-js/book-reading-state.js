@@ -203,6 +203,11 @@ export class BookReadingStateController {
     get ready() { return this.#context !== null && this.#locationIsCurrent(this.#captureProjection()) }
     get locationRevision() { return this.#revision }
     get location() { return this.#location ? clone(this.#location) : null }
+    // Snapshot just the chapter labels, without cloning whole-book read membership.
+    get chapterReadStatuses() {
+        const statuses = this.#state?.chapterReadStatuses
+        return this.ready && statuses ? { ...statuses } : null
+    }
     get state() { return this.#state ? clone(this.#state) : null }
     get context() { return this.#context ? clone(this.#context) : null }
     relocate({ sectionURL = null, isEndPage = false }, { moved = false, replaced = false } = {}) {

@@ -6232,8 +6232,18 @@ class Reader {
         const currentPercent = currentFraction != null
             ? safeRound(currentFraction * 100, 1)
             : null;
+        // Index encoded navigation URLs once. The producer's decoded archive
+        // identifier can contain literal #, % and trailing whitespace.
+        const locations = new Map();
+        for (const section of this.view?.book?.sections ?? []) {
+            if (typeof section?.href === 'string' && typeof section.id === 'string') {
+                locations.set(section.href, section.id);
+            }
+        }
         for (const entry of chapters) {
             const href = entry.href;
+            const location = locations.get(href.split('#', 1)[0]);
+            if (location) entry.sectionLocation = location;
             let percent = null;
             let percentSource = null;
             const normalizedHref = normalizeSpineHref(href);
@@ -6292,6 +6302,7 @@ class Reader {
             navLastSectionIndexSeen: this.navHUD?.lastSectionIndexSeen ?? null,
             currentSectionHref,
             normalizedCurrentSectionHref,
+            chapterReadStatuses: this.bookReadingRuntime?.state?.chapterReadStatuses ?? null,
             chapters,
         };
         return snapshot;

@@ -11,8 +11,8 @@ function fixture(){
        readSegmentIdentifiers:[...new Set([...p.readSegmentIdentifiers,...reader.optimisticReadSegmentIdentifiers])],
        sentenceIdentifiersRead:[...new Set([...p.sentenceIdentifiersRead,...reader.optimisticSentenceIdentifiersRead])]};})});
  state.relocate({sectionURL:'chapter'});
- const publish=(revision,ids)=>{state.refresh();return state.apply(requests.at(-1).requestID,{ok:true,
-    state:{revision,scope,articleProgressID:'book',articleEpochID:'E1',finished:false,bookReadPresence:'present',chapterReadPresence:'present',
+ const publish=(revision,ids,chapterReadStatuses)=>{state.refresh();return state.apply(requests.at(-1).requestID,{ok:true,
+    state:{revision,scope,chapterReadStatuses,articleProgressID:'book',articleEpochID:'E1',finished:false,bookReadPresence:'present',chapterReadPresence:'present',
        readSegmentIdentifiers:ids,sentenceIdentifiersRead:[]},
     context:{contextID:'context',scope,articleProgressID:'book',articleEpochID:'E1',sectionLocation:'chapter',isEndPage:false}});};
  return {state,reader,publish};
@@ -31,3 +31,18 @@ test('native-retained coverage survives authoritative overlay retirement',()=>{
  const f=fixture();f.publish(5,['retained']);
  assert.deepEqual(f.reader.articleReadingProgress.readSegmentIdentifiers,['retained']);f.state.close();
 });
+
+test('chapter menu receives only the accepted projection and loses it when location changes', () => {
+    const f = fixture()
+    const key = 'a'.repeat(64)
+    f.publish(2, [], { [key]: 'inProgress' })
+    assert.equal(f.state.chapterReadStatuses?.[key], 'inProgress')
+    const copy = f.state.chapterReadStatuses
+    copy[key] = 'read'
+    assert.equal(f.state.chapterReadStatuses[key], 'inProgress')
+    assert.equal(f.publish(1, [], { [key]: 'read' }), false)
+    assert.equal(f.state.chapterReadStatuses[key], 'inProgress')
+    f.state.relocate({ sectionURL: 'other' })
+    assert.equal(f.state.chapterReadStatuses, null)
+    f.state.close()
+})
