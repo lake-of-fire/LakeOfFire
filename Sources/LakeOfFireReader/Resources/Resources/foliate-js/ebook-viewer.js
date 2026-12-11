@@ -5567,6 +5567,8 @@ class Reader {
     #bookPositionRefreshNeeded = false;
     #confirmedTurnAwaitingChapter = null;
     #recentPageMarkUndoOffer = null;
+    #retiredPageMarkSequence = 0;
+    #pendingChapterMark = null;
     get isClosed() {
         return this.#closed;
     }
@@ -7061,8 +7063,10 @@ class Reader {
         }, 100);
     }
     #setRecentPageMarkUndoOffer(offer) {
-        this.#retireRecentPageMarkUndoOffer('replaced', false);
         if (!offer || this.#closed || globalThis.reader !== this) return;
+        if (offer.stateSnapshotSequence <= this.#retiredPageMarkSequence
+            || offer.stateSnapshotSequence <= (this.#recentPageMarkUndoOffer?.stateSnapshotSequence ?? 0)) return;
+        this.#retireRecentPageMarkUndoOffer('replaced', false);
         const remainingMs = Number(offer.remainingMs);
         if (!Number.isFinite(remainingMs) || remainingMs <= 0) return;
         const expiresAtMs = Date.now() + remainingMs;
@@ -7114,13 +7118,13 @@ class Reader {
         return true;
     }
     #retireRecentPageMarkUndoOfferIfAtOrBefore(cutoffSequence = null) {
-        const offer = this.#recentPageMarkUndoOffer;
-        if (!offer) return false;
-        if (cutoffSequence == null || !Number.isSafeInteger(Number(cutoffSequence))
-            || offer.stateSnapshotSequence <= Number(cutoffSequence)) {
-            return this.#retireRecentPageMarkUndoOffer('native-retirement');
+        // Retirement can arrive before the Mark reply, even when no offer is visible.
+        const cutoff = Number(cutoffSequence);
+        if (cutoffSequence != null && Number.isSafeInteger(cutoff)) {
+            this.#retiredPageMarkSequence = Math.max(this.#retiredPageMarkSequence, cutoff);
+            if (this.#recentPageMarkUndoOffer?.stateSnapshotSequence > cutoff) return false;
         }
-        return false;
+        return this.#retireRecentPageMarkUndoOffer('native-retirement');
     }
     #applyNativeBookReadProjection(state, { passChanged }) {
         this.#successfulBookReadPublication = null;
@@ -7799,6 +7803,7 @@ class Reader {
     async markCurrentChapterAsRead(
         source = 'native-chapter-mark', originAccountPresentation = null
     ) {
+        if (this.#pendingChapterMark === this.#lifecycleGeneration) return false;
         this.#retireMarkReadAdvance();
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
@@ -7823,16 +7828,22 @@ class Reader {
         if (!this.#isMarkReadOwnerCurrent(owner) || !runtime.isEventCurrent(bookEvent)
             || diagnosticGeneration !== this.#markReadDiagnosticGeneration) return reject('staleChapterPass');
         if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
-        const result = await this.#submitMarkReadPayload(payload, {
-            sectionID: `ebook-chapter-mark:${this.#lifecycleGeneration}:${diagnosticGeneration}`,
-            owner,
-            reason: 'native-chapter-mark-read-committed',
-            refreshCommittedVisibleState: true,
-            producerOwner,
-            originAccountPresentation,
-            diagnosticGeneration,
-        });
-        return result.success === true;
+        const generation = this.#lifecycleGeneration;
+        this.#pendingChapterMark = generation;
+        try {
+            const result = await this.#submitMarkReadPayload(payload, {
+                sectionID: `ebook-chapter-mark:${generation}`,
+                owner,
+                reason: 'native-chapter-mark-read-committed',
+                refreshCommittedVisibleState: true,
+                producerOwner,
+                originAccountPresentation,
+                diagnosticGeneration,
+            });
+            return result.success === true;
+        } finally {
+            if (this.#pendingChapterMark === generation) this.#pendingChapterMark = null;
+        }
     }
     async #markPageClusterAsRead(
         stateID, producerOwner = null, bookEvent = null,

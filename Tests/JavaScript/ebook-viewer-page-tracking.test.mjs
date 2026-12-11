@@ -1571,7 +1571,10 @@ test('chapter Mark materializes the lazy sidecar, deduplicates aliases and never
     assert.equal(await mark('1:1'), false, 'incomplete sidecar membership')
     assert.equal(f.requests.length, 0)
     membership.set('first', ['a'])
-    assert.equal(await mark('1:1'), true)
+    const pending = mark('1:1')
+    assert.equal(await mark('1:1'), false, 'second confirmation while the command is in flight')
+    assert.equal(await pending, true)
+    assert.equal(f.requests.length, 1)
     const { message } = f.requests[0]
     assert.equal(message.nativeSidecarContentFingerprint, 'verified')
     assert.equal(message.manualReadOriginAccountPresentation, '1:1')
@@ -1581,7 +1584,7 @@ test('chapter Mark materializes the lazy sidecar, deduplicates aliases and never
     assert.equal(f.reader.optimisticReadSegmentIdentifiers.size, 0)
 })
 
-for (const interruption of ['none', 'expired', 'retired', 'replaced account']) {
+for (const interruption of ['none', 'expired', 'retired', 'retired before reply', 'replaced account']) {
     test('contextual Unmark after native Mark with ' + interruption, async t => {
         const f = fixture(), book = bookRuntimeFixture(f)
         t.after(() => book.runtime.close())
@@ -1593,6 +1596,7 @@ for (const interruption of ['none', 'expired', 'retired', 'replaced account']) {
         marked.visibleStableSegmentIDs = ['page-segment']
         f.reader.nativeMarkReadRequestCoordinator.request = async request => {
             f.requests.push(request)
+            if (interruption === 'retired before reply') assert.equal(f.reader.testRetireOffer(2), false)
             return { success: true, cancellationRequested: true, context: request.context,
                 nativeResult: { stateSnapshotSequence: f.requests.length + 1,
                     recentMarkUndoAvailable: true, manualSupportRevision: 'rev-2',
