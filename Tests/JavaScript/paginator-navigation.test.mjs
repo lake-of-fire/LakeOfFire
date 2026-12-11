@@ -1251,3 +1251,73 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
         document.createRange = originalCreateRange
     }
 })
+
+test('preparePageTurn posts native begin before foregroundPageTurnActivity and cancels cleanly if invalidated', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const events = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { events.push(`bridge:${payload.action}`) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'multi.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=multi.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        events.length = 0
+        paginator.addEventListener('foregroundPageTurnActivity', () => {
+            events.push('activity')
+            paginator.cancelPageTurn()
+        }, { once: true })
+        const turn = await paginator.preparePageTurn(1, { isTouch: true, progress: 0.05 })
+        assert.equal(turn, null)
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(events[0], 'bridge:begin')
+        assert.equal(events[1], 'activity')
+        assert.ok(events.includes('bridge:cancel'))
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})

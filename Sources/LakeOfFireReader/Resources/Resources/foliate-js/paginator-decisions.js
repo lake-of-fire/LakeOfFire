@@ -200,3 +200,142 @@ export const paginatorAnchorForLocalPage = ({ localPage, textPageCount } = {}) =
         ? Math.max(0, Math.min(1, targetLocalPage / (normalizedTextPageCount - 1)))
         : 0
 }
+
+const IGNORED_TRAILING_SUBTREE_TAGS = new Set([
+    'reader-sentinel',
+    'script',
+    'style',
+    'noscript',
+    'template',
+    'link',
+    'meta',
+])
+
+const SUBSTANTIVE_MEDIA_OR_VOID_TAGS = new Set([
+    'img',
+    'svg',
+    'image',
+    'video',
+    'audio',
+    'canvas',
+    'iframe',
+    'object',
+    'embed',
+    'hr',
+    'math',
+    'input',
+    'textarea',
+    'select',
+    'button',
+])
+
+const HAS_VISIBLE_TEXT_CHARACTER = /[^\s\u200B-\u200D\u2060\uFEFF]/
+
+const normalizedNodeTagName = node =>
+    typeof node?.localName === 'string' && node.localName
+        ? node.localName.toLowerCase()
+        : (typeof node?.tagName === 'string' ? node.tagName.toLowerCase() : '')
+
+export const findLastSubstantiveContentNode = (root, { hasVisibleBox = null, isSubtreeHidden = null } = {}) => {
+    if (!root) return null
+    const acceptsVisibleBox = node => (typeof hasVisibleBox === 'function' ? hasVisibleBox(node) === true : true)
+    const skipsHiddenSubtree = node => (typeof isSubtreeHidden === 'function' ? isSubtreeHidden(node) === true : false)
+    const walkBackward = container => {
+        const children = container?.childNodes
+        if (!children || children.length === 0) return null
+        for (let index = children.length - 1; index >= 0; index -= 1) {
+            const node = children[index]
+            if (!node) continue
+            if (node.nodeType === 3) {
+                if (HAS_VISIBLE_TEXT_CHARACTER.test(node.nodeValue || '') && acceptsVisibleBox(node)) {
+                    return node
+                }
+                continue
+            }
+            if (node.nodeType !== 1) continue
+            if (node.hidden === true || node.style?.display === 'none') continue
+            const tag = normalizedNodeTagName(node)
+            if (IGNORED_TRAILING_SUBTREE_TAGS.has(tag)) continue
+            if (skipsHiddenSubtree(node)) continue
+            if (SUBSTANTIVE_MEDIA_OR_VOID_TAGS.has(tag)) {
+                if (acceptsVisibleBox(node)) return node
+                continue
+            }
+            const descendant = walkBackward(node)
+            if (descendant) return descendant
+        }
+        return null
+    }
+    return walkBackward(root)
+}
+
+export const computeNodeLastColumnPage = ({
+    rects,
+    rootStart = 0,
+    rootEnd = 0,
+    side = 'width',
+    rtl = false,
+    pageSize,
+    gap = 0,
+} = {}) => {
+    if (!Number.isFinite(pageSize) || pageSize <= 0 || !rects) return null
+    const list = Array.isArray(rects) ? rects : Array.from(rects)
+    if (list.length === 0) return null
+    const normalizedGap = Number.isFinite(gap) ? Math.max(0, gap) : 0
+    const maxProbeOffset = Math.max(1, normalizedGap * 0.5 + 4)
+    let maxPage = null
+    for (const rect of list) {
+        if (!rect) continue
+        const width = Number(rect.width) || 0
+        const height = Number(rect.height) || 0
+        if (width <= 0 && height <= 0) continue
+        const rectExtent = side === 'height' ? height : width
+        const rectStart = side === 'height'
+            ? (Number(rect.top) - rootStart)
+            : (rtl ? (rootEnd - Number(rect.right)) : (Number(rect.left) - rootStart))
+        if (!Number.isFinite(rectStart)) continue
+        const probeOffset = Math.min(Math.max(0, rectExtent) * 0.5, maxProbeOffset)
+        let page = Math.max(1, Math.floor(Math.max(0, rectStart + probeOffset) / pageSize) + 1)
+        if (rectExtent > pageSize * 1.15) {
+            const rectEnd = side === 'height'
+                ? (Number(rect.bottom) - rootStart)
+                : (rtl ? (rootEnd - Number(rect.left)) : (Number(rect.right) - rootStart))
+            if (Number.isFinite(rectEnd)) {
+                page = Math.max(page, Math.ceil(Math.max(0, rectEnd - 1) / pageSize))
+            }
+        }
+        if (maxPage === null || page > maxPage) {
+            maxPage = page
+        }
+    }
+    return maxPage
+}
+
+export const computeColumnPageCount = ({
+    contentSize,
+    pageSize,
+    subpixelEpsilonPx = 1,
+    lastSubstantivePage = null,
+    maxTrailingOverhangPx = 0,
+} = {}) => {
+    if (!Number.isFinite(pageSize) || pageSize <= 0) return 1
+    if (!Number.isFinite(contentSize) || contentSize <= 0) return 1
+    const epsilon = Number.isFinite(subpixelEpsilonPx)
+        ? Math.max(0, Math.min(subpixelEpsilonPx, pageSize * 0.05))
+        : 0
+    const rawPageCount = Math.max(1, Math.ceil(Math.max(0, contentSize - epsilon) / pageSize))
+    if (
+        Number.isInteger(lastSubstantivePage)
+        && lastSubstantivePage >= 1
+        && rawPageCount > lastSubstantivePage
+    ) {
+        const overhangLimit = Number.isFinite(maxTrailingOverhangPx)
+            ? Math.max(0, Math.min(maxTrailingOverhangPx, pageSize * 0.15))
+            : 0
+        const overshoot = contentSize - lastSubstantivePage * pageSize
+        if (overshoot <= Math.max(epsilon, overhangLimit)) {
+            return lastSubstantivePage
+        }
+    }
+    return rawPageCount
+}

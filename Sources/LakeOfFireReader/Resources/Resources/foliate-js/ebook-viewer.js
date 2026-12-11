@@ -6096,7 +6096,12 @@ async function runNativeSlideCommitWithTelemetry(
     }
     const result = await runCommit();
     const scrollDoneAt = nowMs();
-    if (committed && result?.moved && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function') {
+    if (
+        committed
+        && result?.moved
+        && !renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind)
+        && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function'
+    ) {
         await reader.waitForPendingNativeSlideRelocatePaint();
     }
     if (result?.supersededByChainedJump !== true) {
@@ -10168,7 +10173,7 @@ class Reader {
             });
         } catch (_error) {}
     }
-    canRunSilentSnapshotHarvest() {
+    canRunSilentSnapshotHarvest({ includeExpandDiag = false } = {}) {
         if (this.#closed) return { ok: false, reason: 'closed' };
         const renderer = this.view?.renderer;
         if (!renderer) return { ok: false, reason: 'noRenderer' };
@@ -10246,7 +10251,7 @@ class Reader {
         ) {
             return { ok: false, reason: 'unsettledMetrics' };
         }
-        return {
+        const result = {
             ok: true,
             packageURL: String(globalThis.manabiLoadEBookURL || ''),
             sectionIndex: metrics.index,
@@ -10260,6 +10265,11 @@ class Reader {
             hasPrevSection: metrics.hasPrevSection === true,
             hasNextSection: metrics.hasNextSection === true,
         };
+        if (includeExpandDiag === true && typeof renderer.getExpandedSlideMetricsDiag === 'function') {
+            const expandDiag = renderer.getExpandedSlideMetricsDiag();
+            if (expandDiag) result.expandDiag = expandDiag;
+        }
+        return result;
     }
     async beginLiveSlideMissJump({ seq = null, page, simulatedNavHidden } = {}) {
         const result = await this.beginSilentSnapshotPeek({

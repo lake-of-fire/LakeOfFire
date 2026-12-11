@@ -4,6 +4,9 @@ import {
     ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION as MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION,
     LOCKED_PAGE_TURN_DUPLICATE_SUPPRESSION_MS as MANABI_LOCKED_PAGE_TURN_DUPLICATE_SUPPRESSION_MS,
     POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS as MANABI_POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS,
+    computeColumnPageCount as manabiComputeColumnPageCount,
+    computeNodeLastColumnPage as manabiComputeNodeLastColumnPage,
+    findLastSubstantiveContentNode as manabiFindLastSubstantiveContentNode,
     lockedPageTurnQueueDecision as manabiLockedPageTurnQueueDecision,
     normalizeSingleMediaPageTarget as manabiNormalizeSingleMediaPageTarget,
     pageSummaryIsVisiblyBlank as manabiPageSummaryIsVisiblyBlank,
@@ -1561,6 +1564,8 @@ class View {
                     }, 0);
                     if (this._column) {
                         const contentMeasureStartedAt = manabiPerfNow();
+                        const lastSubstantiveMatch = this.#syncColumnContentRange(doc)
+                        const lastSubstantiveNode = lastSubstantiveMatch?.node ?? null
                         const contentRect = this.#contentRange.getBoundingClientRect()
                         const inlineProgression = this.#usesInlineProgressionForVerticalColumn(contentRect)
                         const side = inlineProgression ? 'width' : defaultSide
@@ -1573,12 +1578,65 @@ class View {
                         const scrollStart = Math.abs(this.container?.[scrollProp] ?? 0)
                         // offset caused by column break at the start of the page
                         // which seem to be supported only by WebKit and only for horizontal writing
-                        const contentStart = this.#vertical ? 0 : (() => {
-                            const rootRect = documentElement.getBoundingClientRect()
-                            return this.#rtl ? rootRect.right - contentRect.right : contentRect.left - rootRect.left
-                        })()
+                        const rootRect = documentElement.getBoundingClientRect()
+                        const contentStart = this.#vertical ? 0 : (
+                            this.#rtl ? rootRect.right - contentRect.right : contentRect.left - rootRect.left
+                        )
                         const contentSize = contentStart + contentRect[side]
-                        const pageCount = Math.ceil(contentSize / this._size)
+                        let lastNodeDiag = null
+                        let lastSubstantivePage = null
+                        if (lastSubstantiveNode && !inlineProgression) {
+                            try {
+                                const lastRect = lastSubstantiveMatch.rect ?? null
+                                let lastClientRects = null
+                                if (lastSubstantiveNode.nodeType === 1) {
+                                    if (typeof lastSubstantiveNode.getClientRects === 'function') {
+                                        lastClientRects = lastSubstantiveNode.getClientRects()
+                                    }
+                                } else if (lastSubstantiveNode.nodeType === 3) {
+                                    const r = lastSubstantiveMatch.measureRange
+                                        ?? (typeof doc.createRange === 'function' ? doc.createRange() : null)
+                                    if (r) {
+                                        if (!lastSubstantiveMatch.measureRange) r.selectNode(lastSubstantiveNode)
+                                        if (typeof r.getClientRects === 'function') {
+                                            lastClientRects = r.getClientRects()
+                                        }
+                                    }
+                                }
+                                lastSubstantivePage = manabiComputeNodeLastColumnPage({
+                                    rects: (lastClientRects && lastClientRects.length > 0) ? lastClientRects : (lastRect ? [lastRect] : null),
+                                    rootStart: side === 'height' ? rootRect.top : rootRect.left,
+                                    rootEnd: side === 'height' ? rootRect.bottom : rootRect.right,
+                                    side,
+                                    rtl: this.#rtl,
+                                    pageSize: this._size,
+                                    gap: this.layout?.gap ?? 0,
+                                })
+                                lastNodeDiag = {
+                                    nodeType: lastSubstantiveNode.nodeType,
+                                    tag: lastSubstantiveNode.localName || lastSubstantiveNode.parentElement?.localName || null,
+                                    page: lastSubstantivePage,
+                                    end: lastRect
+                                        ? manabiRound(
+                                            side === 'height'
+                                                ? (lastRect.bottom - rootRect.top)
+                                                : (this.#rtl ? (rootRect.right - lastRect.left) : (lastRect.right - rootRect.left)),
+                                            1
+                                        )
+                                        : null,
+                                }
+                            } catch (_error) {}
+                        }
+                        const maxTrailingOverhangPx = Math.max(
+                            (Number.isFinite(this.layout?.gap) ? this.layout.gap : 0) * 2,
+                            48
+                        )
+                        const pageCount = manabiComputeColumnPageCount({
+                            contentSize,
+                            pageSize: this._size,
+                            lastSubstantivePage,
+                            maxTrailingOverhangPx,
+                        })
                         const expandedSize = pageCount * this._size
                         const remainder = this._size > 0 ? contentSize % this._size : null
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.contentMeasure', contentMeasureStartedAt, {
@@ -1594,6 +1652,8 @@ class View {
                             otherSide,
                             contentRectWidth: contentRect.width,
                             contentRectHeight: contentRect.height,
+                            contentRectStart: side === 'height' ? contentRect.top : contentRect.left,
+                            contentRectEnd: side === 'height' ? contentRect.bottom : contentRect.right,
                             contentSize,
                             expandedSize,
                             pageCount,
@@ -1603,6 +1663,9 @@ class View {
                             scrollStart,
                             contentStart,
                             remainder,
+                            divisor: this.layout?.divisor ?? null,
+                            gap: this.layout?.gap ?? null,
+                            lastNodeDiag,
                         }
                         const geometryApplyStartedAt = manabiPerfNow();
                         let geometryChanged = false
@@ -1729,6 +1792,69 @@ class View {
     }
     get overlayer() {
         return this.#overlayer
+    }
+    #syncColumnContentRange(doc) {
+        const body = doc?.body
+        if (!body) return null
+        if (typeof body.getBoundingClientRect === 'function') {
+            try {
+                const bodyRect = body.getBoundingClientRect()
+                if (bodyRect && bodyRect.width <= 0 && bodyRect.height <= 0) {
+                    this.#contentRange.selectNodeContents(body)
+                    return null
+                }
+            } catch (_error) {}
+        }
+        let measureRange = null
+        let lastMatchedRect = null
+        const getComputedStyle = typeof doc.defaultView?.getComputedStyle === 'function'
+            ? doc.defaultView.getComputedStyle.bind(doc.defaultView)
+            : null
+        const isSubtreeHidden = node => {
+            try {
+                if (typeof node.getBoundingClientRect !== 'function') return false
+                const rect = node.getBoundingClientRect()
+                if (rect && rect.width === 0 && rect.height === 0 && getComputedStyle) {
+                    return getComputedStyle(node)?.display === 'none'
+                }
+                return false
+            } catch (_error) {
+                return false
+            }
+        }
+        const hasVisibleBox = node => {
+            try {
+                let rect = null
+                if (node.nodeType === 1 && typeof node.getBoundingClientRect === 'function') {
+                    rect = node.getBoundingClientRect()
+                } else if (node.nodeType === 3 && typeof doc.createRange === 'function') {
+                    if (!measureRange) measureRange = doc.createRange()
+                    measureRange.selectNode(node)
+                    rect = measureRange.getBoundingClientRect()
+                }
+                if (rect && (rect.width > 0 || rect.height > 0)) {
+                    lastMatchedRect = rect
+                    return true
+                }
+                return false
+            } catch (_error) {
+                return false
+            }
+        }
+        const lastSubstantiveNode = manabiFindLastSubstantiveContentNode(body, { hasVisibleBox, isSubtreeHidden })
+        if (lastSubstantiveNode) {
+            try {
+                this.#contentRange.setStart(body, 0)
+                this.#contentRange.setEndAfter(lastSubstantiveNode)
+                return {
+                    node: lastSubstantiveNode,
+                    measureRange: lastSubstantiveNode.nodeType === 3 ? measureRange : null,
+                    rect: lastMatchedRect,
+                }
+            } catch (_error) {}
+        }
+        this.#contentRange.selectNodeContents(body)
+        return null
     }
     #usesInlineProgressionForVerticalColumn(contentRect) {
         if (!this.#vertical || !this._column) return false
@@ -6964,6 +7090,12 @@ export class Paginator extends HTMLElement {
             hasNextSection: this.#adjacentIndex(1) != null,
         }
     }
+    getExpandedSlideMetricsDiag() {
+        const s = this.#settledSlideMetrics
+        const expanded = this.#view?.expandedMetrics ?? null
+        if (!s || !expanded || s.index !== this.#index || s.doc !== this.#view?.document || s.scrolled) return ''
+        return `vert=${s.vertical ? 1 : 0} rtl=${s.rtl ? 1 : 0} side=${expanded.side ?? '-'} div=${expanded.divisor ?? '-'} gap=${Number.isFinite(expanded.gap) ? Math.round(expanded.gap * 10) / 10 : '-'} sz=${Number.isFinite(expanded.size) ? Math.round(expanded.size * 10) / 10 : '-'} cStart=${Number.isFinite(expanded.contentStart) ? Math.round(expanded.contentStart * 10) / 10 : '-'} cSize=${Number.isFinite(expanded.contentSize) ? Math.round(expanded.contentSize * 10) / 10 : '-'} cr=${Number.isFinite(expanded.contentRectStart) ? Math.round(expanded.contentRectStart * 10) / 10 : '-'}..${Number.isFinite(expanded.contentRectEnd) ? Math.round(expanded.contentRectEnd * 10) / 10 : '-'} pc=${expanded.pageCount ?? '-'} lastTag=${expanded.lastNodeDiag?.tag ?? '-'} lastP=${expanded.lastNodeDiag?.page ?? '-'} lastEnd=${expanded.lastNodeDiag?.end ?? '-'}`
+    }
     get nativeSlideCommitActive() {
         return Boolean(
             (this.#slidePreview?.nativeManaged && this.#slidePreview?.covering)
@@ -7176,7 +7308,7 @@ export class Paginator extends HTMLElement {
                     await settle
                 }
             }
-            if (result && typeof requestAnimationFrame === 'function') {
+            if (result && !this.isNativeSlideTurnSupersededByLiveJump(seq, kind) && typeof requestAnimationFrame === 'function') {
                 await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
             }
             const settledRaw = this.#settledSlideMetrics
@@ -7359,7 +7491,7 @@ export class Paginator extends HTMLElement {
                 })
                 await this.#scrollToPage(clampedPage, 'page', false, metrics, requireCurrent)
                 requireCurrent()
-                if (typeof requestAnimationFrame === 'function') {
+                if (!this.isNativeSlideTurnSupersededByLiveJump(seq, 'sameSection') && typeof requestAnimationFrame === 'function') {
                     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
                 }
                 const fields = buildSnapshotFields()
@@ -7938,20 +8070,31 @@ export class Paginator extends HTMLElement {
             this.#disposeSlideSurface(reusableCache)
             return null
         }
+
+        if (bridge) {
+            const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
+            const nativeTurn = this.#buildNativeSlideTurn({
+                preview, sequence, direction, activeIndex, currentPage: settled.page, beforeMetrics: settled, page, pages: settled.pages,
+                kind, current, cleanup, commitTurn, bridge, meta,
+            })
+            // Dispatch navigation visibility after posting native beginSlide so native
+            // captures pre-slide chrome label visibility before any auto-hide arrives.
+            this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
+                input: 'slide', source: 'paginator.slide',
+            })
+            if (!current()) {
+                nativeTurn?.cancel?.()
+                return null
+            }
+            return nativeTurn
+        }
+
         this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
             input: 'slide', source: 'paginator.slide',
         })
         if (!current()) {
             this.#disposeSlideSurface(reusableCache)
             return null
-        }
-
-        if (bridge) {
-            const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
-            return this.#buildNativeSlideTurn({
-                preview, sequence, direction, activeIndex, currentPage: settled.page, beforeMetrics: settled, page, pages: settled.pages,
-                kind, current, cleanup, commitTurn, bridge, meta,
-            })
         }
 
         if (index == null) {
@@ -8023,19 +8166,33 @@ export class Paginator extends HTMLElement {
                 index = this.#adjacentIndex(direction)
                 page = direction > 0 ? 1 : -1
             }
+            const bridge = this.#nativeSlideBridge()
+            if (bridge) {
+                if (index == null && direction > 0) {
+                    this.#dispatchForegroundPageTurnActivity('forward', {
+                        input: 'slide', source: 'paginator.slide',
+                    })
+                    requireCurrent()
+                    return fallback()
+                }
+                const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
+                const nativeTurn = this.#buildNativeSlideTurn({
+                    preview, sequence, direction, activeIndex, currentPage: metrics.page, beforeMetrics: metrics, page, pages: metrics.pages,
+                    kind, current, cleanup, commitTurn, bridge, meta,
+                })
+                this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
+                    input: 'slide', source: 'paginator.slide',
+                })
+                if (!current()) {
+                    nativeTurn?.cancel?.()
+                    return null
+                }
+                return nativeTurn
+            }
             this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
                 input: 'slide', source: 'paginator.slide',
             })
             requireCurrent()
-            const bridge = this.#nativeSlideBridge()
-            if (bridge) {
-                if (index == null && direction > 0) return fallback()
-                const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
-                return this.#buildNativeSlideTurn({
-                    preview, sequence, direction, activeIndex, currentPage: metrics.page, beforeMetrics: metrics, page, pages: metrics.pages,
-                    kind, current, cleanup, commitTurn, bridge, meta,
-                })
-            }
             // At the very start of the book, provide subtle rubber-band
             // resistance instead of a frozen screen. Forward at the end of the
             // book keeps the instant endcap handoff.

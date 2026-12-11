@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { BookEndcap, createBookActionBridge, endcapNavigationResult } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-endcap.js'
 import { pageTurnMovementDisposition } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
@@ -124,4 +125,12 @@ test('account replacement retires old busy and recovery effects before its promi
     assert.equal(cap.error.hidden,true);assert.equal(cap.button.textContent,'Finish Book')
     fresh.resolve({ok:true,committed:true});assert.equal(await second,true)
     assert.equal(cap.busy,false);cap.destroy()
+})
+
+test('ebook-viewer.html loads book-endcap.css via viewer-assets absolute path',()=>{
+    const viewerHtml = readFileSync(new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.html', import.meta.url), 'utf8')
+    const endcapCss = readFileSync(new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-endcap.css', import.meta.url), 'utf8')
+    assert.match(viewerHtml, /<link\s+rel="stylesheet"\s+href="\/load\/viewer-assets\/foliate-js\/book-endcap\.css"\s*\/?>/)
+    assert.doesNotMatch(viewerHtml, /<(?:link|script)\b[^>]+(?:href|src)="\.\/[^"]+"/)
+    assert.match(endcapCss, /\.manabi-book-endcap\s+h1:focus\s*\{\s*outline:\s*none;\s*\}/)
 })
