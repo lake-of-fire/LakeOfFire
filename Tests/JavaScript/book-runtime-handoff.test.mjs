@@ -154,13 +154,15 @@ test('replacement document still relocates after outgoing frame cleanup fails', 
 test('account handoff retires old activation before bridge cleanup publishes fresh state', async t => {
     const f = fixture(t)
     f.runtime.endcap.enter()
-    assert.equal(f.publish(1), true)
+    // Restart still owns a pending bridge command. Finish now asks the native host for confirmation.
+    assert.equal(f.publish(1, '1:1', true), true)
     const first = f.runtime.endcap.activate()
     assert.equal(f.commands.length, 1)
+    assert.equal(f.commands[0].action, 'startBookOver')
     f.hooks.timerClear = () => {
         delete f.hooks.timerClear
         f.runtime.state.refresh()
-        assert.equal(f.publish(1, '2:1', true), true)
+        assert.equal(f.publish(1, '2:1', false), true)
     }
     f.runtime.accountDidChange('2:1')
     await first
@@ -168,7 +170,7 @@ test('account handoff retires old activation before bridge cleanup publishes fre
     assert.equal(f.runtime.state.accountPresentation, '2:1')
     assert.equal(f.runtime.state.ready, true)
     assert.equal(f.runtime.endcap.button.disabled, false)
-    assert.equal(f.runtime.endcap.button.textContent, 'Start Book Over')
+    assert.equal(f.runtime.endcap.button.textContent, 'Finish Book')
     assert.equal(f.runtime.endcap.error.hidden, true)
     assert.equal(f.runtime.bridge.recoveryInfo, null)
     assert.equal(f.commands.length, 1, 'Account handoff cannot replay the original mutation')
