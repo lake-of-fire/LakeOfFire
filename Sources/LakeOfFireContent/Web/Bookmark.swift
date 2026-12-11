@@ -11,6 +11,36 @@ enum BookmarkAssociationObservation {
     @TaskLocal static var completed: (@Sendable (Bool) -> Void)? = nil
 }
 
+/// The legacy CloudKit name contains a shortened hash. Include the full
+/// address in local comparisons, except for HTML-keyed snippets whose
+/// internal URL can change without changing the bookmarked content.
+public struct ReaderBookmarkIdentity: Hashable, Sendable {
+    private let key: String
+    private let address: String?
+
+    public init(_ content: any ReaderContentProtocol) {
+        self.init(key: content.compoundKey, url: content.url)
+    }
+
+    fileprivate init(key: String, url: URL?) {
+        self.key = key
+        if let url, url.canUseHTMLForReaderContentKey,
+           makeReaderContentCompoundKey(url: url, html: nil) != key {
+            address = nil
+        } else {
+            address = url?.absoluteString
+        }
+    }
+}
+
+enum ReaderContentIdentityError: LocalizedError {
+    case conflictingURL
+
+    var errorDescription: String? {
+        "This address shares a storage key with another item. The existing item was left unchanged."
+    }
+}
+
 public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtocol {
     @Persisted(primaryKey: true) public var compoundKey = ""
     
@@ -123,7 +153,7 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
                 for historyRecord in HistoryRecord.openedRecords(matching: url, in: realm)
                     .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedBookmarkIDs) }) {
                     historyRecord.bookmarkID = targetBookmarkID
-                    historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }
             completedSuccessfully = true
@@ -145,6 +175,16 @@ extension Bookmark: SyncSkippablePropertiesModel {
 }
 
 public extension Bookmark {
+    internal static func existingContent(forKey key: String?, url: URL?, in realm: Realm) throws -> Self? {
+        guard let key, let existing = realm.object(ofType: Self.self, forPrimaryKey: key) else {
+            return nil
+        }
+        guard ReaderBookmarkIdentity(existing) == ReaderBookmarkIdentity(key: key, url: url) else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
+        return existing
+    }
+
     @RealmBackgroundActor
     static func get(forURL url: URL) async throws -> Self? {
         let bookmarkRealm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
@@ -189,7 +229,7 @@ public extension Bookmark {
             guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                 throw RealmBackgroundActorError.realmFileChangedDuringOpen
             }
-            return add(
+            return try add(
                 url: url,
                 title: title,
                 imageUrl: imageUrl,
@@ -238,10 +278,10 @@ public extension Bookmark {
         autoOpenMediaPlayer: Bool = false,
         realm: Realm,
         configure: (Bookmark) -> Void = { _ in }
-    ) -> Bookmark {
+    ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
         let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        if let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: pk) {
+        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, in: realm) {
             bookmark.title = title
             bookmark.imageUrl = imageUrl
             bookmark.sourceIconURL = sourceIconURL
@@ -265,7 +305,7 @@ public extension Bookmark {
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
             bookmark.isDeleted = false
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         } else {
             let bookmark = Bookmark()
@@ -297,9 +337,12 @@ public extension Bookmark {
             bookmark.isReaderModeAvailable = isReaderModeAvailable
             bookmark.isReaderModeOfferHidden = isReaderModeOfferHidden
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            if bookmark.compoundKey != pk {
+                _ = try Bookmark.existingContent(forKey: bookmark.compoundKey, url: bookmark.url, in: realm)
+            }
             realm.add(bookmark, update: .modified)
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         }
     }
@@ -325,7 +368,7 @@ public extension Bookmark {
             )
             for record in activeRecords {
                 record.isDeleted = true
-                record.refreshChangeMetadata(
+                try record.refreshChangeMetadataThrowing(
                     explicitlyModified: true,
                     at: date
                 )
