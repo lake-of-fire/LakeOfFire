@@ -902,6 +902,7 @@ export class NavigationHUD {
                 canGoRight,
                 currentPageNumber,
                 totalPages,
+                isLoading,
                 source,
             });
         } catch (_error) {}

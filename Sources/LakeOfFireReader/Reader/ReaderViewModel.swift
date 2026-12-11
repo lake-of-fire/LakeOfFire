@@ -22,11 +22,17 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public var navigator: WebViewNavigator?
     @Published public var state: WebViewState = .empty {
         didSet {
-            if oldValue.pageURL != state.pageURL { setEbookPageTurnStyles([]) }
+            if oldValue.pageURL != state.pageURL {
+                setEbookPageTurnStyles([])
+                ebookViewerIsLoading = false
+                ebookViewerHasClearedLoading = false
+            }
         }
     }
     @Published public private(set) var ebookPageTurnStyles: [String] = []
     @Published public private(set) var ebookViewerLoadedProbeSummary: String?
+    @Published public private(set) var ebookViewerIsLoading: Bool = false
+    @Published public private(set) var ebookViewerHasClearedLoading: Bool = false
     @Published public private(set) var ebookChromeInsetsResyncID: UInt64 = 0
     @Published public private(set) var ebookNativeOverlayPercentLabel: String = ""
     @Published public private(set) var ebookNativeOverlayNavigationHidden: Bool = false
@@ -75,7 +81,21 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
         ebookViewerLoadedProbeSummary = summary
-        if summary == nil { setEbookPageTurnStyles([]) }
+        if summary == nil {
+            setEbookPageTurnStyles([])
+            ebookViewerIsLoading = false
+            ebookViewerHasClearedLoading = false
+        }
+    }
+
+    @MainActor
+    public func setEbookViewerIsLoading(_ isLoading: Bool) {
+        if ebookViewerIsLoading != isLoading {
+            ebookViewerIsLoading = isLoading
+        }
+        if !isLoading && !ebookViewerHasClearedLoading {
+            ebookViewerHasClearedLoading = true
+        }
     }
 
     @MainActor
@@ -167,6 +187,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
             relocateForwardEnabled: false
         )
         setEbookNativeOverlayPageState(currentPageNumber: nil, totalPages: nil)
+        ebookViewerIsLoading = false
+        ebookViewerHasClearedLoading = false
     }
 
     @MainActor

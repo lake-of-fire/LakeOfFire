@@ -1015,7 +1015,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page.get_by_role('alert').wait_for()
         page.get_by_role('button', name='Finish Book', exact=True).click()
         page.evaluate('replyToBookAction(bookActionRequests[1],true)')
-        page.get_by_role('heading', name='Finished', exact=True).wait_for()
+        page.get_by_role('heading', name='You finished!', exact=True).wait_for()
         self.assertEqual(page.evaluate('persistedProgress.readSegmentIdentifiers'), ['previously-read-segment'])
         self.assertEqual(page.evaluate('persistedProgress.sentenceIdentifiersRead'), ['previously-read-sentence'])
         self.assertFalse(page.evaluate('nativeMessages.some(x=>["markAllSectionsAsRead","finishedReadingBook","startOver"].includes(x.name))'))

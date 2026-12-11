@@ -192,8 +192,23 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         // a retired receipt, and mutating its defensive copy cannot retarget it.
         return ownsReceipt() && receipt.key === key && key === selectedKey
     }
+    const requestEndcapAction = action => {
+        if (action === 'finishBook' && typeof handlers.ebookFinishBookRequest?.postMessage === 'function') {
+            const context = state.captureContext()
+            if (!context) {
+                return Promise.reject(new Error('Book actions are not ready. Try again after the book loads.'))
+            }
+            handlers.ebookFinishBookRequest.postMessage({
+                topWindowURL: window.location.href,
+                documentStartedAtMs,
+                context,
+            })
+            return Promise.resolve({ ok: true, confirmationPresented: true })
+        }
+        return bridge.perform(action)
+    }
     endcap = new BookEndcap({ document, host: document.getElementById('reader-stage'), publication: view,
-        performAction: action => bridge.perform(action), recoverAction: recovery => bridge.recover(recovery),
+        performAction: requestEndcapAction, recoverAction: recovery => bridge.recover(recovery),
         onChange: visible => {
             if (closed) return
             updateLocation()

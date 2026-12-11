@@ -14,6 +14,7 @@ export class BookEndcap {
     #generation = 0
     #admissionRevision = 0
     #busy = false
+    #externalBusy = false
     #finished = false
     // One visit owns both visibility and the accessibility state it restores.
     // Reentering with equal values still creates a different visit.
@@ -39,7 +40,7 @@ export class BookEndcap {
         this.element.innerHTML = `
             <div class="manabi-book-endcap-content">
                 <h1 tabindex="-1">End of Book</h1>
-                <p class="manabi-book-endcap-description">Your reading history and skipped sections will stay unchanged.</p>
+                <p class="manabi-book-endcap-description" hidden>Check your progress with the &ldquo;Familiarity&rdquo; menu.</p>
                 <button type="button" class="manabi-book-endcap-action">Finish Book</button>
                 <p class="manabi-book-endcap-error" role="alert" hidden></p>
             </div>`
@@ -59,7 +60,7 @@ export class BookEndcap {
     }
 
     get visible() { return this.#visibility.visible }
-    get busy() { return this.#busy }
+    get busy() { return this.#busy || this.#externalBusy }
     get finished() { return this.#finished }
 
     enter() {
@@ -124,8 +125,17 @@ export class BookEndcap {
     accountDidChange() {
         if (this.#destroyed) return
         this.#generation += 1
-        this.#busy = false; this.#ready = false; this.#finished = false; this.#recovery = null
+        this.#busy = false; this.#externalBusy = false; this.#ready = false; this.#finished = false; this.#recovery = null
         this.#message = null
+        this.#render()
+    }
+
+    setExternalBusy(busy, message = null) {
+        if (this.#destroyed) return
+        this.#externalBusy = busy === true
+        if (message !== undefined) {
+            this.#message = typeof message === 'string' && message ? message : null
+        }
         this.#render()
     }
 
@@ -146,7 +156,7 @@ export class BookEndcap {
     }
 
     async activate() {
-        if (this.#destroyed || !this.#visibility.visible || this.#busy || (!this.#ready && !this.#recovery)) return false
+        if (this.#destroyed || !this.#visibility.visible || this.#busy || this.#externalBusy || (!this.#ready && !this.#recovery)) return false
         const generation = this.#generation, finished = this.#finished
         const recovery = this.#recovery, visit = this.#visibility
         const admissionRevision = this.#admissionRevision
@@ -176,6 +186,11 @@ export class BookEndcap {
                 this.#recovery = nextRecovery
                 this.#message = message
                 return false
+            }
+            if (result?.confirmationPresented === true) {
+                this.#recovery = null
+                this.#message = null
+                return true
             }
             const ok = result?.ok
             if (ok !== true) {
@@ -230,13 +245,13 @@ export class BookEndcap {
         // retires the pass; a same-account update supplies the latest values.
         // Optional paint never escapes activate() or prevents promise settlement.
         for (const update of [
-            () => { this.heading.textContent = this.#finished ? 'Finished' : 'End of Book' },
-            () => { this.description.hidden = this.#finished },
+            () => { this.heading.textContent = this.#finished ? 'You finished!' : 'End of Book' },
+            () => { this.description.hidden = !this.#finished },
             () => { this.button.textContent = this.#recovery
                 ? (this.#recovery.kind === 'navigate' ? 'Go to Beginning' : 'Check Status')
                 : this.#finished ? 'Start Book Over' : 'Finish Book' },
-            () => { this.button.disabled = this.#busy || (!this.#ready && !this.#recovery) },
-            () => this.element.setAttribute('aria-busy', String(this.#busy)),
+            () => { this.button.disabled = this.#busy || this.#externalBusy || (!this.#ready && !this.#recovery) },
+            () => this.element.setAttribute('aria-busy', String(this.#busy || this.#externalBusy)),
             () => this.element.setAttribute('data-finished', String(this.#finished)),
             () => { this.error.hidden = this.#message === null },
             () => { if (this.#message !== null) this.error.textContent = this.#message },

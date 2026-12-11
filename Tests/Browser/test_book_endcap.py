@@ -82,7 +82,7 @@ class BookEndcapBrowserTests(unittest.TestCase):
         page.get_by_role('alert').wait_for()
         self.assertEqual(page.get_by_role('heading',name='End of Book',exact=True).count(),1)
         page.get_by_role('button',name='Finish Book',exact=True).click()
-        page.get_by_role('heading',name='Finished',exact=True).wait_for()
+        page.get_by_role('heading',name='You finished!',exact=True).wait_for()
         self.assertEqual(page.evaluate('JSON.stringify({index:currentChapterIndex(),location:view.lastLocation,sections:book.sections.map(s=>s.id),toc:book.toc,readIDs,relocations:relocations.length})'),before)
         after_metrics=page.evaluate('view.renderer.pageMetrics?.() ?? null')
         if metrics:

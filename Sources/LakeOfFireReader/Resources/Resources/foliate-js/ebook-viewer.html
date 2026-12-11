@@ -74,6 +74,8 @@
                     --secondary-color: #7a7a7a;
                     --tertiary-color: #c3c3c3;
                     --theme-background-color: white;
+                    --theme-text-color: black;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
                     --theme-tracking-unread-color: #a5a5a5;
                     --theme-tracking-unread-active-color: #d6d6d6;
                     --theme-tracking-read-color: #308d60;
@@ -137,18 +139,29 @@
                         --secondary-color: #7f7f7f;
                         --tertiary-color: #1e1e1e;
                         --theme-background-color: #313234;
+                        --theme-text-color: #d9d9d9;
+                        --theme-button-face-color: rgba(120, 120, 128, 0.32);
                         --theme-tracking-unread-color: gray;
                         --theme-tracking-unread-active-color: lightgray;
                         --nav-accent-color: #d0d0d0;
                     }
                 }
+                body[data-mnb-light-theme="white"][data-mnb-color-scheme="light"] {
+                    --theme-background-color: white;
+                    --theme-text-color: black;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
+                }
                 body[data-mnb-light-theme="beige"][data-mnb-color-scheme="light"] {
                     --theme-background-color: #f7f0d8;
+                    --theme-text-color: #5a4c36;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
                 }
                 body[data-mnb-dark-theme="gray"][data-mnb-color-scheme="dark"] {
                     --secondary-color: #7f7f7f;
                     --tertiary-color: #1e1e1e;
                     --theme-background-color: #313234;
+                    --theme-text-color: #d9d9d9;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.32);
                     --theme-tracking-unread-color: gray;
                     --theme-tracking-unread-active-color: lightgray;
                     --nav-accent-color: #d0d0d0;
@@ -157,6 +170,8 @@
                     --secondary-color: #7f7f7f;
                     --tertiary-color: #1e1e1e;
                     --theme-background-color: black;
+                    --theme-text-color: #d9d9d9;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.32);
                     --theme-tracking-unread-color: gray;
                     --theme-tracking-unread-active-color: lightgray;
                     --nav-accent-color: #d0d0d0;
@@ -1164,12 +1179,12 @@
                     display: none !important;
                 }
                 #loading-indicator {
-                    background: rgba(255, 255, 255, 1);
+                    background: var(--theme-background-color, white);
                     transition: none;
                 }
                 @media (prefers-color-scheme: dark) {
                     #loading-indicator {
-                        background: rgba(0, 0, 0, 1);
+                        background: var(--theme-background-color, black);
                     }
                 }
                 #dimming-overlay {
@@ -1724,18 +1739,7 @@
         <link rel="stylesheet" href="/load/viewer-assets/foliate-js/book-endcap.css">
     </head>
     <body class="ebook-viewer">
-        <div id="loading-indicator" aria-hidden="true" hidden>
-            <div class="ispinner">
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-                <div class="ispinner-blade"></div>
-            </div>
-        </div>
+        <div id="loading-indicator" aria-hidden="true" hidden></div>
         
         <div id="dimming-overlay" aria-hidden="true" hidden></div>
         <div id="side-bar" hidden>

@@ -6648,8 +6648,19 @@ class Reader {
             this.#flushPendingNativeLookupHitTargetRefresh('loading-cleared');
             this.#flushPendingBookContentHideNavigationDueToScroll('loading-cleared');
         }
-        if (previousVisible !== nextVisible) {
-            this.navHUD?._postNativeOverlayState?.(nextVisible ? 'loading-started' : 'loading-cleared');
+        if (previousVisible !== nextVisible || (terminal && !nextVisible) || (nextVisible && reason === 'loadEBook.start')) {
+            const loadingSource = nextVisible ? 'loading-started' : 'loading-cleared';
+            if (typeof this.navHUD?._postNativeOverlayState === 'function') {
+                this.navHUD._postNativeOverlayState(loadingSource);
+            } else {
+                try {
+                    window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
+                        isLoading: nextVisible,
+                        loadingOnly: true,
+                        source: loadingSource,
+                    });
+                } catch (_error) {}
+            }
         }
         manabiTimelineMark('loadingIndicator.state', {
             reason,
@@ -15472,6 +15483,10 @@ window.loadEBook = ({
             replacedReader?.view?.remove?.()
         }
     } catch (_error) {}
+    // Mark body as loading BEFORE constructing Reader/NavigationHUD so the
+    // constructor's initial `_postNativeOverlayState` never emits a transient
+    // `isLoading: false` dip before `loadEBook.start` runs.
+    document.body?.classList?.add?.('loading');
     let reader = new Reader()
     globalThis.reader = reader
     if (pageTurnStyle !== undefined) window.setEbookViewerPageTurnStyle(pageTurnStyle);
@@ -16862,6 +16877,8 @@ window.manabi_applyMarkSectionAsReadResult = (result) => {
 // The host replies to this reader's request ID; another reader cannot consume it.
 window.manabi_bookActionDidComplete = (requestID, result) =>
     globalThis.reader?.bookActionBridge?.acknowledge(requestID, result) ?? false;
+window.manabi_setBookEndcapBusy = (busy, message = null) =>
+    globalThis.reader?.bookEndcap?.setExternalBusy?.(busy, message) ?? false;
 
 window.manabi_bookAccountPresentationDidChange = stamp =>
     globalThis.reader?.bookReadingRuntime?.accountDidChange(stamp) ?? false;
