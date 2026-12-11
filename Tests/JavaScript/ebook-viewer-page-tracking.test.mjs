@@ -1606,3 +1606,39 @@ test('read marker changes publish updated native slide state and survive transie
     f.reader.testRender('book-endcap')
     assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
 })
+
+test('sync-empty and terminal unavailable reasons are not swallowed by renderSignature after transient invalidation', () => {
+    const f = fixture()
+    f.seedPage('read-page', true)
+    assert.equal(f.packets.at(-1)?.available, true)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+
+    // Transient slide relocate invalidation clears states and posts available: false (deferring read marker during slide commit).
+    f.reader.view.renderer.nativeSlideCommitActive = true
+    f.reader.testInvalidate()
+    assert.equal(f.packets.at(-1)?.available, false)
+    assert.equal(f.packets.at(-1)?.reason, 'invalidation:renderer.relocate')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    f.reader.view.renderer.nativeSlideCommitActive = false
+
+    // Confirming an empty destination page with sync-empty:* must NOT be deduplicated away,
+    // and must clear the deferred read marker.
+    const countBeforeSyncEmpty = f.packets.length
+    f.reader.testRender('sync-empty:invalidation:renderer.relocate')
+    assert.equal(f.packets.length, countBeforeSyncEmpty + 1)
+    assert.equal(f.packets.at(-1)?.available, false)
+    assert.equal(f.packets.at(-1)?.reason, 'sync-empty:invalidation:renderer.relocate')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+
+    // Duplicate same unavailable reason is still deduplicated.
+    f.reader.testRender('sync-empty:invalidation:renderer.relocate')
+    assert.equal(f.packets.length, countBeforeSyncEmpty + 1)
+
+    // Transitioning from transient invalidation directly to a terminal reason (e.g. chapter-state-unavailable) also posts.
+    f.reader.testRender('invalidation:renderer.relocate')
+    const countBeforeTerminal = f.packets.length
+    f.reader.testRender('chapter-state-unavailable')
+    assert.equal(f.packets.length, countBeforeTerminal + 1)
+    assert.equal(f.packets.at(-1)?.available, false)
+    assert.equal(f.packets.at(-1)?.reason, 'chapter-state-unavailable')
+})

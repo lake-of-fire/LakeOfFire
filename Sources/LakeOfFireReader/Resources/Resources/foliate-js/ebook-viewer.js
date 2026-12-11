@@ -7767,7 +7767,10 @@ class Reader {
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
         const renderStartedAt = performanceNowMs();
-        this.#renderPageTrackingButtons(reason);
+        const renderReason = states.length === 0 && typeof reason === 'string' && reason.startsWith('invalidation:')
+            ? `sync-empty:${reason}`
+            : reason;
+        this.#renderPageTrackingButtons(renderReason);
         const renderElapsedMs = performanceNowMs() - renderStartedAt;
         manabiTimelineMeasure('pageTracking.sync', syncStartedAt, {
             reason,
@@ -8961,6 +8964,9 @@ class Reader {
                 hasAnyMarkedReadContent: !!nativeMarkReadState?.hasAnyMarkedReadContent,
                 requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                 requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
+                unavailableReason: nativeMarkReadAvailable
+                    ? null
+                    : (typeof reason === 'string' ? reason : String(reason ?? '')),
             },
         });
         if (this.lastRenderedPageTrackingSignature === renderSignature) {
@@ -13395,13 +13401,23 @@ class Reader {
             finishCoverSettle();
             return;
         }
+        const tDidDisplayStart = (globalThis.__manabiColdTrace === true && globalThis.__manabiLoadEBookPerf)
+            ? performanceNowMs()
+            : 0;
         let initialSettleResult = null;
         let postFrameSettleResult = null;
+        let waitedPostSettleFrame = false;
         try {
             applyStoredChromeInsets('reader.didDisplay');
             initialSettleResult = await this.#settleInitialPaginatorLayout('did-display.pre-clear', {
                 allowWhileLoading: true,
             });
+            const tAfterInitialSettle = tDidDisplayStart ? performanceNowMs() : 0;
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddSettleMs = Math.round(tAfterInitialSettle - tDidDisplayStart);
+                globalThis.__manabiLoadEBookPerf.ddSettleRendered = initialSettleResult?.rendered === true;
+                globalThis.__manabiLoadEBookPerf.ddSettleReason = initialSettleResult?.reason ?? 'none';
+            }
             if (!isCurrentDidDisplay()) return;
             const shouldRunPostFrameSettle =
                 MANABI_ENABLE_DID_DISPLAY_POST_FRAME_SETTLE
@@ -13427,6 +13443,10 @@ class Reader {
             }
             if (coverSettlePromise) {
                 await this.#waitForAnimationFrames(1);
+                waitedPostSettleFrame = true;
+            }
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddAfterRaf1Ms = Math.round(performanceNowMs() - tDidDisplayStart);
             }
         } catch (error) {
             postFrameSettleResult = {
@@ -13662,7 +13682,12 @@ class Reader {
                 });
             };
             markLoadingPaintBoundary('before-frame-wait');
-            await this.#waitForAnimationFrames(1);
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddAfterSampleMs = Math.round(performanceNowMs() - tDidDisplayStart);
+            }
+            if (!waitedPostSettleFrame) {
+                await this.#waitForAnimationFrames(1);
+            }
             if (!isCurrentDidDisplay()) return;
             // The final paginator settle has completed and the renderability probe
             // already found visible content. One animation-frame boundary is the
@@ -13674,6 +13699,19 @@ class Reader {
             if (!isCurrentDidDisplay()) return;
             markLoadingPaintBoundary('after-frame-1-before-clear');
             if (didDisplayVisibleContentState?.hasRenderableContent === true) {
+                if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf && !globalThis.__manabiLoadEBookPerf.ddPerfPosted) {
+                    const p = globalThis.__manabiLoadEBookPerf;
+                    p.ddPerfPosted = true;
+                    p.ddClearMs = Math.round(performanceNowMs() - tDidDisplayStart);
+                    p.ddSinceLoadStartMs = Math.round(performanceNowMs() - (p.tStart || tDidDisplayStart));
+                    try {
+                        window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
+                            loadingOnly: true,
+                            source: 'didDisplay-cold-perf',
+                            didDisplayPerf: `settle=${p.ddSettleMs ?? -1}ms(${p.ddSettleRendered ? 'ren' : p.ddSettleReason ?? '?'}) raf1=${p.ddAfterRaf1Ms ?? -1}ms sample=${p.ddAfterSampleMs ?? -1}ms clear=${p.ddClearMs ?? -1}ms sinceLoad=${p.ddSinceLoadStartMs ?? -1}ms`,
+                        });
+                    } catch (_error) {}
+                }
                 this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true });
                 markReaderRenderReady('didDisplay.loading-cleared');
                 markLoadingPaintBoundary('after-clear');

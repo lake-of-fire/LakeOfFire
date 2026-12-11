@@ -47,6 +47,7 @@ enum ReaderEBookInitialization {
 
 #if DEBUG
     static let loadViewerScriptWithColdTrace = """
+        globalThis.__manabiColdTrace = true;
         await window.loadEBook({
             url,
             packageSessionID,
