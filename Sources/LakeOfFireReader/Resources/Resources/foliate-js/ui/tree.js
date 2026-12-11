@@ -12,28 +12,61 @@ const createExpanderIcon = () => {
     return svg
 }
 
-const createTOCItemElement = (list, map, onclick) => {
+const createTOCItemElement = (list, map, entriesByElement, onclick, onChapterAction) => {
     let count = 0
     const makeID = () => `toc-element-${count++}`
     const createItem = ({ label, href, subitems }, depth = 0) => {
         const a = document.createElement(href ? 'a' : 'span')
-        a.innerText = label
+        const labelSpan = document.createElement('span')
+        labelSpan.className = 'toc-item-label'
+        labelSpan.innerText = label
+        a.append(labelSpan)
         a.setAttribute('role', 'treeitem')
         a.tabIndex = -1
         a.style.paddingInlineStart = `${(depth + 1) * 24}px`
         list.push(a)
+        let statusBadge = null
+        let actionButton = null
         if (href) {
             if (!map.has(href)) map.set(href, a)
             a.href = href
+            a.setAttribute('data-toc-href', href)
             a.onclick = event => {
                 event.preventDefault()
                 onclick(href)
             }
-        } else a.onclick = event => a.firstElementChild?.onclick(event)
+            statusBadge = document.createElement('span')
+            statusBadge.className = 'toc-read-status'
+            statusBadge.setAttribute('aria-hidden', 'true')
+            a.append(statusBadge)
+            if (typeof onChapterAction === 'function') {
+                actionButton = document.createElement('button')
+                actionButton.type = 'button'
+                actionButton.className = 'toc-chapter-action-button'
+                actionButton.setAttribute('data-toc-action', 'markChapterAsRead')
+                actionButton.setAttribute('aria-label', 'Mark Chapter as Read')
+                actionButton.title = 'Mark Chapter as Read'
+                actionButton.textContent = '✓'
+                actionButton.onclick = event => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    const action = actionButton.getAttribute('data-toc-action') || 'markChapterAsRead'
+                    onChapterAction(href, action)
+                }
+            }
+            entriesByElement.push({ element: a, href, statusBadge, actionButton })
+        } else a.onclick = event => a.firstElementChild?.onclick?.(event)
 
         const li = document.createElement('li')
         li.setAttribute('role', 'none')
-        li.append(a)
+        if (actionButton) {
+            const row = document.createElement('div')
+            row.className = 'toc-item-row'
+            row.append(a, actionButton)
+            li.append(row)
+        } else {
+            li.append(a)
+        }
         if (subitems?.length) {
             a.setAttribute('aria-expanded', 'false')
             const expander = createExpanderIcon()
@@ -57,19 +90,23 @@ const createTOCItemElement = (list, map, onclick) => {
 }
 
 // https://www.w3.org/TR/wai-aria-practices-1.2/examples/treeview/treeview-navigation.html
-export const createTOCView = (toc, onclick) => {
+export const createTOCView = (toc, onclick, onChapterAction = null) => {
     const $toc = document.createElement('ol')
     $toc.setAttribute('role', 'tree')
     const list = []
     const map = new Map()
-    const createItem = createTOCItemElement(list, map, onclick)
+    const entries = []
+    const createItem = createTOCItemElement(list, map, entries, onclick, onChapterAction)
     $toc.replaceChildren(...toc.map(item => createItem(item)))
 
     const isTreeItem = item => item?.getAttribute('role') === 'treeitem'
     const getParents = function* (el) {
-        for (let parent = el.parentNode; parent !== $toc; parent = parent.parentNode) {
-            const item = parent.previousElementSibling
-            if (isTreeItem(item)) yield item
+        for (let parent = el.parentNode; parent && parent !== $toc; parent = parent.parentNode) {
+            const prev = parent.previousElementSibling
+            const item = isTreeItem(prev)
+                ? prev
+                : (isTreeItem(prev?.firstElementChild) ? prev.firstElementChild : null)
+            if (item) yield item
         }
     }
 
@@ -165,5 +202,31 @@ export const createTOCView = (toc, onclick) => {
         }
     })
 
-    return { element: $toc, setCurrentHref }
+    const setChapterReadStatuses = (statusByHref = {}, resolveLocation = null) => {
+        const statuses = statusByHref && typeof statusByHref === 'object' ? statusByHref : {}
+        for (const entry of entries) {
+            const resolved = typeof resolveLocation === 'function'
+                ? resolveLocation(entry.href)
+                : entry.href?.split?.('#')?.[0]
+            const status = statuses[resolved] ?? statuses[entry.href] ?? 'unread'
+            const isEmpty = status === 'empty'
+            entry.element.setAttribute('data-read-status', status)
+            if (entry.statusBadge) {
+                entry.statusBadge.setAttribute('data-read-status', status)
+            }
+            if (entry.actionButton) {
+                entry.actionButton.hidden = isEmpty
+                if (!isEmpty) {
+                    const isRead = status === 'read'
+                    entry.actionButton.setAttribute('data-toc-action', isRead ? 'startChapterOver' : 'markChapterAsRead')
+                    const label = isRead ? 'Start Chapter Over' : 'Mark Chapter as Read'
+                    entry.actionButton.setAttribute('aria-label', label)
+                    entry.actionButton.title = label
+                    entry.actionButton.textContent = isRead ? '↺' : '✓'
+                }
+            }
+        }
+    }
+
+    return { element: $toc, setCurrentHref, setChapterReadStatuses }
 }

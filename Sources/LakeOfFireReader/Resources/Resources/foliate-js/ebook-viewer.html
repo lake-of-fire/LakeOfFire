@@ -1212,11 +1212,79 @@
                     padding: 0;
                     list-style: none;
                 }
-                #toc-view a, #toc-view span {
-                    display: block;
+                #toc-view .toc-item-row {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    margin: 2px 0;
+                }
+                #toc-view .toc-item-row > a {
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    margin: 0;
+                }
+                #toc-view a, #toc-view > ol > li > span, #toc-view [role="group"] > li > span {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
                     border-radius: 6px;
                     padding: 8px;
                     margin: 2px 0;
+                }
+                #toc-view .toc-item-label {
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    color: inherit;
+                }
+                #toc-view .toc-read-status {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 999px;
+                    flex: 0 0 auto;
+                    display: none;
+                }
+                #toc-view .toc-read-status[data-read-status="inProgress"] {
+                    display: inline-block;
+                    background: var(--active-color, #007aff);
+                    opacity: 0.7;
+                }
+                #toc-view .toc-read-status[data-read-status="read"] {
+                    display: inline-block;
+                    background: rgb(48, 141, 96);
+                }
+                #toc-view .toc-chapter-action-button {
+                    appearance: none;
+                    -webkit-appearance: none;
+                    border: 1px solid var(--secondary-color, rgba(128, 128, 128, 0.35));
+                    border-color: color-mix(in srgb, CanvasText 20%, transparent);
+                    background: transparent;
+                    color: var(--secondary-color, CanvasText);
+                    color: color-mix(in srgb, CanvasText 70%, transparent);
+                    border-radius: 999px;
+                    width: 30px;
+                    height: 30px;
+                    min-width: 30px;
+                    min-height: 30px;
+                    flex: 0 0 auto;
+                    padding: 0;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    font-size: 13px;
+                    line-height: 1;
+                    cursor: pointer;
+                    touch-action: manipulation;
+                }
+                #toc-view .toc-chapter-action-button[hidden] {
+                    display: none;
+                }
+                #toc-view .toc-chapter-action-button:hover {
+                    background: var(--active-bg);
+                    color: CanvasText;
+                }
+                #toc-view .toc-item-row > a[data-read-status="read"] + .toc-chapter-action-button {
+                    border-color: rgba(48, 141, 96, 0.45);
+                    color: rgb(48, 141, 96);
                 }
                 #toc-view a {
                     color: CanvasText;
@@ -1225,7 +1293,7 @@
                 #toc-view a:hover {
                     background: var(--active-bg);
                 }
-                #toc-view span {
+                #toc-view > ol > li > span, #toc-view [role="group"] > li > span {
                     color: var(--secondary-color);
                 }
                 #toc-view svg {
@@ -1653,7 +1721,7 @@
                  }
                  */
             </style>
-        <link rel="stylesheet" href="./book-endcap.css">
+        <link rel="stylesheet" href="/load/viewer-assets/foliate-js/book-endcap.css">
     </head>
     <body class="ebook-viewer">
         <div id="loading-indicator" aria-hidden="true" hidden>

@@ -43,6 +43,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeOverlayTotalPages: Int?
     @Published public private(set) var ebookNativeMarkReadAvailable: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsRead: Bool = false
+    @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
@@ -172,6 +173,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public func setEbookNativeMarkReadState(
         available: Bool,
         isRead: Bool,
+        canUnmark: Bool = false,
         isBusy: Bool,
         reason: String,
         requestOutcome: String = "none",
@@ -186,6 +188,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
         }
         if ebookNativeMarkReadIsRead != isRead {
             ebookNativeMarkReadIsRead = isRead
+        }
+        if ebookNativeMarkReadCanUnmark != canUnmark {
+            ebookNativeMarkReadCanUnmark = canUnmark
         }
         if ebookNativeMarkReadIsBusy != isBusy {
             ebookNativeMarkReadIsBusy = isBusy

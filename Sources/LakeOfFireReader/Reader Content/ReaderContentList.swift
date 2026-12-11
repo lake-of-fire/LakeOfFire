@@ -911,6 +911,9 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
 #endif
 #if os(macOS)
         .contextMenu(menuItems: {
+            if let customMenuOptions {
+                customMenuOptions(content)
+            }
             if let deletable = content as? any DeletableReaderContent {
                 Button(role: .destructive) {
                     if let onRequestDelete {

@@ -139,10 +139,16 @@ fileprivate struct EditorsPicksView: View {
 public struct BookLibraryView: View {
     @ObservedObject private var viewModel: BookLibraryViewModel
     private let showsInlineAddButton: Bool
+    private let customMenuOptions: ((ContentFile) -> AnyView)?
 
-    public init(viewModel: BookLibraryViewModel, showsInlineAddButton: Bool = true) {
+    public init(
+        viewModel: BookLibraryViewModel,
+        showsInlineAddButton: Bool = true,
+        customMenuOptions: ((ContentFile) -> AnyView)? = nil
+    ) {
         self.viewModel = viewModel
         self.showsInlineAddButton = showsInlineAddButton
+        self.customMenuOptions = customMenuOptions
     }
     
     @Environment(\.contentSelection) private var contentSelection
@@ -231,7 +237,8 @@ public struct BookLibraryView: View {
                 alwaysShowThumbnails: true,
                 showSeparators: false,
                 useCardBackground: false,
-                clearRowBackground: true
+                clearRowBackground: true,
+                customMenuOptions: customMenuOptions
             )
             .modifier {
 #if os(iOS)

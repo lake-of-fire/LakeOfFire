@@ -31,3 +31,25 @@ test('native-retained coverage survives authoritative overlay retirement',()=>{
  const f=fixture();f.publish(5,['retained']);
  assert.deepEqual(f.reader.articleReadingProgress.readSegmentIdentifiers,['retained']);f.state.close();
 });
+test('projection forwards page unmark ownership and per-chapter TOC statuses',()=>{
+ const f=fixture();
+ const requests=[];
+ const scope={articleProgressID:'book',articleEpochID:'E1',chapterKey:'a'.repeat(64),chapterEpochID:null};
+ const reader={articleReadingProgress:{readSegmentIdentifiers:[],sentenceIdentifiersRead:[]},
+    optimisticReadSegmentIdentifiers:new Set(),optimisticSentenceIdentifiersRead:new Set()};
+ applyBookReadingProjection(reader,{
+    readSegmentIdentifiers:['seg-1'],
+    sentenceIdentifiersRead:['sen-1'],
+    ownedManualSegmentIDs:['seg-1'],
+    ownedManualSentenceIDs:['sen-1'],
+    manualSupportRevision:'rev-42',
+    manualOverlayUnmarkEnabled:true,
+    chapterReadStatusesByLocation:{'OPS/ch1.xhtml':'read','OPS/ch2.xhtml':'inProgress'},
+    finished:false,
+ },p=>{reader.articleReadingProgress=p;});
+ assert.deepEqual(reader.articleReadingProgress.ownedManualSegmentIDs,['seg-1']);
+ assert.equal(reader.articleReadingProgress.manualSupportRevision,'rev-42');
+ assert.equal(reader.articleReadingProgress.manualOverlayUnmarkEnabled,true);
+ assert.deepEqual(reader.articleReadingProgress.chapterReadStatusesByLocation,{'OPS/ch1.xhtml':'read','OPS/ch2.xhtml':'inProgress'});
+ f.state.close();
+});

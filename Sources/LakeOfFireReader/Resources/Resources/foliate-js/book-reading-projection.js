@@ -6,5 +6,12 @@ export const applyBookReadingProjection = (reader, state, apply) => {
     return apply({ ...reader.articleReadingProgress,
         readSegmentIdentifiers: state.readSegmentIdentifiers,
         sentenceIdentifiersRead: state.sentenceIdentifiersRead,
+        ownedManualSegmentIDs: Array.isArray(state.ownedManualSegmentIDs) ? state.ownedManualSegmentIDs : [],
+        ownedManualSentenceIDs: Array.isArray(state.ownedManualSentenceIDs) ? state.ownedManualSentenceIDs : [],
+        manualSupportRevision: typeof state.manualSupportRevision === 'string' ? state.manualSupportRevision : null,
+        manualOverlayUnmarkEnabled: state.manualOverlayUnmarkEnabled === true,
+        chapterReadStatusesByLocation: state.chapterReadStatusesByLocation && typeof state.chapterReadStatusesByLocation === 'object'
+            ? state.chapterReadStatusesByLocation
+            : null,
         articleMarkedAsFinished: state.finished })
 }
