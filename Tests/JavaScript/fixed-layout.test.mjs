@@ -1418,3 +1418,26 @@ for (const viewBox of [
         }
     })
 }
+
+test('fixed layout reports display after relocation only for a retained spread', async () => {
+    const layout = new FixedLayout()
+    const events = []
+    assert.equal(layout.currentIndex, -1)
+    layout.open({
+        dir: 'ltr',
+        rendition: { spread: 'none', viewport: { width: 1000, height: 1000 } },
+        sections: [0, 1].map(index => ({ linear: 'yes', load: async () => 'page-' + index })),
+    })
+    layout.addEventListener('relocate', ({ detail }) => {
+        events.push(['relocate', detail.index])
+        if (detail.index === 1) layout.destroy()
+    })
+    layout.addEventListener('didDisplay', () => events.push(['display', layout.currentIndex]))
+    try {
+        assert.equal(await layout.goTo({ index: 0 }), true)
+        await layout.next()
+        assert.deepEqual(events, [['relocate', 0], ['display', 0], ['relocate', 1]])
+    } finally {
+        layout.destroy()
+    }
+})

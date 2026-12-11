@@ -1,5 +1,7 @@
 """Actual viewer first-display ownership; native lookup builder/frame IDs are explicit collaborators. Uses native-shaped target publication with prepared sidecars."""
 import unittest
+import zipfile
+from io import BytesIO
 import test_book_endcap_shell as shell
 from browser_wait import wait_for_reader
 
@@ -27,6 +29,42 @@ DISPLAY_COMPLETION_BRIDGE = """
 
 class InitialDisplayGeometryTests(unittest.TestCase):
     setUpClass = classmethod(shell.BookEndcapShellTests.setUpClass.__func__)
+
+    def test_fixed_layout_svg_spine_with_visible_cdata_releases_cover(self):
+        output = BytesIO()
+        with zipfile.ZipFile(BytesIO(shell.make_epub())) as source, zipfile.ZipFile(output, 'w') as archive:
+            for entry in source.infolist():
+                data = source.read(entry)
+                if entry.filename == 'OPS/book.opf':
+                    data = data.decode().replace('id="one" href="one.xhtml" media-type="application/xhtml+xml"',
+                        'id="one" href="opening.svg" media-type="image/svg+xml"').replace(
+                        '<itemref idref="two"/>', '').replace('</metadata>',
+                        '<meta property="rendition:layout">pre-paginated</meta></metadata>').encode()
+                archive.writestr(entry, data)
+            archive.writestr('OPS/opening.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="600" '
+                'height="800" viewBox="0 0 600 800"><title>Description</title>'
+                '<text x="25" y="40"><![CDATA[Opening text.]]></text></svg>')
+        path = '/fixtures/fixed-opening-cdata.epub'
+        self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
+        self.server.epub_fixtures[path] = output.getvalue()
+        self.addCleanup(self.server.epub_fixtures.pop, path)
+        page = self.browser.new_page(viewport={'width': 390, 'height': 844})
+        self.addCleanup(page.close)
+        page.add_init_script(shell.BRIDGE)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('(path) => loadEBook({url:location.origin+path, layoutMode:"paginated"})', path)
+        page.evaluate('loadLastPosition({cfi:reader.view.book.sections[0].cfi, stateSettleTimeoutMs:1500})')
+        wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
+        self.assertTrue(page.evaluate("""() => {
+            const doc = reader.view.renderer.getContents().find(content => content.index === 0).doc
+            const node = doc.querySelector('text').firstChild
+            const range = doc.createRange()
+            range.selectNodeContents(node)
+            return doc.contentType === 'image/svg+xml' && node.nodeType === Node.CDATA_SECTION_NODE
+                && range.getBoundingClientRect().width > 0
+                && document.documentElement.dataset.mnbReaderRenderReady === '1'
+        }"""))
 
     def test_geometry_refresh_during_first_display_reaches_publication_boundary(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
@@ -147,6 +185,30 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.assertTrue(page.evaluate("document.body.classList.contains('loading')"))
         self.assertFalse(page.evaluate('reader.hasReachedLoadingDidDisplayBoundary'))
         self.assertNotEqual(page.evaluate('document.documentElement.dataset.mnbReaderRenderReady'), '1')
+
+    def test_plain_title_must_be_visible_before_releasing_cover(self):
+        page = self.open_ready_page()
+        states = page.evaluate("""async () => {
+            const renderer = reader.view.renderer;
+            const doc = renderer.getContents()[0].doc;
+            const title = doc.createElementNS('http://www.w3.org/1999/xhtml', 'p');
+            title.textContent = 'Opening chapter';
+            doc.body.replaceChildren(title);
+            reader.hasSettledInitialPaginatorLayout = true;
+            reader.setLoadingIndicator(true, 'test-title');
+            delete document.documentElement.dataset.mnbReaderRenderReady;
+            const states = [];
+            for (const style of ['visibility:hidden', 'position:absolute;top:-2000px', '']) {
+                title.style.cssText = style;
+                window.manabiInvalidateVisiblePageSegmentSnapshot('font-family-change-child');
+                renderer.dispatchEvent(new CustomEvent('didDisplay'));
+                await displayCompletions.at(-1);
+                states.push([document.body.classList.contains('loading'),
+                    document.documentElement.dataset.mnbReaderRenderReady === '1']);
+            }
+            return states;
+        }""")
+        self.assertEqual(states, [[True, False], [True, False], [False, True]])
 
     def test_geometry_change_at_paint_resamples_visibility(self):
         page = self.open_ready_page()

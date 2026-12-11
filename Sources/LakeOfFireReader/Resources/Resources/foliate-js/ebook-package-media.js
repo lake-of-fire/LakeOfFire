@@ -26,6 +26,7 @@ export const hydratePackageMedia = async ({
     const ownedObjectURLs = new Set();
     let closed = false;
     addPageHideListener?.(() => {
+        if (closed) return;
         closed = true;
         for (const objectURL of ownedObjectURLs) revokeObjectURL(objectURL);
         ownedObjectURLs.clear();
@@ -60,6 +61,9 @@ export const hydratePackageMedia = async ({
         return promise.then(objectURL => objectURL === null ? null : `${objectURL}${fragment}`);
     };
 
+    // A media subtree can be adopted by another document while remaining connected.
+    const isCurrentElement = element => element.isConnected !== false
+        && (!element.ownerDocument || element.ownerDocument === doc);
     const mediaOwner = element => element.matches?.('audio, video')
         ? element : element.closest?.('audio, video')
     const workItems = Array.from(doc.querySelectorAll(mediaSourceSelector), element => {
@@ -86,10 +90,10 @@ export const hydratePackageMedia = async ({
             const objectURL = await objectURLFor(item.sourceURL);
             // A closed/replaced document or explicitly changed media source does
             // not inherit a late response from its former package capability.
-            if (closed || objectURL === null || item.element.isConnected === false
+            if (closed || objectURL === null || !isCurrentElement(item.element)
                 || item.element.src !== item.sourceURL
                 || mediaOwner(item.element) !== item.owningMedia
-                || (item.ownerGroup && (item.owningMedia.isConnected === false
+                || (item.ownerGroup && (!isCurrentElement(item.owningMedia)
                     || item.owningMedia.src !== item.ownerGroup.expectedSource))) return false
             item.element.src = objectURL;
             if (item.ownerGroup) {
@@ -103,10 +107,10 @@ export const hydratePackageMedia = async ({
                 group.remaining--
                 // Confirm that a hydrated source still belongs to the same live owner.
                 if (group.remaining === 0 && !closed
-                    && item.owningMedia.isConnected !== false
+                    && isCurrentElement(item.owningMedia)
                     && item.owningMedia.src === group.expectedSource
                     && Array.from(group.published).some(([element, url]) =>
-                        element.isConnected !== false && element.src === url
+                        isCurrentElement(element) && element.src === url
                         && mediaOwner(element) === item.owningMedia)) {
                     item.owningMedia.load?.()
                 }
@@ -114,8 +118,10 @@ export const hydratePackageMedia = async ({
         }
     }));
 
-    const failure = outcomes.find(outcome => outcome.status === 'rejected');
-    if (failure) throw failure.reason;
+    const failures = outcomes.filter(outcome => outcome.status === 'rejected');
+    if (failures.length === 1) throw failures[0].reason;
+    if (failures.length > 1) throw new AggregateError(
+        failures.map(outcome => outcome.reason), 'Failed to hydrate ebook package media');
     return outcomes.map(outcome => outcome.value);
 };
 

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    computeColumnPageCount,
+    computeNodeLastColumnPage,
+    findLastSubstantiveContentNode,
     lockedPageTurnQueueDecision,
     normalizeSingleMediaPageTarget,
     pageSummaryIsVisiblyBlank,
@@ -199,4 +202,273 @@ test('page-turn movement results preserve uncertainty after attempted motion los
         hasComparablePosition: true,
         finalMetricsAvailable: true,
     }), false)
+})
+
+test('findLastSubstantiveContentNode skips trailing sentinels, whitespace, empty blocks, and invisible nodes', () => {
+    const text = (value, visible = true) => ({ nodeType: 3, nodeValue: value, __visible: visible })
+    const el = (tag, childNodes = [], { hidden = false, visible = true } = {}) => ({
+        nodeType: 1,
+        localName: tag,
+        tagName: tag.toUpperCase(),
+        hidden,
+        childNodes,
+        __visible: visible,
+    })
+
+    const lastRealText = text('最後の文。')
+    const hiddenFootnoteText = text('脚注テキスト', false)
+    const body = el('body', [
+        el('reader-sentinel'),
+        el('p', [lastRealText]),
+        el('p', [el('br')]),
+        el('p', [text('　 \n\t')]),
+        el('aside', [hiddenFootnoteText]),
+        el('script', [text('window.__x = 1')]),
+        el('reader-sentinel'),
+    ])
+
+    const found = findLastSubstantiveContentNode(body, { hasVisibleBox: node => node.__visible === true })
+    assert.equal(found, lastRealText)
+
+    const trailingImage = el('img')
+    const bodyWithMedia = el('body', [
+        el('p', [lastRealText]),
+        el('div', [trailingImage]),
+        el('reader-sentinel'),
+    ])
+    assert.equal(
+        findLastSubstantiveContentNode(bodyWithMedia, { hasVisibleBox: node => node.__visible === true }),
+        trailingImage,
+    )
+
+    const emptyBody = el('body', [el('reader-sentinel'), el('p', [text('   ')]), el('reader-sentinel')])
+    assert.equal(
+        findLastSubstantiveContentNode(emptyBody, { hasVisibleBox: node => node.__visible === true }),
+        null,
+    )
+})
+
+test('findLastSubstantiveContentNode handles picture wrappers, display:contents spans, zero-width trails, and hidden subtrees', () => {
+    const text = (value, visible = true) => ({ nodeType: 3, nodeValue: value, __visible: visible })
+    const el = (tag, childNodes = [], { hidden = false, display = '', visible = true, subtreeHidden = false } = {}) => ({
+        nodeType: 1,
+        localName: tag,
+        tagName: tag.toUpperCase(),
+        hidden,
+        style: display ? { display } : {},
+        childNodes,
+        __visible: visible,
+        __subtreeHidden: subtreeHidden,
+    })
+
+    // <picture> with 0x0 wrapper box still resolves its visible <img> child.
+    const innerImg = el('img', [], { visible: true })
+    const pictureBody = el('body', [
+        el('picture', [el('source'), innerImg], { visible: false }),
+        el('p', [text('\u200B\uFEFF\u00A0　')]),
+        el('reader-sentinel'),
+    ])
+    assert.equal(
+        findLastSubstantiveContentNode(pictureBody, { hasVisibleBox: node => node.__visible === true }),
+        innerImg,
+    )
+
+    // display:contents (<m-s>/<m-c>) wrappers with 0x0 own box still resolve visible text inside,
+    // while CSS-hidden subtrees are skipped without descending into children.
+    let inspectedHiddenChild = false
+    const hiddenChildText = {
+        nodeType: 3,
+        get nodeValue() {
+            inspectedHiddenChild = true
+            return 'hidden footnote'
+        },
+        __visible: false,
+    }
+    const realText = text('本文')
+    const contentsBody = el('body', [
+        el('p', [el('m-s', [el('m-c', [realText], { visible: false })], { visible: false })]),
+        el('aside', [hiddenChildText], { subtreeHidden: true }),
+        el('div', [text('inline hidden')], { display: 'none' }),
+        el('reader-sentinel'),
+    ])
+    assert.equal(
+        findLastSubstantiveContentNode(contentsBody, {
+            hasVisibleBox: node => node.__visible === true,
+            isSubtreeHidden: node => node.__subtreeHidden === true,
+        }),
+        realText,
+    )
+    assert.equal(inspectedHiddenChild, false)
+})
+
+test('computeColumnPageCount absorbs subpixel overshoot without dropping real pages', () => {
+    assert.equal(computeColumnPageCount({ contentSize: 390, pageSize: 390 }), 1)
+    assert.equal(computeColumnPageCount({ contentSize: 390.6, pageSize: 390 }), 1)
+    assert.equal(computeColumnPageCount({ contentSize: 780.9, pageSize: 390 }), 2)
+    assert.equal(computeColumnPageCount({ contentSize: 404, pageSize: 390 }), 2)
+    assert.equal(computeColumnPageCount({ contentSize: 0, pageSize: 390 }), 1)
+})
+
+test('computeColumnPageCount and computeNodeLastColumnPage prevent phantom blank trailing page from vertical hanging-punctuation overhang', () => {
+    // Matches live vertical-rl iPhone measurement: sz=720, gap=12, last text on page 42 (29526..29726),
+    // while an earlier vertical line on page 42 overhangs 11px into the bottom margin (cSize=30245).
+    const lastPage = computeNodeLastColumnPage({
+        rects: [{ left: 72, right: 187, top: 29526, bottom: 29726, width: 115, height: 200 }],
+        rootStart: 0,
+        rootEnd: 720,
+        side: 'height',
+        rtl: false,
+        pageSize: 720,
+        gap: 12,
+    })
+    assert.equal(lastPage, 42)
+    assert.equal(
+        computeColumnPageCount({
+            contentSize: 30245,
+            pageSize: 720,
+            lastSubstantivePage: lastPage,
+            maxTrailingOverhangPx: 48,
+        }),
+        42,
+    )
+
+    // Hanging punctuation on the last text node itself (starts inside page 42, overhangs 11px past 30240).
+    const lastPageWithOverhang = computeNodeLastColumnPage({
+        rects: [{ left: 72, right: 97, top: 29526, bottom: 30251, width: 25, height: 725 }],
+        rootStart: 0,
+        rootEnd: 720,
+        side: 'height',
+        rtl: false,
+        pageSize: 720,
+        gap: 12,
+    })
+    assert.equal(lastPageWithOverhang, 42)
+
+    // Real 1-character text on page 43 must NOT be dropped.
+    const realPage43 = computeNodeLastColumnPage({
+        rects: [{ left: 380, right: 405, top: 30246, bottom: 30271, width: 25, height: 25 }],
+        rootStart: 0,
+        rootEnd: 720,
+        side: 'height',
+        rtl: false,
+        pageSize: 720,
+        gap: 12,
+    })
+    assert.equal(realPage43, 43)
+    assert.equal(
+        computeColumnPageCount({
+            contentSize: 30265,
+            pageSize: 720,
+            lastSubstantivePage: realPage43,
+            maxTrailingOverhangPx: 48,
+        }),
+        43,
+    )
+
+    // Large overshoot beyond overhang tolerance (e.g. floated content) must NOT be dropped.
+    assert.equal(
+        computeColumnPageCount({
+            contentSize: 30400,
+            pageSize: 720,
+            lastSubstantivePage: 42,
+            maxTrailingOverhangPx: 48,
+        }),
+        43,
+    )
+})
+
+test('computeNodeLastColumnPage handles horizontal LTR/RTL, 2-column spreads, vertical-lr, tall rects, and empty rects', () => {
+    // Horizontal-tb LTR 2-column spread (divisor=2, pageSize=1000, gap=20):
+    // Line in right column of spread 1 overhangs 8px past 1000.
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [{ left: 510, right: 1008, top: 40, bottom: 64, width: 498, height: 24 }],
+            rootStart: 0,
+            rootEnd: 1000,
+            side: 'width',
+            rtl: false,
+            pageSize: 1000,
+            gap: 20,
+        }),
+        1,
+    )
+    assert.equal(
+        computeColumnPageCount({
+            contentSize: 1008,
+            pageSize: 1000,
+            lastSubstantivePage: 1,
+            maxTrailingOverhangPx: 48,
+        }),
+        1,
+    )
+    // Text wrapping from spread 1 col 2 into spread 2 col 1 must keep spread 2.
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [
+                { left: 510, right: 990, top: 40, bottom: 64, width: 480, height: 24 },
+                { left: 1010, right: 1060, top: 40, bottom: 64, width: 50, height: 24 },
+            ],
+            rootStart: 0,
+            rootEnd: 1000,
+            side: 'width',
+            rtl: false,
+            pageSize: 1000,
+            gap: 20,
+        }),
+        2,
+    )
+
+    // Horizontal-tb RTL (rootEnd = 390, pages progress leftward into negative X):
+    // Page 2 spans rootEnd - x in [390, 780) => x in (-390, 0].
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [{ left: -395, right: -6, top: 20, bottom: 44, width: 389, height: 24 }],
+            rootStart: 0,
+            rootEnd: 390,
+            side: 'width',
+            rtl: true,
+            pageSize: 390,
+            gap: 12,
+        }),
+        2,
+    )
+    // Real RTL character on page 3 (x = -420..-396 => rootEnd - right = 786).
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [{ left: -420, right: -396, top: 20, bottom: 44, width: 24, height: 24 }],
+            rootStart: 0,
+            rootEnd: 390,
+            side: 'width',
+            rtl: true,
+            pageSize: 390,
+            gap: 12,
+        }),
+        3,
+    )
+
+    // Single-media / tall rect spanning more than 1.15x pageSize falls back to rectEnd.
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [{ left: 0, right: 390, top: 6, bottom: 1500, width: 390, height: 1494 }],
+            rootStart: 0,
+            rootEnd: 720,
+            side: 'height',
+            rtl: false,
+            pageSize: 720,
+            gap: 12,
+        }),
+        3,
+    )
+
+    // Zero-sized, empty, and non-finite inputs safely return null.
+    assert.equal(
+        computeNodeLastColumnPage({
+            rects: [{ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }],
+            side: 'height',
+            pageSize: 720,
+        }),
+        null,
+    )
+    assert.equal(computeNodeLastColumnPage({ rects: [], side: 'width', pageSize: 390 }), null)
+    assert.equal(computeNodeLastColumnPage({ rects: [{ left: 0, right: 10, width: 10, height: 10 }], pageSize: 0 }), null)
 })

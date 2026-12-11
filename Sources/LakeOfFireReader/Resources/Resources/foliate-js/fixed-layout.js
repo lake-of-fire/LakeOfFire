@@ -604,10 +604,11 @@ export class FixedLayout extends HTMLElement {
         }, [{}]).filter(spread => spread.center || spread.left || spread.right)
     }
     get index() {
-        const spread = this.#spreads[this.#index]
-        const section = spread?.center ?? (this.#side === 'left'
+        const spread = this.#spreads?.[this.#index]
+        if (!spread) return -1
+        const section = spread.center ?? (this.#side === 'left'
             ? spread.left ?? spread.right : spread.right ?? spread.left)
-        return this.book.sections.indexOf(section)
+        return this.book?.sections?.indexOf(section) ?? -1
     }
     get currentIndex() {
         return this.index
@@ -623,7 +624,12 @@ export class FixedLayout extends HTMLElement {
         if (typeof relocationID === 'string' && relocationID.length > 0) {
             detail.relocationID = relocationID
         }
+        const container = this.#activeContainer
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
+        // Relocation listeners may have closed the book or replaced the spread.
+        if (!this.#destroyed && this.#activeContainer === container && this.index === detail.index) {
+            this.dispatchEvent(new CustomEvent('didDisplay'))
+        }
     }
     getSpreadOf(section) {
         const spreads = this.#spreads

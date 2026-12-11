@@ -4,6 +4,9 @@ import {
     ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION as MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION,
     LOCKED_PAGE_TURN_DUPLICATE_SUPPRESSION_MS as MANABI_LOCKED_PAGE_TURN_DUPLICATE_SUPPRESSION_MS,
     POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS as MANABI_POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS,
+    computeColumnPageCount as manabiComputeColumnPageCount,
+    computeNodeLastColumnPage as manabiComputeNodeLastColumnPage,
+    findLastSubstantiveContentNode as manabiFindLastSubstantiveContentNode,
     lockedPageTurnQueueDecision as manabiLockedPageTurnQueueDecision,
     normalizeSingleMediaPageTarget as manabiNormalizeSingleMediaPageTarget,
     pageSummaryIsVisiblyBlank as manabiPageSummaryIsVisiblyBlank,
@@ -1464,6 +1467,7 @@ class View {
                     }, 0);
                     if (this._column) {
                         const contentMeasureStartedAt = manabiPerfNow();
+                        const lastSubstantiveRects = this.#syncColumnContentRange(doc)
                         const contentRect = this.#contentRange.getBoundingClientRect()
                         const inlineProgression = this.#usesInlineProgressionForVerticalColumn(contentRect)
                         const side = inlineProgression ? 'width' : defaultSide
@@ -1476,12 +1480,29 @@ class View {
                         const scrollStart = Math.abs(this.container?.[scrollProp] ?? 0)
                         // offset caused by column break at the start of the page
                         // which seem to be supported only by WebKit and only for horizontal writing
-                        const contentStart = this.#vertical ? 0 : (() => {
-                            const rootRect = documentElement.getBoundingClientRect()
-                            return this.#rtl ? rootRect.right - contentRect.right : contentRect.left - rootRect.left
-                        })()
+                        const rootRect = documentElement.getBoundingClientRect()
+                        const contentStart = this.#vertical ? 0 : (
+                            this.#rtl ? rootRect.right - contentRect.right : contentRect.left - rootRect.left
+                        )
                         const contentSize = contentStart + contentRect[side]
-                        const pageCount = Math.ceil(contentSize / this._size)
+                        const gap = Number.isFinite(this.layout?.gap) ? this.layout.gap : 0
+                        const lastSubstantivePage = !inlineProgression && lastSubstantiveRects
+                            ? manabiComputeNodeLastColumnPage({
+                                rects: lastSubstantiveRects,
+                                rootStart: side === 'height' ? rootRect.top : rootRect.left,
+                                rootEnd: rootRect.right,
+                                side,
+                                rtl: this.#rtl,
+                                pageSize: this._size,
+                                gap,
+                            })
+                            : null
+                        const pageCount = manabiComputeColumnPageCount({
+                            contentSize,
+                            pageSize: this._size,
+                            lastSubstantivePage,
+                            maxTrailingOverhangPx: Math.max(gap * 2, 48),
+                        })
                         const expandedSize = pageCount * this._size
                         const remainder = this._size > 0 ? contentSize % this._size : null
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.contentMeasure', contentMeasureStartedAt, {
@@ -1632,6 +1653,67 @@ class View {
     }
     get overlayer() {
         return this.#overlayer
+    }
+    #syncColumnContentRange(doc) {
+        const body = doc?.body
+        if (!body) return null
+        if (typeof body.getBoundingClientRect === 'function') {
+            try {
+                const bodyRect = body.getBoundingClientRect()
+                if (bodyRect && bodyRect.width <= 0 && bodyRect.height <= 0) {
+                    this.#contentRange.selectNodeContents(body)
+                    return null
+                }
+            } catch (_error) {}
+        }
+        let measureRange = null
+        let lastMatchedRect = null
+        const getComputedStyle = typeof doc.defaultView?.getComputedStyle === 'function'
+            ? doc.defaultView.getComputedStyle.bind(doc.defaultView)
+            : null
+        const isSubtreeHidden = node => {
+            try {
+                if (typeof node.getBoundingClientRect !== 'function') return false
+                const rect = node.getBoundingClientRect()
+                if (rect && rect.width === 0 && rect.height === 0 && getComputedStyle) {
+                    return getComputedStyle(node)?.display === 'none'
+                }
+                return false
+            } catch (_error) {
+                return false
+            }
+        }
+        const hasVisibleBox = node => {
+            try {
+                let rect = null
+                if (node.nodeType === 1 && typeof node.getBoundingClientRect === 'function') {
+                    rect = node.getBoundingClientRect()
+                } else if (node.nodeType === 3 && typeof doc.createRange === 'function') {
+                    if (!measureRange) measureRange = doc.createRange()
+                    measureRange.selectNode(node)
+                    rect = measureRange.getBoundingClientRect()
+                }
+                if (rect && (rect.width > 0 || rect.height > 0)) {
+                    lastMatchedRect = rect
+                    return true
+                }
+                return false
+            } catch (_error) {
+                return false
+            }
+        }
+        const lastSubstantiveNode = manabiFindLastSubstantiveContentNode(body, { hasVisibleBox, isSubtreeHidden })
+        if (lastSubstantiveNode) {
+            try {
+                this.#contentRange.setStart(body, 0)
+                this.#contentRange.setEndAfter(lastSubstantiveNode)
+                const target = lastSubstantiveNode.nodeType === 3 ? measureRange : lastSubstantiveNode
+                const rects = target.getClientRects?.()
+                return rects?.length ? rects : [lastMatchedRect]
+            } catch (_error) {}
+        }
+        this.#contentRange.selectNodeContents(body)
+        return null
     }
     #usesInlineProgressionForVerticalColumn(contentRect) {
         if (!this.#vertical || !this._column) return false

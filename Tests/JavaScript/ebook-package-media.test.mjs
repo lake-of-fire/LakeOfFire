@@ -44,7 +44,10 @@ test('media hydration coalesces fetches and retains fragments', async () => {
             createdBlobs.push(blob);
             return 'blob:fixture';
         },
-        revokeObjectURL: url => revokedBlobs.push(url),
+        revokeObjectURL: url => {
+            revokedBlobs.push(url);
+            if (revokedBlobs.length === 1) pageHideListener();
+        },
         addPageHideListener: listener => { pageHideListener = listener; },
     });
 
@@ -297,3 +300,34 @@ for (const change of ['owner-source', 'owner-detach', 'source-move', 'source-rep
         assert.equal(second.src, expectedSource)
     })
 }
+
+test('a connected media subtree adopted by another document rejects its old response', async () => {
+    const audio = makeElement(sessionURL('voice.m4a'));
+    const originalDocument = { querySelectorAll: () => [audio] };
+    audio.ownerDocument = originalDocument;
+    audio.isConnected = true;
+    let loads = 0;
+    audio.load = () => { loads += 1; };
+    const result = hydratePackageMedia({
+        document: originalDocument,
+        fetch: async () => ({ ok: true, blob: async () => ({}) }),
+        createObjectURL: () => 'blob:outgoing',
+    });
+    audio.ownerDocument = {};
+    assert.deepEqual(await result, [false]);
+    assert.equal(audio.src, sessionURL('voice.m4a'));
+    assert.equal(loads, 0);
+});
+
+test('independent media failures retain both causes in source order', async () => {
+    const media = ['one.m4a', 'two.m4a'].map(name => makeElement(packageURL(name)));
+    const errors = media.map(item => new Error(item.src));
+    await assert.rejects(hydratePackageMedia({
+        document: { querySelectorAll: () => media },
+        fetch: async url => { throw errors[media.findIndex(item => item.src === url)]; },
+    }), error => {
+        assert.ok(error instanceof AggregateError);
+        assert.deepEqual(error.errors, errors);
+        return true;
+    });
+});
