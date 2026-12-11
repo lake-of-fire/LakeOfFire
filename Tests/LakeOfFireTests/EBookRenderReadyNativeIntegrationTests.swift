@@ -37,7 +37,7 @@ final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
 #endif
     }
     @MainActor
-    private final class Fixture: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
+    final class Fixture: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
         let loaded: XCTestExpectation
         let pending: XCTestExpectation
         let ready: XCTestExpectation
@@ -157,58 +157,6 @@ final class EBookRenderReadyNativeIntegrationTests: XCTestCase {
         await fulfillment(of: [loaded, ready], timeout: 10)
         XCTAssertEqual(fixture.readyBody?["reason"] as? String, "initial")
         XCTAssertEqual(fixture.readyBody?["hasReaderRenderReady"] as? Bool, true)
-    }
-
-    @MainActor
-    func testInitializationAwaitsTheRequestedRendererAndRejectsSupersededLoads() async throws {
-        let loaded = expectation(description: "EPUB viewer loaded")
-        let fixture = Fixture(loaded: loaded, pending: loaded, ready: loaded)
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(fixture, forURLScheme: "ebook")
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = fixture
-        let closeHost = try Self.mountWebView(webView)
-        defer {
-            webView.stopLoading()
-            webView.navigationDelegate = nil
-            closeHost()
-        }
-        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/fixture.epub"))
-        webView.load(URLRequest(url: url))
-        await fulfillment(of: [loaded], timeout: 10)
-
-        // Exercise the production host script with an asynchronous renderer.
-        // Even a same-package reopen can supersede the original load.
-        _ = try await webView.evaluateJavaScript("""
-            window.loadEBook = async ({url, packageSessionID, initialRestore}) => {
-                window.manabiLoadEBookReady = false;
-                window.manabiLoadEBookToken = 1;
-                await new Promise(resolve => setTimeout(resolve, 0));
-                const mode = initialRestore.mode;
-                if (mode === 'replaced') window.manabiLoadEBookToken++;
-                window.manabiLoadEBookURL = mode === 'otherBook' ? url + '.other' : url;
-                window.manabiLoadEBookPackageSessionID = mode === 'otherLease' ? null : packageSessionID;
-                window.manabiLoadEBookReady = mode !== 'unready';
-                return {superseded: mode === 'superseded'};
-            };
-            true;
-            """)
-        for mode in ["ready", "replaced", "otherBook", "otherLease", "unready", "superseded"] {
-            let ready = try await webView.callAsyncJavaScript(
-                ReaderEBookInitialization.loadViewerScript,
-                arguments: [
-                    "url": url.absoluteString,
-                    "packageSessionID": UUID().uuidString.lowercased(),
-                    "layoutMode": "paginated",
-                    "initialRestore": ["mode": mode],
-                    "readerPresentationState": [String: String](),
-                ],
-                in: nil,
-                contentWorld: .page
-            )
-            XCTAssertEqual(ready as? Bool, mode == "ready", mode)
-        }
     }
 
     func testEBookReadinessRequiresExactDocumentReceiptAndSelectedBook() {
