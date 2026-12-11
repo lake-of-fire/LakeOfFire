@@ -1544,46 +1544,6 @@ test('terminal unavailability supersedes an identical transient page invalidatio
     assert.equal(f.packets.at(-1).reason, 'sync-empty:invalidation:renderer.relocate')
 })
 
-test('chapter Mark materializes the lazy sidecar, deduplicates aliases and never advances', async t => {
-    const f = fixture(), book = bookRuntimeFixture(f)
-    t.after(() => book.runtime.close())
-    const entries = [
-        { i: 'a', sid: 'stable-a', sentenceID: 'first', s: '猫' },
-        { i: 'b', sid: 'stable-b', sentenceID: 'second', s: '犬' },
-    ]
-    const byID = new Map([['a', 1], ['stable-a', 1], ['b', 2]])
-    byID.get = id => entries[Map.prototype.get.call(byID, id) - 1]
-    const membership = new Map([['first', ['a']], ['second', ['b']]])
-    Object.assign(f.context, {
-        visibleMarkReadSidecarSelection, nativeMarkReadCommandMessage,
-        segmentMetadataBootstrap: () => ({ byID, segments: [], segmentIDsBySentenceID: membership }),
-        segmentEntryIDsForMetadata: () => [],
-    })
-    f.reader.nativeMarkReadRequestCoordinator.request = async request => {
-        f.requests.push(request)
-        return { success: true, nativeResult: { stateSnapshotSequence: 2 }, context: request.context }
-    }
-    const mark = account => f.reader.markCurrentChapterAsRead('chapter', account)
-    assert.equal(await mark('1:1'), false, 'missing native fingerprint')
-    f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
-    assert.equal(await mark('0:1'), false, 'different account')
-    membership.delete('first')
-    assert.equal(await mark('1:1'), false, 'incomplete sidecar membership')
-    assert.equal(f.requests.length, 0)
-    membership.set('first', ['a'])
-    const pending = mark('1:1')
-    assert.equal(await mark('1:1'), false, 'second confirmation while the command is in flight')
-    assert.equal(await pending, true)
-    assert.equal(f.requests.length, 1)
-    const { message } = f.requests[0]
-    assert.equal(message.nativeSidecarContentFingerprint, 'verified')
-    assert.equal(message.manualReadOriginAccountPresentation, '1:1')
-    assert.deepEqual(Array.from(message.stableSegmentIDs), ['stable-a', 'stable-b'])
-    assert.deepEqual(Array.from(message.sentenceIdentifiers), ['first', 'second'])
-    assert.deepEqual(f.moves, [])
-    assert.equal(f.reader.optimisticReadSegmentIdentifiers.size, 0)
-})
-
 for (const interruption of ['none', 'expired', 'retired', 'retired before reply', 'replaced account']) {
     test('contextual Unmark after native Mark with ' + interruption, async t => {
         const f = fixture(), book = bookRuntimeFixture(f)

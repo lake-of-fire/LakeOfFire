@@ -5568,7 +5568,6 @@ class Reader {
     #confirmedTurnAwaitingChapter = null;
     #recentPageMarkUndoOffer = null;
     #retiredPageMarkSequence = 0;
-    #pendingChapterMark = null;
     get isClosed() {
         return this.#closed;
     }
@@ -6800,13 +6799,6 @@ class Reader {
                 source, originAccountPresentation
             );
         });
-        this.#bindGlobal(window, 'manabi_markCurrentChapterAsRead', async (
-            source = 'native', originAccountPresentation = null
-        ) => {
-            return await this.markCurrentChapterAsRead(
-                source, originAccountPresentation
-            );
-        });
         this.#bindGlobal(window, 'manabiRetireRecentPageMarkUndoPresentation', (cutoffSequence = null) => {
             this.#retireRecentPageMarkUndoOfferIfAtOrBefore(cutoffSequence);
         });
@@ -7771,79 +7763,6 @@ class Reader {
         return result.success
             ? (payload.segments.length || payload.sentenceIdentifiers.length)
             : 0;
-    }
-    #currentChapterMarkPayload(doc) {
-        const fingerprint = doc.body?.dataset?.mnbNativeSidecarContentFingerprint;
-        if (typeof fingerprint !== 'string' || !fingerprint) return null;
-        const bootstrap = segmentMetadataBootstrap(doc);
-        // The lazy index stores tuple offsets until get() materializes each
-        // segment. Snapshot its keys first because get() also adds stable aliases.
-        const metadata = visibleMarkReadSidecarSelection({
-            visibleSegmentIdentifiers: Array.from(bootstrap.byID.keys()),
-            metadataByID: bootstrap.byID,
-            segmentIDsBySentenceID: bootstrap.segmentIDsBySentenceID,
-        });
-        if (!metadata?.length) return null;
-        // Use native sentence membership even for text outside the current
-        // viewport. The native command reconstructs durable facts by subject ID.
-        const segments = metadata.map(item => ({
-            stableSegmentID: item.sid,
-            sentenceIdentifier: item.sentenceID,
-            jmdictEntryIds: segmentEntryIDsForMetadata(item, 'jmdict'),
-            jmnedictEntryIds: segmentEntryIDsForMetadata(item, 'jmnedict'),
-            searchString: item.s || item.ns || item.x || '',
-        }));
-        return {
-            stableIdentityVersion: stableEbookSegmentIdentityVersion,
-            nativeSidecarContentFingerprint: fingerprint,
-            segments,
-            sentenceIdentifiers: Array.from(new Set(metadata.map(item => item.sentenceID))),
-        };
-    }
-    async markCurrentChapterAsRead(
-        source = 'native-chapter-mark', originAccountPresentation = null
-    ) {
-        if (this.#pendingChapterMark === this.#lifecycleGeneration) return false;
-        this.#retireMarkReadAdvance();
-        const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
-        const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
-        if (this.#closed || globalThis.reader !== this) return false;
-        const runtime = this.bookReadingRuntime;
-        if (this.bookEndcap?.visible || !runtime?.state.ready) return reject('chapterStateUnavailable');
-        if (originAccountPresentation !== null) {
-            if (typeof originAccountPresentation !== 'string'
-                || this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
-                return reject('staleAccount');
-            }
-        }
-        const producerOwner = this.#captureProducerEvidence();
-        if (!producerOwner) return reject('producerUnavailable');
-        const doc = this.#currentPageTrackingDocument();
-        if (!doc) return reject('visiblePageUnavailable');
-        const bookEvent = runtime.captureEvent(doc);
-        if (!bookEvent) return reject('staleChapterPass');
-        const owner = this.#markReadOwner({ document: doc, bookReadingScope: bookEvent.scope });
-        const payload = this.#currentChapterMarkPayload(doc);
-        if (!payload) return reject('emptyPayload');
-        if (!this.#isMarkReadOwnerCurrent(owner) || !runtime.isEventCurrent(bookEvent)
-            || diagnosticGeneration !== this.#markReadDiagnosticGeneration) return reject('staleChapterPass');
-        if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
-        const generation = this.#lifecycleGeneration;
-        this.#pendingChapterMark = generation;
-        try {
-            const result = await this.#submitMarkReadPayload(payload, {
-                sectionID: `ebook-chapter-mark:${generation}`,
-                owner,
-                reason: 'native-chapter-mark-read-committed',
-                refreshCommittedVisibleState: true,
-                producerOwner,
-                originAccountPresentation,
-                diagnosticGeneration,
-            });
-            return result.success === true;
-        } finally {
-            if (this.#pendingChapterMark === generation) this.#pendingChapterMark = null;
-        }
     }
     async #markPageClusterAsRead(
         stateID, producerOwner = null, bookEvent = null,
