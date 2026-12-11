@@ -13,6 +13,7 @@ export class BookEndcap {
     #destroyed = false
     #generation = 0
     #admissionRevision = 0
+    #externalBusy = false
     #busy = false
     #finished = false
     // One visit owns both visibility and the accessibility state it restores.
@@ -31,13 +32,15 @@ export class BookEndcap {
         this.onChange = onChange
         this.element = document.createElement('section')
         this.element.className = 'manabi-book-endcap'
+        this.element.setAttribute('dir', 'ltr')
+        this.element.setAttribute('lang', 'en')
         this.element.setAttribute('aria-label', 'End of Book')
         this.element.hidden = true
         // Only constant app-owned text goes into this page, never book markup.
         this.element.innerHTML = `
             <div class="manabi-book-endcap-content">
                 <h1 tabindex="-1">End of Book</h1>
-                <p class="manabi-book-endcap-description">Your reading history and skipped sections will stay unchanged.</p>
+                <p class="manabi-book-endcap-description">Choose how to finish this book.</p>
                 <button type="button" class="manabi-book-endcap-action">Finish Book</button>
                 <p class="manabi-book-endcap-error" role="alert" hidden></p>
             </div>`
@@ -57,7 +60,7 @@ export class BookEndcap {
     }
 
     get visible() { return this.#visibility.visible }
-    get busy() { return this.#busy }
+    get busy() { return this.#busy || this.#externalBusy }
     get finished() { return this.#finished }
 
     enter() {
@@ -122,9 +125,17 @@ export class BookEndcap {
     accountDidChange() {
         if (this.#destroyed) return
         this.#generation += 1
-        this.#busy = false; this.#ready = false; this.#finished = false; this.#recovery = null
+        this.#externalBusy = false; this.#busy = false; this.#ready = false; this.#finished = false; this.#recovery = null
         this.#message = null
         this.#render()
+    }
+
+    setExternalBusy(busy, message = null) {
+        if (this.#destroyed) return false
+        this.#externalBusy = busy === true
+        this.#message = typeof message === 'string' && message ? message : null
+        this.#render()
+        return true
     }
 
     setReady(ready) {
@@ -144,13 +155,13 @@ export class BookEndcap {
     }
 
     async activate() {
-        if (this.#destroyed || !this.#visibility.visible || this.#busy || (!this.#ready && !this.#recovery)) return false
+        if (this.#destroyed || !this.#visibility.visible || this.busy || (!this.#ready && !this.#recovery)) return false
         const generation = this.#generation, finished = this.#finished
         const recovery = this.#recovery, visit = this.#visibility
         const admissionRevision = this.#admissionRevision
         const action = recovery?.action || (finished ? 'startBookOver' : 'finishBook')
         const isCurrent = () => !this.#destroyed && generation === this.#generation
-        const mayDispatch = () => isCurrent() && this.#busy && this.#visibility === visit
+        const mayDispatch = () => isCurrent() && this.#busy && !this.#externalBusy && this.#visibility === visit
             && this.#recovery === recovery && (recovery !== null
                 || (this.#admissionRevision === admissionRevision && this.#ready && this.#finished === finished))
         this.#busy = true
@@ -233,8 +244,8 @@ export class BookEndcap {
             () => { this.button.textContent = this.#recovery
                 ? (this.#recovery.kind === 'navigate' ? 'Go to Beginning' : 'Check Status')
                 : this.#finished ? 'Start Book Over' : 'Finish Book' },
-            () => { this.button.disabled = this.#busy || (!this.#ready && !this.#recovery) },
-            () => this.element.setAttribute('aria-busy', String(this.#busy)),
+            () => { this.button.disabled = this.busy || (!this.#ready && !this.#recovery) },
+            () => this.element.setAttribute('aria-busy', String(this.busy)),
             () => { this.error.hidden = this.#message === null },
             () => { if (this.#message !== null) this.error.textContent = this.#message },
         ]) {

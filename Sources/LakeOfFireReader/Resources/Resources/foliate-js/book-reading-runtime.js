@@ -192,8 +192,24 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         // a retired receipt, and mutating its defensive copy cannot retarget it.
         return ownsReceipt() && receipt.key === key && key === selectedKey
     }
+    const requestEndcapAction = action => {
+        if (action !== 'finishBook') return bridge.perform(action)
+        // Finishing requires native confirmation. Never dispatch a direct
+        // mutation when the confirmation handler is unavailable.
+        const handler = handlers.ebookFinishBookRequest
+        if (typeof handler?.postMessage !== 'function') {
+            throw new Error('Finish Book is unavailable. Reopen the book and try again.')
+        }
+        const context = state.captureContext()
+        if (!context.isEndPage || !endcap.visible || closed || reader.view !== view) {
+            throw new Error('The book changed. Return to the end of the book and try again.')
+        }
+        handler.postMessage({ topWindowURL: window.location.href, documentStartedAtMs, context })
+        // Only a subsequent native state publication can change Finished.
+        return { ok: true }
+    }
     endcap = new BookEndcap({ document, host: document.getElementById('reader-stage'), publication: view,
-        performAction: action => bridge.perform(action), recoverAction: recovery => bridge.recover(recovery),
+        performAction: requestEndcapAction, recoverAction: recovery => bridge.recover(recovery),
         onChange: visible => {
             if (closed) return
             updateLocation()

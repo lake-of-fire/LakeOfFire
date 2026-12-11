@@ -14187,6 +14187,9 @@ announceEbookViewerInitialized(window)
 window.manabi_bookActionDidComplete = (requestID, result) =>
     globalThis.reader?.bookActionBridge?.acknowledge(requestID, result) ?? false;
 
+window.manabi_setBookEndcapBusy = (busy, message = null) =>
+    globalThis.reader?.bookEndcap?.setExternalBusy(busy, message) ?? false;
+
 window.manabi_bookAccountPresentationDidChange = stamp =>
     globalThis.reader?.bookReadingRuntime?.accountDidChange(stamp) ?? false;
 window.manabi_refreshBookReadingState = () => globalThis.reader?.bookReadingRuntime?.state.refresh() ?? false;

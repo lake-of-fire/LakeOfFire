@@ -57,7 +57,7 @@ function fixture({ onInvalidate = () => {} } = {}) {
         });
     };
     runtime.updateLocation();
-    return {runtime,reader,view,renderer,a,b,moves,requests,publish,projections};
+    return {runtime,reader,view,renderer,a,b,moves,requests,publish,projections,handlers:window.webkit.messageHandlers};
 }
 
 function nativeRecoveryHarness(f) {
@@ -525,3 +525,34 @@ for (const [name,crypto] of [['missing entropy',{}],['throwing entropy',{getRand
     });
 }
 
+
+test('finish requests native confirmation and waits for ordered state', async t => {
+    const f = fixture()
+    t.after(() => f.runtime.close())
+    const cap = f.runtime.endcap
+    const requests = [], mutations = []
+    f.handlers.ebookBookAction.postMessage = payload => mutations.push(payload)
+    cap.enter()
+    assert.equal(f.publish(1), true)
+    assert.equal(await cap.activate(), false)
+    assert.deepEqual(mutations, [])
+    f.handlers.ebookFinishBookRequest = { postMessage: payload => requests.push(payload) }
+    assert.equal(await cap.activate(), true)
+    assert.deepEqual(requests, [{
+        topWindowURL: 'ebook://ebook/load/book.epub', documentStartedAtMs: 1,
+        context: f.runtime.state.captureContext(),
+    }])
+    assert.equal(cap.finished, false)
+    cap.setExternalBusy(true)
+    assert.equal(cap.button.disabled, true)
+    assert.equal(await cap.activate(), false)
+    assert.equal(requests.length, 1)
+    cap.setExternalBusy(false, 'Try again')
+    assert.equal(cap.error.textContent, 'Try again')
+    assert.equal(cap.button.disabled, false)
+    cap.setExternalBusy(true)
+    cap.accountDidChange()
+    assert.equal(cap.busy, false)
+    assert.equal(cap.button.disabled, true)
+    assert.deepEqual(mutations, [])
+})
