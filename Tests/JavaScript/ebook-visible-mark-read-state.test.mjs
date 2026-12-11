@@ -124,3 +124,17 @@ test('withdrawn sentence support restores Mark Read on the next native projectio
     assert.equal(unmarked.hasAnyMarkedReadContent, false)
     assert.equal(unmarked.payload.segments.length, 1)
 })
+
+test('a partially read page submits only uncovered sidecar segments', () => {
+    for (const [progress, expected] of [
+        [{ readSegmentIdentifiers: [nameA.i] }, [nameB.sid, word.sid]],
+        [{ readSegmentIdentifiers: [word.sid] }, [nameA.sid, nameB.sid]],
+        [{ sentenceIdentifiersRead: ['sentence-name'] }, [word.sid]],
+    ]) {
+        const state = page([nameA, nameB, word], progress)
+        assert.equal(state.isRead, false)
+        assert.equal(state.unreadVisibleSegmentCount, expected.length)
+        assert.deepEqual(Array.from(state.payload.segments, segment => segment.stableSegmentID), expected)
+        assert.equal(state.payload.sentenceIdentifiers.length, 0)
+    }
+})

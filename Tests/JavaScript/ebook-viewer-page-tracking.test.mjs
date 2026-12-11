@@ -113,6 +113,8 @@ function fixture({ realCoordinator = false, onControl } = {}) {
     } }
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
+        testGoTo(detail) { this.#onGoTo({ detail }) }
+        testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
         testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
         testRunPageTurn(prepare) {
@@ -1346,4 +1348,52 @@ test('grabbing native progress scrub without movement revokes old Mark movement 
     const afterBegin = captureVisibleMarkReadNavigation(f.doc)
     assert.equal(f.context.manabiBeginReaderProgressScrub(), true)
     assert.equal(afterBegin(), true, 'A duplicate begin does not become a new navigation intent')
+})
+
+test('same-page progress refresh keeps the displayed marker but a tap hydrates fresh subjects', async () => {
+    const f = fixture()
+    f.seedPage('previous-projection', true)
+    const posted = f.packets.length
+    f.reader.applyBookReadingProgress({ readSegmentIdentifiers: [] })
+    assert.equal(f.packets.length, posted)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    f.installPage('fresh-projection')
+    await f.reader.markVisiblePageAsRead()
+    assert.equal(f.requests.length, 1)
+    assert.deepEqual(Array.from(f.requests[0].message.stableSegmentIDs), ['fresh-projection-segment'])
+})
+
+test('a displayed marker cannot authorize a shell tap after its progress generation expired', async () => {
+    const f = fixture()
+    f.seedPage('outdated')
+    f.reader.applyBookReadingProgress({ readSegmentIdentifiers: ['outdated-segment'] })
+    assert.equal(await f.reader.testMarkCluster(), false)
+    assert.equal(f.requests.length, 0)
+})
+
+test('endcap hides the last read page marker and relinquishes page controls', () => {
+    const f = fixture()
+    f.seedPage('last-page', true)
+    f.reader.bookEndcap = { visible: true }
+    f.reader.testRender('book-endcap')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+    assert.equal(f.packets.at(-1).available, false)
+})
+
+test('a failed chapter load releases its own cover without clearing a same-index successor', () => {
+    const f = fixture()
+    const loading = [], frames = []
+    f.context.requestAnimationFrame = callback => { frames.push(callback); return frames.length }
+    f.context.requestLookupCloseForPageMotion = () => {}
+    f.reader.setLoadingIndicator = (visible, reason, options) => loading.push({ visible, reason, options })
+    const first = { index: 2, willLoadNewIndex: true }
+    const replacement = { ...first }
+    f.reader.testGoTo(first)
+    f.reader.testGoToFailed({ navigation: first, reason: 'rendererNavigationSuperseded' })
+    f.reader.testGoTo(replacement)
+    frames.forEach(callback => callback())
+    assert.deepEqual(loading.map(event => event.visible), [true, true])
+    f.reader.testGoToFailed({ navigation: replacement, reason: 'chapter unavailable' })
+    assert.deepEqual(loading.map(event => event.visible), [true, true, false])
+    assert.equal(loading.at(-1).options.terminal, true)
 })

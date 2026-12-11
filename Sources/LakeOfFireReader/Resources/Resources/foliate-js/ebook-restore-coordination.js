@@ -1,3 +1,46 @@
+// WebKit can finish the viewer module before the native document binding is
+// available. Retry only the receipt, never the load or the restore transaction.
+export const announceEbookViewerInitialized = host => {
+    const delays = [250, 600, 1200, 2500]
+    let timer = null
+    let stopped = false
+    const stop = () => {
+        stopped = true
+        if (timer !== null) host.clearTimeout(timer)
+        timer = null
+        return true
+    }
+    host.manabiMarkEbookViewerInitializedAck = stop
+    host.addEventListener('pagehide', stop, { once: true })
+    const announce = attempt => {
+        if (stopped) return
+        try {
+            host.webkit?.messageHandlers?.ebookViewerInitialized?.postMessage(
+                attempt === 0 ? {} : { isRetry: true }
+            )
+        } catch {
+            // A detached bridge can throw while a replacement is attaching.
+        }
+        if (!stopped && attempt < delays.length) {
+            timer = host.setTimeout(() => announce(attempt + 1), delays[attempt])
+        }
+    }
+    announce(0)
+}
+
+// A terminal restore may have visible content but no further didDisplay event.
+// Give an in-flight navigation a bounded opportunity to finish. A replacement
+// owns its own cover and must not be cleared by the old frame callback.
+export const finishRestoreAfterPaint = ({ isCurrent, navigationInFlight, requestFrame, clear }) => {
+    const afterFrame = remaining => requestFrame(() => {
+        if (!isCurrent()) return
+        if (!navigationInFlight()) clear({ paintCommitted: true })
+        else if (remaining === 0) clear({ terminal: true })
+        else afterFrame(remaining - 1)
+    })
+    afterFrame(8)
+}
+
 const RESTORE_LOCATOR_PREFIX = 'mnb-loc-v1:'
 
 export const makeSyntheticRestoreLocator = ({ sectionIndex, localSectionIndex, rendererTotal }) => {

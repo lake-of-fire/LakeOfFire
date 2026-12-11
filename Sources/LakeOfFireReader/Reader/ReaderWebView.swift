@@ -409,6 +409,7 @@ public struct ReaderWebView: View {
     let lightModeTheme: LightModeTheme
     let darkModeTheme: DarkModeTheme
     
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
     @State private var ebookURLSchemeHandler = EbookURLSchemeHandler()
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
@@ -444,24 +445,6 @@ public struct ReaderWebView: View {
         )
     }
 
-    private var ebookSchemeBindingState: String {
-        [
-            "dependencyRevision=\(readerModeViewModel.processingDependencyRevision)",
-            readerModeViewModel.ebookProcessedTextCacheReader != nil ? "cacheReader=1" : "cacheReader=0",
-            readerModeViewModel.ebookProcessedTextCacheWriter != nil ? "cacheWriter=1" : "cacheWriter=0",
-            readerModeViewModel.ebookProcessingVariantProvider != nil ? "processingVariant=1" : "processingVariant=0",
-            readerModeViewModel.ebookSectionPresentationProvider != nil ? "presentation=1" : "presentation=0",
-            readerModeViewModel.processReadabilityContent != nil ? "readability=1" : "readability=0",
-            readerModeViewModel.processHTMLDocument != nil ? "htmlDocument=1" : "htmlDocument=0",
-            readerModeViewModel.processHTMLBytes != nil ? "htmlBytes=1" : "htmlBytes=0",
-            readerModeViewModel.processHTML != nil ? "html=1" : "html=0",
-            readerModeViewModel.sharedFontCSSBase64 == nil ? "fontCSS=0" : "fontCSS=1",
-            readerModeViewModel.sharedFontCSSBase64Provider == nil ? "fontCSSProvider=0" : "fontCSSProvider=1",
-            readerModeViewModel.sharedReaderFontAsset == nil ? "fontAsset=0" : "fontAsset=1",
-        ]
-        .joined(separator: " ")
-    }
-    
     public init(
         persistentWebViewID: String? = nil,
         obscuredInsets: EdgeInsets?,
@@ -506,9 +489,27 @@ public struct ReaderWebView: View {
         self.darkModeTheme = darkModeTheme
     }
 
+    /// The first scheme request may arrive before SwiftUI starts view tasks.
+    /// Install the environment's actual file manager and processing callbacks
+    /// together before WebKit can request the viewer or its first chapter.
+    @MainActor
     private func configuredEBookURLSchemeHandler() -> EbookURLSchemeHandler {
         let handler = ebookURLSchemeHandler
         handler.packageSessions = readerEBookPackageSessions ?? defaultEBookPackageSessions
+        handler.readerFileManager = readerFileManager
+        handler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
+        handler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
+        handler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
+        handler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
+        handler.ebookTextProcessor = ebookTextProcessor
+        handler.processReadabilityContent = readerModeViewModel.processReadabilityContent
+        handler.processHTMLDocument = readerModeViewModel.processHTMLDocument
+        handler.processHTMLBytes = readerModeViewModel.processHTMLBytes
+        handler.processHTML = readerModeViewModel.processHTML
+        handler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
+        handler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
+        handler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
+        readerFileURLSchemeHandler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
         return handler
     }
 
@@ -542,26 +543,12 @@ public struct ReaderWebView: View {
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
             callbackRelay: callbackRelay
         )
-        .task(id: ebookSchemeBindingState) { @MainActor in
+        .task(id: ObjectIdentifier(navigator)) { @MainActor in
             navigator.shouldLoadFallbackOnAttach = false
             navigator.attachFallbackDelayNanoseconds = 700_000_000
-            ebookURLSchemeHandler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
-            ebookURLSchemeHandler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
-            ebookURLSchemeHandler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
-            ebookURLSchemeHandler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
-            ebookURLSchemeHandler.ebookTextProcessor = ebookTextProcessor
-            ebookURLSchemeHandler.processReadabilityContent = readerModeViewModel.processReadabilityContent
-            ebookURLSchemeHandler.processHTMLDocument = readerModeViewModel.processHTMLDocument
-            ebookURLSchemeHandler.processHTMLBytes = readerModeViewModel.processHTMLBytes
-            ebookURLSchemeHandler.processHTML = readerModeViewModel.processHTML
-            ebookURLSchemeHandler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
-            ebookURLSchemeHandler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
-            ebookURLSchemeHandler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
-            readerFileURLSchemeHandler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
         }
         .readerFileManagerSetup { readerFileManager in
             readerFileURLSchemeHandler.readerFileManager = readerFileManager
-            ebookURLSchemeHandler.readerFileManager = readerFileManager
         }
         .onDisappear {
             navigationTaskManager.cancelNavigationWork()

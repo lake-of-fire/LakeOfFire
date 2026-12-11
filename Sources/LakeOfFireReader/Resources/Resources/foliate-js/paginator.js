@@ -5553,20 +5553,14 @@ export class Paginator extends HTMLElement {
             anchorKind,
             select: !!select,
         });
+        let navigation = null
         try {
             this.#requireNavigationCurrent(navigationOwner, lifecycleGeneration)
             if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select) {
                 return false
             }
-            this.dispatchEvent(new CustomEvent('goTo', {
-                detail: {
-                    willLoadNewIndex: willLoadNewIndex,
-                    index,
-                    currentIndex,
-                    anchorKind,
-                    select: !!select,
-                },
-            }))
+            navigation = { willLoadNewIndex, index, currentIndex, anchorKind, select: !!select }
+            this.dispatchEvent(new CustomEvent('goTo', { detail: navigation }))
             if (!willLoadNewIndex) {
                 await this.#display({
                     index,
@@ -5711,6 +5705,15 @@ export class Paginator extends HTMLElement {
                 )
             }
             return true
+        } catch (error) {
+            // No display is guaranteed after a rejected chapter load. Pair the
+            // failure with its exact start, even across same-index retries.
+            if (navigation) {
+                this.dispatchEvent(new CustomEvent('goToFailed', {
+                    detail: { navigation, reason: error?.reason ?? error?.message ?? String(error) },
+                }))
+            }
+            throw error
         } finally {
             if (shouldLogReaderLoad) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.goTo.finish', {

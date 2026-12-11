@@ -769,3 +769,26 @@ test('an admitted physical turn invalidates an older deferred past-content corre
         paginator.destroy()
     }
 })
+
+test('a rejected chapter load retires only its own dispatched navigation and propagates the error', async () => {
+    const paginator = new Paginator()
+    const failure = new Error('chapter unavailable')
+    paginator.sections = [{ id: 'broken.xhtml', linear: 'yes', load: async () => { throw failure }, unload() {} }]
+    const starts = [], failures = []
+    paginator.addEventListener('goTo', event => starts.push(event.detail))
+    paginator.addEventListener('goToFailed', event => failures.push(event.detail))
+    try {
+        assert.equal(await paginator.goTo({ index: -1 }), false)
+        assert.equal(failures.length, 0)
+        for (let attempt = 0; attempt < 2; attempt++) {
+            await assert.rejects(paginator.goTo({ index: 0 }), error => error === failure)
+            assert.equal(failures.length, attempt + 1)
+            assert.equal(failures[attempt].navigation, starts[attempt])
+            assert.equal(failures[attempt].reason, 'chapter unavailable')
+            assert.equal(paginator.navigationInFlight, false)
+        }
+        assert.notEqual(starts[0], starts[1])
+    } finally {
+        paginator.destroy()
+    }
+})

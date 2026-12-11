@@ -54,6 +54,9 @@ final class ReaderEBookInitializationTests: XCTestCase {
         var prepared: String? = "native-session"
         var fraction: Double? = 0
         var publication: (String?, Double?)?
+        var completions = [Result<Void, any Error>]()
+        var isCurrentAttempt: () -> Bool = { true }
+        var failureAfterPause: Stage?
 
         private func record(_ stage: Stage, _ binding: Binding) throws {
             effects.append(stage)
@@ -65,6 +68,7 @@ final class ReaderEBookInitializationTests: XCTestCase {
             try record(stage, binding)
             if let (pausedStage, gate) = pause, stage == pausedStage {
                 await gate.wait()
+                if failureAfterPause == stage { throw InjectedError.failed }
             }
         }
 
@@ -72,6 +76,7 @@ final class ReaderEBookInitializationTests: XCTestCase {
             try await ReaderEBookInitialization.perform(
                 receiptBinding: receipt,
                 currentBinding: { self.current },
+                isCurrentAttempt: isCurrentAttempt,
                 registerFrame: { try self.record(.register, $0) },
                 acknowledge: { try await self.recordAsync(.acknowledge, $0) },
                 prepare: {
@@ -85,7 +90,8 @@ final class ReaderEBookInitializationTests: XCTestCase {
                 publish: {
                     try await self.recordAsync(.publish, $0)
                     self.publication = ($1, $2)
-                }
+                },
+                didFinish: { _, result in self.completions.append(result) }
             )
         }
     }
@@ -109,6 +115,8 @@ final class ReaderEBookInitializationTests: XCTestCase {
         XCTAssertEqual(probe.observed, Array(repeating: .original, count: 5))
         XCTAssertEqual(probe.publication?.0, "native-session")
         XCTAssertEqual(probe.publication?.1, 0)
+        XCTAssertEqual(probe.completions.count, 1)
+        try probe.completions.first?.get()
     }
 
     func testMissingReceiptCannotBorrowCurrentDocument() async {
@@ -186,6 +194,58 @@ final class ReaderEBookInitializationTests: XCTestCase {
             }
             XCTAssertEqual(probe.effects, Array(Stage.allCases.prefix(failure.rawValue + 1)))
             XCTAssertNil(probe.publication)
+            if failure == .restore || failure == .publish {
+                XCTAssertEqual(probe.completions.count, 1)
+                guard case let .failure(error)? = probe.completions.first, error is InjectedError else {
+                    XCTFail("Expected the prepared opening to receive its original failure")
+                    continue
+                }
+            } else {
+                XCTAssertTrue(probe.completions.isEmpty)
+            }
+        }
+    }
+
+    func testRetriesRespectActiveCompletedFailedAndInvalidatedBindings() throws {
+        let attempts = ReaderEBookInitialization.Attempts<Binding>()
+        let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
+        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
+        attempts.finish(first, succeeded: false)
+        let retry = try XCTUnwrap(attempts.begin(binding: .original, isRetry: true))
+        attempts.finish(retry, succeeded: true)
+        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
+        let replacement = try XCTUnwrap(attempts.begin(binding: .replacement, isRetry: true))
+        attempts.invalidate()
+        XCTAssertFalse(attempts.isCurrent(replacement))
+        XCTAssertNotNil(attempts.begin(binding: .replacement, isRetry: true))
+    }
+
+    func testSameBindingReopenRetiresSuspendedRendererSuccessAndFailure() async throws {
+        for fails in [false, true] {
+            let attempts = ReaderEBookInitialization.Attempts<Binding>()
+            let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
+            let probe = Probe(), gate = InitializationPause()
+            probe.isCurrentAttempt = { attempts.isCurrent(first) }
+            probe.pause = (.publish, gate)
+            if fails { probe.failureAfterPause = .publish }
+            let task = Task { @MainActor in
+                defer { attempts.finish(first, succeeded: false) }
+                do {
+                    try await probe.run()
+                    XCTFail("Superseded renderer reported success")
+                } catch is CancellationError {
+                } catch {
+                    XCTFail("Superseded renderer reported failure: \(error)")
+                }
+            }
+            await gate.waitUntilReached()
+            XCTAssertTrue(probe.completions.isEmpty)
+            let replacement = attempts.begin(binding: .original, isRetry: false)
+            gate.resume()
+            await task.value
+            XCTAssertTrue(probe.completions.isEmpty)
+            XCTAssertTrue(attempts.isCurrent(try XCTUnwrap(replacement)))
+            XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
         }
     }
 

@@ -10,19 +10,74 @@ import Foundation
 /// cannot roll back an acknowledgment or neutral Article already committed.
 @MainActor
 enum ReaderEBookInitialization {
+    /// A retry can arrive before the acknowledgement crosses back to WebKit.
+    /// Only a fresh initialization or a different document may replace an active
+    /// attempt. Late cleanup must never retire its replacement.
+    @MainActor
+    final class Attempts<Binding: Equatable> {
+        private var latest: UUID?
+        private var activeOrCompletedBinding: Binding?
+
+        func begin(binding: Binding, isRetry: Bool) -> UUID? {
+            if isRetry, activeOrCompletedBinding == binding { return nil }
+            let id = UUID()
+            latest = id
+            activeOrCompletedBinding = binding
+            return id
+        }
+
+        func isCurrent(_ id: UUID) -> Bool { latest == id }
+
+        func finish(_ id: UUID, succeeded: Bool) {
+            guard isCurrent(id) else { return }
+            latest = nil
+            if !succeeded { activeOrCompletedBinding = nil }
+        }
+
+        func invalidate() {
+            latest = nil
+            activeOrCompletedBinding = nil
+        }
+    }
+
+    // A superseded open can resolve normally. Check the exact renderer load,
+    // even when its replacement opens the same URL and package capability.
+    static let loadViewerScript = """
+        const opening = window.loadEBook({
+            url,
+            packageSessionID,
+            layoutMode,
+            initialRestore,
+            readerPresentationState
+        });
+        const token = window.manabiLoadEBookToken;
+        const result = await opening;
+        return token != null && window.manabiLoadEBookToken === token
+            && result?.superseded !== true
+            && window.manabiLoadEBookReady === true
+            && window.manabiLoadEBookURL === url
+            && window.manabiLoadEBookPackageSessionID === packageSessionID;
+        """
+
+    enum LoadError: Error {
+        case viewerDidNotOpen
+    }
+
     static func perform<Binding: Equatable & Sendable, Prepared: Sendable, Restore: Sendable>(
         receiptBinding: Binding?,
         currentBinding: () -> Binding?,
+        isCurrentAttempt: () -> Bool = { true },
         registerFrame: (Binding) throws -> Void,
         acknowledge: (Binding) async throws -> Void,
         prepare: (Binding) async throws -> Prepared,
         restore: (Binding) async throws -> Restore,
-        publish: (Binding, Prepared, Restore) async throws -> Void
+        publish: (Binding, Prepared, Restore) async throws -> Void,
+        didFinish: (Prepared, Result<Void, any Error>) -> Void = { _, _ in }
     ) async throws {
         guard let binding = receiptBinding else { throw CancellationError() }
         func validate() throws {
             try Task.checkCancellation()
-            guard currentBinding() == binding else { throw CancellationError() }
+            guard currentBinding() == binding, isCurrentAttempt() else { throw CancellationError() }
         }
         try validate()
         try registerFrame(binding)
@@ -31,8 +86,18 @@ enum ReaderEBookInitialization {
         try validate()
         let prepared = try await prepare(binding)
         try validate()
-        let position = try await restore(binding)
+        do {
+            let position = try await restore(binding)
+            try validate()
+            try await publish(binding, prepared, position)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try validate()
+            didFinish(prepared, .failure(error))
+            throw error
+        }
         try validate()
-        try await publish(binding, prepared, position)
+        didFinish(prepared, .success(()))
     }
 }

@@ -5,6 +5,8 @@ import { ebookProgressFractionForRelocate } from '../../Sources/LakeOfFireReader
 
 import {
     LatestRestoreTransactionCoordinator,
+    announceEbookViewerInitialized,
+    finishRestoreAfterPaint,
     normalizeInitialRestoreRequest,
     restoreLocatorKind,
     PendingInitialRestoreMailbox,
@@ -496,4 +498,79 @@ test('fraction restore matching rejects absent geometry and retains scrolled tol
         paginated: false, location: { sectionIndex: 0, fraction: 0.002 } }), true)
     assert.equal(fractionRestoreLocationSatisfied({ ...state,
         paginated: false, location: { sectionIndex: 0, fraction: 0.01 } }), false)
+})
+
+function initializationHost() {
+    const host = new EventTarget()
+    const timers = new Map()
+    let nextID = 0
+    host.setTimeout = (action, delay) => {
+        timers.set(++nextID, { action, delay })
+        return nextID
+    }
+    host.clearTimeout = id => timers.delete(id)
+    const fire = () => {
+        const [id, { action, delay }] = timers.entries().next().value
+        timers.delete(id)
+        action()
+        return delay
+    }
+    return { host, timers, fire }
+}
+
+test('viewer retries a lost receipt until native acknowledges the attached document', () => {
+    const { host, timers, fire } = initializationHost()
+    announceEbookViewerInitialized(host)
+    const messages = []
+    host.webkit = { messageHandlers: { ebookViewerInitialized: { postMessage(message) {
+        messages.push(message)
+        host.manabiMarkEbookViewerInitializedAck()
+    } } } }
+    assert.equal(fire(), 250)
+    assert.deepEqual(messages, [{ isRetry: true }])
+    assert.equal(timers.size, 0)
+})
+
+test('viewer bounds retries when the bridge throws, and retires queued deliveries on pagehide or ack', () => {
+    for (const outcome of ['exhausted', 'pagehide', 'ack']) {
+        const { host, timers, fire } = initializationHost()
+        const messages = []
+        host.webkit = { messageHandlers: { ebookViewerInitialized: { postMessage(message) {
+            messages.push(message)
+            throw new Error('detached')
+        } } } }
+        announceEbookViewerInitialized(host)
+        assert.deepEqual(messages, [{}])
+        if (outcome === 'exhausted') {
+            assert.deepEqual([fire(), fire(), fire(), fire()], [250, 600, 1200, 2500])
+            assert.equal(messages.length, 5)
+        } else {
+            const queued = timers.values().next().value.action
+            if (outcome === 'pagehide') host.dispatchEvent(new Event('pagehide'))
+            else host.manabiMarkEbookViewerInitializedAck()
+            queued()
+            assert.equal(messages.length, 1)
+        }
+        assert.equal(timers.size, 0)
+    }
+})
+
+test('terminal restore clears after paint, gives up on stuck navigation, and never clears a replacement', () => {
+    for (const result of ['paint', 'timeout', 'replaced']) {
+        const frames = [], clears = []
+        let current = true, navigating = true
+        finishRestoreAfterPaint({
+            isCurrent: () => current,
+            navigationInFlight: () => navigating,
+            requestFrame: frame => frames.push(frame),
+            clear: options => clears.push(options),
+        })
+        frames.shift()()
+        assert.deepEqual(clears, [])
+        current = result !== 'replaced'
+        navigating = result === 'timeout'
+        for (let index = 0; index < 10 && frames.length; index++) frames.shift()()
+        assert.equal(frames.length, 0)
+        assert.deepEqual(clears, !current ? [] : [navigating ? { terminal: true } : { paintCommitted: true }])
+    }
 })

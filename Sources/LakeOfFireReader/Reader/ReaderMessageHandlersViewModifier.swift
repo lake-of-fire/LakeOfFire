@@ -206,6 +206,8 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     private var lastNonEBookReaderProgress: (url: URL, fractionalCompletion: Float)?
     private let trackingSizeHistoryLimit = 10
     private var readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
+    private let ebookInitializationAttempts =
+        ReaderEBookInitialization.Attempts<WebViewScriptCaller.JavaScriptBindingToken>()
     internal private(set) var automaticReadabilityTask: Task<Void, Never>?
 
     deinit {
@@ -1057,10 +1059,18 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 let loaderURL = url
                 let openingPreparer = ebookOpeningPreparer
                 let caller = scriptCaller
+                let attempts = ebookInitializationAttempts
+                let isRetry = (message.body as? [String: Any])?["isRetry"] as? Bool == true
+                guard !Task.isCancelled, let receiptBinding,
+                      caller.currentJavaScriptBindingToken == receiptBinding,
+                      let attempt = attempts.begin(binding: receiptBinding, isRetry: isRetry) else { return }
+                var succeeded = false
+                defer { attempts.finish(attempt, succeeded: succeeded) }
                 do {
                     try await ReaderEBookInitialization.perform(
                         receiptBinding: receiptBinding,
                         currentBinding: { caller.currentJavaScriptBindingToken },
+                        isCurrentAttempt: { attempts.isCurrent(attempt) },
                         registerFrame: { _ in
                             self.registerEbookViewerFrame(message.frameInfo)
                         },
@@ -1115,20 +1125,19 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
-                            try await caller.evaluateJavaScript(
-                                """
-                                window.loadEBook({
-                                    url,
-                                    packageSessionID,
-                                    layoutMode,
-                                    initialRestore,
-                                    readerPresentationState
-                                });
-                                """,
+                            let ready = try await caller.evaluateJavaScript(
+                                ReaderEBookInitialization.loadViewerScript,
                                 arguments: loadArguments,
                                 in: message.frameInfo,
                                 requiring: bindingToken
                             )
+                            guard ready as? Bool == true else {
+                                throw ReaderEBookInitialization.LoadError.viewerDidNotOpen
+                            }
+                        },
+                        didFinish: { preparedOpen, outcome in
+                            if case .success = outcome { succeeded = true }
+                            preparedOpen?.finishInitialization(outcome)
                         }
                     )
                 } catch is CancellationError {
@@ -1210,6 +1219,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
             || self.navigator !== navigator {
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
+            ebookInitializationAttempts.invalidate()
             automaticReadabilityTask?.cancel()
             automaticReadabilityTask = nil
         }
