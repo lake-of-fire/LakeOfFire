@@ -281,13 +281,16 @@
                 } else {
                     let title = DOMPurify.sanitize(article.title)
                     let byline = DOMPurify.sanitize(article.byline)
-                    let publishedTime = DOMPurify.sanitize(formatReadabilityPublishedTime(article.publishedTime || ''))
+                    const publishedTime = formatReadabilityPublishedTime(article.publishedTime || '')
+                    const dateLabel = document.createElement('span')
+                    dateLabel.id = 'reader-publication-date'
+                    dateLabel.textContent = publishedTime
                     var content = DOMPurify.sanitize(article.content)
                     let contentIsInternal = isInternalURL(uri.spec)
                     let viewOriginalHref = DOMPurify.sanitize(String(uri.spec)).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
                     let viewOriginal = contentIsInternal ? '' : `<a class="reader-view-original" href="${viewOriginalHref}">View Original</a>`
                     let metaItems = [
-                        publishedTime ? `<span id="reader-publication-date">${publishedTime}</span>` : '',
+                        publishedTime ? dateLabel.outerHTML : '',
                         viewOriginal,
                     ].filter(Boolean)
                     let metaLine = metaItems.length ? `<div id="reader-meta-line" class="byline-meta-line">${metaItems.join('<span class="reader-meta-divider">·</span>')}</div>` : ''
@@ -359,6 +362,7 @@
                                 readabilityContainerSelector: null,
                                 title: title,
                                 byline: byline,
+                                publishedTime: publishedTime || null,
                                 content: content,
                                 inputHTML: inputHTML,
                                 outputHTML: html,

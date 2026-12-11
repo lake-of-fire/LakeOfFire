@@ -15,6 +15,38 @@
         return;
     }
  
+    const inlineWrapperClass = 'mnb-vertical-inline-image-wrapper'
+    const managedSizing = 'mnbManagedReaderImageSizing'
+
+    function clearReaderSizing(img) {
+        if (!img.dataset[managedSizing] && !img.dataset.manabiManagedReaderImageSizing
+            && !img.dataset.mnbLastCss && !img.dataset.manabiLastCss) return
+        img.style.removeProperty('width')
+        img.style.removeProperty('max-width')
+        delete img.dataset[managedSizing]
+        delete img.dataset.manabiManagedReaderImageSizing
+        delete img.dataset.mnbLastCss
+        delete img.dataset.manabiLastCss
+    }
+
+    function applyVerticalImageFlow(img) {
+        clearReaderSizing(img)
+        if (!img.matches('#reader-content img')) return
+        img.style.setProperty('border-radius', '6px', 'important')
+        let node = img
+        while (['PICTURE', 'A'].includes(node.parentElement?.tagName)) {
+            const parent = node.parentElement
+            if (parent.textContent.trim() || Array.from(parent.children).some(child =>
+                child !== node && !(parent.tagName === 'PICTURE' && child.tagName === 'SOURCE'))) return
+            node = parent
+        }
+        const wrapper = node.parentElement
+        if (wrapper && wrapper.id !== 'reader-content' && ['P', 'DIV'].includes(wrapper.tagName)
+            && wrapper.children.length === 1 && !wrapper.textContent.trim()) {
+            wrapper.classList.add(inlineWrapperClass)
+        }
+    }
+
     function updateImageMargins(event) {
         var BLOCK_IMAGES_SELECTOR = "#reader-header > img, " +
         "#reader-content p > img:only-child, " +
@@ -35,75 +67,47 @@
         if (contentElement === null) {
             return;
         }
+        const direction = document.body.dataset?.mnbWritingDirection
+        const vertical = direction === 'vertical'
+            || (direction !== 'horizontal' && document.body.classList.contains('reader-vertical-writing'))
+        if (!loadedImage) {
+            document.querySelectorAll('#reader-content .' + inlineWrapperClass)
+                .forEach(wrapper => wrapper.classList.remove(inlineWrapperClass))
+        }
+        if (vertical) {
+            const selector = '#reader-header > img, #reader-content img'
+            if (loadedImage) {
+                if (loadedImage.matches(selector)) applyVerticalImageFlow(loadedImage)
+            } else {
+                document.querySelectorAll(selector).forEach(applyVerticalImageFlow)
+            }
+            return
+        }
         if (loadedImage && !loadedImage.matches(BLOCK_IMAGES_SELECTOR)) {
             return
         }
         
         var contentWidth = contentElement.offsetWidth;
         
-        if (loadedImage) {
-            // Recalculate only the image that just decoded; other images retain their layout caches.
-            delete loadedImage._originalWidth;
-            delete loadedImage._originalHeight;
-        } else {
-            Array.from(document.getElementsByTagName('img')).forEach(img => {
-                // Reset cached dimensions so we recalc from natural size
-                delete img._originalWidth;
-                delete img._originalHeight;
-            });
-        }
-        
-        var maxWidthStyle = "min(850px, 100%) !important";
-        
-        var setImageMargins = function (img) {
-            if (!img._originalWidth) {
-                img._originalWidth = img.naturalWidth || img.offsetWidth;
-            }
-            if (!img._originalHeight) {
-                img._originalHeight = img.naturalHeight || img.offsetHeight;
-            }
-            
-            var imgWidth = img._originalWidth;
-            let imgHeight = img._originalHeight;
-            
-            var widthStyle = "";
+        function setImageMargins(img) {
+            const imgWidth = img.naturalWidth || img.offsetWidth
+            let width = ''
             if (imgWidth < contentWidth * 0.2) {
-                widthStyle = "min(850px, 45%, " + imgWidth * 1.3 + "px) !important";
+                width = "min(850px, 45%, " + imgWidth * 1.3 + "px)"
             } else if (imgWidth < contentWidth * 0.5) {
-                widthStyle = "min(" + contentWidth.toString() + "px, 850px, " + (imgWidth * 2).toString() + "px) !important";
+                width = "min(" + contentWidth + "px, 850px, " + imgWidth * 2 + "px)"
             } else if (imgWidth < contentWidth) {
-                widthStyle = maxWidthStyle;
+                width = "min(850px, 100%)"
             }
-            
-            // Compute CSS text first
-            var cssText =
-            "max-width: " + maxWidthStyle + ";" +
-            "width: " + widthStyle + ";";
-            // If style hasn’t changed, skip reapplying
-            if (img.dataset.mnbLastCss === cssText) {
-                return;
-            }
-            img.dataset.mnbLastCss = cssText;
-            img.style.cssText = cssText;
-            return;
+            img.style.setProperty('max-width', 'min(850px, 100%)', 'important')
+            if (width) img.style.setProperty('width', width, 'important')
+            else if (img.dataset[managedSizing]) img.style.removeProperty('width')
+            img.dataset[managedSizing] = '1'
         }
-        
+
         var candidateImages = loadedImage
             ? [loadedImage]
             : Array.from(document.querySelectorAll(BLOCK_IMAGES_SELECTOR));
-        /*var allImages = document.querySelectorAll("#reader-content img");
-         
-         // For images not already in candidateImages, check their rendered width and add if it's >= half of 850px.
-         for (var i = 0; i < allImages.length; i++) {
-         var img = allImages[i];
-         if (candidateImages.indexOf(img) === -1) {
-         var rect = img.getBoundingClientRect();
-         if (rect.width >= 425) {
-         candidateImages.push(img);
-         }
-         }
-         }
-         */
         for (var i = candidateImages.length - 1; i >= 0; i--) {
             var img = candidateImages[i];
             if (img.width > 0 || (img === loadedImage && img.naturalWidth > 0)) {
@@ -120,6 +124,7 @@
         };
     }
     
+    window.manabiUpdateReadabilityImageMargins = updateImageMargins
     const debouncedUpdateImageMargins = debounce(updateImageMargins);
     
     function initialize() {

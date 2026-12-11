@@ -21,7 +21,12 @@ function image(width = 0) {
         naturalWidth: width,
         naturalHeight: width,
         dataset: {},
-        style: { cssText: '' },
+        style: {
+            properties: new Map(),
+            setProperty(name, value, priority) { this.properties.set(name, value + ' !' + priority) },
+            removeProperty(name) { this.properties.delete(name) },
+            get cssText() { return [...this.properties].map(([k, v]) => k + ': ' + v + ';').join(' ') }
+        },
         get onload() { return onload },
         set onload(callback) {
             if (!onload && callback) ordinaryListeners.addEventListener('load', invokeOnload)
@@ -70,7 +75,8 @@ function mount(images) {
             imageScans += 1
             return candidates
         },
-        querySelectorAll() {
+        querySelectorAll(selector) {
+            if (selector.startsWith('#reader-content .mnb-')) return []
             layoutPasses += 1
             return candidates
         }
@@ -101,6 +107,10 @@ function mount(images) {
     }
     return {
         content,
+        setDirection(direction) {
+            document.body.dataset = { mnbWritingDirection: direction }
+            window.manabiUpdateReadabilityImageMargins()
+        },
         get layoutPasses() { return layoutPasses },
         get imageScans() { return imageScans },
         resize() {
@@ -221,4 +231,16 @@ test('a wrapped image loading before the observer timer is sized before recall',
     loadImage(target, 150)
 
     assert.match(styleAtRecall, /width: min\(850px, 45%, 195px\) !important/)
+})
+
+test('vertical writing releases horizontal sizing and a delayed decode stays vertical', () => {
+    const target = image(150)
+    const reader = mount([target])
+    assert.match(target.style.cssText, /width: min/)
+    reader.setDirection('vertical')
+    assert.doesNotMatch(target.style.cssText, /width:/)
+    loadImage(target, 250)
+    assert.doesNotMatch(target.style.cssText, /width:/)
+    reader.setDirection('horizontal')
+    assert.match(target.style.cssText, /width: min\(1000px, 850px, 500px\)/)
 })
