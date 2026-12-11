@@ -436,7 +436,7 @@ export class LayeredPageTurnController {
         if (pointer.claimed) return true
         const dx = point.x - pointer.x
         const dy = point.y - pointer.y
-        if (Math.hypot(dx, dy) < 8) return false
+        if (Math.hypot(dx, dy) < 4) return false
         // A finger moves in the opposite direction to the content scroll offset.
         // Respect the chapter's pan even when a page turn is settling.
         if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {

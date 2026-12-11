@@ -6687,6 +6687,7 @@ class Reader {
         $('#dimming-overlay').classList.add('show')
         $('#side-bar').classList.add('show')
         window.manabiInvalidateEBookSlideSnapshots?.('openSideBar', false)
+        this.#postNativeSlideStateReady('openSideBar')
         void this.#ensureSidebarCoverLoaded()
         if (this.#tocView?.setCurrentHref && this.view?.renderer?.tocItem?.href) {
             this.#tocView.setCurrentHref(this.view.renderer.tocItem.href)
@@ -7532,6 +7533,9 @@ class Reader {
         }
         if (shouldResetVisibleGeometry && sourceReason !== 'page-turn-swipe-intent') {
             this.#renderPageTrackingButtons(`invalidation:${sourceReason}`);
+            if (!shouldResetNativeLookupTargets && this.hasCompletedLastPositionLoadAttempt === true) {
+                this.#schedulePageTrackingSync(`invalidation:${sourceReason}`, null, 2);
+            }
         }
     }
     async #syncPageTrackingButtons(reason = 'unspecified', explicitDoc = null, retryCount = 0) {
@@ -9694,7 +9698,10 @@ class Reader {
             this.#deferredNativeSlideStateReadyReason = String(reason || 'unknown');
             return;
         }
-        const slideEnabled = renderer.getAttribute?.('page-turn') === 'slide' && !renderer.scrolled;
+        const slideEnabled = renderer.getAttribute?.('page-turn') === 'slide'
+            && !renderer.scrolled
+            && $('#side-bar')?.classList?.contains?.('show') !== true
+            && this.bookEndcap?.visible !== true;
         if (!slideEnabled) {
             this.#lastPostedNativeSlideStateKey = null;
             try { bridge.postMessage({ action: 'stateReady', enabled: false, reason }); } catch (_error) {}
@@ -10768,6 +10775,7 @@ class Reader {
                 this.#clearOptimisticMarkReadState('book-endcap');
                 this.#renderPageTrackingButtons('book-endcap');
                 void this.updateNavButtons();
+                this.#postNativeSlideStateReady('book-endcap');
             },
         });
         this.bookEndcap = this.bookReadingRuntime?.endcap ?? null;
@@ -10830,6 +10838,10 @@ class Reader {
             }
             this.#deferredNativeLookupHitTargetRefreshReason = null;
             this.refreshNativeLookupHitTargets('slide-preview-ended');
+            if ((this.pageTrackingStates?.length ?? 0) === 0
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.#schedulePageTrackingSync('slide-preview-ended', null, 1);
+            }
         });
         this.#listen(this.view.renderer, 'pageturnerror', e => {
             console.error('pageturnerror:', e.detail);
@@ -11011,7 +11023,7 @@ class Reader {
                 if (!touchOrigin || touchDragged) return;
                 const touch = event.touches?.[0];
                 if (!touch || event.touches.length !== 1
-                    || Math.hypot(touch.clientX - touchOrigin.x, touch.clientY - touchOrigin.y) >= 8) {
+                    || Math.hypot(touch.clientX - touchOrigin.x, touch.clientY - touchOrigin.y) >= 4) {
                     touchDragged = true;
                     nav.classList.remove('pressed');
                 }
@@ -11022,7 +11034,7 @@ class Reader {
                 nav.classList.remove('pressed');
                 const endTouch = event.changedTouches?.[0];
                 const movedOnEnd = !!(touchOrigin && endTouch
-                    && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 8);
+                    && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 4);
                 const wasDragged = touchDragged || movedOnEnd;
                 touchOrigin = null;
                 touchDragged = false;

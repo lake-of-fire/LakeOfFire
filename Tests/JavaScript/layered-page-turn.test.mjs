@@ -479,7 +479,7 @@ test('the mounted document reserves a horizontal touchmove in either event order
         if (!touchFirst) pointer('pointerdown', 100)
         assert.equal(f.touch('touchstart', [[4, 100, 0]]).defaultPrevented, false)
         if (touchFirst) pointer('pointerdown', 100)
-        assert.equal(f.touch('touchmove', [[4, 104, 0]]).defaultPrevented, false)
+        assert.equal(f.touch('touchmove', [[4, 102, 0]]).defaultPrevented, false)
         if (!touchFirst) pointer('pointermove', 580)
         assert.equal(f.touch('touchmove', [[4, 580, 0]]).defaultPrevented, true)
         if (touchFirst) pointer('pointermove', 580)
