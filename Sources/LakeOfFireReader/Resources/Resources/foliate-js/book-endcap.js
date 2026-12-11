@@ -31,6 +31,8 @@ export class BookEndcap {
         this.onChange = onChange
         this.element = document.createElement('section')
         this.element.className = 'manabi-book-endcap'
+        this.element.setAttribute('dir', 'ltr')
+        this.element.setAttribute('lang', 'en')
         this.element.setAttribute('aria-label', 'End of Book')
         this.element.hidden = true
         // Only constant app-owned text goes into this page, never book markup.
@@ -235,6 +237,7 @@ export class BookEndcap {
                 : this.#finished ? 'Start Book Over' : 'Finish Book' },
             () => { this.button.disabled = this.#busy || (!this.#ready && !this.#recovery) },
             () => this.element.setAttribute('aria-busy', String(this.#busy)),
+            () => this.element.setAttribute('data-finished', String(this.#finished)),
             () => { this.error.hidden = this.#message === null },
             () => { if (this.#message !== null) this.error.textContent = this.#message },
         ]) {

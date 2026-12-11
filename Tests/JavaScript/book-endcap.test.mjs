@@ -133,4 +133,16 @@ test('ebook-viewer.html loads book-endcap.css via viewer-assets absolute path',(
     assert.match(viewerHtml, /<link\s+rel="stylesheet"\s+href="\/load\/viewer-assets\/foliate-js\/book-endcap\.css"\s*\/?>/)
     assert.doesNotMatch(viewerHtml, /<(?:link|script)\b[^>]+(?:href|src)="\.\/[^"]+"/)
     assert.match(endcapCss, /\.manabi-book-endcap\s+h1:focus\s*\{\s*outline:\s*none;\s*\}/)
+    assert.match(endcapCss, /direction:\s*ltr;/)
+})
+
+test('BookEndcap isolates LTR direction and publishes finished state attribute',()=>{
+    const {cap}=fixture()
+    assert.equal(cap.element.getAttribute('dir'),'ltr')
+    assert.equal(cap.element.getAttribute('lang'),'en')
+    cap.enter()
+    assert.equal(cap.element.getAttribute('data-finished'),'false')
+    cap.setFinished(true)
+    assert.equal(cap.element.getAttribute('data-finished'),'true')
+    cap.destroy()
 })

@@ -208,6 +208,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     private let trackingSizeHistoryLimit = 10
     private var readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
     private let ebookInitializationAttempts = ReaderEBookInitialization.Attempts()
+    private var activeOrCompletedEBookInitBindingToken: WebViewScriptCaller.JavaScriptBindingToken?
     internal private(set) var automaticReadabilityTask: Task<Void, Never>?
 
     deinit {
@@ -1126,20 +1127,44 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       urlsMatchIgnoringFragment(
                         ReaderContentLoader.getContentURL(fromLoaderURL: receiptURL) ?? receiptURL,
                         ReaderContentLoader.getContentURL(fromLoaderURL: url) ?? url
-                      ) else { return }
+                      ) else {
+                    Logger.shared.logger.warning(
+                        "ebookViewerInitialized dropped: urlScheme=\(url.scheme ?? "nil") stateIsEBook=\(stateURL.isEBookURL) contentIsEBook=\(readerContent.pageURL.isEBookURL) receiptScheme=\((message.requestURL ?? message.mainDocumentURL)?.scheme ?? "nil")"
+                    )
+                    return
+                }
                 let loaderURL = url
                 let openingPreparer = ebookOpeningPreparer
                 let caller = scriptCaller
                 guard !Task.isCancelled, let receiptBinding,
-                      caller.currentJavaScriptBindingToken == receiptBinding else { return }
+                      caller.currentJavaScriptBindingToken == receiptBinding else {
+                    Logger.shared.logger.warning(
+                        "ebookViewerInitialized dropped: cancelled=\(Task.isCancelled) hasReceiptBinding=\(receiptBinding != nil) bindingMatches=\(receiptBinding != nil && caller.currentJavaScriptBindingToken == receiptBinding)"
+                    )
+                    return
+                }
+                let isRetry = (message.body as? [String: Any])?["isRetry"] as? Bool == true
+                if isRetry, activeOrCompletedEBookInitBindingToken == receiptBinding {
+                    Logger.shared.logger.info(
+                        "ebookViewerInitialized duplicate retry ignored: scheme=\(scheme)"
+                    )
+                    return
+                }
+                Logger.shared.logger.info(
+                    "ebookViewerInitialized accepted: scheme=\(scheme) isRetry=\(isRetry)"
+                )
+                activeOrCompletedEBookInitBindingToken = receiptBinding
                 let attempts = ebookInitializationAttempts
                 let attempt = attempts.begin()
-                defer { attempts.finish(attempt) }
                 var initialSectionPrewarmTask: Task<Void, Never>? = nil
                 var didFinishInitializationSuccessfully = false
                 defer {
+                    attempts.finish(attempt)
                     if !didFinishInitializationSuccessfully {
                         initialSectionPrewarmTask?.cancel()
+                        if activeOrCompletedEBookInitBindingToken == receiptBinding {
+                            activeOrCompletedEBookInitBindingToken = nil
+                        }
                     }
                 }
                 do {
@@ -1256,8 +1281,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         didFinish: { preparedOpen, outcome in
                             if case .success = outcome {
                                 didFinishInitializationSuccessfully = true
+                                Logger.shared.logger.info("ebookViewerInitialized completed: loadEBook ready")
                             } else {
                                 initialSectionPrewarmTask?.cancel()
+                                Logger.shared.logger.warning("ebookViewerInitialized finished without success: outcome=\(String(describing: outcome))")
                             }
                             preparedOpen?.finishInitialization(outcome)
                         }
@@ -1265,6 +1292,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 } catch is CancellationError {
                     // Navigation, owner revocation and parent cancellation are
                     // expected terminal outcomes. Do not launch detached retry.
+                    Logger.shared.logger.info("ebookViewerInitialized cancelled")
                 } catch {
                     Logger.shared.logger.error(
                         "Ebook viewer load failed for \(loaderURL.absoluteString): \(String(describing: error))"
@@ -1325,6 +1353,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
             ebookInitializationAttempts.invalidate()
+            activeOrCompletedEBookInitBindingToken = nil
             automaticReadabilityTask?.cancel()
             automaticReadabilityTask = nil
         }

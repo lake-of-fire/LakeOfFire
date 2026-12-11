@@ -33,7 +33,7 @@ const nameA = { i: 'runtime-a', sid: 'stable-a', sentenceID: 'sentence-name', j:
 const nameB = { i: 'runtime-b', sid: 'stable-b', sentenceID: 'sentence-name', j: [], n: [789], ns: '氏名', x: '氏名' }
 const word = { i: 'runtime-c', sid: 'stable-c', sentenceID: 'sentence-word', j: [123], n: [], s: '言葉', x: '言葉' }
 
-function page(visibleMetadata, progress, { renderedSentenceID = null } = {}) {
+function page(visibleMetadata, progress, { renderedSentenceID = null, recentOffer = null, doc: explicitDoc = null } = {}) {
     const metadata = [nameA, nameB, word]
     const bootstrap = {
         byID: new Map(metadata.flatMap(item => [[item.i, item], [item.sid, item]])),
@@ -43,7 +43,7 @@ function page(visibleMetadata, progress, { renderedSentenceID = null } = {}) {
         ]),
         sentenceArchive: new Map(),
     }
-    const doc = { body: { dataset: { mnbNativeSidecarContentFingerprint: 'native-fingerprint' } },
+    const doc = explicitDoc ?? { body: { dataset: { mnbNativeSidecarContentFingerprint: 'native-fingerprint' } },
         location: { href: 'ebook://fixture/chapter.xhtml' } }
     return buildStates(doc, progress, null, {
         segmentMetadataBootstrap: bootstrap,
@@ -55,7 +55,7 @@ function page(visibleMetadata, progress, { renderedSentenceID = null } = {}) {
         viewportWidth: 600, viewportHeight: 800,
         totalSegmentCount: metadata.length, hiddenTooltipCount: 0,
         missingIdentifierCount: 0, outOfViewportCount: 0,
-    }).states[0]
+    }, recentOffer).states[0]
 }
 
 test('native sentence-only name support presents Read without inventing segment support', () => {
@@ -123,4 +123,43 @@ test('withdrawn sentence support restores Mark Read on the next native projectio
     assert.equal(unmarked.shortLabel, 'Mark Read')
     assert.equal(unmarked.hasAnyMarkedReadContent, false)
     assert.equal(unmarked.payload.segments.length, 1)
+})
+
+test('marking a page read omits already-read boundary segments so recent undo remains eligible', () => {
+    const state = page([nameA, word], {
+        readSegmentIdentifiers: [nameA.sid],
+        sentenceIdentifiersRead: [],
+    })
+    assert.equal(state.isRead, false)
+    assert.deepEqual(
+        Array.from(state.payload.segments, segment => segment.stableSegmentID),
+        [word.sid]
+    )
+})
+
+test('recent mark-read undo offer matches after swipe-back even with an extra visible boundary segment', () => {
+    const doc = {
+        body: { dataset: { mnbNativeSidecarContentFingerprint: 'native-fingerprint' } },
+        location: { href: 'ebook://fixture/chapter.xhtml' },
+    }
+    const offer = {
+        document: doc,
+        manualSupportRevision: 'rev-42',
+        expiresAtMs: Date.now() + 60_000,
+        stableIdentityVersion: 1,
+        nativeSidecarContentFingerprint: 'native-fingerprint',
+        stableSegmentIDSet: new Set([word.sid]),
+        segments: [{ stableSegmentID: word.sid }],
+        sentenceIdentifiers: [],
+    }
+    const state = page([nameA, word], {
+        readSegmentIdentifiers: [nameA.sid, word.sid],
+        sentenceIdentifiersRead: [],
+        manualOverlayUnmarkEnabled: true,
+        manualSupportRevision: 'rev-42',
+    }, { recentOffer: offer, doc })
+    assert.equal(state.isRead, true)
+    assert.equal(state.canUnmark, true)
+    assert.equal(state.shortLabel, 'Unmark')
+    assert.deepEqual(state.unmarkPayload.segments, [{ stableSegmentID: word.sid }])
 })

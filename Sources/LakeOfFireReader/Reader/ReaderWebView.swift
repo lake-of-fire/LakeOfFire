@@ -610,9 +610,14 @@ public struct ReaderWebView: View {
         self.darkModeTheme = darkModeTheme
     }
 
+    @MainActor
     private func configuredEBookURLSchemeHandler() -> EbookURLSchemeHandler {
         let handler = ebookURLSchemeHandler
         handler.packageSessions = readerEBookPackageSessions ?? defaultEBookPackageSessions
+        if handler.readerFileManager == nil {
+            handler.readerFileManager = readerModeViewModel.readerFileManager ?? .shared
+        }
+        bindEBookURLSchemeHandler(handler)
         return handler
     }
 

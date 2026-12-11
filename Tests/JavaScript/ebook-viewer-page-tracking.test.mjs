@@ -1525,3 +1525,84 @@ test('legacy tokenless scrub calls continue to work with an unowned session', as
     assert.equal(await f.context.manabiEndReaderProgressScrub(null, true), true)
     assert.equal(hud.scrubSession, null)
 })
+
+test('repeated applyBookReadingProgress on app wake does not flash page read state to unread', () => {
+    const f = fixture()
+    const postedStates = []
+    f.context.webkit.messageHandlers.ebookNativeMarkReadState = {
+        postMessage: payload => postedStates.push(payload),
+    }
+    f.reader.pageTrackingStates = [{
+        id: 'visible-screen',
+        isRead: true,
+        canUnmark: true,
+        hasAnyMarkedReadContent: true,
+        shortLabel: 'Unmark',
+        fullLabel: 'Unmark as Read',
+        payload: { segments: [], sentenceIdentifiers: [] },
+    }]
+    const markerWrites = []
+    const originalSetAttribute = f.context.document.body.setAttribute
+    f.context.document.body.setAttribute = (key, value) => {
+        if (key === 'data-page-read-marker-read') markerWrites.push(value)
+        originalSetAttribute(key, value)
+    }
+    f.context.document.body.setAttribute('data-page-read-marker-read', 'true')
+    markerWrites.length = 0
+    f.reader.applyBookReadingProgress({
+        readSegmentIdentifiers: ['seg-1'],
+        sentenceIdentifiersRead: [],
+        manualSupportRevision: 'rev-1',
+    }, 'app-wake-1', true)
+    f.reader.applyBookReadingProgress({
+        readSegmentIdentifiers: ['seg-1'],
+        sentenceIdentifiersRead: [],
+        manualSupportRevision: 'rev-1',
+    }, 'app-wake-2', true)
+
+    assert.deepEqual(markerWrites, [])
+    assert.equal(postedStates.some(item => item.available === false || item.isRead === false), false)
+    assert.equal(f.reader.pageTrackingStates.length, 1)
+    assert.equal(f.reader.pageTrackingStatesGeneration, -1)
+})
+
+test('read marker changes publish updated native slide state and survive transient nativeSlideCommitActive relocate invalidation', () => {
+    const f = fixture()
+    const slideMessages = []
+    f.context.getNativeSlideControllerBridge = () => ({
+        postMessage: payload => slideMessages.push(payload),
+    })
+    f.context.getComputedStyle = () => ({ getPropertyValue: () => '' })
+    f.context.document.body.getAttribute = key => (f.attributes.has(key) ? f.attributes.get(key) : null)
+    f.context.document.documentElement = { dataset: { mnbReaderRenderReady: '1' } }
+    f.context.manabiLoadEBookURL = 'ebook://fixture/book'
+    f.reader.view.renderer.getAttribute = name => (name === 'page-turn' ? 'slide' : null)
+    f.reader.view.renderer.scrolled = false
+    f.reader.view.renderer.settledSlideMetricsSnapshot = {
+        index: 0,
+        page: 2,
+        pages: 8,
+        reading: 'ltr',
+        hasPrevSection: false,
+        hasNextSection: true,
+    }
+
+    // Marking the page read updates data-page-read-marker-read and notifies native slide state.
+    f.seedPage('read-page', true)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    assert.equal(slideMessages.at(-1)?.action, 'stateReady')
+    assert.equal(slideMessages.at(-1)?.currentPageIsRead, true)
+
+    // During an active native slide commit, transient renderer.relocate invalidation must not flash the bar off.
+    f.reader.view.renderer.nativeSlideCommitActive = true
+    f.reader.testInvalidate()
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    f.reader.view.renderer.nativeSlideCommitActive = false
+
+    // Entering End of Book clears the green read bar even if pageTrackingStates still holds a read page.
+    f.seedPage('read-page-2', true)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    f.reader.bookEndcap = { visible: true }
+    f.reader.testRender('book-endcap')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+})

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
+import { visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 
 const source = readFileSync(
     new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url),
@@ -85,6 +86,8 @@ function loadReaderForHarvest() {
         debounce: fn => { const wrapped = (...args) => fn(...args); wrapped.cancel = () => {}; return wrapped },
         NavigationHUD: class { refreshAuxiliaryLayout() {} },
         normalizeArticleReadingProgress: v => ({ readSegmentIdentifiers: [], sentenceIdentifiersRead: [], ...v }),
+        visibleMarkReadSegmentIsRead,
+        segmentMetadataBootstrap: () => null,
         applyStoredChromeInsets() {},
         presentNativeMarkReadPending() {},
         refreshNativeMarkReadBookStateForRecovery() {},
@@ -1835,4 +1838,171 @@ test('external snapshotpeekend (e.g. paginator #goTo during peek) restores Reade
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true, 'finalizePeekForCommittedTurn must keep transition suppression until commit cleanup')
     reader.cleanupPendingPeekTransitionSuppression()
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+})
+
+test('beginSilentSnapshotPeek bakes instant per-page read marker and restores original marker attributes on end', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const docAttrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (docAttrs.has(name) ? docAttrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => docAttrs.set(name, String(val))
+    doc.body.removeAttribute = name => docAttrs.delete(name)
+
+    const outerAttrs = new Map([
+        ['data-page-read-marker-read', 'true'],
+        ['data-page-read-marker-transition', 'animated'],
+    ])
+    context.document.body.getAttribute = name => (outerAttrs.has(name) ? outerAttrs.get(name) : null)
+    context.document.body.setAttribute = (name, val) => outerAttrs.set(name, String(val))
+    context.document.body.removeAttribute = name => outerAttrs.delete(name)
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+
+    let activePeekPage = 1
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar: null }
+    reader.articleReadingProgress = {
+        readSegmentIdentifiers: ['seg-p1'],
+        sentenceIdentifiersRead: [],
+    }
+    context.collectVisibleSegmentNodesFromRange = () => ({
+        visibleSegments: activePeekPage === 1
+            ? [{ segmentIdentifier: 'seg-p1', sentenceIdentifier: 'sent-1' }]
+            : [{ segmentIdentifier: 'seg-p2', sentenceIdentifier: 'sent-2' }],
+        segmentMetadataBootstrap: { byID: new Map() },
+    })
+    context.prepareVisibleSegmentsResult = result => result
+    reader.view.renderer.beginSnapshotPeek = page => {
+        activePeekPage = page
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => {
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+
+    // Peeking an unread neighbor page clears the green top bar immediately for the snapshot.
+    const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
+    assert.equal(unreadPeek.ok, true)
+    assert.equal(unreadPeek.pageIsRead, false)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+
+    // Peeking a read page turns the green top bar back on immediately for the snapshot.
+    const readPeek = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
+    assert.equal(readPeek.ok, true)
+    assert.equal(readPeek.pageIsRead, true)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+
+    // Ending the peek restores the original live attributes.
+    await reader.endSilentSnapshotPeek()
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
+})
+
+test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenceID despite renderabilityOnly bootstrap', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const docAttrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (docAttrs.has(name) ? docAttrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => docAttrs.set(name, String(val))
+    doc.body.removeAttribute = name => docAttrs.delete(name)
+
+    const outerAttrs = new Map([
+        ['data-page-read-marker-read', 'false'],
+        ['data-page-read-marker-transition', 'animated'],
+    ])
+    context.document.body.getAttribute = name => (outerAttrs.has(name) ? outerAttrs.get(name) : null)
+    context.document.body.setAttribute = (name, val) => outerAttrs.set(name, String(val))
+    context.document.body.removeAttribute = name => outerAttrs.delete(name)
+    context.requestAnimationFrame = cb => { cb(); return 1 }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+
+    const sidecarByID = new Map([
+        ['dom-1', { i: 'dom-1', sid: 'stable-seg-1', sentenceID: 'sent-1' }],
+        ['dom-2', { i: 'dom-2', sid: 'stable-seg-2', sentenceID: 'sent-2' }],
+        ['dom-3', { i: 'dom-3', sid: 'stable-seg-3', sentenceID: 'sent-3' }],
+    ])
+    context.segmentMetadataBootstrap = () => ({ byID: sidecarByID })
+
+    let activePeekPage = 1
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar: null }
+    reader.articleReadingProgress = {
+        readSegmentIdentifiers: ['stable-seg-1'],
+        sentenceIdentifiersRead: ['sent-2'],
+    }
+    context.collectVisibleSegmentNodesFromRange = () => ({
+        visibleSegments: activePeekPage === 1
+            ? [{ segmentIdentifier: 'dom-1', segmentIdentifierAliases: ['dom-1'], sentenceIdentifier: null }]
+            : activePeekPage === 2
+            ? [{ segmentIdentifier: 'dom-2', segmentIdentifierAliases: ['dom-2'], sentenceIdentifier: null }]
+            : [{ segmentIdentifier: 'dom-3', segmentIdentifierAliases: ['dom-3'], sentenceIdentifier: null }],
+        segmentMetadataBootstrap: { byID: new Map(), renderabilityOnly: true },
+    })
+    context.prepareVisibleSegmentsResult = result => result
+    reader.view.renderer.beginSnapshotPeek = page => {
+        activePeekPage = page
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => {
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+
+    // Page 1 matches via durable sid from sidecar despite renderabilityOnly stub.
+    const sidPeek = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
+    assert.equal(sidPeek.ok, true)
+    assert.equal(sidPeek.traceCanSkip, true)
+    assert.equal(sidPeek.pageIsRead, true)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+
+    // Page 2 matches via sidecar sentenceID despite renderabilityOnly stub.
+    const sentencePeek = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
+    assert.equal(sentencePeek.ok, true)
+    assert.equal(sentencePeek.pageIsRead, true)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+
+    // Page 3 is unread.
+    const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(unreadPeek.ok, true)
+    assert.equal(unreadPeek.pageIsRead, false)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+
+    await reader.endSilentSnapshotPeek()
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
 })
