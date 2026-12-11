@@ -33,7 +33,7 @@ const nameA = { i: 'runtime-a', sid: 'stable-a', sentenceID: 'sentence-name', j:
 const nameB = { i: 'runtime-b', sid: 'stable-b', sentenceID: 'sentence-name', j: [], n: [789], ns: '氏名', x: '氏名' }
 const word = { i: 'runtime-c', sid: 'stable-c', sentenceID: 'sentence-word', j: [123], n: [], s: '言葉', x: '言葉' }
 
-function page(visibleMetadata, progress, { renderedSentenceID = null } = {}) {
+function page(visibleMetadata, progress, { renderedSentenceID = null, offer = null } = {}) {
     const metadata = [nameA, nameB, word]
     const bootstrap = {
         byID: new Map(metadata.flatMap(item => [[item.i, item], [item.sid, item]])),
@@ -55,7 +55,7 @@ function page(visibleMetadata, progress, { renderedSentenceID = null } = {}) {
         viewportWidth: 600, viewportHeight: 800,
         totalSegmentCount: metadata.length, hiddenTooltipCount: 0,
         missingIdentifierCount: 0, outOfViewportCount: 0,
-    }).states[0]
+    }, offer?.(doc)).states[0]
 }
 
 test('native sentence-only name support presents Read without inventing segment support', () => {
@@ -137,4 +137,47 @@ test('a partially read page submits only uncovered sidecar segments', () => {
         assert.deepEqual(Array.from(state.payload.segments, segment => segment.stableSegmentID), expected)
         assert.equal(state.payload.sentenceIdentifiers.length, 0)
     }
+})
+
+test('Unmark matches the exact native page, owner, fingerprint, revision and deadline', () => {
+    const progress = { readSegmentIdentifiers: [nameA.sid, nameB.sid],
+        manualSupportRevision: 'r', manualOverlayUnmarkEnabled: true }
+    const offer = doc => ({ document: doc, stableIdentityVersion: 1,
+        nativeSidecarContentFingerprint: 'native-fingerprint', manualSupportRevision: 'r',
+        segments: [{ stableSegmentID: nameA.sid }], stableSegmentIDSet: new Set([nameA.sid]),
+        sentenceIdentifiers: [], expiresAtMs: Date.now() + 60000 })
+    const allowed = page([nameA], progress, { offer })
+    assert.equal(allowed.canUnmark, true)
+    assert.equal(allowed.unmarkPayload.desiredState, 'unmarked')
+    assert.equal(allowed.unmarkPayload.expectedManualSupportRevision, 'r')
+    assert.deepEqual(allowed.unmarkPayload.segments, [{ stableSegmentID: nameA.sid }])
+    for (const unavailable of [
+        page([nameA], progress),
+        page([nameB], progress, { offer }),
+        page([nameA, nameB], progress, { offer }),
+        page([nameA], { ...progress, articleMarkedAsFinished: true }, { offer }),
+        page([nameA], { ...progress, manualOverlayUnmarkEnabled: false }, { offer }),
+        page([nameA], { ...progress, manualSupportRevision: 'successor' }, { offer }),
+        page([nameA], progress, { offer: () => offer({}) }),
+        page([nameA], progress, { offer: doc => ({ ...offer(doc), expiresAtMs: 0 }) }),
+        page([nameA], progress, { offer: doc => ({ ...offer(doc), nativeSidecarContentFingerprint: 'other' }) }),
+    ]) {
+        assert.equal(unavailable.canUnmark, false)
+        assert.equal(unavailable.unmarkPayload, null)
+    }
+})
+
+test('a partial page matches all its visible subjects while Undo targets only the new mark', () => {
+    const mixed = page([nameA, nameB], { readSegmentIdentifiers: [nameA.sid] })
+    assert.deepEqual(Array.from(mixed.visibleStableSegmentIDs), [nameA.sid, nameB.sid])
+    const offer = doc => ({
+        ...mixed.payload, document: doc, manualSupportRevision: 'r', expiresAtMs: Date.now() + 60000,
+        stableSegmentIDSet: new Set(mixed.visibleStableSegmentIDs),
+    })
+    const progress = { readSegmentIdentifiers: [nameA.sid, nameB.sid],
+        manualSupportRevision: 'r', manualOverlayUnmarkEnabled: true }
+    const state = page([nameA, nameB], progress, { offer })
+    assert.equal(state.canUnmark, true)
+    assert.deepEqual(Array.from(state.unmarkPayload.segments, item => item.stableSegmentID), [nameB.sid])
+    assert.equal(page([nameB], progress, { offer }).canUnmark, false)
 })

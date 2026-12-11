@@ -187,6 +187,32 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
+    func testEbookPageUndoBelongsToTheCurrentDocumentAndAvailableReadPage() {
+        let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
+        model.setEbookNativeMarkReadState(
+            available: true, isRead: true, canUnmark: true, isBusy: false, reason: "page"
+        )
+        XCTAssertTrue(model.ebookNativeMarkReadCanUnmark)
+        model.setEbookNativeMarkReadState(
+            available: false, isRead: true, canUnmark: true, isBusy: false, reason: "invalidation:renderer.relocate"
+        )
+        XCTAssertFalse(model.ebookNativeMarkReadCanUnmark)
+        XCTAssertTrue(model.ebookNativeMarkReadHasBeenAvailable)
+        model.setEbookNativeMarkReadState(
+            available: false, isRead: false, isBusy: false, reason: "sync-empty:invalidation:renderer.relocate"
+        )
+        XCTAssertFalse(model.ebookNativeMarkReadHasBeenAvailable)
+        model.setEbookNativeMarkReadState(
+            available: true, isRead: true, canUnmark: true, isBusy: true,
+            reason: "page", requestOutcome: "pending"
+        )
+        model.state.pageURL = URL(string: "ebook://ebook/load/successor.epub")!
+        XCTAssertFalse(model.ebookNativeMarkReadAvailable)
+        XCTAssertFalse(model.ebookNativeMarkReadCanUnmark)
+        XCTAssertFalse(model.ebookNativeMarkReadHasBeenAvailable)
+        XCTAssertFalse(model.ebookNativeMarkReadIsBusy)
+        XCTAssertEqual(model.ebookNativeMarkReadRequestOutcome, "none")
+    }
 
     func testGeneratedReadableDocumentFontSettlementPublishesNativeReadiness() async throws {
         let fixture = makeReaderWebViewHandlerFixture()

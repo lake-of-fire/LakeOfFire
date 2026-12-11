@@ -6,7 +6,8 @@ import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resour
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
-import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
+import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
+import { nativeMarkReadCommandMessage, refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 
 // Evaluate the complete shipping Reader class. Only the module/startup adapter
 // and DOM/native collaborators are replaced; no command or render method is
@@ -135,6 +136,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
         testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
+        testRetireOffer(cutoff) { return this.#retireRecentPageMarkUndoOfferIfAtOrBefore(cutoff) }
         testRunPageTurn(prepare) {
             return this.#runPageTurn({ stage: 'fixture-native-turn', prepare,
                 move: () => { throw new Error('held turn must skip movement') },
@@ -1528,3 +1530,113 @@ test('a release completing after a replacement begins cannot finalize its succes
     assert.equal(hud.endings[0].options.cancel, true)
     assert.deepEqual(f.fractionSchedulers[0].pending, [0.4, successor])
 })
+
+test('terminal unavailability supersedes an identical transient page invalidation', () => {
+    const f = fixture()
+    f.seedPage('page', true)
+    f.reader.testInvalidate()
+    const count = f.packets.length
+    assert.equal(f.packets.at(-1).reason, 'invalidation:renderer.relocate')
+    f.reader.testRender('sync-empty:invalidation:renderer.relocate')
+    f.reader.testRender('sync-empty:invalidation:renderer.relocate')
+    assert.equal(f.packets.length, count + 1)
+    assert.equal(f.packets.at(-1).available, false)
+    assert.equal(f.packets.at(-1).reason, 'sync-empty:invalidation:renderer.relocate')
+})
+
+test('chapter Mark materializes the lazy sidecar, deduplicates aliases and never advances', async t => {
+    const f = fixture(), book = bookRuntimeFixture(f)
+    t.after(() => book.runtime.close())
+    const entries = [
+        { i: 'a', sid: 'stable-a', sentenceID: 'first', s: '猫' },
+        { i: 'b', sid: 'stable-b', sentenceID: 'second', s: '犬' },
+    ]
+    const byID = new Map([['a', 1], ['stable-a', 1], ['b', 2]])
+    byID.get = id => entries[Map.prototype.get.call(byID, id) - 1]
+    const membership = new Map([['first', ['a']], ['second', ['b']]])
+    Object.assign(f.context, {
+        visibleMarkReadSidecarSelection, nativeMarkReadCommandMessage,
+        segmentMetadataBootstrap: () => ({ byID, segments: [], segmentIDsBySentenceID: membership }),
+        segmentEntryIDsForMetadata: () => [],
+    })
+    f.reader.nativeMarkReadRequestCoordinator.request = async request => {
+        f.requests.push(request)
+        return { success: true, nativeResult: { stateSnapshotSequence: 2 }, context: request.context }
+    }
+    const mark = account => f.reader.markCurrentChapterAsRead('chapter', account)
+    assert.equal(await mark('1:1'), false, 'missing native fingerprint')
+    f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
+    assert.equal(await mark('0:1'), false, 'different account')
+    membership.delete('first')
+    assert.equal(await mark('1:1'), false, 'incomplete sidecar membership')
+    assert.equal(f.requests.length, 0)
+    membership.set('first', ['a'])
+    assert.equal(await mark('1:1'), true)
+    const { message } = f.requests[0]
+    assert.equal(message.nativeSidecarContentFingerprint, 'verified')
+    assert.equal(message.manualReadOriginAccountPresentation, '1:1')
+    assert.deepEqual(Array.from(message.stableSegmentIDs), ['stable-a', 'stable-b'])
+    assert.deepEqual(Array.from(message.sentenceIdentifiers), ['first', 'second'])
+    assert.deepEqual(f.moves, [])
+    assert.equal(f.reader.optimisticReadSegmentIdentifiers.size, 0)
+})
+
+for (const interruption of ['none', 'expired', 'retired', 'replaced account']) {
+    test('contextual Unmark after native Mark with ' + interruption, async t => {
+        const f = fixture(), book = bookRuntimeFixture(f)
+        t.after(() => book.runtime.close())
+        f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
+        f.context.nativeMarkReadCommandMessage = nativeMarkReadCommandMessage
+        f.seedPage('page')
+        const marked = f.reader.pageTrackingStates[0]
+        marked.payload.nativeSidecarContentFingerprint = 'verified'
+        marked.visibleStableSegmentIDs = ['page-segment']
+        f.reader.nativeMarkReadRequestCoordinator.request = async request => {
+            f.requests.push(request)
+            return { success: true, cancellationRequested: true, context: request.context,
+                nativeResult: { stateSnapshotSequence: f.requests.length + 1,
+                    recentMarkUndoAvailable: true, manualSupportRevision: 'rev-2',
+                    recentMarkUndoRemainingMilliseconds: 9000 } }
+        }
+        assert.equal(await f.reader.markVisiblePageAsRead('page', '1:1'), true)
+        const reply = book.response(2, '1:1', ['page-segment'])
+        Object.assign(reply.state, { manualSupportRevision: 'rev-2', manualOverlayUnmarkEnabled: true,
+            ownedManualSegmentIDs: ['page-segment'], ownedManualSentenceIDs: [] })
+        assert.equal(book.runtime.state.apply(book.requests.at(-1).requestID, reply), true)
+        assert.equal(f.reader.articleReadingProgress.manualSupportRevision, 'rev-2')
+        assert.equal(f.reader.testRetireOffer(1), false)
+        Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead })
+        const start = source.indexOf('const buildVisiblePageTrackingStates = ')
+        const end = source.indexOf('const isZip = ', start)
+        vm.runInContext(source.slice(start, end), f.context)
+        f.installPage('page', true)
+        Object.assign(f.reader.visiblePageSegmentSnapshot.result, {
+            visibleSegments: [{ segmentIdentifier: 'page-segment' }],
+            segmentMetadataBootstrap: {
+                byID: new Map([['page-segment', { i: 'runtime', sid: 'page-segment', sentenceID: 'page' }]]),
+                segmentIDsBySentenceID: new Map([['page', ['runtime']]]),
+            },
+        })
+        if (interruption === 'expired') {
+            const expiry = [...f.timers.values()].find(timer => timer.delay === 9000)
+            assert.ok(expiry)
+            expiry.callback()
+        } else if (interruption === 'retired') {
+            assert.equal(f.reader.testRetireOffer(2), true)
+        } else if (interruption === 'replaced account') {
+            book.runtime.state.setAccountPresentation('2:1')
+        }
+        const result = await f.reader.unmarkVisiblePageAsRead('page', '1:1')
+        assert.equal(result, interruption === 'none')
+        assert.equal(f.requests.length, result ? 2 : 1)
+        if (result) {
+            const { message } = f.requests[1]
+            assert.match(message.sectionId, /^ebook-page:/)
+            assert.equal(message.desiredState, 'unmarked')
+            assert.equal(message.expectedManualSupportRevision, 'rev-2')
+            assert.deepEqual(Array.from(message.stableSegmentIDs), ['page-segment'])
+            assert.equal(f.reader.testRetireOffer(2), false)
+        }
+        assert.deepEqual(f.moves, [])
+    })
+}

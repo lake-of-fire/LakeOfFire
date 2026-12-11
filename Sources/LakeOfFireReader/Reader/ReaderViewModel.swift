@@ -20,7 +20,13 @@ public class ReaderViewModel: NSObject, ObservableObject {
     private static var inFlightContentTasks: [String: Task<(any ReaderContentProtocol)?, Error>] = [:]
 
     public var navigator: WebViewNavigator?
-    @Published public var state: WebViewState = .empty
+    @Published public var state: WebViewState = .empty {
+        didSet {
+            if state.pageURL != oldValue.pageURL {
+                resetEbookNativeMarkReadStateForDocumentChange()
+            }
+        }
+    }
     @Published public private(set) var ebookViewerLoadedProbeSummary: String?
     @Published public private(set) var ebookChromeInsetsResyncID: UInt64 = 0
     @Published public private(set) var ebookNativeOverlayPercentLabel: String = ""
@@ -35,7 +41,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeOverlayCurrentPageNumber: Int?
     @Published public private(set) var ebookNativeOverlayTotalPages: Int?
     @Published public private(set) var ebookNativeMarkReadAvailable: Bool = false
+    @Published public private(set) var ebookNativeMarkReadHasBeenAvailable: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsRead: Bool = false
+    @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
@@ -51,6 +59,54 @@ public class ReaderViewModel: NSObject, ObservableObject {
     
     @RealmBackgroundActor
     private var cancellables = Set<AnyCancellable>()
+
+    @MainActor
+    private var transientMarkReadExpiryTask: Task<Void, Never>?
+
+    @MainActor
+    public var transientMarkReadProducerUnavailableExpiryNanoseconds: UInt64 = 300_000_000
+
+    @MainActor
+    public var transientMarkReadInvalidationExpiryNanoseconds: UInt64 = 1_500_000_000
+
+    public static func isTransientEbookNativeMarkReadInvalidationReason(_ reason: String) -> Bool {
+        reason.hasPrefix("invalidation:page-turn")
+            || reason.hasPrefix("invalidation:renderer.relocate")
+            || reason.hasPrefix("invalidation:renderer.goTo")
+            || reason.hasPrefix("invalidation:chapter-pass-changed")
+            || reason.hasPrefix("invalidation:unspecified")
+            || reason == "producer-unavailable"
+    }
+
+    @MainActor
+    private func resetEbookNativeMarkReadStateForDocumentChange() {
+        transientMarkReadExpiryTask?.cancel()
+        transientMarkReadExpiryTask = nil
+        if ebookNativeMarkReadAvailable {
+            ebookNativeMarkReadAvailable = false
+        }
+        if ebookNativeMarkReadHasBeenAvailable {
+            ebookNativeMarkReadHasBeenAvailable = false
+        }
+        if ebookNativeMarkReadIsRead {
+            ebookNativeMarkReadIsRead = false
+        }
+        if ebookNativeMarkReadCanUnmark {
+            ebookNativeMarkReadCanUnmark = false
+        }
+        if ebookNativeMarkReadIsBusy {
+            ebookNativeMarkReadIsBusy = false
+        }
+        if !ebookNativeMarkReadStateReason.isEmpty {
+            ebookNativeMarkReadStateReason = ""
+        }
+        if ebookNativeMarkReadRequestOutcome != "none" {
+            ebookNativeMarkReadRequestOutcome = "none"
+        }
+        if !ebookNativeMarkReadRequestErrorCode.isEmpty {
+            ebookNativeMarkReadRequestErrorCode = ""
+        }
+    }
 
     @MainActor
     private static let builtInReaderScripts = [
@@ -83,6 +139,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
         ebookViewerLoadedProbeSummary = summary
+        if summary == nil {
+            resetEbookNativeMarkReadStateForDocumentChange()
+        }
     }
 
     @MainActor
@@ -158,12 +217,14 @@ public class ReaderViewModel: NSObject, ObservableObject {
             relocateForwardEnabled: false
         )
         setEbookNativeOverlayPageState(currentPageNumber: nil, totalPages: nil)
+        resetEbookNativeMarkReadStateForDocumentChange()
     }
 
     @MainActor
     public func setEbookNativeMarkReadState(
         available: Bool,
         isRead: Bool,
+        canUnmark: Bool = false,
         isBusy: Bool,
         reason: String,
         requestOutcome: String = "none",
@@ -176,8 +237,36 @@ public class ReaderViewModel: NSObject, ObservableObject {
         if ebookNativeMarkReadAvailable != available {
             ebookNativeMarkReadAvailable = available
         }
+        transientMarkReadExpiryTask?.cancel()
+        transientMarkReadExpiryTask = nil
+        if available {
+            if !ebookNativeMarkReadHasBeenAvailable {
+                ebookNativeMarkReadHasBeenAvailable = true
+            }
+        } else if Self.isTransientEbookNativeMarkReadInvalidationReason(reason) {
+            if ebookNativeMarkReadHasBeenAvailable {
+                let delayNanoseconds: UInt64 = reason == "producer-unavailable"
+                    ? transientMarkReadProducerUnavailableExpiryNanoseconds
+                    : transientMarkReadInvalidationExpiryNanoseconds
+                transientMarkReadExpiryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: delayNanoseconds)
+                    guard let self, !Task.isCancelled else { return }
+                    if !self.ebookNativeMarkReadAvailable && self.ebookNativeMarkReadHasBeenAvailable {
+                        self.ebookNativeMarkReadHasBeenAvailable = false
+                    }
+                }
+            }
+        } else {
+            if ebookNativeMarkReadHasBeenAvailable {
+                ebookNativeMarkReadHasBeenAvailable = false
+            }
+        }
         if ebookNativeMarkReadIsRead != isRead {
             ebookNativeMarkReadIsRead = isRead
+        }
+        let canUnmarkCurrentPage = available && isRead && canUnmark
+        if ebookNativeMarkReadCanUnmark != canUnmarkCurrentPage {
+            ebookNativeMarkReadCanUnmark = canUnmarkCurrentPage
         }
         if ebookNativeMarkReadIsBusy != isBusy {
             ebookNativeMarkReadIsBusy = isBusy
