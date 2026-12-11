@@ -115,6 +115,113 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try Data(text.utf8).write(to: destination)
     }
 
+    func testDeclaredEPUBDownloadsRouteAsBooksAndKeepSignedResourceIdentity() async throws {
+        try await withFixture { f in
+            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
+                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
+            }]
+            let sources = [
+                ("https://example.com/download/42?signature=a%2Fb+%2523", "42.epub"),
+                ("https://example.com/download/42?signature=a%2fb+%2523", "42.epub"),
+                ("https://example.com/download.php?signature=a%2Fb+%2523", "download.php.epub"),
+                ("https://example.com/download/Book%2F42?signature=a%2Fb+%2523", "download.epub"),
+                ("https://example.com/download/Book%2f42?signature=a%2Fb+%2523", "download.epub"),
+                ("https://example.com/download/opaque.br?signature=a%2Fb+%2523", "opaque.br.epub"),
+            ]
+            var destinations = Set<URL>()
+            for (raw, filename) in sources {
+                let url = try XCTUnwrap(URL(string: raw))
+                let result = try await f.manager.downloadable(
+                    url: url, name: "Book", mediaType: "APPLICATION/EPUB+ZIP; charset=binary"
+                )
+                let download = try XCTUnwrap(result)
+                XCTAssertEqual(download.url.absoluteString, raw)
+                XCTAssertEqual(download.localDestination.lastPathComponent, filename)
+                XCTAssertFalse(download.executionConfigurationSignature.decompressesBrotli)
+                XCTAssertEqual(download.localDestination.deletingLastPathComponent()
+                    .deletingLastPathComponent().deletingLastPathComponent(),
+                    f.library.appendingPathComponent("books", isDirectory: true))
+                destinations.insert(download.localDestination)
+            }
+            XCTAssertEqual(destinations.count, sources.count)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.library.path).isEmpty)
+            XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
+            XCTAssertTrue(f.realm.objects(BigSyncPendingMutation.self).isEmpty)
+        }
+    }
+
+    func testRootLinkedDeclaredEPUBImportsFromItsSlotAndLeavesLaterAcquisitionsUsable() async throws {
+        try await withFixture { f in
+            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
+                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
+            }]
+            let rootLinkedURL = try XCTUnwrap(URL(
+                string: "https://catalog.example/?id=42&sig=a%2Fb+%2523"
+            ))
+            let rootLinkedResult = try await f.manager.downloadable(
+                url: rootLinkedURL, name: "Root linked book", mediaType: "application/epub+zip"
+            )
+            let rootLinked = try XCTUnwrap(rootLinkedResult)
+            XCTAssertEqual(rootLinked.url.absoluteString, rootLinkedURL.absoluteString)
+            XCTAssertEqual(rootLinked.localDestination.lastPathComponent, "download.epub")
+            XCTAssertEqual(
+                rootLinked.localDestination.deletingLastPathComponent()
+                    .deletingLastPathComponent().deletingLastPathComponent(),
+                f.library.appendingPathComponent("books", isDirectory: true)
+            )
+
+            let laterURL = try XCTUnwrap(URL(
+                string: "https://catalog.example/books/later.epub?id=43&sig=c%2Fd+%2524"
+            ))
+            let laterResult = try await f.manager.downloadable(
+                url: laterURL, name: "Later book", mediaType: "application/epub+zip"
+            )
+            let later = try XCTUnwrap(laterResult)
+            XCTAssertEqual(later.url.absoluteString, laterURL.absoluteString)
+            XCTAssertEqual(later.localDestination.lastPathComponent, "later.epub")
+
+            try self.write("root linked EPUB payload", to: rootLinked.localDestination)
+            try self.write("later EPUB payload", to: later.localDestination)
+            let rootImport = try await f.manager.ensureImported(
+                downloadable: rootLinked,
+                existsLocally: { _ in true }
+            )
+            let laterImport = try await f.manager.ensureImported(
+                downloadable: later,
+                existsLocally: { _ in true }
+            )
+            let rootReaderURL = try XCTUnwrap(rootImport)
+            let laterReaderURL = try XCTUnwrap(laterImport)
+            let rootBytes = try await f.manager.read(fileURL: rootReaderURL)
+            let laterBytes = try await f.manager.read(fileURL: laterReaderURL)
+            XCTAssertEqual(rootBytes, Data("root linked EPUB payload".utf8))
+            XCTAssertEqual(laterBytes, Data("later EPUB payload".utf8))
+            XCTAssertNotEqual(rootReaderURL, laterReaderURL)
+        }
+    }
+
+    func testImportedStagedEPUBUsesItsFormatInsteadOfTheExtensionlessRemoteURL() async throws {
+        try await withFixture { f in
+            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
+                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
+            }]
+            let source = f.root.appendingPathComponent("staged.epub")
+            try self.write("staged EPUB payload", to: source)
+            let remote = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2Fb+%2523"))
+            let result = try await f.manager.importFile(fileURL: source, fromDownloadURL: remote)
+            let readerURL = try XCTUnwrap(result)
+            let destination = f.library.appendingPathComponent("books/staged.epub")
+            XCTAssertEqual(try Data(contentsOf: destination), Data("staged EPUB payload".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: f.library.appendingPathComponent("staged.epub").path))
+            let importedBytes = try await f.manager.read(fileURL: readerURL)
+            XCTAssertEqual(importedBytes, Data("staged EPUB payload".utf8))
+            f.realm.refresh()
+            let record = try XCTUnwrap(f.realm.objects(ContentFile.self).where { !$0.isDeleted }.first)
+            XCTAssertEqual(record.url, readerURL)
+            XCTAssertFalse(try self.journalGeneration(f, record: record).isEmpty)
+        }
+    }
+
     func testCatalogBasenameCollisionCannotClaimAnotherDownloadsBytes() async throws {
         try await withFixture { f in
             let legacy = f.library.appendingPathComponent("book.txt")
@@ -857,6 +964,39 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertEqual(bytes, Data("original".utf8))
             let normal = try await f.manager.read(fileURL: backing)
             XCTAssertEqual(normal, bytes)
+        }
+    }
+
+    func testReaderBackingReadRejectsEscapingAndDanglingSymlinksBeforeAvailability() async throws {
+        try await withFixture { f in
+            let outside = f.root.appendingPathComponent("outside", isDirectory: true)
+            try self.write("outside", to: outside.appendingPathComponent("read.txt"))
+            try self.write("inside", to: f.library.appendingPathComponent("read.txt"))
+            try FileManager.default.createSymbolicLink(
+                at: f.library.appendingPathComponent("escape"), withDestinationURL: outside
+            )
+            try FileManager.default.createSymbolicLink(
+                at: f.library.appendingPathComponent("dangling"),
+                withDestinationURL: outside.appendingPathComponent("missing-directory")
+            )
+
+            for path in ["escape/read.txt", "escape/missing.txt", "dangling/read.txt"] {
+                let backing = try XCTUnwrap(URL(string: "reader-file://file/load/local/" + path))
+                do {
+                    _ = try await f.manager.read(fileURL: backing, resolveReadableURL: { _ in
+                        XCTFail("Rejected path reached availability: " + path)
+                        return outside.appendingPathComponent("read.txt")
+                    }, readLocalFile: { _ in
+                        XCTFail("Rejected path reached coordinated I/O: " + path)
+                        return nil
+                    })
+                    XCTFail("Expected drive containment rejection: " + path)
+                } catch ReaderFileManagerError.invalidFileURL { }
+            }
+
+            let backing = try XCTUnwrap(URL(string: "reader-file://file/load/local/read.txt"))
+            let bytes = try await f.manager.read(fileURL: backing)
+            XCTAssertEqual(bytes, Data("inside".utf8))
         }
     }
 
