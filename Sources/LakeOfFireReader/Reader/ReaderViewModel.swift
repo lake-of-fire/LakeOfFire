@@ -56,7 +56,24 @@ public class ReaderViewModel: NSObject, ObservableObject {
     private static let builtInReaderScripts = [
         ReaderDocStateUserScript().userScript,
         ReaderUnhandledTapUserScript().userScript,
+        svgImageReadinessScript,
     ]
+
+    private static let svgImageReadinessScript: WebViewUserScript = {
+        let url = ["foliate-js", "Resources/foliate-js", "Resources/Resources/foliate-js"]
+            .lazy.compactMap { directory in
+                Bundle.module.url(forResource: "ebook-svg-image-readiness", withExtension: "js", subdirectory: directory)
+            }.first
+        guard let url, let source = try? String(contentsOf: url, encoding: .utf8) else {
+            preconditionFailure("Missing EPUB image readiness script")
+        }
+        return WebViewUserScript(
+            source: "\(source)();",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        )
+    }()
     
     @MainActor
     public var allScripts: [WebViewUserScript] {

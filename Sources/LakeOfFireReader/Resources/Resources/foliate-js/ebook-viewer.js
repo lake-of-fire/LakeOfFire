@@ -9,6 +9,7 @@ import { bookScopeKey } from './book-reading-state.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
 import { NavigationHUD } from './ebook-viewer-nav.js'
 import { processedSectionURLForHref } from './ebook-direct-section.js'
+import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
 import { ebookProgressFractionForRelocate } from './ebook-reading-progress.js'
@@ -1339,6 +1340,10 @@ const debounce = (fn, delay) => {
 const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult = null) => {
     let visibleSegmentCount = 0;
     for (const item of visibleSegmentsResult?.visibleSegments || []) {
+        const element = item.node?.nodeType === 3 ? item.node.parentElement : item.node;
+        if (element?.closest?.('svg title, svg desc, svg metadata, svg defs, svg symbol, [data-mnb-image-failure-recovery]')) {
+            continue;
+        }
         if ((item.node?.textContent || '').trim()) {
             visibleSegmentCount += 1;
         }
@@ -1350,73 +1355,18 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
     };
 };
 
-// A title page or fixed-layout SVG may contain visible text without any lookup
-// segments. Restrict readiness to painted text in the currently displayed frame.
-const hasVisibleUnsegmentedText = doc => {
-    const win = doc?.defaultView;
-    const root = doc?.querySelector?.('[data-mnb-reader-content-root]')
-        || doc?.getElementById?.('reader-content') || doc?.body || doc?.documentElement;
-    if (!root || !win || !doc.createTreeWalker) return false;
-    let { visibleBounds } = viewportBoundsForReaderDocument(doc);
-    if (!visibleBounds && win.frameElement?.getRootNode()?.host?.localName === 'foliate-fxl') {
-        visibleBounds = { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight };
-    }
-    if (!visibleBounds) return false;
-    const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, '
-        + 'clipPath, mask, marker, pattern, reader-sentinel, m-m';
-    const nodeTypes = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION;
-    const walker = doc.createTreeWalker(root, nodeTypes, {
-        acceptNode(node) {
-            if (node.nodeType === Node.ELEMENT_NODE) {
-                return node.matches(ignored) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
-            }
-            return node.data.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-        },
-    });
-    const range = doc.createRange();
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        range.selectNodeContents(node);
-        if (!Array.from(range.getClientRects()).some(rect => rectIntersectsBounds(rect, visibleBounds))) continue;
-        let element = node.parentElement;
-        if (!element || win.getComputedStyle(element).visibility !== 'visible') continue;
-        while (element) {
-            const style = win.getComputedStyle(element);
-            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) break;
-            element = element.parentElement;
-        }
-        if (!element) return true;
-    }
-    return false;
-};
-
 const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
-    const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
-    if (textState.hasVisibleJapaneseText === true) {
-        return {
-            ...textState,
-            hasVisibleSingleMedia: false,
-            hasRenderableContent: true,
-        };
-    }
-    const body = doc?.body ?? null;
-    let hasVisibleSingleMedia = false;
-    if (body?.classList?.contains?.('reader-is-single-media-element-without-text') === true) {
-        const media = body.querySelector?.('img, svg, image, picture, video, object') ?? null;
-        const rect = media?.getBoundingClientRect?.() ?? null;
-        const style = media && doc?.defaultView?.getComputedStyle
-            ? doc.defaultView.getComputedStyle(media)
-            : null;
-        hasVisibleSingleMedia = !!rect
-            && rect.width > 1
-            && rect.height > 1
-            && style?.display !== 'none'
-            && style?.visibility !== 'hidden'
-            && Number.parseFloat(style?.opacity || '1') > 0.01;
-    }
+    const text = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
+    if (text.hasVisibleJapaneseText) return { ...text, hasRenderableContent: true };
+    const display = probeUnsegmentedDisplay(
+        doc, viewportBoundsForReaderDocument(doc).visibleBounds, rectIntersectsBounds
+    );
     return {
-        ...textState,
-        hasVisibleSingleMedia,
-        hasRenderableContent: hasVisibleSingleMedia || hasVisibleUnsegmentedText(doc),
+        ...text,
+        ...display,
+        hasVisibleSingleMedia: display.kind === 'media'
+            && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
+        hasRenderableContent: !!display.kind,
     };
 };
 
@@ -5529,6 +5479,7 @@ class Reader {
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
     #didDisplaySequence = 0;
+    #displayImageWatch = null;
     #loadingNavigation = null;
     #listenerCleanups = new Set();
     #globalBindingCleanups = new Set();
@@ -5634,6 +5585,7 @@ class Reader {
         return handle;
     }
     #releaseDocumentScope(doc, _reason = 'document-unload') {
+        if (doc && this.#displayImageWatch?.doc === doc) this.#retireDisplayImages();
         const scope = doc ? this.#documentScopes.get(doc) : null;
         if (!scope) return false;
         this.#documentScopes.delete(doc);
@@ -5766,6 +5718,7 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
+        this.#retireDisplayImages();
         this.#retireMarkReadAdvance();
         // Dispose transport while the original generation still identifies
         // the current chapter. The coordinator compares exact ownership and
@@ -5958,6 +5911,8 @@ class Reader {
         });
     }
     finishRestoreLoading(settleResult, reason) {
+        if (settleResult?.reason === 'visible-image-pending') return;
+        finishInitialRestoreRenderReadyGateWithTerminalResult(reason);
         if (settleResult?.settled !== true) {
             this.setLoadingIndicator(false, `${reason}.terminal`, { terminal: true });
             return;
@@ -11045,6 +11000,10 @@ class Reader {
             const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult);
             observedSegmentCount += visibleContentState.observedSegmentCount;
             visibleSegmentCount += visibleContentState.visibleSegmentCount;
+            if (visibleContentState.images?.length) {
+                // Only the owning display may reveal an image or its painted failure notice.
+                return { settled: false, reason: 'visible-image-pending', visibleSegmentCount, observedSegmentCount };
+            }
             if (visibleContentState.hasRenderableContent === true) {
                 const clearReason = `initialDisplay.visible-content:${reason}`;
                 // Visible geometry is not proof that WebKit has painted the final
@@ -11103,6 +11062,43 @@ class Reader {
             }
         });
     }
+    #retireDisplayImages() {
+        this.#displayImageWatch?.dispose();
+        this.#displayImageWatch = null;
+    }
+    #observeDisplayImages(doc, state) {
+        // Relocate and didDisplay can both sample the same failure. Preserve the
+        // existing status through its first paint and avoid repeating announcements.
+        const existing = this.#displayImageWatch;
+        if (existing?.status?.isConnected && existing.doc === doc && state.failure === existing.failure
+            && existing.display === this.#didDisplaySequence
+            && existing.images.length === state.images.length
+            && state.images.every((image, index) => image === existing.images[index])) {
+            state.hasRenderableContent = true;
+            return;
+        }
+        this.#retireDisplayImages();
+        if (!state.images?.length || this.#closed) return;
+        const renderer = this.view?.renderer;
+        const display = this.#didDisplaySequence;
+        const watch = watchDisplayedImages(doc, state, () => {
+            if (this.#closed || this.#displayImageWatch !== watch
+                || renderer !== this.view?.renderer || display !== this.#didDisplaySequence
+                || getPrimaryRendererContent(renderer)?.doc !== doc) return;
+            const segments = this.#renderableContentProbeResult(
+                doc, this.#visibleRangeForDocument(doc), 'display.image-settled'
+            );
+            if (document.body?.classList.contains('loading')) {
+                void this.clearLoadingForRelocatedVisibleContent('image-settled', segments)
+                    .catch(error => console.error(error));
+            } else {
+                this.#observeDisplayImages(doc, visibleRenderableContentStateForDocument(doc, segments));
+            }
+        });
+        watch.display = display;
+        this.#displayImageWatch = watch;
+        if (watch.status?.isConnected) state.hasRenderableContent = true;
+    }
     async clearLoadingForRelocatedVisibleContent(reason = 'unspecified', visibleSegmentsResult = null) {
         if (!document.body?.classList?.contains?.('loading')) {
             return { cleared: false, reason: 'not-loading' };
@@ -11128,6 +11124,7 @@ class Reader {
             );
         }
         const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult);
+        this.#observeDisplayImages(doc, visibleContentState);
         if (visibleContentState.hasRenderableContent !== true) {
             return {
                 cleared: false,
@@ -11138,7 +11135,13 @@ class Reader {
             };
         }
         const collectionGeneration = this.visiblePageCollectionGeneration;
+        const display = this.#didDisplaySequence;
+        const imageWatch = this.#displayImageWatch;
         await this.#waitForAnimationFrames(1);
+        if (this.#closed || display !== this.#didDisplaySequence
+            || (imageWatch && (imageWatch !== this.#displayImageWatch || !imageWatch.status?.isConnected))) {
+            return { cleared: false, reason: 'stale-display' };
+        }
         const currentContent = getPrimaryRendererContent(this.view?.renderer);
         const currentDoc = currentContent?.doc ?? currentContent?.document ?? null;
         if (currentDoc !== doc || collectionGeneration !== this.visiblePageCollectionGeneration) {
@@ -11147,7 +11150,9 @@ class Reader {
         if (!document.body?.classList?.contains?.('loading')) {
             return { cleared: false, reason: 'already-cleared' };
         }
-        const clearReason = `relocate.visible-content:${reason}`;
+        const clearReason = reason === 'image-settled' || imageWatch?.status
+            ? `initialDisplay.visible-content:${reason}`
+            : `relocate.visible-content:${reason}`;
         this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
         markReaderRenderReady(clearReason);
         globalThis.__manabiPostReaderDocStateEvent?.(clearReason);
@@ -11196,6 +11201,7 @@ class Reader {
         // Retire an outstanding display before the replacement iframe commits.
         // Document identity alone remains unchanged during that navigation gap.
         this.#didDisplaySequence += 1;
+        this.#retireDisplayImages();
         this.#loadingNavigation = goToDetail;
         this.#clearVisiblePageReadChrome('goTo');
         this.#invalidateVisiblePageSegmentSnapshot('renderer.goTo');
@@ -11304,6 +11310,7 @@ class Reader {
                 );
                 didDisplayNativeLookupTargetCount = visibleSegmentsResult?.nativeLookupTargetCount ?? null;
                 didDisplayVisibleContentState = visibleRenderableContentStateForDocument(displayDocument, visibleSegmentsResult);
+                this.#observeDisplayImages(displayDocument, didDisplayVisibleContentState);
             } catch {
             }
         };
@@ -11344,14 +11351,16 @@ class Reader {
             // already found visible content. One animation-frame boundary is the
             // first opportunity for that final geometry to paint; a second frame
             // repeats the same full-document layout on large vertical sections.
-            if (sampledGeometryGeneration !== this.visiblePageCollectionGeneration) {
+            if (sampledGeometryGeneration !== this.visiblePageCollectionGeneration
+                || (didDisplayVisibleContentState.failure && !this.#displayImageWatch?.status?.isConnected)) {
                 sampleCurrentDisplay();
             }
             if (!isCurrentDidDisplay()) return;
             markLoadingPaintBoundary('after-frame-1-before-clear');
             if (didDisplayVisibleContentState?.hasRenderableContent === true) {
                 this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true });
-                markReaderRenderReady('didDisplay.loading-cleared');
+                markReaderRenderReady(didDisplayVisibleContentState.failure
+                    ? 'initialDisplay.visible-content:image-failure' : 'didDisplay.loading-cleared');
                 markLoadingPaintBoundary('after-clear');
             }
         }
@@ -12161,6 +12170,16 @@ class Reader {
         }
         await this.navHUD?.handleRelocate(detail);
         if (!isCurrentRelocate()) return;
+        // A physical turn can move to another page in the same iframe without
+        // a new didDisplay. The previous page's failure must not cover it.
+        if (!document.body?.classList.contains('loading')) {
+            const doc = getPrimaryRendererContent(this.view?.renderer)?.doc;
+            if (isDocumentLike(doc) && (this.#displayImageWatch
+                || (!relocatedVisibleSegmentsResult?.visibleSegments?.length && doc.querySelector('img, image')))) {
+                const state = visibleRenderableContentStateForDocument(doc, relocatedVisibleSegmentsResult);
+                this.#observeDisplayImages(doc, state);
+            }
+        }
         if (shouldDeferVisibleTargetCollection) {
             if (!postedPageTurnDisplayReady) {
                 postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
@@ -12974,7 +12993,6 @@ window.loadEBook = ({
                     && shouldDeferReaderOpenLoadingClear
                 ) {
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.pendingRestoreAfterApply');
-                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.pendingRestoreAfterApply');
                     reader.finishRestoreLoading(settled, 'loadEBook.pendingRestoreAfterApply');
                 }
                 if (initialRestoreForOpen && !globalThis.__manabiInitialRestoreHandled) {
@@ -12991,7 +13009,6 @@ window.loadEBook = ({
                         action: 'finishTerminalRestoreGate',
                     });
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.initialRestoreNotHandledAfterOpen');
-                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.initialRestoreNotHandledAfterOpen');
                     // The visible fallback remains interactive, but it is not a
                     // successful restore and must not overwrite the saved locator.
                     reader.hasLoadedLastPosition = false;
@@ -13003,7 +13020,6 @@ window.loadEBook = ({
                     && globalThis.__manabiInitialRestoreRenderReadyGate?.active === true
                 ) {
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.initialRestoreDeferredTerminal');
-                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.initialRestoreDeferredTerminal');
                     reader.hasLoadedLastPosition = false;
                     reader.completeLastPositionLoadAttempt('loadEBook.initialRestoreDeferredTerminal');
                     reader.finishRestoreLoading(settled, 'loadEBook.initialRestoreDeferredTerminal');

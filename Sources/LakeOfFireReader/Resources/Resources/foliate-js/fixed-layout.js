@@ -277,6 +277,7 @@ export class FixedLayout extends HTMLElement {
     async #createFrame({ index, src }, container, transaction) {
         this.#requireCurrentNavigation(transaction)
         const element = document.createElement('div')
+        element.style.position = 'relative'
         const iframe = document.createElement('iframe')
         element.append(iframe)
         Object.assign(iframe.style, {
