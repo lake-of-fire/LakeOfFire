@@ -242,6 +242,36 @@ test('an already dispatched action still settles after leaving and returning', a
     assert.equal(f.cap.busy, false)
     assert.deepEqual(f.calls, ['finishBook'])
 })
+test('leaving retires native Finish busy state and ignores late writes while hidden', async t => {
+    const f = fixture(t)
+    f.cap.setExternalBusy(true)
+    assert.equal(f.cap.button.disabled, true)
+
+    f.cap.leave()
+    assert.equal(f.cap.busy, false)
+    f.cap.setExternalBusy(true)
+    assert.equal(f.cap.busy, false)
+    f.cap.setExternalBusy(false, 'The old finish failed')
+    f.cap.enter()
+    f.cap.setExternalBusy(false, 'The old finish failed after return')
+
+    assert.equal(f.cap.element.getAttribute('aria-busy'), 'false')
+    assert.equal(f.cap.error.hidden, true)
+    assert.equal(f.cap.button.disabled, false)
+    assert.equal(await f.cap.activate(), true)
+    assert.deepEqual(f.calls, ['finishBook'])
+})
+test('focus restoration can synchronously reopen an endcap without inheriting native busy state', async t => {
+    const f = fixture(t)
+    f.cap.setExternalBusy(true)
+    f.document.activeElement.onFocus = () => f.cap.enter()
+
+    assert.equal(f.cap.leave(), false, 'The departure was superseded during focus restoration')
+    assert.equal(f.cap.visible, true)
+    assert.equal(f.cap.button.disabled, false)
+    assert.equal(await f.cap.activate(), true)
+    assert.deepEqual(f.calls, ['finishBook'])
+})
 test('teardown detaches the listener from its original button even after replacement', t => {
     const f = fixture(t), original = f.cap.button
     f.cap.button = new Element()
