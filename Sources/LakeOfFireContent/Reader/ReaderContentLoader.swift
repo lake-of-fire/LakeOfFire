@@ -1428,11 +1428,11 @@ public struct ReaderContentLoader {
         let flushParagraph = {
             guard !currentParagraphLines.isEmpty else { return }
             paragraphs.append("<p>\(currentParagraphLines.joined(separator: "<br>"))</p>")
-            currentParagraphLines.removeAll()
+            currentParagraphLines.removeAll(keepingCapacity: true)
         }
 
-        for line in normalizedText.components(separatedBy: "\n") {
-            if line.isEmpty {
+        for line in normalizedText.components(separatedBy: .newlines) {
+            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 flushParagraph()
             } else {
                 currentParagraphLines.append(line.escapeHtml())
