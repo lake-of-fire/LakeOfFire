@@ -232,18 +232,16 @@ const indexChildNodes = (node, childNodes = node?.childNodes) => {
             return nodes
             }
 
-const getNodeByIndex = (node, index) => node ? indexChildNodes(node)[index] : null
-
 const partsToNode = (node, parts) => {
     if (!node || !Array.isArray(parts) || parts.length === 0) return null
     const doc = node.ownerDocument
     for (let i = 0; i < parts.length; i++) {
         const { index, id } = parts[i]
-        let child = getNodeByIndex(node, index)
-        // Preserve a matching step even if a publisher reused its ID. When
-        // siblings move, the ID can recover the element above a text offset.
+        const children = node ? indexChildNodes(node) : []
+        let child = children[index]
         if (id && child?.id !== id) {
-            const asserted = doc.getElementById(id)
+            // Prefer a match under the resolved parent when a publisher reused an ID.
+            const asserted = children.find(candidate => candidate?.id === id) ?? doc.getElementById(id)
             if (asserted && !isLayoutMarker(asserted)) child = asserted
         }
         if (i < parts.length - 1) {

@@ -239,6 +239,31 @@ test('a duplicate publisher ID does not displace an already matching paragraph',
     assert.equal(restored.startOffset, 1)
 })
 
+test('a saved highlight follows a shifted paragraph with a repeated ID within its section', () => {
+    const paragraph = (id, nodeValue) => makeNode({
+        nodeType: 1, localName: 'p', id, childNodes: [makeNode({ nodeType: 3, nodeValue })],
+    })
+    const section = (id, ...childNodes) => makeNode({ nodeType: 1, localName: 'section', id, childNodes })
+    const original = paragraph('intro', '日本語の本')
+    makeDocument([section('first', paragraph('intro', '最初の段落')), section('second', original)])
+    const saved = CFI.fromRange({
+        startContainer: original.firstChild, startOffset: 0,
+        endContainer: original.firstChild, endOffset: 3, collapsed: false,
+    })
+
+    const first = paragraph('intro', '最初の段落')
+    const target = paragraph('intro', '日本語の本')
+    const doc = makeDocument([
+        section('first', first),
+        section('second', paragraph('new', '追加の段落'), target),
+    ])
+    doc.getElementById = id => id === first.id ? first : null
+    const restored = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(restored.startContainer, target.firstChild)
+    assert.equal(restored.endContainer, target.firstChild)
+    assert.equal(target.firstChild.nodeValue.slice(restored.startOffset, restored.endOffset), '日本語')
+})
+
 test('a surviving descendant ID can recover a path whose parent no longer exists', () => {
     const text = makeNode({ nodeType: 3, nodeValue: '章' })
     const target = makeNode({ nodeType: 1, localName: 'p', id: 'chapter', childNodes: [text] })
