@@ -1005,20 +1005,18 @@ export class Loader {
         if ([MIME.XHTML, MIME.HTML, MIME.SVG].includes(mediaType)) {
             const { doc, mediaType: effectiveMediaType } =
                 parseContentDocument(new DOMParser(), replacedStr, mediaType)
-            // replace hrefs in XML processing instructions
-            // this is mainly for SVGs that use xml-stylesheet
+            // Only stylesheet instructions in the prolog load resources.
+            // Updating data in place keeps comments and sibling instructions intact.
             if ([MIME.XHTML, MIME.SVG].includes(effectiveMediaType)) {
-                let child = doc.firstChild
-                while (child instanceof ProcessingInstruction) {
-                    if (child.data) {
-                        child.data = await replaceSeries(child.data,
-                            /((?:^|\s)href\s*=\s*['"])([^'"]*)(['"])/i,
-                            async (match, prefix, path, suffix) => {
-                                const loaded = await this.loadHref(path, href, parents)
-                                return loaded == null ? match : prefix + loaded + suffix
-                            })
-                    }
-                    child = child.nextSibling
+                for (let node = doc.firstChild; node && node !== doc.documentElement; node = node.nextSibling) {
+                    if (!(node instanceof ProcessingInstruction) || node.target !== 'xml-stylesheet') continue
+                    // Consume whole quoted values so a title containing "href=" cannot match.
+                    const attributes = /((?:^|\s)([\w:.-]+)\s*=\s*)(["'])(.*?)\3/gs
+                    node.data = await replaceSeries(node.data, attributes, async (match, prefix, name, quote, value) => {
+                        if (name !== 'href') return match
+                        const loaded = await this.loadHref(value, href, parents)
+                        return loaded == null ? match : prefix + quote + loaded + quote
+                    })
                 }
             }
             // replace hrefs (excluding anchors)

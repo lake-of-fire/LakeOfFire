@@ -285,13 +285,29 @@ test('real View content links and TOC clicks reach the intended percent/reserved
         const doc = new EventTarget()
         doc.documentElement = { lang: '', dir: '' }
         doc.location = { href: 'ebook://processed/chapter' }
+        const legacy = new DOMElement()
+        const both = anchors[0]
+        for (const link of [legacy, both]) {
+            link.getAttributeNS = (namespace, name) =>
+                namespace === 'http://www.w3.org/1999/xlink' && name === 'href'
+                    ? encodeURIComponent(filenames[1]) : null
+            link.hasAttributeNS = (namespace, name) => link.getAttributeNS(namespace, name) != null
+        }
         doc.querySelectorAll = selector => selector === 'a[href]' ? anchors : []
+        doc.getElementsByTagNameNS = (ns, name) =>
+            ns === 'http://www.w3.org/2000/svg' && name === 'a' ? [legacy, both] : []
         renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: doc.location.href } }))
         for (const [i, anchor] of anchors.entries()) {
             anchor.dispatchEvent(new Event('click', { cancelable: true }))
             await new Promise(resolve => setImmediate(resolve))
             assert.equal(renderer.calls.at(-1)?.index, i)
         }
+        assert.equal(renderer.calls.length, anchors.length, 'A link with both href forms navigates once')
+        const click = new Event('click', { cancelable: true })
+        legacy.dispatchEvent(click)
+        assert.equal(click.defaultPrevented, true)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(renderer.calls.at(-1)?.index, 1, 'XLink resolves relative to the SVG section')
         let jump
         const toc = createTOCView(f.book.toc, href => { jump = view.goTo(href) })
         for (const [i, item] of toc.element.children.entries()) {

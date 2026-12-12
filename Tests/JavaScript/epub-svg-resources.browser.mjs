@@ -6,7 +6,11 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 // use the real platform. Only archive reads are controlled.
 export async function runSVGResourceReferences() {
     const svgNS = 'http://www.w3.org/2000/svg'
-    const source = `<svg xmlns="${svgNS}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:s="${svgNS}" xmlns:foreign="urn:foreign">
+    const source = `<!-- cover -->
+    <?xml-stylesheet type="text/css" title="A href='decoy.css'" href="base.css"?>
+    <?editor href="decoy.css"?>
+    <?xml-stylesheet href='more.css' type="text/css"?>
+    <svg xmlns="${svgNS}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:s="${svgNS}" xmlns:foreign="urn:foreign">
       <image id="modern" href="pixel.svg"/>
       <image id="legacy" xlink:href="pixel.svg"/>
       <image id="precedence" href="pixel.svg" xlink:href="missing.svg"/>
@@ -30,13 +34,18 @@ export async function runSVGResourceReferences() {
     const pixels = `<svg xmlns="${svgNS}" width="1" height="1"><rect width="1" height="1" fill="red"/></svg>`
     const texts = new Map([
         ['OPS/art.svg', source],
+        ['OPS/base.css', 'svg { color: red }'],
+        ['OPS/more.css', 'svg { color: blue }'],
+        ['OPS/decoy.css', 'svg { color: green }'],
         ['OPS/unavailable.svg', null],
         ['OPS/pixel.svg', pixels],
         ['OPS/sprite.svg', `<svg xmlns="${svgNS}"><g id="shape"><rect width="1" height="1"/></g></svg>`],
     ])
     const reads = []
     const loader = new Loader({
-        resources: { manifest: [...texts.keys()].map(href => ({ href, mediaType: 'image/svg+xml' })) },
+        resources: { manifest: [...texts.keys()].map(href => ({
+            href, mediaType: href.endsWith('.css') ? 'text/css' : 'image/svg+xml',
+        })) },
         loadText: async href => { reads.push(href); return texts.get(href) },
         loadBlob: async () => { throw new Error('Unexpected binary archive read') },
     })
@@ -45,6 +54,11 @@ export async function runSVGResourceReferences() {
         const output = await (await fetch(url)).text()
         const doc = new DOMParser().parseFromString(output, 'image/svg+xml')
         check(!doc.querySelector('parsererror'), 'Rewritten SVG remains valid XML')
+        const [first, editor, last] = [...doc.childNodes].filter(node => node.nodeType === 7)
+        check(first.data.endsWith('"') && first.data.includes(' href="blob:'), 'First CSS file resolves')
+        check(last.data.startsWith("href='blob:"), 'Second CSS file resolves')
+        check(editor.data === 'href="decoy.css"' && !reads.includes('OPS/decoy.css'),
+            'Other instructions and quoted pseudo-attributes remain untouched')
         const href = id => doc.getElementById(id).getAttribute('href')
         check(href('modern')?.startsWith('blob:'), 'SVG image href must resolve from the archive')
         check(href('precedence') === href('modern'), 'Modern href takes precedence over legacy xlink')

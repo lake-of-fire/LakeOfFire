@@ -96,6 +96,7 @@ const SEARCH_BLOCK_ELEMENTS = new Set([
     'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
 ])
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink'
 const IGNORED_SVG_ELEMENTS = new Set(['title', 'desc', 'metadata', 'defs', 'symbol'])
 const isSearchBlock = element => {
     const name = element.localName?.toLowerCase()
@@ -508,11 +509,15 @@ export class View extends HTMLElement {
         const { book } = this
         if (!book?.sections) return
         const section = book.sections[index]
-        for (const a of doc.querySelectorAll('a[href]'))
+        const links = new Set(doc.querySelectorAll('a[href]'))
+        for (const a of doc.getElementsByTagNameNS?.(SVG_NAMESPACE, 'a') ?? [])
+            if (a.hasAttributeNS(XLINK_NAMESPACE, 'href')) links.add(a)
+        for (const a of links)
             this.#listenInDocumentScope(scope, a, 'click', e => {
                 if (!this.#isDocumentScopeCurrent(scope)) return
                 e.preventDefault()
-                const href_ = a.getAttribute('href')
+                const href_ = a.getAttribute('href') ?? a.getAttributeNS(XLINK_NAMESPACE, 'href')
+                if (href_ == null) return
                 const href = section?.resolveHref?.(href_) ?? href_
                 if (book?.isExternal?.(href))
                     Promise.resolve(this.#emit('external-link', { a, href }, true))
