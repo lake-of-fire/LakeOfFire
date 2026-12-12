@@ -1,3 +1,4 @@
+import BigSyncKit
 import Foundation
 import WebKit
 import XCTest
@@ -230,6 +231,8 @@ final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
         var realmConfiguration = DefaultRealmConfiguration.configuration
         realmConfiguration.fileURL = nil
         realmConfiguration.inMemoryIdentifier = "svg-readiness-\(UUID().uuidString)"
+        BigSyncMutationTracking.install(configurations: [realmConfiguration],
+            excludedClassNames: (realmConfiguration.objectTypes ?? []).map { $0.className() })
         let readerViewModel = ReaderViewModel(realmConfiguration: realmConfiguration, systemScripts: [])
         var descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
             $0.source.contains("__manabiSVGImageReadiness")
