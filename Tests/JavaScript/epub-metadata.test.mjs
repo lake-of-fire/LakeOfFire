@@ -236,3 +236,76 @@ test('EPUB preserves the existing plain publisher and role-only metadata forms',
         }
     }
 })
+
+test('the designated main title supplies the display title and sort key', async () => {
+    const book = makeMetadataBook([
+        metadataElement('title', { id: 'sub' }, '補足'),
+        refinement('sub', 'title-type', 'subtitle'),
+        metadataElement('title', { id: 'main' }, '日本語の本'),
+        refinement('main', 'title-type', 'main'),
+        refinement('main', 'file-as', 'にほんごのほん'),
+    ])
+    try {
+        await book.init()
+        assert.equal(book.metadata.title, '日本語の本')
+        assert.equal(book.metadata.subtitle, '補足')
+        assert.equal(book.metadata.sortAs, 'にほんごのほん')
+    } finally { book.destroy() }
+})
+
+test('chapter-specific duration does not replace the total book duration', async () => {
+    const book = makeMetadataBook([
+        element('meta', metadataNamespace.opf, { property: 'media:duration' }, [], '01:30:00'),
+        refinement('chapter', 'media:duration', '00:03:15'),
+    ])
+    try {
+        await book.init()
+        assert.equal(book.media.duration, 5400)
+    } finally { book.destroy() }
+})
+
+test('subject codes and authorities are preserved alongside their display labels', async () => {
+    const book = makeMetadataBook([
+        metadataElement('subject', { id: 'subject' }, 'Japanese fiction'),
+        refinement('subject', 'term', '895.63'),
+        refinement('subject', 'authority', 'DDC'),
+    ])
+    try {
+        await book.init()
+        assert.deepEqual(book.metadata.subject, [
+            { name: 'Japanese fiction', code: '895.63', scheme: 'DDC' },
+        ])
+    } finally { book.destroy() }
+})
+
+const legacyCreator = (id, name, role, sortAs) => {
+    const creator = metadataElement('creator', { id }, name)
+    creator.getAttributeNS = (namespace, key) => namespace === metadataNamespace.opf
+        ? ({ role, 'file-as': sortAs })[key] ?? null : null
+    return creator
+}
+
+test('legacy OPF roles distinguish authors from translators and preserve sorting names', async () => {
+    const book = makeMetadataBook([
+        legacyCreator('writer', '夏目漱石', 'aut', 'なつめそうせき'),
+        legacyCreator('translator', 'A. Translator', 'trl', 'Translator, A.'),
+    ])
+    try {
+        await book.init()
+        assert.deepEqual(book.metadata.author, [{ name: '夏目漱石', sortAs: 'なつめそうせき' }])
+        assert.deepEqual(book.metadata.translator, [{ name: 'A. Translator', sortAs: 'Translator, A.' }])
+    } finally { book.destroy() }
+})
+
+test('explicit EPUB 3 refinements override legacy role and sort attributes', async () => {
+    const book = makeMetadataBook([
+        legacyCreator('person', 'Editor', 'aut', 'Old name'),
+        refinement('person', 'role', 'edt'),
+        refinement('person', 'file-as', 'New name'),
+    ])
+    try {
+        await book.init()
+        assert.equal(book.metadata.author, undefined)
+        assert.deepEqual(book.metadata.editor, [{ name: 'Editor', sortAs: 'New name' }])
+    } finally { book.destroy() }
+})

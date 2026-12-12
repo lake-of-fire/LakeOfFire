@@ -4,7 +4,7 @@ import { element, xmlDocument } from './xml-fixture.mjs'
 
 globalThis.DOMParser = class {}
 
-const { EPUB } = await import(
+const { EPUB, Loader } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/epub.js'
 )
 
@@ -112,4 +112,86 @@ test('EPUB.loadMediaOverlay and EPUB.getCover return null when targets are absen
     } finally {
         book.destroy()
     }
+})
+
+// Keep the original OPF spine for persisted CFIs even when a section is unusable.
+const packageWithBrokenItem = (includeBrokenSection = true) => new Map([
+    ['META-INF/container.xml', xmlDocument(element('container', NS.container, {}, [
+        element('rootfile', NS.container, {
+            'full-path': 'OPS/book.opf', 'media-type': 'application/oebps-package+xml',
+        }),
+    ]))],
+    ['OPS/book.opf', xmlDocument(element('package', NS.opf, {}, [
+        element('metadata', NS.opf, {}, [element('meta', NS.opf, { name: 'cover', content: 'art' })]),
+        element('manifest', NS.opf, {}, [
+            element('item', NS.opf, { id: 'broken', properties: 'cover-image', 'media-type': 'image/png' }),
+            element('item', NS.opf, { id: 'art', href: 'cover.jpg', 'media-type': 'image/jpeg' }),
+            element('item', NS.opf, { id: 'chapter', href: 'chapter.xhtml', 'media-type': 'application/xhtml+xml' }),
+        ]),
+        element('spine', NS.opf, {}, [
+            ...(includeBrokenSection ? [element('itemref', NS.opf, { idref: 'broken' })] : []),
+            element('itemref', NS.opf, { idref: 'chapter' }),
+        ]),
+    ]))],
+])
+
+test('a missing resource path skips only that spine entry and preserves later locations', async () => {
+    const book = makeFixtureBook(packageWithBrokenItem())
+    const sizes = []
+    book.getSize = href => { sizes.push(href); return 100 }
+    try {
+        await book.init()
+        assert.deepEqual(sizes, ['OPS/chapter.xhtml'])
+        assert.equal(book.sections.length, 1)
+        assert.equal(book.sections[0].cfi, book.resources.cfis[1])
+        assert.equal(book.resolveHref('OPS/chapter.xhtml').index, 0)
+        assert.equal(book.resolveCFI(book.resources.cfis[1]).index, 0)
+        assert.equal(book.resolveCFI(book.resources.cfis[0]).index, -1)
+    } finally { book.destroy() }
+})
+
+test('an unusable cover-image entry does not hide a valid legacy cover', async () => {
+    const documents = packageWithBrokenItem(false)
+    const book = makeFixtureBook(documents, {
+        loadBlob: async href => {
+            assert.equal(href, 'OPS/cover.jpg')
+            return new Uint8Array([1, 2, 3])
+        },
+    })
+    try {
+        await book.init()
+        const cover = await book.getCover()
+        assert.equal(cover?.type, 'image/jpeg')
+        assert.equal(cover.size, 3)
+    } finally { book.destroy() }
+})
+
+test('script asset rewriting skips missing paths while resolving valid siblings', async () => {
+    const loader = new Loader({
+        resources: { manifest: [{ href: null }, { href: 'OPS/cover.jpg', mediaType: 'image/jpeg' }] },
+        loadBlob: async href => {
+            assert.equal(href, 'OPS/cover.jpg')
+            return new Uint8Array([1, 2, 3])
+        },
+    })
+    try {
+        const script = await loader.replaceString('const src = "cover.jpg"', 'OPS/app.js')
+        assert.match(script, /^const src = "blob:/)
+    } finally { loader.destroy() }
+})
+
+test('a malformed optional guide link leaves usable landmarks and chapters available', async () => {
+    const documents = packageWithBrokenItem(false)
+    const root = documents.get('OPS/book.opf').documentElement
+    root.children.push(element('guide', NS.opf, {}, [
+        element('reference', NS.opf, { type: 'cover', href: 'bad%zz.jpg' }),
+        element('reference', NS.opf, { type: 'text', href: 'chapter.xhtml#begin' }),
+    ]))
+    const book = makeFixtureBook(documents)
+    try {
+        await book.init()
+        assert.equal(book.landmarks[0].href, null)
+        assert.equal(book.landmarks[1].href, 'OPS/chapter.xhtml#begin')
+        assert.equal(book.resolveHref(book.landmarks[1].href).index, 0)
+    } finally { book.destroy() }
 })
