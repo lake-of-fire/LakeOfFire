@@ -1114,12 +1114,14 @@ public extension WebViewNavigator {
         shouldLoad: @MainActor () -> Bool = { true },
         willDispatchLoad: @MainActor () -> Void = {},
         forceReload: Bool = false,
+        continuing recoveryIntent: NavigationIntent? = nil,
         didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void
     ) async throws -> ReaderContentLoadResult {
         try await loadResolvedContent(
             content: content, readerModeViewModel: readerModeViewModel,
             shouldLoad: shouldLoad, willDispatchLoad: willDispatchLoad,
             forceReload: forceReload,
+            continuing: recoveryIntent,
             revalidateAdmissionBeforeDispatch: true,
             didDispatchLoad: didDispatchLoad,
             resolveURL: {
@@ -1137,6 +1139,7 @@ public extension WebViewNavigator {
         shouldLoad: @MainActor () -> Bool,
         willDispatchLoad: @MainActor () -> Void = {},
         forceReload: Bool = false,
+        continuing recoveryIntent: NavigationIntent? = nil,
         revalidateAdmissionBeforeDispatch: Bool = false,
         didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void = { _ in },
         resolveURL: @MainActor () async throws -> URL?
@@ -1144,7 +1147,10 @@ public extension WebViewNavigator {
         try Task.checkCancellation()
         // Reserve before resolving, so a newer unresolved same-URL selection
         // supersedes this intent without relying on changes to a URL tuple.
-        let intent = beginNavigationIntent()
+        // Recovery continues the lost document's intent. Reserving a new one
+        // would revoke its own admission and displace newer user navigation.
+        let intent = recoveryIntent ?? beginNavigationIntent()
+        guard isCurrent(intent) else { return .suppressed }
         let beginSnapshot = debugLoadSnapshot
         let resolvedURL: URL?
         do {

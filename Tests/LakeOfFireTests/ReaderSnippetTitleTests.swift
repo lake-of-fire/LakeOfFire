@@ -338,6 +338,30 @@ final class ReaderSnippetTitleTests: XCTestCase {
     }
 
     @MainActor
+    func testRecoveryPreservesItsIntentUntilDispatchAndCannotDisplaceSameURLRetry() async throws {
+        let navigator = WebViewNavigator()
+        let content = HistoryRecord()
+        content.url = URL(string: "https://example.com/recovery")!
+        let intent = navigator.navigationIntent
+        var dispatchCount = 0
+        _ = try await navigator.loadResolvedContent(
+            content: content, readerModeViewModel: nil, shouldLoad: { navigator.isCurrent(intent) },
+            continuing: intent, revalidateAdmissionBeforeDispatch: true,
+            didDispatchLoad: { _ in dispatchCount += 1 }, resolveURL: { content.url }
+        )
+        XCTAssertEqual(dispatchCount, 1)
+        let retry = navigator.beginNavigationIntent()
+        _ = try await navigator.loadResolvedContent(
+            content: content, readerModeViewModel: nil, shouldLoad: { true },
+            continuing: intent, revalidateAdmissionBeforeDispatch: true,
+            didDispatchLoad: { _ in dispatchCount += 1 },
+            resolveURL: { XCTFail("A retired recovery cannot start resolution"); return content.url }
+        )
+        XCTAssertTrue(navigator.isCurrent(retry))
+        XCTAssertEqual(dispatchCount, 1)
+    }
+
+    @MainActor
     func testSuspendedOldSnippetLoadCannotChangeSuccessorReaderMode() async throws {
         let navigator = WebViewNavigator()
         let mode = ReaderModeViewModel()
