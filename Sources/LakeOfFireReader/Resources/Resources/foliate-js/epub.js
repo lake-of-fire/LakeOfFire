@@ -314,7 +314,7 @@ const getMetadata = opf => {
         $$
     } = childGetter(opf, NS.OPF)
     const $metadata = $(opf.documentElement, 'metadata')
-    const els = Array.from($metadata.children)
+    const els = $metadata ? Array.from($metadata.children) : []
     const getValue = (obj, el) => {
         if (!el) return null
         const {
@@ -357,7 +357,7 @@ const getMetadata = opf => {
         ]
     }))
 
-    const getProperties = prefix => Object.fromEntries($$($metadata, 'meta')
+    const getProperties = prefix => Object.fromEntries(($metadata ? $$($metadata, 'meta') : [])
         .filter(filterAttribute('property', x => x?.startsWith(prefix)))
         .map(el => [el.getAttribute('property').replace(prefix, ''),
             getElementText(el)
@@ -438,7 +438,7 @@ const parseNCX = (doc, resolve = f => f) => {
         const $label = $(el, 'navLabel')
         const $content = $(el, 'content')
         const label = getElementText($label)
-        const href = resolveHref($content.getAttribute('src'))
+        const href = resolveHref($content?.getAttribute('src'))
         if (el.localName === 'navPoint') {
             const els = $$(el, 'navPoint')
             return {
@@ -623,12 +623,12 @@ class Resources {
 
         const $manifest = $(opf.documentElement, 'manifest')
         const $spine = $(opf.documentElement, 'spine')
-        const $$itemref = $$($spine, 'itemref')
+        const $$itemref = $spine ? $$($spine, 'itemref') : []
 
-        this.manifest = $$($manifest, 'item')
+        this.manifest = ($manifest ? $$($manifest, 'item') : [])
             .map(getAttributes('href', 'id', 'media-type', 'properties', 'media-overlay'))
             .map(item => {
-                item.href = uriToArchivePath(resolveHref(item.href))
+                item.href = item.href ? uriToArchivePath(resolveHref(item.href)) : null
                 item.properties = item.properties?.split(/\s/)
                 return item
             })
@@ -636,11 +636,11 @@ class Resources {
             .map(getAttributes('idref', 'id', 'linear', 'properties'))
             .map(item => (item.properties = item.properties?.split(/\s/), item))
         this.pageProgressionDirection = $spine
-            .getAttribute('page-progression-direction')
+            ?.getAttribute('page-progression-direction') ?? null
 
         this.navPath = this.getItemByProperty('nav')?.href
-        this.ncxPath = (this.getItemByID($spine.getAttribute('toc')) ??
-            this.manifest.find(item => item.mediaType === MIME.NCX))?.href
+        this.ncxPath = (this.getItemByID($spine?.getAttribute('toc')) ??
+            this.manifest.find(item => item.href && item.mediaType === MIME.NCX))?.href
 
         const $guide = $(opf.documentElement, 'guide')
         if ($guide) this.guide = $$($guide, 'reference')
@@ -651,8 +651,8 @@ class Resources {
                 href
             }) => ({
                 label: title,
-                type: type.split(/\s/),
-                href: resolveHref(href),
+                type: type ? type.split(/\s/) : [],
+                href: resolveOptionalReference(href, resolveHref),
             }))
 
         this.cover = this.getItemByProperty('cover-image')
@@ -664,16 +664,17 @@ class Resources {
             this.getItemByHref(uriToArchivePath(this.guide
                 ?.find(ref => ref.type.includes('cover'))?.href ?? ''))
 
-        this.cfis = CFI.fromElements($$itemref)
+        this.cfis = $$itemref.length ? CFI.fromElements($$itemref) : []
     }
     getItemByID(id) {
-        return this.manifest.find(item => item.id === id)
+        if (!id) return
+        return this.manifest.find(item => item.href && item.id === id)
     }
     getItemByHref(href) {
         return this.manifest.find(item => item.href === href)
     }
     getItemByProperty(prop) {
-        return this.manifest.find(item => item.properties?.includes(prop))
+        return this.manifest.find(item => item.href && item.properties?.includes(prop))
     }
     resolveCFI(cfi) {
         const parts = CFI.parse(cfi)
@@ -1162,7 +1163,7 @@ export class Loader {
         const assetMap = new Map()
         for (const asset of this.assets) {
             // do not replace references to the file itself
-            if (asset.href === href) continue
+            if (!asset.href || asset.href === href) continue
             // href was decoded and resolved when parsing the manifest
             const relative = pathRelative(pathDirname(href), asset.href)
             const rootRelative = '/' + asset.href
@@ -1461,10 +1462,12 @@ ${doc.querySelector('parsererror').innerText}`)
     }
     async loadMediaOverlay(item) {
         this.#assertActive()
-        const id = item.mediaOverlay
+        const id = item?.mediaOverlay
         if (!id) return null
-        const media = this.resources.getItemByID(id)
+        const media = this.resources?.getItemByID(id)
+        if (!media?.href) return null
         const doc = await this.#loadXML(media.href)
+        if (!doc) return null
         const parsed = parseSMIL(doc, url => resolveURL(url, media.href))
         return parsed
     }
@@ -1515,6 +1518,7 @@ ${doc.querySelector('parsererror').innerText}`)
         if (!cover?.href) return null
         const data = await this.loadBlob(cover.href)
         this.#assertActive()
+        if (data == null) return null
         return new Blob([data], {
             type: cover.mediaType
         })
