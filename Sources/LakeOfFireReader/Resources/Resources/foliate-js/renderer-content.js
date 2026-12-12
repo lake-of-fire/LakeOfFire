@@ -71,3 +71,39 @@ export const activeRendererContentsForLookup = renderer => {
         ? contents.filter(content => content?.index === currentIndex)
         : contents
 }
+
+const mediaSelector = 'img, svg, image, picture, video, object, iframe, canvas, embed'
+const svgNamespace = 'http://www.w3.org/2000/svg'
+const svgDescriptiveElements = new Set(['title', 'desc', 'metadata'])
+
+const hasExactlyOneMediaItem = root => {
+    if (root.matches(mediaSelector)) return true
+    let foundMedia = false
+    for (const media of root.querySelectorAll(mediaSelector)) {
+        // A picture's fallback image or an SVG's embedded image is part of that item.
+        if (root.contains(media.parentElement.closest(mediaSelector))) continue
+        if (foundMedia) return false
+        foundMedia = true
+    }
+    return foundMedia
+}
+
+export const hasSingleMediaWithoutText = root => {
+    if (!hasExactlyOneMediaItem(root)) return false
+    if (!root.textContent.trim()) return true
+    // SVG descriptions remain in the document for accessibility. They do not
+    // contribute text to layout, while captions and SVG <text> still do.
+    const contentNodes = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION
+    const walker = root.ownerDocument.createTreeWalker(root, contentNodes, {
+        acceptNode(node) {
+            if (node.nodeType !== Node.ELEMENT_NODE) {
+                return node.data.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+            }
+            if (node.namespaceURI === svgNamespace && svgDescriptiveElements.has(node.localName)) {
+                return NodeFilter.FILTER_REJECT
+            }
+            return NodeFilter.FILTER_SKIP
+        },
+    })
+    return walker.nextNode() === null
+}

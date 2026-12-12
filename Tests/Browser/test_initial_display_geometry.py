@@ -119,6 +119,43 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
         return page
 
+    def test_single_media_normalization_counts_visible_content(self):
+        image_url = ('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91Jpz'
+                     'AAAAGUlEQVR4AQEOAPH/ADNmzDNmzAAzZswzZswktgWViZI4ogAAAABJRU5ErkJggg==')
+        image = f'<img src="{image_url}" width="80" height="80" alt="Cover"/>'
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+            '<title>Book cover</title><desc>Illustration</desc><metadata>Publisher</metadata>'
+            f'<image width="80" height="80" href="{image_url}"/></svg>'
+        )
+        cases = {
+            'picture': (f'<div id="reader-content"><picture>{image}</picture></div>', True),
+            'svg': (svg.replace('<svg ', '<svg data-mnb-reader-content-root="true" '), True),
+            'caption': (f'<div id="reader-content">{svg}<p>Chapter text</p></div>', False),
+            'svg-text': ('<div id="reader-content">'
+                         + svg.replace('</svg>', '<text y="20">Title</text></svg>') + '</div>', False),
+            'siblings': (f'<div data-mnb-reader-content-root="true">'
+                         f'<div id="reader-content">{image}</div>{image}</div>', False),
+        }
+        for name, (markup, expected) in cases.items():
+            with self.subTest(name=name):
+                page = self.open_unsegmented_first_chapter(
+                    'media-layout-' + name, markup, wrap_chapter=False,
+                    init_script_extra=self.svg_readiness_init_script(),
+                )
+                wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
+                state = page.evaluate("""() => {
+                    const doc = reader.view.renderer.getContents()[0].doc
+                    return {
+                        normalized: doc.body.classList.contains('reader-is-single-media-element-without-text'),
+                        description: doc.querySelector('svg desc')?.textContent,
+                    }
+                }""")
+                self.assertEqual(state['normalized'], expected, state)
+                if name == 'svg':
+                    self.assertEqual(state['description'], 'Illustration')
+                page.close()
+
     def test_fixed_layout_svg_spine_with_visible_cdata_releases_cover(self):
         page = self.open_fixed_layout_svg('cdata', '<text x="25" y="40"><![CDATA[Opening text.]]></text>')
         self.assertTrue(page.evaluate("""() => {

@@ -23,6 +23,7 @@ import {
 } from './paginator-decisions.js'
 import { installBookContentStyles } from './book-content-style.js'
 import { getDocumentLanguage } from './content-language.js'
+import { hasSingleMediaWithoutText } from './renderer-content.js'
 import { rendererNavigationNotOwned } from './renderer-navigation.js'
 import {
     applyObservedWritingDirectionToDocument as manabiApplyPreferredWritingDirectionToDocument,
@@ -3352,18 +3353,10 @@ export class Paginator extends HTMLElement {
         if (doc?.__manabiSingleMediaElementWithoutTextCache?.ready === true) {
             return doc.__manabiSingleMediaElementWithoutTextCache.value === true;
         }
-        const container = doc?.getElementById?.('reader-content');
+        const container = doc?.querySelector?.('[data-mnb-reader-content-root]')
+            || doc?.getElementById?.('reader-content');
         if (!container) return false;
-        const mediaTags = ['img', 'image', 'svg', 'video', 'picture', 'object', 'iframe', 'canvas', 'embed'];
-        const selector = mediaTags.join(',');
-        const mediaElements = container.querySelectorAll(selector);
-        // Must have exactly one media element anywhere
-        if (mediaElements.length !== 1) {
-            doc.__manabiSingleMediaElementWithoutTextCache = { ready: true, value: false };
-            return false;
-        }
-        // Must have no non-whitespace text nodes
-        const result = container.textContent.trim() === '';
+        const result = hasSingleMediaWithoutText(container);
         doc.__manabiSingleMediaElementWithoutTextCache = { ready: true, value: result };
         return result;
     }
