@@ -6645,18 +6645,24 @@ class Reader {
             if (!Number.isFinite(clampedFraction) || !this.view) {
                 return;
             }
-            if (typeof currentFraction === 'number' && Number.isFinite(currentFraction) && Math.abs(currentFraction - clampedFraction) < 0.0005) {
-                return;
-            }
-            if (currentLocationCurrent != null
+            // A fixed page's completion can resolve to the next page, even
+            // when both pages share a percentage or estimated text location.
+            const targetPage = this.view.isFixedLayout
+                ? this.view.resolveNavigation({ fraction: clampedFraction })?.index : null;
+            const sameFraction = Number.isFinite(currentFraction)
+                && Math.abs(currentFraction - clampedFraction) < 0.0005;
+            const sameLocation = currentLocationCurrent != null
                 && targetLocationCurrent != null
                 && currentLocationCurrent === targetLocationCurrent
                 && currentLocationTotal != null
                 && targetLocationTotal != null
-                && currentLocationTotal === targetLocationTotal) {
-                return;
-            }
-            if (roundedCurrentPercent != null && roundedTargetPercent != null && roundedCurrentPercent === roundedTargetPercent) {
+                && currentLocationTotal === targetLocationTotal;
+            const samePercent = roundedCurrentPercent != null && roundedCurrentPercent === roundedTargetPercent;
+            const renderer = this.view.renderer;
+            if (Number.isInteger(targetPage) && Number.isInteger(renderer?.currentIndex)) {
+                // Returning to the displayed page must supersede an older load.
+                if (targetPage === renderer.currentIndex && !renderer.navigationInFlight && !this.bookEndcap?.visible) return;
+            } else if (sameFraction || sameLocation || samePercent) {
                 return;
             }
             runWithNavigationIntent({
@@ -14446,9 +14452,13 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
         && (!session || readerProgressScrubOwnerMatches(scrubReader, session, ownerID));
     const finalizeScrubSession = (committed, relocationID = null) => {
         if (!scrubSessionIsCurrent()) return false;
-        const confirmedPage = committed && view?.isFixedLayout && relocationID
-            && view.lastLocation?.relocationID === relocationID
-            ? navHUD?._makeLocationDescriptor?.(view.lastLocation) : null;
+        // A reflowable page number is valid only after the HUD has applied
+        // this release's renderer snapshot. Fixed pages need only the section.
+        const confirmed = committed && relocationID && view?.lastLocation?.relocationID === relocationID;
+        const confirmedPage = confirmed && view.isFixedLayout
+            ? navHUD?._makeLocationDescriptor?.(view.lastLocation)
+            : confirmed && view.renderer?.scrolled === false && navHUD?.lastRelocateDetail?.relocationID === relocationID
+                ? navHUD.getCurrentLocationDescriptor() : null;
         const descriptor = committed
             ? (confirmedPage ?? navHUD?._descriptorFromFraction?.(clampedFraction) ?? { fraction: clampedFraction })
             : navHUD?.getCurrentLocationDescriptor?.();
@@ -14468,6 +14478,8 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
                 target: 'view.goToFraction',
                 fraction: clampedFraction,
             }, () => scrubSessionIsCurrent() ? view.goToFraction(clampedFraction, {
+                // A settled preview may already be showing the release page.
+                requireNavigationReceipt: !!session,
                 relocationID: explicitRelocateOwnership?.relocationID ?? null,
             }) : false);
             if (accepted !== true) {
