@@ -1290,6 +1290,30 @@ class View {
         if (this.#isCacheWarmer || this.isSingleMediaElementWithoutText()) return
         const typography = globalThis.manabiTategakiText ?? doc.defaultView?.manabiTategakiText
         typography?.kernJapanesePunctuation?.(doc.body)
+        if (this._column && doc.body.dataset.mnbForcedWritingDirection && doc.defaultView) {
+            // WebKit needs a fit allowance even with break-after:avoid.
+            // Respect chapter breaks and publisher-generated decorations.
+            // Read styles together before changing any heading.
+            const keep = []
+            for (const heading of doc.body.querySelectorAll(':is(h1,h2,h3,h4,h5,h6):lang(ja)')) {
+                const next = heading.nextElementSibling
+                if (!next?.matches('p') || heading.matches('[class], [style]')) continue
+                const style = doc.defaultView.getComputedStyle(heading)
+                const prose = doc.defaultView.getComputedStyle(next)
+                const after = doc.defaultView.getComputedStyle(heading, '::after')
+                if (style.breakAfter === 'avoid' && prose.breakBefore === 'auto'
+                    && style.display === 'block' && prose.display === 'block'
+                    && ['none', 'normal', '""'].includes(after.content)) keep.push(heading)
+            }
+            const previous = new Set(doc.body.querySelectorAll('[data-mnb-keep-heading]'))
+            for (const heading of keep) {
+                if (!previous.delete(heading)) heading.setAttribute('data-mnb-keep-heading', '')
+            }
+            for (const heading of previous) heading.removeAttribute('data-mnb-keep-heading')
+        } else {
+            for (const heading of doc.body.querySelectorAll('[data-mnb-keep-heading]'))
+                heading.removeAttribute('data-mnb-keep-heading')
+        }
     }
     async scrolled({
         gap,
