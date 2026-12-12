@@ -686,18 +686,27 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
-    func testFileDiscoveryCannotReplaceAnUnrelatedShortKey() async throws {
+    func testFileDiscoveryIsolatesShortKeyCollisionFromUnrelatedFiles() async throws {
         try await withFixture { f in
-            let original = try self.indexedDeletionRecord(f, name: "14fvu6x.txt")
+            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt")
+            let missing = try self.indexedDeletionRecord(f, name: "Books/missing.txt")
             let generation = try self.journalGeneration(f, record: original)
-            let other = URL(string: "reader-file://file/load/local/1ufqmqw.txt")!
+            let other = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/1ufqmqw.txt"))
+            let newcomer = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/newcomer.txt"))
             XCTAssertEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
-            try self.write("another file", to: f.library.appendingPathComponent("1ufqmqw.txt"))
+            try self.write("colliding file", to: f.library.appendingPathComponent("Books/1ufqmqw.txt"))
+            try self.write("unrelated new file", to: f.library.appendingPathComponent("Books/newcomer.txt"))
             try await f.manager.refreshAllFilesMetadata(force: true)
             f.realm.refresh()
             XCTAssertFalse(original.isDeleted)
             XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
             XCTAssertEqual(try self.journalGeneration(f, record: original), generation)
+            XCTAssertTrue(missing.isDeleted)
+            XCTAssertFalse(f.realm.objects(ContentFile.self).contains { $0.url == other })
+            let indexed = try XCTUnwrap(f.realm.objects(ContentFile.self).first { $0.url == newcomer })
+            XCTAssertFalse(indexed.isDeleted)
+            XCTAssertTrue(f.manager.files?.contains { $0.url == newcomer } ?? false)
+            XCTAssertFalse(try self.journalGeneration(f, record: indexed).isEmpty)
         }
     }
 
@@ -1570,6 +1579,46 @@ extension ReaderFileLibraryBoundaryTests {
 
     func testDirectoryDeleteRejectsRealmReplacementInsideNativeRemovalAccessor() async throws {
         try await checkRealmReplacementAtRemovalAccessor(isDirectory: true)
+    }
+
+    private func checkPayloadReplacementAtRemovalAccessor(isDirectory: Bool) async throws {
+        try await withFixture { f in
+            let filename = isDirectory ? "delete.epub" : "delete.txt"
+            let target = f.library.appendingPathComponent(filename, isDirectory: isDirectory)
+            let replacement = f.root.appendingPathComponent("replacement", isDirectory: isDirectory)
+            let movedOriginal = f.root.appendingPathComponent("original", isDirectory: isDirectory)
+            let targetPayload = isDirectory ? target.appendingPathComponent("book.xhtml") : target
+            let replacementPayload = isDirectory ? replacement.appendingPathComponent("book.xhtml") : replacement
+            let originalPayload = isDirectory ? movedOriginal.appendingPathComponent("book.xhtml") : movedOriginal
+            try self.write("original bytes", to: targetPayload)
+            try self.write("replacement bytes", to: replacementPayload)
+            let record = try self.indexedDeletionRecord(f, name: filename)
+            let before = self.refreshStorageSnapshot(f.realm)
+
+            do {
+                try await f.manager.delete(
+                    readerFileURL: record.url,
+                    statusLoader: { try await f.manager.cloudDriveSyncStatus(forReaderBackingURL: $0) },
+                    beforeRemovalAdmission: {
+                        try FileManager.default.moveItem(at: target, to: movedOriginal)
+                        try FileManager.default.moveItem(at: replacement, to: target)
+                    }
+                )
+                XCTFail("Deletion must preserve a replacement at the selected path")
+            } catch ReaderFileDeleteError.removeFailed { }
+
+            XCTAssertEqual(try Data(contentsOf: originalPayload), Data("original bytes".utf8))
+            XCTAssertEqual(try Data(contentsOf: targetPayload), Data("replacement bytes".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testFileDeleteRejectsPayloadReplacementInsideNativeRemovalAccessor() async throws {
+        try await checkPayloadReplacementAtRemovalAccessor(isDirectory: false)
+    }
+
+    func testEbookDirectoryDeleteRejectsPayloadReplacementInsideNativeRemovalAccessor() async throws {
+        try await checkPayloadReplacementAtRemovalAccessor(isDirectory: true)
     }
 
     func testDeleteCancellationInsideNativeRemovalAccessorPreservesPayloadAndJournal() async throws {
