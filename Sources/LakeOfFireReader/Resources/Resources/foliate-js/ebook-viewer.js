@@ -29,6 +29,7 @@ import {
 } from './ebook-segment-identity.js'
 import {
     stableSegmentID,
+    manabiSegmentSidecarParserVersion,
     manabiCanParseCompactSegmentSidecar,
     manabiSidecarTableValue,
     manabiSidecarTableArray,
