@@ -6038,6 +6038,7 @@ class Reader {
         });
     }
     #tocView
+    #sidebarCurrentHref = null
     #bookForSidebarCover = null
     #sidebarCoverLoadPromise = null
     #sidebarCoverObjectURL = null
@@ -6116,10 +6117,17 @@ class Reader {
         $('#dimming-overlay').classList.add('show')
         $('#side-bar').classList.add('show')
         void this.#ensureSidebarCoverLoaded()
-        if (this.#tocView?.setCurrentHref && this.view?.renderer?.tocItem?.href) {
-            this.#tocView.setCurrentHref(this.view.renderer.tocItem.href)
-        }
+        this.#syncSidebarChapter(true)
         return true
+    }
+    #syncSidebarChapter(force = false) {
+        if (!this.#tocView || !$('#side-bar').classList.contains('show')) return
+        // View resolves the chapter fragment. Keep a reader's collapsed groups
+        // and scroll position intact when a page turn stays in this chapter.
+        const href = this.view?.lastLocation?.tocItem?.href ?? null
+        if (!force && href === this.#sidebarCurrentHref) return
+        this.#sidebarCurrentHref = href
+        this.#tocView.setCurrentHref(href)
     }
     #ensureSidebarCoverLoaded() {
         if (this.#closed) return Promise.resolve()
@@ -10219,6 +10227,7 @@ class Reader {
                 this.closeSideBar()
             })
             $('#toc-view').append(this.#tocView.element)
+            this.#syncSidebarChapter(true)
         }
 
         // load and show highlights embedded in the file by Calibre
@@ -11004,6 +11013,18 @@ class Reader {
         }));
     }
     async #handleKeydown(event, navigationDetails = {}) {
+        if (event.defaultPrevented || event.isComposing) return false;
+        if ($('#side-bar').classList.contains('show')) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                this.closeSideBar();
+            } else if (!event.target?.matches?.('input, textarea, select') && !event.target?.isContentEditable
+                && !event.metaKey && !event.altKey && !event.ctrlKey
+                && ['ArrowLeft', 'ArrowRight', 'h', 'l'].includes(event.key)) {
+                event.preventDefault();
+            }
+            return false;
+        }
         const result = await this.#handleKeydownDetailed(event, navigationDetails);
         return result?.moved === true;
     }
@@ -11032,6 +11053,7 @@ class Reader {
         );
     }
     async handlePhysicalArrowKey(direction, navigationDetails = {}) {
+        if ($('#side-bar').classList.contains('show')) return false;
         const result = await this.#handlePhysicalArrowKeyDetailed(
             direction,
             navigationDetails
@@ -12250,6 +12272,7 @@ class Reader {
         detail
     }) {
         if (this.#closed) return;
+        this.#syncSidebarChapter();
         this.#confirmedTurnAwaitingChapter = null;
         const producerOwner = this.#captureProducerEvidence();
         this.bookReadingRuntime?.updateLocation(true);
@@ -12718,7 +12741,6 @@ class Reader {
             restoreRequestedDisplayPercent: roundedDisplayPercent(globalThis.__manabiRequestedRestoreFraction),
         };
         manabiTimelineMark('viewer.progress.inputs', progressBridgePayload);
-        // (removed: setting tocView currentHref here)
 
         if (this.hasLoadedLastPosition && !globalThis.__manabiRestoreInProgress) {
             const normalizedRelocateReason = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
