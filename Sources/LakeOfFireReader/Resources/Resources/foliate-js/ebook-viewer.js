@@ -15297,7 +15297,6 @@ window.loadEBook = ({
     readerPresentationState,
 }) => {
     packageSessionID = normalizeEbookPackageSessionID(packageSessionID);
-    const normalizedReaderPresentationState = installReaderPresentationState(readerPresentationState, 'loadEBook');
     const requestedURL = typeof url === 'string' ? url : '';
     globalThis.__manabiRestoreDebugLog?.('ebook.loadEBook.incoming', {
         hasInitialRestore: !!initialRestore,
@@ -15434,6 +15433,9 @@ window.loadEBook = ({
         });
         return appliesRestore ? applyInitialRestore(effectiveInitialRestore) : undefined;
     }
+    // A duplicate can submit a restore but must not overwrite the active
+    // renderer's direction behind the live settings setter's back.
+    const normalizedReaderPresentationState = installReaderPresentationState(readerPresentationState, 'loadEBook');
     const loadToken = (globalThis.manabiLoadEBookToken ?? 0) + 1;
     resetReaderTransientState(globalThis);
     lastPositionRestoreCoordinator.cancelCurrent(`loadEBook:${loadToken}`);

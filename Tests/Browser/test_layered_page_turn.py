@@ -1530,6 +1530,36 @@ class LayeredPageTurnTests(unittest.TestCase):
         check('vertical-rl', 1)
         self.assertTrue(page.evaluate('paginator.atEnd()'))
 
+    def test_duplicate_open_cannot_desynchronize_the_live_direction(self):
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        page.evaluate('''loadEBook({url:location.origin+"/fixture.epub", layoutMode:"paginated",
+            readerPresentationState:{writingDirection:"vertical"}})''')
+        self.assertTrue(page.evaluate('reader.view.renderer === paginator'))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertEqual(page.evaluate('getComputedStyle(originalDocument.body).writingMode'), 'vertical-rl')
+
+    def test_override_reaches_publisher_blocks_and_preserves_horizontal_islands(self):
+        def chapter(name):
+            return (shell.prepared_chapter(name)
+                    .replace('</head>', '<style>#chapter p{writing-mode:vertical-rl !important}</style></head>')
+                    .replace('<p>', '<main id="chapter" style="writing-mode:vertical-rl !important"><p>')
+                    .replace('</p>', '</p><div data-mnb-horizontal-writing-island="true" '
+                                     'style="writing-mode:horizontal-tb">ABC</div></main>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        self.assertEqual(page.evaluate('originalDocument.contentType'), 'application/xhtml+xml')
+        for preference, expected in [('horizontal', 'horizontal-tb'), ('vertical', 'vertical-rl'),
+                                     ('horizontal', 'horizontal-tb'), ('original', 'vertical-rl')]:
+            page.evaluate('value => setEbookViewerWritingDirection(value)', preference)
+            self.assertEqual(page.evaluate('''() => ['main','p','m-t','main div'].map(selector =>
+                getComputedStyle(originalDocument.querySelector(selector)).writingMode)'''),
+                [expected, expected, expected, 'horizontal-tb'])
+        self.assertEqual(page.evaluate('''originalDocument.querySelector('main').style
+            .getPropertyPriority('writing-mode')'''), 'important')
+
     def test_direction_fallback_respects_chapter_stylesheets(self):
         for mode in ['horizontal-tb', 'vertical-lr', None]:
             with self.subTest(mode=mode):

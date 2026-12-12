@@ -88,6 +88,16 @@ body.reader-vertical-writing[data-is-ebook="true"] m-m {
     page-break-inside: auto !important;
     -webkit-column-break-inside: auto !important;
 }
+/* A publisher can specify the writing mode again on a chapter wrapper or
+   paragraph. Follow the override through prose blocks only, leaving media,
+   controls and explicitly horizontal passages in their own writing mode. */
+body[data-mnb-forced-writing-direction] :is(
+    #reader-content, [data-mnb-reader-content-root],
+    main, article, section, div, p, h1, h2, h3, h4, h5, h6,
+    blockquote, ul, ol, li, dl, dt, dd
+):not([data-mnb-horizontal-writing-island="true"], .mnb-media-wrapper, figure *, button *, [role="button"]) {
+    writing-mode: inherit !important;
+}
 html.vrtl body,
 body[data-mnb-foliate-writing-direction="vertical"],
 body.reader-vertical-writing {

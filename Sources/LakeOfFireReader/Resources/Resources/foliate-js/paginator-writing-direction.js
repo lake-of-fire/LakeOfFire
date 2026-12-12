@@ -58,7 +58,7 @@ export const applyObservedWritingDirectionToDocument = (doc, observed = globalTh
     // resolve even linked publisher CSS, including an explicit horizontal-tb
     // (otherwise indistinguishable from the browser's default).
     if (doc.head && doc.defaultView?.getComputedStyle) {
-        const fallback = doc.createElement('style')
+        const fallback = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style')
         fallback.textContent = `:where(html) { writing-mode: ${writingMode} }`
         doc.head.prepend(fallback)
         if (doc.defaultView.getComputedStyle(body).writingMode !== writingMode) {
@@ -87,11 +87,26 @@ export const chapterWritingDirection = (doc, original) => {
     const sourceDirection = body.getAttribute('data-mnb-writing-direction')
     // Lookup and highlight styling also consult the publisher's root classes.
     const sourceClasses = ['vrtl', 'vltr', 'hltr', 'hrtl'].filter(name => documentElement.classList.contains(name))
+    let checkedBlocks = false
     let current = 'original'
     let resolved = original
     return preference => {
         const next = normalizeBookWritingDirection(preference)
         if (next === current) return resolved
+        // book-content.css handles ordinary block declarations. Inline
+        // !important rules outrank it. Inspect these once, and only
+        // for readers who actually request an override.
+        if (!checkedBlocks) {
+            checkedBlocks = true
+            for (const block of body.querySelectorAll('[style*="writing-mode" i]')) {
+                if (!block.style.getPropertyPriority('writing-mode')
+                    || !block.matches('#reader-content, [data-mnb-reader-content-root], main, article, section, div, p, ' +
+                        'h1, h2, h3, h4, h5, h6, blockquote, ul, ol, li, dl, dt, dd')
+                    || block.closest('[data-mnb-horizontal-writing-island="true"], .mnb-media-wrapper, figure, button, [role="button"]')) continue
+                roots.push(block)
+                styles.push([block.style.getPropertyValue('writing-mode'), 'important'])
+            }
+        }
         current = next
         for (const name of sourceClasses) {
             const compatible = next === 'vertical' ? name === 'vrtl' : name.startsWith('h')
