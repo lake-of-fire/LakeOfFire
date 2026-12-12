@@ -220,6 +220,8 @@ const indexChildNodes = (node, childNodes = node?.childNodes) => {
                                         }
         return arr
     }, [])
+    // Empty and marker-only parents have no text at odd step 1.
+    if (!nodes.length) return ['before', null, 'after']
     // "the first chunk is located before the first child element"
     if (isElementNode(nodes[0])) nodes.unshift('first')
         // "the last chunk is located after the last child element"
@@ -233,28 +235,29 @@ const indexChildNodes = (node, childNodes = node?.childNodes) => {
 const getNodeByIndex = (node, index) => node ? indexChildNodes(node)[index] : null
 
 const partsToNode = (node, parts) => {
-    if (!Array.isArray(parts) || parts.length === 0) return null
-    const { id } = parts[parts.length - 1]
-    if (id) {
-        const el = node.ownerDocument.getElementById(id)
-        if (el) return { node: el, offset: 0 }
-    }
-    for (const { index: rawIndex } of parts) {
-        let index = rawIndex
-        let newNode = getNodeByIndex(node, index)
-        // Skip over layout markers.
-        while (newNode?.nodeType === 1 && isLayoutMarker(newNode)) {
-            // increment index and get the next node
-            index++
-            newNode = getNodeByIndex(node, index)
+    if (!node || !Array.isArray(parts) || parts.length === 0) return null
+    const doc = node.ownerDocument
+    for (let i = 0; i < parts.length; i++) {
+        const { index, id } = parts[i]
+        let child = getNodeByIndex(node, index)
+        // Preserve a matching step even if a publisher reused its ID. When
+        // siblings move, the ID can recover the element above a text offset.
+        if (id && child?.id !== id) {
+            const asserted = doc.getElementById(id)
+            if (asserted && !isLayoutMarker(asserted)) child = asserted
         }
-        // handle non-existent nodes
-        if (newNode === 'first') return { node: node.firstChild ?? node }
-        if (newNode === 'last') return { node: node.lastChild ?? node }
-        if (newNode === 'before') return { node, before: true }
-        if (newNode === 'after') return { node, after: true }
-        if (!newNode) return null
-        node = newNode
+        if (i < parts.length - 1) {
+            // Only elements can have child steps. A later ID can still
+            // recover the path if an intermediate wrapper disappeared.
+            node = child && isElementNode(child) ? child : null
+            continue
+        }
+        if (!child) return null
+        if (child === 'first') return { node: node.firstChild ?? node }
+        if (child === 'last') return { node: node.lastChild ?? node }
+        if (child === 'before') return { node, before: true }
+        if (child === 'after') return { node, after: true }
+        node = child
     }
     return pointInChunk(node, parts[parts.length - 1].offset)
 }
@@ -385,7 +388,7 @@ export const toRange = (doc, parts) => {
     if (!start?.node || !end?.node) return null
     const clampOffset = (node, offset) => {
         const raw = Number.isFinite(offset) ? offset : 0
-        const max = node.nodeType === 3 ? (node.nodeValue?.length ?? 0) : (node.childNodes?.length ?? 0)
+        const max = isTextNode(node) ? (node.nodeValue?.length ?? 0) : (node.childNodes?.length ?? 0)
         return Math.max(0, Math.min(max, raw))
     }
     const range = doc.createRange()

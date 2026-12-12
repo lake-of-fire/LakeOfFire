@@ -170,3 +170,81 @@ test('epubcfi.toRange resolves offset-less text chunk CFI to offset 0 of first t
     assert.equal(clampedRange.endContainer, t1)
     assert.equal(clampedRange.endOffset, 0)
 })
+
+test('a saved highlight follows a paragraph ID when an earlier paragraph is inserted', () => {
+    const makeParagraph = (id, nodeValue) => makeNode({
+        nodeType: 1, localName: 'p', id, childNodes: [makeNode({ nodeType: 3, nodeValue })],
+    })
+    const original = makeParagraph('chapter,2', '日本語の本')
+    makeDocument([makeParagraph('intro', '最初の段落'), original])
+    const saved = CFI.fromRange({
+        startContainer: original.firstChild, startOffset: 0,
+        endContainer: original.firstChild, endOffset: 3, collapsed: false,
+    })
+    const target = makeParagraph('chapter,2', '日本語の本')
+    const doc = makeDocument([makeParagraph('added', '前書き'), makeParagraph('intro', '最初の段落'), target])
+    doc.getElementById = id => id === target.id ? target : null
+    const restored = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(restored.startContainer, target.firstChild)
+    assert.equal(restored.endContainer, target.firstChild)
+    assert.equal(restored.startContainer.nodeValue.slice(restored.startOffset, restored.endOffset), '日本語')
+})
+
+test('a missing ID assertion still permits positional recovery', () => {
+    const text = makeNode({ nodeType: 3, nodeValue: '本' })
+    const doc = makeDocument([makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })])
+    const range = CFI.toRange(doc, CFI.parse('epubcfi(/2/2[renamed]/1:1)'))
+    assert.equal(range.startContainer, text)
+    assert.equal(range.startOffset, 1)
+})
+
+test('restoring into an empty or marker-only paragraph returns no stale text range', () => {
+    for (const children of [[], [makeNode({ nodeType: 1, localName: 'mnb-kern' })],
+        [makeNode({ nodeType: 1, localName: 'reader-sentinel' })], [makeNode({ nodeType: 8 })]]) {
+        const p = makeNode({ nodeType: 1, localName: 'p', childNodes: children })
+        const doc = makeDocument([p])
+        assert.equal(CFI.toRange(doc, CFI.parse('epubcfi(/2/2/1:3)')), null)
+        assert.equal(CFI.toRange(doc, CFI.parse('epubcfi(/2/2/2/1:0)')), null)
+        assert.equal(CFI.toElement(doc, 'epubcfi(/2/2/4)'), null)
+        assert.equal(CFI.toElement(doc, 'epubcfi(/2/2)'), p)
+    }
+})
+
+test('CDATA offsets round trip across a mixed text chunk and clamp at its end', () => {
+    const prefix = makeNode({ nodeType: 3, nodeValue: '序' })
+    const data = makeNode({ nodeType: 4, nodeValue: '🐈日本語' })
+    const doc = makeDocument([makeNode({ nodeType: 1, localName: 'p', childNodes: [prefix, data] })])
+    const saved = CFI.fromRange({
+        startContainer: data, startOffset: 2, endContainer: data, endOffset: 5, collapsed: false,
+    })
+    const restored = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(restored.startContainer, data)
+    assert.equal(restored.endContainer, data)
+    assert.equal(data.nodeValue.slice(restored.startOffset, restored.endOffset), '日本語')
+    const overflow = CFI.toRange(doc, CFI.parse('epubcfi(/2/2/1:99)'))
+    assert.equal(overflow.startOffset, data.nodeValue.length)
+})
+
+test('a duplicate publisher ID does not displace an already matching paragraph', () => {
+    const paragraphs = ['最初', '二番目'].map(nodeValue => makeNode({
+        nodeType: 1, localName: 'p', id: 'repeated',
+        childNodes: [makeNode({ nodeType: 3, nodeValue })],
+    }))
+    const doc = makeDocument(paragraphs)
+    doc.getElementById = id => paragraphs.find(p => p.id === id)
+    const text = paragraphs[1].firstChild
+    const saved = CFI.fromRange({ startContainer: text, startOffset: 1, collapsed: true })
+    const restored = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(restored.startContainer, text)
+    assert.equal(restored.startOffset, 1)
+})
+
+test('a surviving descendant ID can recover a path whose parent no longer exists', () => {
+    const text = makeNode({ nodeType: 3, nodeValue: '章' })
+    const target = makeNode({ nodeType: 1, localName: 'p', id: 'chapter', childNodes: [text] })
+    const doc = makeDocument([target])
+    doc.getElementById = id => id === target.id ? target : null
+    const restored = CFI.toRange(doc, CFI.parse('epubcfi(/2/8/2[chapter]/1:1)'))
+    assert.equal(restored.startContainer, text)
+    assert.equal(restored.startOffset, 1)
+})
