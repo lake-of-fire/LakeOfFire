@@ -120,6 +120,47 @@ final class ReaderContentAuthorityTests: XCTestCase {
         XCTAssertThrowsError(try Bookmark.validateInboundSemanticReplacement(record, existingObject: bookmark))
     }
 
+    func testInboundCollidingHTMLCannotReuseTheSameGeneratedSnippetURL() throws {
+        let first = "<p>14fvu6x</p>"
+        let second = "<p>1ufqmqw</p>"
+        for row in [Bookmark(), HistoryRecord()] {
+            try checkSnippetCollision(row: row, first: first, second: second)
+        }
+    }
+
+    private func checkSnippetCollision(row bookmark: Bookmark, first: String, second: String) throws {
+        let validator = type(of: bookmark)
+        let key = try XCTUnwrap(Bookmark.makePrimaryKey(html: first))
+        XCTAssertEqual(Bookmark.makePrimaryKey(html: second), key)
+        let snippet = try XCTUnwrap(ReaderContentLoader.snippetURL(key: key))
+        let alias = try XCTUnwrap(URL(string: "about:snippet?key=" + key))
+        for (stored, incoming) in [(first, second), (second, first)] {
+            bookmark.compoundKey = key
+            bookmark.url = snippet
+            bookmark.html = stored
+            for address in [snippet, alias] {
+                for deleted in [false, true] {
+                    let record = try inboundRecord(for: bookmark, address: address)
+                    record["isDeleted"] = deleted as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                    record["content"] = try XCTUnwrap(incoming.readerContentData) as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark)) {
+                        XCTAssertEqual(($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                                       "reader-content-url-collision")
+                    }
+                    record["content"] = nil
+                    record["htmlContent"] = incoming as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                    record["htmlContent"] = stored as CKRecordValue
+                    XCTAssertNoThrow(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                }
+                let edit = try inboundRecord(for: bookmark, address: address)
+                edit["htmlContent"] = "<p>An in-place edit</p>" as CKRecordValue
+                XCTAssertNoThrow(try validator.validateInboundSemanticReplacement(edit, existingObject: bookmark))
+            }
+        }
+    }
+
     private func inboundRecord(for content: Bookmark, address: URL) throws -> CKRecord {
         let record = CKRecord(
             recordType: content.objectSchema.className,

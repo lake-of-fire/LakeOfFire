@@ -806,7 +806,8 @@ public extension ReaderContentProtocol {
             let timestamp = Date()
             let matchingRecords = HistoryRecord.records(matching: historyURL, in: realm)
             let canonical = try HistoryRecord.existingContent(
-                forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html), url: historyURL, in: realm)
+                forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html),
+                url: historyURL, html: snapshot.html, in: realm)
             let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                         SortDescriptor(keyPath: "compoundKey", ascending: true)]
             let record = matchingRecords.where({ !$0.isDeleted }).sorted(by: sort).first

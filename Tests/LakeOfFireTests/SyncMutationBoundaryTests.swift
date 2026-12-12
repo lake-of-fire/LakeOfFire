@@ -404,6 +404,33 @@ final class SyncMutationBoundaryTests: XCTestCase {
     }
 
     @RealmBackgroundActor
+    func testHistoryVisitCannotReplaceAnUnrelatedSnippetAtTheSameGeneratedURL() async throws {
+        let configuration = makeConfiguration(objectTypes: [HistoryRecord.self, Bookmark.self])
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        let stored = HistoryRecord()
+        stored.html = "<p>14fvu6x</p>"
+        stored.updateCompoundKey()
+        stored.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: stored.compoundKey))
+        try await realm.asyncWrite {
+            realm.add(stored)
+            try stored.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let generation = try XCTUnwrap(pendingMutation(for: stored, in: realm)?.generation)
+        let source = Bookmark()
+        source.url = stored.url
+        source.html = "<p>1ufqmqw</p>"
+        source.updateCompoundKey()
+        XCTAssertEqual(source.compoundKey, stored.compoundKey)
+        do {
+            _ = try await source.addHistoryRecord(realmConfiguration: configuration, pageURL: source.url,
+                                                  bookmarkRealmConfiguration: configuration)
+            XCTFail("A colliding visit cannot replace a saved snippet")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        XCTAssertEqual(stored.html, "<p>14fvu6x</p>")
+        XCTAssertEqual(pendingMutation(for: stored, in: realm)?.generation, generation)
+    }
+
+    @RealmBackgroundActor
     func testHTMLKeyedBookmarkKeepsItsIdentityAcrossSnippetURLs() async throws {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self])
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)

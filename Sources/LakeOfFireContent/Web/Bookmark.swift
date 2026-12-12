@@ -188,18 +188,40 @@ extension Bookmark: BigSyncInboundSemanticIdentityValidating {
               BigSyncRecordIdentity.recordName(for: existing) == record.recordID.recordName else {
             throw ReaderContentIdentityError.malformedInboundIdentity
         }
-        if existing.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8) { return }
-
-        guard !(existing is ContentFile), !(existing is ContentPackageFile) else {
-            throw ReaderContentIdentityError.conflictingURL
+        let sameURL = existing.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8)
+        if existing is ContentFile || existing is ContentPackageFile {
+            guard sameURL else { throw ReaderContentIdentityError.conflictingURL }
+            return
         }
+        let key = existing.compoundKey
         let storedAddress = HistoryRecord.canonicalHistoryURL(for: existing.url)
         let incomingAddress = HistoryRecord.canonicalHistoryURL(for: incoming)
-        if storedAddress.absoluteString.utf8.elementsEqual(incomingAddress.absoluteString.utf8) { return }
-        if let storedKey = storedAddress.snippetKey, let incomingKey = incomingAddress.snippetKey,
-           storedKey.utf8.elementsEqual(incomingKey.utf8) { return }
+        let sameSnippet: Bool
+        if let stored = storedAddress.snippetKey, let received = incomingAddress.snippetKey {
+            sameSnippet = stored.utf8.elementsEqual(received.utf8)
+        } else {
+            sameSnippet = false
+        }
+        if sameURL || storedAddress.absoluteString.utf8.elementsEqual(incomingAddress.absoluteString.utf8)
+            || sameSnippet {
+            // A generated snippet URL can repeat the very same short body
+            // hash as the primary key. Independent snippets can share both.
+            // Editing a snippet in place normally changes its hash while
+            // leaving the URL and primary key unchanged.
+            if storedAddress.canUseHTMLForReaderContentKey, let storedHTML = existing.html,
+               makeReaderContentCompoundKey(url: nil, html: storedHTML) == key {
+                if let body = try inboundHTML(record) {
+                    if !storedHTML.utf8.elementsEqual(body.utf8),
+                       makeReaderContentCompoundKey(url: nil, html: body) == key {
+                        throw ReaderContentIdentityError.conflictingURL
+                    }
+                } else if storedAddress.snippetKey == key || storedAddress.absoluteString == "about:blank" {
+                    throw ReaderContentIdentityError.conflictingURL
+                }
+            }
+            return
+        }
 
-        let key = existing.compoundKey
         // Clipboard import can rebind a URL-keyed History row to the snippet
         // route for its persisted key. The shortened key alone cannot identify
         // which original route was rebound.
@@ -276,7 +298,7 @@ public extension Bookmark {
         guard ReaderBookmarkIdentity.address(forKey: key, url: existing.url) == address else {
             throw ReaderContentIdentityError.conflictingURL
         }
-        if Self.self == Bookmark.self, address == nil {
+        if address == nil, Self.self == Bookmark.self || (Self.self == HistoryRecord.self && html != nil) {
             // Internal snippet URLs can be aliases, or even identical for two
             // different bodies sharing a legacy short key.
             guard let html, let storedHTML = existing.html,

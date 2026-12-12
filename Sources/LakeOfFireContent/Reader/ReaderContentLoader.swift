@@ -1027,7 +1027,8 @@ public struct ReaderContentLoader {
                     return existing
                 }
                 _ = try HistoryRecord.existingContent(
-                    forKey: historyRecord.compoundKey, url: historyRecord.url, in: historyRealm)
+                    forKey: historyRecord.compoundKey, url: historyRecord.url,
+                    html: allowContentMatch ? normalizedHTML : nil, in: historyRealm)
                 historyRealm.add(historyRecord, update: .modified)
                 try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return historyRecord
@@ -2055,9 +2056,10 @@ public extension ReaderContentLoader {
                 } else if let source {
                     let historyURL = HistoryRecord.canonicalHistoryURL(for: url)
                     let records = HistoryRecord.records(matching: historyURL, in: historyRealm)
+                    let sourceHTML = source.html
                     let canonical = try HistoryRecord.existingContent(
-                        forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: source.html),
-                        url: historyURL, in: historyRealm)
+                        forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: sourceHTML),
+                        url: historyURL, html: sourceHTML, in: historyRealm)
                     let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                                 SortDescriptor(keyPath: "compoundKey", ascending: true)]
                     if let existing = records.where({ !$0.isDeleted }).sorted(by: sort).first
