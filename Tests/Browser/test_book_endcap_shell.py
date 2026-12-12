@@ -1347,6 +1347,79 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
         self.assert_fixed_layout_history(page)
 
+    def test_fixed_layout_scrub_release_confirms_the_previewed_page(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.8, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.81, false, "owner")'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assert_fixed_layout_history(page)
+
+    def test_fixed_layout_preview_at_exact_page_end_matches_release(self):
+        page = self.open_spine_fixture(fixed_layout=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        boundary = page.evaluate('reader.navHUD.currentLocationDescriptor.fraction')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('f => manabiScheduleReaderFractionGoTo(f, "owner")', boundary))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('f => manabiEndReaderProgressScrub(f, false, "owner")', boundary))
+        self.assert_fixed_layout_history(page)
+
+    def test_paginated_scrub_release_confirms_the_previewed_page(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.8, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        destination = page.evaluate('reader.navHUD.rendererTextPage')
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        self.assertFalse(page.evaluate('!!reader.navHUD.scrubSession'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        for direction, index, number in [('back', 0, 1), ('forward', 1, destination)]:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), index)
+            self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), number)
+
+    def test_paginated_scrub_release_on_original_page_preserves_history(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        page.evaluate('reader.navHUD.relocateStacks.forward.push({ fraction: 0.6 })')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.8, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.005, false, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 0')
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), 1)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back'), [])
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.fraction)'), [0.6])
+
+    def test_fixed_layout_drag_back_supersedes_a_loading_preview(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('''() => {
+            const section = reader.view.book.sections[1]
+            const load = section.load.bind(section)
+            section.load = async () => {
+                await new Promise(resolve => { window.resumePreview = resolve })
+                return load()
+            }
+        }''')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.8, "owner")'))
+        wait_for_reader(page, 'typeof window.resumePreview === "function"')
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.1, "owner")'))
+        # The return preview must supersede the slow load before release.
+        page.wait_for_function('() => !reader.view.renderer.navigationInFlight', timeout=3000)
+        page.evaluate('resumePreview()')
+        self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 0)
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.1, false, "owner")'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back'), [])
+
     def test_fixed_layout_scrub_at_exact_page_end_records_a_back_jump(self):
         page = self.open_spine_fixture(fixed_layout=True)
         page.evaluate('reader.closeSideBar()')
