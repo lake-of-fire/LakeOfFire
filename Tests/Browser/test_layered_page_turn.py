@@ -2051,6 +2051,72 @@ class LayeredPageTurnTests(unittest.TestCase):
         wait_for_reader(page, '!paginator.pageTurnPreviewActive')
         self.assertEqual(page.evaluate('async () => (await paginator.pageMetrics()).page'), before['page'] + 1)
 
+    def test_japanese_heading_and_two_line_reply_at_page_edge(self):
+        def chapter(name):
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title><style>
+                    p,h2 {{margin:0; font-size:22px; line-height:1.6}}
+                    section {{orphans:1}}
+                    #publisher {{break-before:column}}
+                    #ornament::after {{content:"◆"}}
+                </style></head>
+                <body data-is-ebook="true">
+                    <div id="lead">湖へ向かう道</div>
+                    <h2 id="title">二　水辺の朝</h2>
+                    <p id="opening">朝の湖には、昨日の雨が残っていた。</p>
+                    <p id="reply">「明日も<br/>来ようね」</p>
+                    <section><h2 id="chapter">第三章</h2><p id="publisher">秋の湖。</p>
+                    <h2 id="ornament">朝の光</h2><p>風が吹いた。</p></section>
+                    {'<p>二人は坂道を下りた。</p>' * 24}
+                </body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        for direction in ('horizontal', 'vertical'):
+            with self.subTest(direction=direction):
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 22})
+                page.evaluate("""async vertical => {
+                    const d = originalDocument, root = d.documentElement
+                    await d.fonts.ready
+                    const lead = d.getElementById('lead'), title = d.getElementById('title')
+                    const opening = d.getElementById('opening'), reply = d.getElementById('reply')
+                    const axis = vertical ? 'y' : 'x'
+                    const extent = vertical ? root.clientWidth : root.clientHeight
+                    const lines = el => {
+                        const range = d.createRange()
+                        range.selectNodeContents(el)
+                        return Array.from(range.getClientRects()).filter(r => r.width && r.height)
+                    }
+                    const first = el => lines(el)[0][axis]
+                    const firstPage = first(lead)
+                    // Fit one line but not the pair, then make space for both.
+                    for (const kind of ['heading', 'reply']) {
+                        if (kind === 'reply') {
+                            title.remove()
+                            opening.remove()
+                        }
+                        for (const spare of [52, 156]) {
+                            lead.style.blockSize = (extent - spare) + 'px'
+                            const a = first(kind === 'heading' ? title : reply)
+                            const b = kind === 'heading' ? first(opening) : lines(reply).at(-1)[axis]
+                            if (Math.abs(a - b) > 2 || (Math.abs(a - firstPage) > 2) !== (spare === 52))
+                                throw Error(kind + ' at page boundary ' + JSON.stringify({spare, a, b, firstPage}))
+                        }
+                    }
+                    const publisher = d.getElementById('publisher')
+                    const chapter = d.getElementById('chapter')
+                    const ornament = getComputedStyle(d.getElementById('ornament'), '::after')
+                    if (getComputedStyle(publisher).orphans !== '1'
+                        || Math.abs(first(chapter) - first(publisher)) < 2
+                        || getComputedStyle(chapter, '::after').content === '""'
+                        || !ornament.content.includes('◆') || ornament.display !== 'inline')
+                        throw Error('Overrode publisher pagination or generated decoration')
+                    lead.after(title, opening)
+                    await setEbookViewerWritingDirection('original')
+                    if (getComputedStyle(title, '::after').content === '""')
+                        throw Error('Heading allowance persisted in the original layout')
+                }""", direction == 'vertical')
+
     def test_long_horizontal_and_vertical_chapters_advance_one_page(self):
         for vertical in [False, True]:
             with self.subTest(vertical=vertical):
