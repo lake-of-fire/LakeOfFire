@@ -1530,6 +1530,72 @@ class LayeredPageTurnTests(unittest.TestCase):
         check('vertical-rl', 1)
         self.assertTrue(page.evaluate('paginator.atEnd()'))
 
+    def test_direction_fallback_respects_chapter_stylesheets(self):
+        for mode in ['horizontal-tb', 'vertical-lr', None]:
+            with self.subTest(mode=mode):
+                def chapter(name):
+                    source = 'vertical-rl' if name == 'one' else mode
+                    css = f'html,body{{writing-mode:{source}}}' if source else ''
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>{css}</style></head>
+                        <body data-is-ebook="true"><p>山の向こうから朝日が差し込む。</p></body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+                page.evaluate('paginator.goTo({index:1,anchor:0})')
+                for preference, expected in [('horizontal', 'horizontal-tb'), ('original', mode or 'vertical-rl'),
+                                             ('vertical', 'vertical-rl'), ('original', mode or 'vertical-rl')]:
+                    page.evaluate('value => setEbookViewerWritingDirection(value)', preference)
+                    actual = page.evaluate("""() => {
+                        const doc = paginator.getContents()[0].doc
+                        return [getComputedStyle(doc.querySelector('p')).writingMode,
+                            doc.body.dataset.mnbFoliateWritingMode]
+                    }""")
+                    self.assertEqual(actual, [expected, expected])
+
+    def test_rotation_after_a_page_turn_keeps_the_reading_position(self):
+        def chapter(name):
+            text = ''.join(f'<p>第{i}段　湖の上に朝日が昇り、風に吹かれた小舟が岸へ近づいてきた。</p>'
+                           for i in range(100))
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title></head><body data-is-ebook="true">{text}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        for direction in ['vertical', 'horizontal']:
+            with self.subTest(direction=direction):
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 20})
+                page.evaluate("""async () => {
+                    for (let i = 0; i < 4; i++) await paginator.next()
+                    await new Promise(requestAnimationFrame)
+                    const doc = originalDocument
+                    const frame = doc.defaultView.frameElement
+                    const area = paginatorRoots.get(paginator).querySelector('#container').getBoundingClientRect()
+                    const box = frame.getBoundingClientRect()
+                    const hit = doc.caretRangeFromPoint(area.x + area.width / 2 - box.x, area.y + area.height / 2 - box.y)
+                    window.passage = hit.startContainer.parentElement.closest('p')
+                    window.passageVisible = () => {
+                        const bounds = frame.getBoundingClientRect()
+                        const range = doc.createRange()
+                        range.selectNodeContents(passage)
+                        return [...range.getClientRects()].some(rect =>
+                            rect.right + bounds.x > 28 && rect.left + bounds.x < innerWidth - 28
+                            && rect.bottom + bounds.y > 38 && rect.top + bounds.y < innerHeight - 38)
+                    }
+                }""")
+                before = page.evaluate('paginator.pageMetrics()')
+                self.assertEqual(before['page'], 5)
+                self.assertTrue(page.evaluate('passageVisible()'))
+                for width, height in [(844, 390), (390, 844)]:
+                    page.set_viewport_size({'width': width, 'height': height})
+                    wait_for_reader(page, '''parseFloat(originalDocument.documentElement.style.width)
+                        === paginatorRoots.get(paginator).querySelector('#container').clientWidth''')
+                    wait_for_reader(page, 'passageVisible()')
+                    page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+                    self.assertTrue(page.evaluate('passageVisible()'))
+                self.assertEqual(page.evaluate('paginator.pageMetrics()')['page'], before['page'])
+
     def test_book_writing_direction_preserves_cover_insets(self):
         def chapter(name):
             return '''<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head>

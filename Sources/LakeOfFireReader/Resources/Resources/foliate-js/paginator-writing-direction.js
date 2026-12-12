@@ -6,13 +6,14 @@ export const writingDirectionInputsForDocument = (
     const documentElement = doc?.documentElement
     if (!body || !documentElement) return null
     const bootstrapText = doc.getElementById?.('mnb-writing-direction-bootstrap')?.textContent ?? ''
+    const params = doc.location?.search ? new URLSearchParams(doc.location.search) : null
     const bodyStyle = body.getAttribute('style') ?? ''
     const rootStyle = documentElement.getAttribute('style') ?? ''
     return {
         href: doc.location?.href ?? null,
         bodyDirection: body.getAttribute('data-mnb-writing-direction') ?? null,
-        foliateDirection: body.getAttribute('data-mnb-foliate-writing-direction') ?? null,
-        foliateWritingMode: body.getAttribute('data-mnb-foliate-writing-mode') ?? null,
+        foliateDirection: body.getAttribute('data-mnb-foliate-writing-direction') ?? params?.get('mnbWritingDirection') ?? null,
+        foliateWritingMode: body.getAttribute('data-mnb-foliate-writing-mode') ?? params?.get('mnbWritingMode') ?? null,
         bodyHasVerticalClass: body.classList?.contains?.('reader-vertical-writing') === true,
         rootHasVrtlClass: documentElement.classList?.contains?.('vrtl') === true,
         rootHasExplicitDirectionClass:
@@ -53,13 +54,22 @@ export const applyObservedWritingDirectionToDocument = (doc, observed = globalTh
     const writingMode = observed.__manabiObservedBookWritingMode === 'vertical-lr'
         ? 'vertical-lr'
         : 'vertical-rl'
+    // The previous chapter is a fallback, never an override. Let the cascade
+    // resolve even linked publisher CSS, including an explicit horizontal-tb
+    // (otherwise indistinguishable from the browser's default).
+    if (doc.head && doc.defaultView?.getComputedStyle) {
+        const fallback = doc.createElement('style')
+        fallback.textContent = `:where(html) { writing-mode: ${writingMode} }`
+        doc.head.prepend(fallback)
+        if (doc.defaultView.getComputedStyle(body).writingMode !== writingMode) {
+            fallback.remove()
+            return false
+        }
+    }
     body.dataset.mnbFoliateWritingDirection = 'vertical'
     body.dataset.mnbFoliateWritingMode = writingMode
     body.classList.add('reader-vertical-writing')
     if (writingMode === 'vertical-rl') documentElement.classList.add('vrtl')
-    // A chapter without its own CSS must use the same axis as the paginator.
-    documentElement.style?.setProperty('writing-mode', writingMode)
-    body.style?.setProperty('writing-mode', writingMode)
     return true
 }
 

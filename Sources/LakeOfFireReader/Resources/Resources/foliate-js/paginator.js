@@ -3767,19 +3767,31 @@ export class Paginator extends HTMLElement {
     }
     // Preserve the text at the viewport's center, not the old page number.
     // A chapter can have very different page counts along the two axes.
-    #writingDirectionAnchor(metrics) {
-        if (metrics.page <= 1) return 0
+    #reflowAnchor(metrics) {
         const doc = this.#view.document
         if (this.#anchor?.startContainer?.nodeType === Node.TEXT_NODE
             && this.#anchor.startContainer.ownerDocument === doc && this.#anchor.startContainer.isConnected) {
             return this.#anchor
         }
+        if (metrics.page <= 1) return 0
         const frame = doc.defaultView.frameElement.getBoundingClientRect()
         const bounds = this.#container.getBoundingClientRect()
         const x = bounds.left + bounds.width / 2 - frame.left
         const y = bounds.top + bounds.height / 2 - frame.top
-        const caret = doc.caretRangeFromPoint?.(x, y)
-        if (caret?.startContainer?.nodeType === Node.TEXT_NODE) return caret
+        // A hit in the gap between columns can resolve to a different page.
+        // Only keep a range that actually paints on this one.
+        for (const offset of [0, -0.12, 0.12]) {
+            const caret = doc.caretRangeFromPoint?.(x + bounds.width * offset, y)
+            const node = caret?.startContainer
+            if (node?.nodeType !== Node.TEXT_NODE || !node.length) continue
+            const start = Math.min(caret.startOffset, node.length - 1)
+            caret.setStart(node, start)
+            caret.setEnd(node, start + 1)
+            const rect = caret.getBoundingClientRect()
+            if (rect.width > 0 && rect.height > 0
+                && rect.right + frame.left > bounds.left && rect.left + frame.left < bounds.right
+                && rect.bottom + frame.top > bounds.top && rect.top + frame.top < bounds.bottom) return caret
+        }
         return manabiPaginatorAnchorForLocalPage({
             localPage: metrics.page - 1, textPageCount: metrics.pages - 2,
         })
@@ -3803,7 +3815,7 @@ export class Paginator extends HTMLElement {
             const metrics = await this.pageMetrics()
             if (!this.#isLifecycleCurrent(lifecycle)
                 || requested !== globalThis.__manabiEbookViewerWritingDirection) return
-            const anchor = this.bookEndcap?.visible ? 1 : this.#writingDirectionAnchor(metrics)
+            const anchor = this.bookEndcap?.visible ? 1 : this.#reflowAnchor(metrics)
             const direction = this.#view.applyWritingDirection()
             if (!direction) return // A replacement chapter will pick up the latest preference on load.
             this.#anchor = anchor
@@ -5266,12 +5278,31 @@ export class Paginator extends HTMLElement {
             measuredSentinelCount: this.#lastGeometryVisibleSentinelDiagnostics?.measuredSentinelCount ?? null,
             zeroAreaSentinelCount: this.#lastGeometryVisibleSentinelDiagnostics?.zeroAreaSentinelCount ?? null,
         }
-        const anchorRange = reason === 'page' ? null : range
+        // A metrics-only page turn has no DOM range. A null anchor becomes
+        // zero on the next expansion and jumps back to the chapter opening.
+        const anchorRange = reason === 'page' && knownMetrics && !this.scrolled
+            ? manabiPaginatorAnchorForLocalPage({
+                localPage: knownMetrics.page - 1, textPageCount: knownMetrics.pages - 2,
+            })
+            : range
         // don't set new anchor if relocation was to scroll to anchor
         requireCurrent?.()
         if (reason !== 'selection' && reason !== 'navigation' && reason !== 'anchor')
             this.#anchor = anchorRange
         else this.#justAnchored = true
+        if (reason === 'page' && knownMetrics?.page > 1 && !this.scrolled
+            && this.#view.document?.caretRangeFromPoint) {
+            // Resolve the text while this layout is still on screen. By the
+            // resize callback, the iframe's cross-axis size has already changed.
+            // Keep hit testing out of the synchronous page-turn path.
+            const layout = this.#view.layout
+            requestAnimationFrame(() => {
+                if (!this.#destroyed && layout && layout === this.#view?.layout
+                    && this.#anchor === anchorRange && !this.#snapshotPeekActive) {
+                    this.#anchor = this.#reflowAnchor(knownMetrics)
+                }
+            })
+        }
 
         const index = this.#index
         const logProgressInputs = payload => {

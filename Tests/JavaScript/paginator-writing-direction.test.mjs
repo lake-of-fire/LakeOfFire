@@ -50,6 +50,16 @@ test('preserves an explicit horizontal html.hltr title page when returning from 
     assert.equal(document.body.dataset.mnbFoliateWritingDirection, undefined)
 })
 
+test('a processed section direction takes precedence over the previous chapter', () => {
+    const doc = makeDocument()
+    doc.location = { search: '?mnbWritingMode=horizontal-tb&mnbWritingDirection=horizontal' }
+    assert.equal(applyObservedWritingDirectionToDocument(doc, {
+        __manabiObservedBookWritingDirection: 'vertical',
+        __manabiObservedBookWritingMode: 'vertical-rl',
+    }), false)
+    assert.equal(doc.documentElement.classList.contains('vrtl'), false)
+})
+
 test('applies an observed vertical direction only when the document has no local signal', () => {
     const document = makeDocument()
     const applied = applyObservedWritingDirectionToDocument(document, {
