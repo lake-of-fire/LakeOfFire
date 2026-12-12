@@ -463,6 +463,7 @@ public struct ReaderWebView: View {
     let onDocumentContextInvalidated: (@MainActor (WebViewState, WebViewDocumentContextInvalidationReason) -> Void)?
     let onURLChanged: ((WebViewState) async throws -> Void)?
     let onScrollBottomStateChanged: (@MainActor (Bool) -> Void)?
+    let shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)?
     @Binding var hideNavigationDueToScroll: Bool
     @Binding var textSelection: String?
     var buildMenu: BuildMenuType?
@@ -521,6 +522,7 @@ public struct ReaderWebView: View {
         onDocumentContextInvalidated: (@MainActor (WebViewState, WebViewDocumentContextInvalidationReason) -> Void)? = nil,
         onURLChanged: ((WebViewState) async throws -> Void)? = nil,
         onScrollBottomStateChanged: (@MainActor (Bool) -> Void)? = nil,
+        shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)? = nil,
         hideNavigationDueToScroll: Binding<Bool> = .constant(false),
         textSelection: Binding<String?>? = nil,
         buildMenu: BuildMenuType? = nil,
@@ -542,6 +544,7 @@ public struct ReaderWebView: View {
         self.onDocumentContextInvalidated = onDocumentContextInvalidated
         self.onURLChanged = onURLChanged
         self.onScrollBottomStateChanged = onScrollBottomStateChanged
+        self.shouldSuppressNativeDownwardNavigationHide = shouldSuppressNativeDownwardNavigationHide
         _hideNavigationDueToScroll = hideNavigationDueToScroll
         _textSelection = textSelection ?? .constant(nil)
         self.buildMenu = buildMenu
@@ -591,6 +594,7 @@ public struct ReaderWebView: View {
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection,
             onScrollBottomStateChanged: onScrollBottomStateChanged,
+            shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
             buildMenu: buildMenu,
             lightModeTheme: lightModeTheme,
             darkModeTheme: darkModeTheme,
@@ -629,6 +633,7 @@ fileprivate struct ReaderWebViewInternal: View {
     @Binding var hideNavigationDueToScroll: Bool
     @Binding var textSelection: String?
     let onScrollBottomStateChanged: (@MainActor (Bool) -> Void)?
+    let shouldSuppressNativeDownwardNavigationHide: (@MainActor @Sendable () -> Bool)?
     var buildMenu: BuildMenuType?
     let lightModeTheme: LightModeTheme
     let darkModeTheme: DarkModeTheme
@@ -751,6 +756,7 @@ fileprivate struct ReaderWebViewInternal: View {
                 callbackRelay.handler?.onURLChanged(state: state)
             },
             onScrollBottomStateChanged: onScrollBottomStateChanged,
+            shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
             buildMenu: { builder in
                 buildMenu?(builder)
             },

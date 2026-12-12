@@ -172,6 +172,7 @@ struct ReaderUnhandledTapUserScript {
     const requiresUserScrollIntent = \(requiresUserScrollIntent ? "true" : "false")
     let scrollNavigationEnabled = !requiresUserScrollIntent
     let lastTrustedScrollInputAt = -Infinity
+    let lastScrollInputType = null
     let scrollDocument = null
     const scrollInputEvents = ['touchmove', 'wheel', 'keydown']
     const SCROLL_THRESHOLD = 24
@@ -213,6 +214,7 @@ struct ReaderUnhandledTapUserScript {
         if (scrollDocument !== sender) {
             scrollDocument = sender
             lastScrollGeometry = readScrollGeometry()
+            lastScrollInputType = null
             lastTrustedScrollInputAt = -Infinity
             scrollNavigationEnabled = !requiresUserScrollIntent
             bottomRevealAwaitingDeparture = false
@@ -262,11 +264,19 @@ struct ReaderUnhandledTapUserScript {
     function enableScrollNavigation(event) {
         if (!syncScrollDocument() || !isScrollInput(event)) return
         if (!isRootScrollInput(event)) {
+            lastScrollInputType = null
             lastTrustedScrollInputAt = -Infinity
             accumulatedScroll.value = 0
             observedBottomDeparture = false
             return
         }
+        const inputType = event.type === 'touchmove' ? 'touch' : event.type
+        // A native reader can ignore the live touch hide. Do not deduplicate
+        // the next wheel or keyboard hide against that ignored request.
+        if (lastScrollInputType === 'touch' && inputType !== 'touch' && lastPostedScrollHidden.value === true) {
+            lastPostedScrollHidden.value = null
+        }
+        lastScrollInputType = inputType
         lastTrustedScrollInputAt = Date.now()
         if (!scrollNavigationEnabled) {
             scrollNavigationEnabled = true
@@ -308,6 +318,8 @@ struct ReaderUnhandledTapUserScript {
                 clientY: null,
                 hideNavigationDueToScroll: hidden,
                 scrollDocument,
+                inputType: lastScrollInputType,
+                axis: lastScrollGeometry.axis,
                 reason: observedDeparture ? 'documentScrollUp' : reason
             })
         } catch (_error) {}
