@@ -86,6 +86,31 @@ test('late refusal of an already confirmed jump cannot cancel its successor', as
 })
 
 for (const direction of ['back', 'forward']) {
+    test(`${direction} skips the displayed page only on a confirmed jump`, async () => {
+        const hud = historyHUD(async () => false)
+        hud.getRenderer = () => ({ localName: 'foliate-fxl' })
+        const displayed = { sectionIndex: 2, localSectionIndex: 0, rendererTotal: 1, fraction: 1 }
+        // Two pages of the same spread can share their completion percentage.
+        const target = { ...displayed, sectionIndex: 1 }
+        const stack = hud.relocateStacks[direction]
+        hud.currentLocationDescriptor = displayed
+        stack.push(displayed)
+        assert.equal(hud._relocateButtonEnabled(direction), false)
+        stack.unshift(target)
+        assert.equal(hud._relocateButtonEnabled(direction), true)
+        assert.equal(await hud._handleRelocateJump(direction), false)
+        assert.deepEqual(stack, [target, displayed])
+
+        hud.onJumpRequest = async descriptor => descriptor.sectionIndex === target.sectionIndex
+        assert.equal(await hud._handleRelocateJump(direction), true)
+        assert.deepEqual(stack, [target, displayed])
+        await hud.handleRelocate({ ...target, reason: 'navigation',
+            relocationID: hud.pendingRelocateJump.relocationID })
+        assert.deepEqual(stack, [])
+        const opposite = hud.relocateStacks[direction === 'back' ? 'forward' : 'back']
+        assert.deepEqual(opposite.map(d => d.sectionIndex), [displayed.sectionIndex])
+    })
+
     test(`${direction} history commits only the matching relocation receipt`, async () => {
         let finishJump
         let relocationID
