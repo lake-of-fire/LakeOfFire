@@ -567,7 +567,9 @@ export class NavigationHUD {
     endProgressScrubSession(finalDescriptor, { cancel, releaseFraction } = {}) {
         if (!this.scrubSession) return;
         const session = this.scrubSession;
-        const comparisonDescriptor = this._cloneDescriptor(finalDescriptor ?? this.currentLocationDescriptor);
+        const comparisonDescriptor = this._cloneDescriptor(cancel
+            ? this.currentLocationDescriptor ?? session.originDescriptor
+            : finalDescriptor ?? this.currentLocationDescriptor);
         const releaseValue = typeof releaseFraction === 'number' ? releaseFraction : (comparisonDescriptor?.fraction ?? null);
         const releaseMoved = typeof releaseValue === 'number'
             && typeof session.originFraction === 'number'
@@ -581,7 +583,7 @@ export class NavigationHUD {
         } else {
             this.pendingScrubCommit = null;
         }
-        const releaseDescriptor = this._descriptorFromFraction(releaseValue) || comparisonDescriptor;
+        const releaseDescriptor = cancel ? null : this._descriptorFromFraction(releaseValue) || comparisonDescriptor;
         if (this.pendingScrubCommit && releaseDescriptor) {
             const pushedNow = this._maybeCommitPendingScrub({
                 reason: 'scrub-finalize',
@@ -674,6 +676,9 @@ export class NavigationHUD {
                 : explicitRelocateSource;
             const shouldRevealForExplicitRelocate = !!(
                 EXPLICIT_RELOCATE_HISTORY_SOURCES.has(resolvedExplicitRelocateSource)
+                // A scrub session records its own origin at release. A late
+                // relocation may reveal the controls but must not push it again.
+                || resolvedExplicitRelocateSource === 'scrub-session-release'
                 || this.isProcessingRelocateJump
                 || this.pendingRelocateJump
             );
@@ -907,11 +912,11 @@ export class NavigationHUD {
         });
         const candidates = [
             derived,
-            this.lastScrubberFraction,
+            detail?.fraction,
             this.currentLocationDescriptor?.fraction,
             globalThis.reader?.view?.lastLocation?.fraction,
-            detail?.fraction,
             this.lastRelocateDetail?.fraction,
+            this.lastScrubberFraction,
             globalThis.__manabiRequestedRestoreFraction,
             snapshotFraction,
         ];
@@ -999,27 +1004,17 @@ export class NavigationHUD {
 
     getScrubberFraction(detail = null) {
         if (detail) {
-            const descriptor = this._makeLocationDescriptor(detail);
-            const computed = this.lastScrubberFraction
-                ?? this._scrubberFractionFromMetrics({
-                    current: typeof descriptor?.location?.current === 'number'
-                        ? Math.max(1, Math.round(descriptor.location.current) + 1)
-                        : null,
-                    total: typeof descriptor?.location?.total === 'number'
-                        ? Math.max(1, Math.round(descriptor.location.total))
-                        : null,
-                    fallbackFraction: typeof detail.fraction === 'number' ? detail.fraction : null,
-                });
-            if (computed != null) {
-                this.lastScrubberFraction = computed;
-            }
-            return computed;
+            const computed = this._scrubberFractionFromMetrics({
+                ...this.getPageEstimate(detail),
+                fallbackFraction: detail.fraction,
+            });
+            if (computed != null) this.lastScrubberFraction = computed;
         }
         return this.lastScrubberFraction;
     }
 
     _scrubberFractionFromMetrics({ current, total, fallbackFraction }) {
-        if (typeof total === 'number' && total > 1 && typeof current === 'number') {
+        if (Number.isFinite(total) && total > 1 && Number.isFinite(current)) {
             const clampedCurrent = Math.max(1, Math.min(total, current));
             const numerator = clampedCurrent - 1;
             return Math.max(0, Math.min(1, numerator / (total - 1)));
@@ -1442,8 +1437,12 @@ export class NavigationHUD {
                     : (typeof this.lastSectionIndexSeen === 'number'
                         ? Math.max(0, Math.round(this.lastSectionIndexSeen))
                         : null)));
-        const rendererSnapshotCurrent = typeof this.rendererPageSnapshot?.current === 'number'
-            ? Math.max(1, Math.round(this.rendererPageSnapshot.current))
+        // The paginator expects the original page even when the RTL label is reversed.
+        const rendererPage = this.rendererPageSnapshot?.rawTextCurrent
+            ?? this.rendererPageSnapshot?.rawCurrent
+            ?? this.rendererPageSnapshot?.current;
+        const rendererSnapshotCurrent = typeof rendererPage === 'number'
+            ? Math.max(1, Math.round(rendererPage))
             : null;
         const rendererSnapshotTotal = typeof this.rendererPageSnapshot?.total === 'number'
             ? Math.max(1, Math.round(this.rendererPageSnapshot.total))
@@ -1539,7 +1538,9 @@ export class NavigationHUD {
         if (rawPage == null && rawTotal == null) return null;
         const numericPage = Number(rawPage);
         const numericTotal = Number(rawTotal);
-        const total = Number.isFinite(numericTotal) ? Math.max(1, Math.round(numericTotal)) : null;
+        const total = Number.isFinite(numericTotal) && numericTotal > 0
+            ? Math.max(1, Math.round(numericTotal))
+            : null;
         const currentBase = Number.isFinite(numericPage) ? Math.max(1, Math.round(numericPage)) : 1;
         const current = total ? Math.max(1, Math.min(total, currentBase)) : currentBase;
         if (!Number.isFinite(current)) return null;
@@ -1972,22 +1973,12 @@ export class NavigationHUD {
     }
     
     async _handleRelocateJump(direction) {
-        if (this.destroyed) return;
-
         const stack = this.relocateStacks?.[direction];
-        if (!stack?.length) {
-            return;
-        }
-        if (this.hideNavigationDueToScroll) {
-            return;
-        }
-        if (this.pendingRelocateJump) {
-            return;
+        if (this.destroyed || !stack?.length || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
+            return false;
         }
         const descriptor = this._cloneDescriptor(stack[stack.length - 1]);
-        if (!descriptor) {
-            return;
-        }
+        if (!descriptor) return false;
 
         const explicitRelocateOwnership = this.requestExplicitRelocateHistoryMutation?.(
             'relocate-button'
@@ -1997,12 +1988,13 @@ export class NavigationHUD {
             ?? this._cloneDescriptor(this.currentLocationDescriptor)
             ?? (this.lastRelocateDetail ? this._makeLocationDescriptor(this.lastRelocateDetail) : null);
 
-        this.pendingRelocateJump = {
+        const pending = {
             direction,
             relocationID: explicitRelocateOwnership?.relocationID ?? null,
             targetDescriptor: descriptor,
             preJumpDescriptor,
         };
+        this.pendingRelocateJump = pending;
         this.isProcessingRelocateJump = true;
         this._updateRelocateButtons();
 
@@ -2012,20 +2004,19 @@ export class NavigationHUD {
                     relocationID: explicitRelocateOwnership?.relocationID ?? null,
                 })
                 : false;
-            if (this.destroyed) return;
-            if (accepted !== true) {
-                this.cancelExplicitRelocateHistoryMutation(explicitRelocateOwnership);
-                this.pendingRelocateJump = null;
-                this.isProcessingRelocateJump = false;
-                this._updateRelocateButtons();
-            }
+            if (accepted === true) return !this.destroyed;
         } catch (error) {
-            if (this.destroyed) return;
-            console.error('Failed to navigate to saved location', error);
-            this.cancelExplicitRelocateHistoryMutation(explicitRelocateOwnership);
+            if (!this.destroyed) console.error('Failed to navigate to saved location', error);
+        }
+
+        // A relocation can confirm this request before its promise settles.
+        // A later request may already own the controls by the time we resume.
+        this.cancelExplicitRelocateHistoryMutation(explicitRelocateOwnership);
+        if (!this.destroyed && this.pendingRelocateJump === pending) {
             this.pendingRelocateJump = null;
             this.isProcessingRelocateJump = false;
             this._updateRelocateButtons();
         }
+        return false;
     }
 }

@@ -20,7 +20,7 @@ from prepared_book_fixture import prepared_chapter
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / 'Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 
-def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False):
+def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False):
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
@@ -32,6 +32,8 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False):
 <manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>'''
         if missing_spine_entry:
             opf = opf.replace('<spine>', '<spine><itemref idref="missing"/>')
+        if rtl:
+            opf = opf.replace('<spine>', '<spine page-progression-direction="rtl">')
         archive.writestr('OPS/book.opf', opf)
         archive.writestr('OPS/nav.xhtml', '''<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="one.xhtml">First Chapter</a></li><li><a href="two.xhtml">Last Chapter</a></li></ol></nav></body></html>''')
         for name in ['one', 'two']:
@@ -812,11 +814,11 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
-    def open_toc_fixture(self, *, long_chapters=False):
+    def open_toc_fixture(self, *, long_chapters=False, rtl=False):
         if long_chapters:
             # Give each chapter multiple locations so the confirmed percent changes.
             self.server.epub_fixtures = {'/fixture.epub': make_epub(
-                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'))}
+                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'), rtl=rtl)}
             self.addCleanup(self.server.epub_fixtures.pop, '/fixture.epub')
         page = self.browser.new_page(viewport={'width': 390, 'height': 844})
         self.addCleanup(page.close)
@@ -828,6 +830,49 @@ class BookEndcapShellTests(unittest.TestCase):
         wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/one.xhtml"')
         page.evaluate('reader.openSideBar()')
         return page
+
+    def test_history_round_trip_between_single_page_chapters(self):
+        page = self.open_toc_fixture()
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.rendererTotal === 1')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        for direction, index in [('back', 0), ('forward', 1), ('back', 0)]:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), index, direction)
+
+    def test_history_restores_the_same_page_in_a_right_to_left_book(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertEqual(page.evaluate('reader.view.renderer.bookDir'), 'rtl')
+        def position():
+            return page.evaluate('''async () => {
+                const metrics = await reader.view.renderer.pageMetrics()
+                return [metrics.index, metrics.page, metrics.pages]
+            }''')
+        self.assertTrue(page.evaluate('reader.view.goToFraction(0.12)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.fraction > 0.1')
+        origin = position()
+        self.assertGreater(origin[2], 6)
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(79)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        destination = position()
+        for direction, expected in [('back', origin), ('forward', destination)]:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(position(), expected, direction)
+
+    def test_unavailable_or_refused_history_jumps_report_failure(self):
+        page = self.open_toc_fixture()
+        self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml")'))
+        wait_for_reader(page, 'reader.navHUD.relocateStacks.back.length === 1')
+        page.evaluate('''() => { reader.navHUD.onJumpRequest = async () => false }''')
+        self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.length'), 1)
+        self.assertFalse(page.evaluate('!!reader.navHUD.pendingRelocateJump'))
 
     def test_sidebar_selects_the_current_chapter_on_open_and_relocation(self):
         page = self.open_toc_fixture()
@@ -919,6 +964,99 @@ class BookEndcapShellTests(unittest.TestCase):
         wait_for_reader(page, 'reader.lastPercentValue > initialPercent')
         self.assertEqual(field.input_value(), '17')
         self.assertTrue(button.is_enabled())
+
+    def open_progress_fixture(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, '''Number.isFinite(reader.lastPercentValue)
+            && reader.navHUD.currentLocationDescriptor?.sectionIndex === 0''')
+        return page
+
+    def test_unsuccessful_scrubs_preserve_position_and_navigation_history(self):
+        page = self.open_progress_fixture()
+        result = page.evaluate('''async () => {
+            const hud = reader.navHUD
+            hud.relocateStacks.forward.push({ fraction: 0.6 })
+            const state = () => ({
+                label: hud.lastPrimaryLabelDiagnostics.label,
+                back: hud.relocateStacks.back.map(x => x.fraction),
+                forward: hud.relocateStacks.forward.map(x => x.fraction),
+                pending: hud.pendingReleasedScrubDescriptor?.fraction ?? null,
+                active: !!hud.scrubSession,
+            })
+            const initial = state()
+            const outcomes = []
+            for (const mode of ['cancel', 'refuse', 'throw']) {
+                reader.view.goToFraction = async () => {
+                    if (mode === 'throw') throw new Error('failed release')
+                    return false
+                }
+                manabiBeginReaderProgressScrub(mode)
+                const ok = await manabiEndReaderProgressScrub(0.8, mode === 'cancel', mode)
+                outcomes.push({ ok, state: state() })
+            }
+            return { initial, outcomes }
+        }''')
+        for index, outcome in enumerate(result['outcomes']):
+            self.assertEqual(outcome['state'], result['initial'])
+            self.assertEqual(outcome['ok'], index == 0)
+
+    def test_successful_scrub_records_one_back_jump(self):
+        page = self.open_progress_fixture()
+        origin = page.evaluate('reader.navHUD.currentLocationDescriptor.fraction')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        wait_for_reader(page, '''reader.view.renderer.displayedIndex === 1
+            && reader.navHUD.currentLocationDescriptor?.sectionIndex === 1''')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(x => x.fraction)'), [origin])
+        self.assertFalse(page.evaluate('!!reader.navHUD.scrubSession'))
+
+    def test_delayed_scrub_relocation_does_not_duplicate_back_history(self):
+        page = self.open_progress_fixture()
+        result = page.evaluate('''async () => {
+            const hud = reader.navHUD
+            const origin = hud.currentLocationDescriptor.fraction
+            let finishSnapshot, relocation
+            const snapshot = new Promise(resolve => { finishSnapshot = resolve })
+            hud._updateRendererSnapshotFromDetail = () => null
+            hud._refreshRendererSnapshot = () => snapshot
+            reader.view.goToFraction = async (fraction, { relocationID }) => {
+                relocation = hud.handleRelocate({
+                    sectionIndex: 1, fraction, reason: 'navigation', relocationID
+                })
+                return true
+            }
+            manabiBeginReaderProgressScrub('owner')
+            await manabiEndReaderProgressScrub(0.8, false, 'owner')
+            finishSnapshot()
+            await relocation
+            return { origin, back: hud.relocateStacks.back.map(x => x.fraction) }
+        }''')
+        self.assertEqual(result['back'], [result['origin']])
+
+    def test_newer_jump_supersedes_queued_navigation(self):
+        page = self.open_progress_fixture()
+        calls = page.evaluate('''async () => {
+            const calls = []
+            reader.view.goToFraction = async fraction => { calls.push(fraction); return true }
+            // Allow both the 120 ms location and 250 ms fraction timers to fire.
+            const settle = () => new Promise(resolve => setTimeout(resolve, 350))
+            const last = reader.navHUD.getLocationTotalHint()
+            manabiScheduleReaderLocationGoTo(last)
+            await manabiGoToReaderPercent(25)
+            await settle()
+            manabiScheduleReaderPercentGoTo(85)
+            manabiScheduleReaderPageGoTo(last)
+            await settle()
+            manabiScheduleReaderPageGoTo(last)
+            manabiScheduleReaderFractionGoTo(0.75)
+            await settle()
+            reader.view.goTo = async href => { calls.push(href); return true }
+            manabiScheduleReaderLocationGoTo(last)
+            document.querySelector('#toc-view a[href="OPS/two.xhtml"]').click()
+            await settle()
+            return calls
+        }''')
+        self.assertEqual(calls, [0.25, 1, 0.75, 'OPS/two.xhtml'])
 
     def test_jump_bridge_rejects_invalid_targets_without_moving(self):
         page = self.open_toc_fixture()
