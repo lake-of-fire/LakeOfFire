@@ -598,6 +598,7 @@ public struct ReaderWebView: View {
             buildMenu: buildMenu,
             lightModeTheme: lightModeTheme,
             darkModeTheme: darkModeTheme,
+            isPreparingReaderCanvas: readerModeViewModel.isReaderModeLoading,
             scriptCaller: scriptCaller,
             userScripts: readerViewModel.allScripts,
             state: $readerViewModel.state,
@@ -620,6 +621,16 @@ public struct ReaderWebView: View {
     }
 }
 
+enum ReaderWebViewCanvasPolicy {
+    static func usesThemedCanvas(pageURL: URL, isPreparingReaderCanvas: Bool, hasReaderRenderReady: Bool) -> Bool {
+        isPreparingReaderCanvas
+            || pageURL.absoluteString == "about:blank"
+            || pageURL.isReaderURLLoaderURL
+            || pageURL.isNativeReaderView
+            || hasReaderRenderReady
+    }
+}
+
 fileprivate struct ReaderWebViewInternal: View {
     var persistentWebViewID: String? = nil
     let obscuredInsets: EdgeInsets?
@@ -637,6 +648,7 @@ fileprivate struct ReaderWebViewInternal: View {
     var buildMenu: BuildMenuType?
     let lightModeTheme: LightModeTheme
     let darkModeTheme: DarkModeTheme
+    let isPreparingReaderCanvas: Bool
     var scriptCaller: WebViewScriptCaller
     var userScripts: [WebViewUserScript]
     @Binding var state: WebViewState
@@ -712,16 +724,24 @@ fileprivate struct ReaderWebViewInternal: View {
                 trailing: 0
             )
         )
+        let usesThemedCanvas = ReaderWebViewCanvasPolicy.usesThemedCanvas(
+            pageURL: state.pageURL,
+            isPreparingReaderCanvas: isPreparingReaderCanvas,
+            hasReaderRenderReady: state.hasReaderRenderReady
+        )
+        let readerAppearance: DarkModeSetting = colorScheme == .dark ? .darkModeOverride : .alwaysLightMode
         WebView(
             config: readerWebViewConfigurationTransform(WebViewConfig(
                 dataDetectorsEnabled: false,
+                isOpaque: !usesThemedCanvas,
                 backgroundColor: readerThemeBackgroundColor,
                 usesSampledPageTopColorForUnderPageBackground: true,
                 usesConfiguredBackgroundForReaderDocuments: true,
                 adjustsScrollViewContentInsetsForSafeArea: false,
                 hidesTopScrollEdgeEffect: hidesTopScrollEdgeEffect,
                 nativeLookupHitTestingEnabled: state.pageURL.isEBookURL,
-                userScripts: userScripts)),
+                userScripts: userScripts,
+                darkModeSetting: usesThemedCanvas ? readerAppearance : .system)),
             navigator: navigator,
             state: $state,
             scriptCaller: scriptCaller,
@@ -764,6 +784,7 @@ fileprivate struct ReaderWebViewInternal: View {
             textSelection: $textSelection,
             webViewPrewarmer: webViewPrewarmer
         )
+        .background(usesThemedCanvas ? readerThemeBackgroundColor : .clear)
         .environment(\.webViewMessageHandlers, readerWebViewMessageHandlersTransform(webViewMessageHandlers, scriptCaller))
         .task(id: sharedReaderFontAsset) { @MainActor in
             internalURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
