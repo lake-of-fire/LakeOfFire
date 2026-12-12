@@ -674,10 +674,10 @@ class Resources {
         const parts = CFI.parse(cfi)
         const top = (parts.parent ?? parts).shift()
         let $itemref = CFI.toElement(this.opf, top)
-        // make sure it's an idref; if not, try again without the ID assertion
+        // Only retry a bad ID assertion when it resolves outside the spine itemrefs.
         // mainly because Epub.js used to generate wrong ID assertions
         // https://github.com/futurepress/epub.js/issues/1236
-        if ($itemref && $itemref.nodeName !== 'idref') {
+        if ($itemref && $itemref.localName !== 'itemref' && Array.isArray(top) && top.length > 0) {
             top[top.length - 1].id = null
             $itemref = CFI.toElement(this.opf, top)
         }

@@ -63,6 +63,18 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
         close() { book.destroy(); Object.assign(globalThis, globals) } }
 }
 
+test('package CFI honors an asserted spine item after reordering and retries a manifest ID', async () => {
+    const f = makeURIFixture()
+    try {
+        await f.book.init()
+        const item = f.book.resources.opf.getElementsByTagNameNS(ns.opf, 'itemref')[1]
+        item.id = 'second-spine-item'
+        item.nodeName = 'opf:itemref'
+        assert.equal(f.book.resolveCFI('epubcfi(/6/2[second-spine-item])').index, 1)
+        assert.equal(f.book.resolveCFI('epubcfi(/6/2[c1])').index, 0)
+    } finally { f.close() }
+})
+
 for (const ncx of [false, true]) {
     test(`${ncx ? 'NCX' : 'NAV'} canonicalizes equivalent path escape spellings`, async () => {
         const names = ['日本語.xhtml', 'A.xhtml', 'chapter?draft.xhtml']
