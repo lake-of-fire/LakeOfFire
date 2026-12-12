@@ -232,6 +232,28 @@ body.reader-vertical-writing:not(.reader-is-single-media-element-without-text) :
     page-break-inside: auto !important;
     -webkit-column-break-inside: auto !important;
 }
+/* A figure and its caption should move together to the next page. */
+body[data-mnb-forced-writing-direction] figure:has(> figcaption) {
+    -webkit-column-break-inside: avoid;
+    break-inside: avoid;
+}
+/* Match the single-media exclusion in Reader's injected wrapper reset so
+   that the more specific figure rule wins in either stylesheet order. */
+body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"]:not(.reader-is-single-media-element-without-text)
+figure.mnb-media-wrapper:is(#reader-content, [data-mnb-reader-content-root], #reader-content *, [data-mnb-reader-content-root] *):is([data-mnb-wrap-illustration], :has(> figcaption)) {
+    -webkit-column-break-inside: avoid !important;
+    break-inside: avoid !important;
+}
+/* In a tall vertical column, reserve the top of the column for a small
+   illustration. The following lines can continue below it. Short columns,
+   captions, covers and the publisher's original layout keep normal flow. */
+body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration] {
+    float: left !important;
+    margin: 0 0 1em .8em !important;
+    height: fit-content !important;
+    -webkit-column-break-inside: avoid !important;
+    break-inside: avoid !important;
+}
 body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     /*
        In vertical WebKit layout, line-height fixes the paragraph grid, but
