@@ -1105,6 +1105,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       caller.currentJavaScriptBindingToken == receiptBinding,
                       let attempt = attempts.begin(binding: receiptBinding, isRetry: isRetry) else { return }
                 var succeeded = false
+                var dispatchedViewerLoad = false
                 defer { attempts.finish(attempt, succeeded: succeeded) }
                 do {
                     try await ReaderEBookInitialization.perform(
@@ -1165,6 +1166,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
+                            dispatchedViewerLoad = true
                             let ready = try await caller.evaluateJavaScript(
                                 ReaderEBookInitialization.loadViewerScript,
                                 arguments: loadArguments,
@@ -1184,6 +1186,15 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     // Navigation, owner revocation and parent cancellation are
                     // expected terminal outcomes. Do not launch detached retry.
                 } catch {
+                    // A failed preparation never reaches the viewer's terminal callback.
+                    // After dispatch, only the owning JS load can release its cover.
+                    if !dispatchedViewerLoad, !Task.isCancelled, attempts.isCurrent(attempt),
+                       caller.currentJavaScriptBindingToken == receiptBinding,
+                       !readerViewModel.ebookViewerIsLoading,
+                       (readerViewModel.state.pageURL.isEBookURL
+                           ? readerViewModel.state.pageURL : readerContent.pageURL) == loaderURL {
+                        readerViewModel.setEbookViewerIsLoading(false)
+                    }
                     Logger.shared.logger.error(
                         "Ebook viewer load failed for \(loaderURL.absoluteString): \(String(describing: error))"
                     )

@@ -23,11 +23,13 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public var state: WebViewState = .empty {
         didSet {
             if state.pageURL != oldValue.pageURL {
-                resetEbookNativeMarkReadStateForDocumentChange()
+                setEbookViewerLoadedProbeSummary(nil)
             }
         }
     }
     @Published public private(set) var ebookViewerLoadedProbeSummary: String?
+    @Published public private(set) var ebookViewerIsLoading = false
+    @Published public private(set) var ebookViewerHasClearedLoading = false
     @Published public private(set) var ebookChromeInsetsResyncID: UInt64 = 0
     @Published public private(set) var ebookNativeOverlayPercentLabel: String = ""
     @Published public private(set) var ebookNativeOverlayNavigationHidden: Bool = false
@@ -138,10 +140,29 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
-        ebookViewerLoadedProbeSummary = summary
+        if ebookViewerLoadedProbeSummary != summary {
+            ebookViewerLoadedProbeSummary = summary
+        }
         if summary == nil {
+            resetEbookViewerLoading()
             resetEbookNativeMarkReadStateForDocumentChange()
         }
+    }
+
+    public func setEbookViewerIsLoading(_ isLoading: Bool) {
+        if ebookViewerIsLoading != isLoading {
+            ebookViewerIsLoading = isLoading
+        }
+        // A terminal failure can be the first event. Later chapter loads
+        // must not put the same book back into its initial display state.
+        if !isLoading && !ebookViewerHasClearedLoading {
+            ebookViewerHasClearedLoading = true
+        }
+    }
+
+    private func resetEbookViewerLoading() {
+        if ebookViewerIsLoading { ebookViewerIsLoading = false }
+        if ebookViewerHasClearedLoading { ebookViewerHasClearedLoading = false }
     }
 
     @MainActor
@@ -217,6 +238,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             relocateForwardEnabled: false
         )
         setEbookNativeOverlayPageState(currentPageNumber: nil, totalPages: nil)
+        resetEbookViewerLoading()
         resetEbookNativeMarkReadStateForDocumentChange()
     }
 

@@ -8,6 +8,11 @@ import test_book_endcap_shell as shell
 from browser_wait import wait_for_reader
 
 NATIVE_TARGET_BRIDGE = """
+    window.nativeLoadingStates = [];
+    window.webkit.messageHandlers.ebookNativeOverlayState = {postMessage(payload) {
+        nativeMessages.push({name: 'ebookNativeOverlayState', payload});
+        if (nativeLoadingStates.at(-1) !== payload.isLoading) nativeLoadingStates.push(payload.isLoading);
+    }};
     const fixtureFrameID = crypto.randomUUID();
     window.manabiCurrentFrameUUID = () => fixtureFrameID;
     window.manabi_nativeLookupHitTargetForSegment = (node, rects) => ({elementId:node.id,rects});
@@ -235,6 +240,11 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.assertNotEqual(before_load['ready'], '1')
         self.assertTrue(before_load['loading'])
         self.assertFalse(before_load['settled'])
+        self.assertEqual(page.evaluate('nativeLoadingStates'), [True])
+        self.assertTrue(page.evaluate("""() => {
+            const cover = document.getElementById('loading-indicator');
+            return !cover.hidden && !cover.querySelector('.ispinner');
+        }"""))
 
         image_url = "data:image/png;base64," + (
             "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAGUlEQVR4AQEOAPH/"
@@ -250,6 +260,7 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 && document.documentElement.dataset.mnbReaderRenderReady === '1'
                 && !document.body.classList.contains('loading');
         })()""", timeout=15000)
+        self.assertEqual(page.evaluate('nativeLoadingStates'), [True, False])
 
     def test_late_image_errors_on_second_chapter_wait_for_page_owned_recovery(self):
         origin = f"http://127.0.0.1:{self.server.server_port}"
@@ -268,12 +279,14 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
         self.assertTrue(page.evaluate('document.body.classList.contains("loading")'))
 
+        self.assertEqual(page.evaluate('nativeLoadingStates'), [True, False, True])
         responses[1][1].set()
         wait_for_reader(page, """(() => {
             const doc = reader.view.renderer.getContents()[0].doc;
             return !document.body.classList.contains('loading')
                 && doc.querySelector('[data-mnb-image-failure-recovery]')?.textContent === 'Image unavailable';
         })()""", timeout=5000)
+        self.assertEqual(page.evaluate('nativeLoadingStates'), [True, False, True, False])
         page.evaluate("reader.view.renderer.goTo({index: 0, anchor: () => 0})")
         wait_for_reader(page, """reader.view.renderer.displayedIndex === 0
             && reader.view.renderer.getContents()[0].doc.body.textContent.includes('Opening text')
@@ -525,12 +538,16 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         finally:
             print('DISPLAY GEOMETRY STATE',page.evaluate("""() => ({invalidation:window.displayGeometryInvalidation,ready:document.documentElement.dataset.mnbReaderRenderReady,bodyClasses:document.body.className,settled:globalThis.reader?.initialDisplaySettled,boundary:globalThis.reader?.hasReachedLoadingDidDisplayBoundary,restoreAttempt:globalThis.reader?.hasCompletedLastPositionLoadAttempt,targets:(window.nativeMessages??[]).filter(x=>x.name==='nativeLookupHitTargetsUpdated').map(x=>({reason:x.payload.reason,count:x.payload.targets?.length})),errors:(window.nativeMessages??[]).filter(x=>x.name==='readerOnError')})"""))
 
-    def open_ready_page(self):
+    def open_viewer_shell(self):
         page = self.browser.new_page(viewport={'width':390,'height':844})
         self.addCleanup(page.close)
         page.add_init_script(shell.BRIDGE + NATIVE_TARGET_BRIDGE + DISPLAY_COMPLETION_BRIDGE)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        return page
+
+    def open_ready_page(self):
+        page = self.open_viewer_shell()
         page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
         wait_for_reader(page, 'globalThis.reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap')
         page.evaluate('loadLastPosition({})')
@@ -669,6 +686,42 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         self.assertFalse(result['boundary'])
         self.assertNotEqual(result.get('ready'), '1')
         self.assertTrue(result['loading'])
+        self.assertEqual(page.evaluate('nativeLoadingStates.slice(-2)'), [False, True])
+
+    def test_native_source_failure_releases_cover_and_allows_retry(self):
+        page = self.open_viewer_shell()
+        failure = page.evaluate("""async () => {
+            try { await loadEBook({url:'ebook://invalid/book.epub'}); }
+            catch (error) {
+                return {message:error.message, inFlight:manabiLoadEBookInFlight,
+                    loading:document.body.classList.contains('loading'), states:nativeLoadingStates};
+            }
+        }""")
+        self.assertEqual(failure, {'message': 'Invalid native EPUB source', 'inFlight': False,
+                                   'loading': False, 'states': [True, False]})
+        page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
+        page.evaluate('loadLastPosition({})')
+        wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
+        self.assertEqual(page.evaluate('nativeLoadingStates'), [True, False, True, False])
+
+    def test_native_loading_only_messages_without_navigation_hud_wait_for_paint(self):
+        page = self.open_ready_page()
+        packets = page.evaluate("""() => {
+            const hud = reader.navHUD;
+            const start = nativeMessages.length;
+            reader.navHUD = null;
+            try {
+                reader.setLoadingIndicator(true, 'test');
+                reader.setLoadingIndicator(false, 'restore-before-paint');
+                reader.setLoadingIndicator(false, 'didDisplay', {paintCommitted: true});
+                return nativeMessages.slice(start).filter(x => x.name === 'ebookNativeOverlayState')
+                    .map(x => x.payload);
+            } finally { reader.navHUD = hud; }
+        }""")
+        self.assertEqual(packets, [
+            {'isLoading': True, 'loadingOnly': True, 'source': 'loading-started'},
+            {'isLoading': False, 'loadingOnly': True, 'source': 'loading-cleared'},
+        ])
 
     def test_terminal_load_error_rejects_held_display(self):
         page = self.open_ready_page()
@@ -682,3 +735,4 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         }""")
         self.assertFalse(result['boundary'])
         self.assertNotEqual(result.get('ready'), '1')
+        self.assertEqual(page.evaluate('nativeLoadingStates.slice(-2)'), [True, False])

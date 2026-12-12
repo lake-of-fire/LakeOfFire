@@ -5937,7 +5937,7 @@ class Reader {
         paintCommitted = false,
         terminal = false,
     } = {}) {
-        if (this.#closed) return;
+        if (this.#closed || globalThis.reader !== this) return;
         const body = document.body;
         if (!body) return;
         const loadingIndicator = document.getElementById('loading-indicator');
@@ -5990,6 +5990,21 @@ class Reader {
         if (!nextVisible) {
             this.#flushPendingNativeLookupHitTargetRefresh('loading-cleared');
             this.#flushPendingBookContentHideNavigationDueToScroll('loading-cleared');
+        }
+        // Flushing deferred work may have replaced this reader or started another load.
+        if (this.#closed || globalThis.reader !== this || body.classList.contains('loading') !== nextVisible) return;
+        if (previousVisible !== nextVisible || (terminal && !nextVisible)
+            || (nextVisible && reason === 'loadEBook.start')) {
+            const source = nextVisible ? 'loading-started' : 'loading-cleared';
+            if (typeof this.navHUD?._postNativeOverlayState === 'function') {
+                this.navHUD._postNativeOverlayState(source);
+            } else {
+                try {
+                    window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
+                        isLoading: nextVisible, loadingOnly: true, source,
+                    });
+                } catch (_error) {}
+            }
         }
         manabiTimelineMark('loadingIndicator.state', {
             reason,
@@ -13119,7 +13134,9 @@ window.loadEBook = ({
             replacedReader?.view?.remove?.()
         }
     } catch (_error) {}
-    let reader = new Reader()
+    // The HUD publishes an initial snapshot during construction, before loadEBook.start.
+    document.body?.classList.add('loading');
+    const reader = new Reader()
     globalThis.reader = reader
     const isCurrentLoad = () => globalThis.manabiLoadEBookToken === loadToken
         && globalThis.__manabiLoadRestoreMailbox === loadRestoreMailbox
@@ -13127,16 +13144,12 @@ window.loadEBook = ({
         && reader.isClosed !== true;
     reader.setLoadingIndicator(true, 'loadEBook.start');
 
-    const ebookSource = typeof url === 'string' && url.length > 0 && url.startsWith('ebook://')
-        ? makeNativeSource(url, packageSessionID)
-        : null
-
     if (url) {
         globalThis.manabiLoadEBookLastState = 'source-start';
-        const sourcePromise = ebookSource
-            ? Promise.resolve(ebookSource).then((source) => {
-                return source;
-            })
+        // Native source validation can throw. Route it through the same owned
+        // error cleanup as a failed fetch so it cannot strand the loading cover.
+        const sourcePromise = typeof url === 'string' && url.startsWith('ebook://')
+            ? Promise.resolve().then(() => makeNativeSource(url, packageSessionID))
             : fetch(url, {
                 headers: {
                     "IS-SWIFTUIWEBVIEW-VIEWER-FILE-REQUEST": "true",

@@ -189,6 +189,36 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
+    func testEbookLoadingBelongsToOneDocumentAcrossChapterChangesAndRetries() {
+        let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
+        model.state.pageURL = URL(string: "ebook://ebook/load/first.epub")!
+        model.setEbookViewerIsLoading(true)
+        model.setEbookViewerLoadedProbeSummary("open")
+        XCTAssertTrue(model.ebookViewerIsLoading)
+        XCTAssertFalse(model.ebookViewerHasClearedLoading)
+
+        model.setEbookViewerIsLoading(false)
+        XCTAssertFalse(model.ebookViewerIsLoading)
+        XCTAssertTrue(model.ebookViewerHasClearedLoading)
+        model.setEbookViewerIsLoading(true)
+        XCTAssertTrue(model.ebookViewerIsLoading)
+        XCTAssertTrue(model.ebookViewerHasClearedLoading)
+
+        model.state.pageURL = URL(string: "ebook://ebook/load/second.epub")!
+        XCTAssertNil(model.ebookViewerLoadedProbeSummary)
+        XCTAssertFalse(model.ebookViewerIsLoading)
+        XCTAssertFalse(model.ebookViewerHasClearedLoading)
+
+        model.setEbookViewerIsLoading(false)
+        XCTAssertTrue(model.ebookViewerHasClearedLoading, "Failure before a viewer start must release the cover")
+        model.setEbookViewerLoadedProbeSummary(nil)
+        XCTAssertFalse(model.ebookViewerHasClearedLoading)
+        model.setEbookViewerIsLoading(true)
+        model.clearEbookNativeOverlayState(source: "contentURLChanged")
+        XCTAssertFalse(model.ebookViewerIsLoading)
+        XCTAssertFalse(model.ebookViewerHasClearedLoading)
+    }
+
     func testEbookPageUndoBelongsToTheCurrentDocumentAndAvailableReadPage() {
         let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
         model.setEbookNativeMarkReadState(

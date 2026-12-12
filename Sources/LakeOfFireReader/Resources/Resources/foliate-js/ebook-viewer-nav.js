@@ -856,6 +856,7 @@ export class NavigationHUD {
             : null;
         try {
             window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
+                isLoading: document.body?.classList?.contains?.('loading') === true,
                 percentLabel,
                 hideNavigationDueToScroll,
                 titleLocationLabel,
