@@ -901,7 +901,18 @@ export class NavigationHUD {
         this._postNativeOverlayState('compact-percent');
     }
 
+    refreshSpreadProgress(detail) {
+        if (this.destroyed || this.lastRelocateDetail !== detail) return;
+        this.currentLocationDescriptor = this._makeLocationDescriptor(detail);
+        this._updatePrimaryLine(detail);
+    }
+
     _fractionForPercent(detail) {
+        // Estimated text locations describe the start of a fixed page, not
+        // how far the visible spread extends through the book.
+        if (this.getRenderer?.()?.localName === 'foliate-fxl' && Number.isFinite(detail?.fraction)) {
+            return Math.max(0, Math.min(1, detail.fraction));
+        }
         const snapshotFraction = this._fractionFromRendererSnapshot();
         const descriptor = this._makeLocationDescriptor(detail)
             ?? this._cloneDescriptor(this.currentLocationDescriptor)
@@ -1008,6 +1019,9 @@ export class NavigationHUD {
     }
 
     getScrubberFraction(detail = null) {
+        if (this.getRenderer?.()?.localName === 'foliate-fxl') {
+            return this._fractionForPercent(detail ?? this.lastRelocateDetail);
+        }
         if (detail) {
             const computed = this._scrubberFractionFromMetrics({
                 ...this.getPageEstimate(detail),

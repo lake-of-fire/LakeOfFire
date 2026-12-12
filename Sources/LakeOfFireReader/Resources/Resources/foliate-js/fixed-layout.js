@@ -363,6 +363,10 @@ export class FixedLayout extends HTMLElement {
             iframe.src = src
         })
     }
+    #usesSinglePage({ width, height }) {
+        const portrait = height > width
+        return this.spread === 'portrait' ? !portrait : this.spread !== 'both' && portrait
+    }
     #layoutFrames({ left, right, center }, side) {
         if (!side) return null
         if (!center && (!left || !right)) return null
@@ -370,11 +374,9 @@ export class FixedLayout extends HTMLElement {
         const rightFrame = center ?? right
         const target = side === 'left' ? leftFrame : rightFrame
         const { width, height } = this.getBoundingClientRect()
-        const portrait = height > width
         // A centered page occupies the whole viewport. Only paired pages
         // need a second slot, including a blank side of a spread.
-        const singlePage = !!center || (this.spread === 'portrait'
-            ? !portrait : this.spread !== 'both' && portrait)
+        const singlePage = !!center || this.#usesSinglePage({ width, height })
         const blankWidth = leftFrame.width ?? rightFrame.width
         const blankHeight = leftFrame.height ?? rightFrame.height
 
@@ -422,8 +424,15 @@ export class FixedLayout extends HTMLElement {
             center: this.#center,
         }, side)
         if (!layout) return false
+        // A same-page jump can reflow the spread before ResizeObserver runs.
+        // Actual side changes publish their own navigation receipt instead.
+        const resized = side === this.#side && this.#singlePage !== layout.singlePage
+        const previousEnd = resized ? this.visibleEndIndex : null
         this.#side = side
         this.#singlePage = layout.singlePage
+        if (resized && this.visibleEndIndex !== previousEnd) {
+            this.dispatchEvent(new CustomEvent('spreadchange'))
+        }
         return true
     }
     #commitSectionLeases(leases) {
@@ -555,21 +564,11 @@ export class FixedLayout extends HTMLElement {
         previousContainer?.remove()
         return true
     }
-    #goLeft() {
-        if (this.#center || this.#left?.blank) return false
-        if (this.#singlePage && this.#left?.element?.style?.display === 'none') {
-            this.#render('left')
-            return true
-        }
-        return false
-    }
-    #goRight() {
-        if (this.#center || this.#right?.blank) return false
-        if (this.#singlePage && this.#right?.element?.style?.display === 'none') {
-            this.#render('right')
-            return true
-        }
-        return false
+    #turnToSide(side) {
+        const frame = side === 'left' ? this.#left : this.#right
+        if (!frame || frame.blank || this.#side === side) return false
+        // A turn may arrive between a viewport change and its resize callback.
+        return this.#usesSinglePage(this.getBoundingClientRect()) && this.#render(side)
     }
     open(book) {
         this.#cancelNavigation(this.#navigationTransaction, 'fixedLayoutNavigationReset')
@@ -640,6 +639,11 @@ export class FixedLayout extends HTMLElement {
     }
     get currentIndex() {
         return this.index
+    }
+    get visibleEndIndex() {
+        if (this.#singlePage || this.#center) return this.index
+        // The later spine item ends the spread in either reading direction.
+        return Math.max(this.#left?.index ?? -1, this.#right?.index ?? -1)
     }
     #reportLocation(reason, relocationID = null) {
         const detail = {
@@ -853,8 +857,7 @@ export class FixedLayout extends HTMLElement {
                 return fixedLayoutNonOwningResult(transaction.reason)
             }
             if (this.bookEndcap?.visible) return false
-            const s = this.rtl ? this.#goLeft() : this.#goRight()
-            if (s) {
+            if (this.#turnToSide(this.rtl ? 'left' : 'right')) {
                 this.#finishNavigation(transaction)
                 this.#reportLocation('page', transaction.relocationID)
                 return true
@@ -881,8 +884,7 @@ export class FixedLayout extends HTMLElement {
                 this.bookEndcap.leave()
                 return { authoritativeNoMove: true, endcapNavigation: true }
             }
-            const s = this.rtl ? this.#goRight() : this.#goLeft()
-            if (s) {
+            if (this.#turnToSide(this.rtl ? 'right' : 'left')) {
                 this.#finishNavigation(transaction)
                 this.#reportLocation('page', transaction.relocationID)
                 return true

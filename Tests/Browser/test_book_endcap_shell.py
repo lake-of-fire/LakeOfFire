@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / 'Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 
 def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False,
-              fixed_layout=False, nonlinear_cover=False, spread='none', repeat_first=False):
+              fixed_layout=False, nonlinear_cover=False, spread='none', repeat_items=()):
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
@@ -40,8 +40,9 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rt
             opf = opf.replace('<spine>', '<spine><itemref idref="missing"/>')
         if rtl:
             opf = opf.replace('<spine>', '<spine page-progression-direction="rtl">')
-        if repeat_first:
-            opf = opf.replace('</spine>', '<itemref idref="one"/></spine>')
+        if repeat_items:
+            extra = ''.join(f'<itemref idref="{item}"/>' for item in repeat_items)
+            opf = opf.replace('</spine>', extra + '</spine>')
         archive.writestr('OPS/book.opf', opf)
         archive.writestr('OPS/nav.xhtml', '''<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="one.xhtml">First Chapter</a></li><li><a href="two.xhtml">Last Chapter</a></li></ol></nav></body></html>''')
         for name in ['one', 'two']:
@@ -1108,8 +1109,87 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), index, direction)
             self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), f'epubcfi(/6/{4 + 2 * index})')
 
+    def test_fixed_layout_spread_progress_tracks_visible_end_without_moving_bookmark(self):
+        def chapter(name):
+            # Ensure the book spans multiple estimated text locations.
+            return prepared_chapter(name).replace('</body>', '<!--' + 'x' * 4500 + '--></body>')
+
+        page = self.open_spine_fixture(fixed_layout=True, rtl=True, spread='landscape',
+                                       chapter_factory=chapter, repeat_items=('one', 'two'))
+        page.evaluate('reader.closeSideBar()')
+
+        def assert_progress(index, fraction):
+            state = page.evaluate('''() => {
+                const {lastLocation, renderer} = reader.view
+                const hud = reader.navHUD
+                return [renderer.currentIndex, lastLocation.cfi, lastLocation.fraction,
+                    hud.currentLocationDescriptor.fraction, hud.getScrubberFraction(lastLocation),
+                    hud.getScrubberFraction(), hud.lastPrimaryLabelDiagnostics.currentPercent]
+            }''')
+            self.assertEqual(state, [index, f'epubcfi(/6/{4 + 2 * index})',
+                                     fraction, fraction, fraction, fraction, fraction * 100])
+
+        def rotate(width, height, pages):
+            page.set_viewport_size({'width': width, 'height': height})
+            wait_for_reader(page, f'reader.view.renderer.getContents().filter(p => p.element.style.display === "block").length === {pages}')
+
+        assert_progress(0, 0.25)
+        rotate(844, 390, 2)
+        assert_progress(0, 0.5)
+        page.keyboard.press('ArrowLeft')
+        saved = page.wait_for_function('''() => {
+            const message = nativeMessages.find(({name, payload}) =>
+                name === 'updateReadingProgress' && !payload.ebookLocationObservationOnly
+                && payload.reason === 'page' && payload.sectionIndex === 2)
+            if (!message) return false
+            const {cfi, fractionalCompletion} = message.payload
+            return {cfi, fractionalCompletion, requestID: 'reopen-spread'}
+        }''').json_value()
+        assert_progress(2, 1)
+        self.assertEqual(saved['fractionalCompletion'], 1)
+        self.assertEqual(saved['cfi'], 'epubcfi(/6/8)')
+        page.evaluate('''() => {
+            window.resizeRelocations = 0
+            reader.view.addEventListener('relocate', () => resizeRelocations++)
+        }''')
+        rotate(390, 844, 1)
+        assert_progress(2, 0.75)
+        self.assertEqual(page.evaluate('resizeRelocations'), 0)
+        page.reload()
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('''initialRestore => loadEBook({
+            url:location.origin+"/missing-spine-entry.epub", layoutMode:"paginated", initialRestore
+        })''', saved)
+        wait_for_reader(page, 'reader?.initialDisplaySettled && reader.hasLoadedLastPosition')
+        assert_progress(2, 0.75)
+        rotate(844, 390, 2)
+        assert_progress(2, 1)
+
+    def test_fixed_layout_navigation_before_resize_observer_uses_new_spread(self):
+        page = self.open_spine_fixture(fixed_layout=True, spread='landscape', repeat_items=('one', 'two'))
+        page.evaluate('reader.closeSideBar()')
+        result = page.evaluate('''async () => {
+            const view = reader.view
+            const renderer = view.renderer
+            const resize = (width, height) => {
+                Object.assign(renderer.style, {width, height, flex: 'none'})
+            }
+            const turns = []
+            view.addEventListener('relocate', e => turns.push(e.detail.sectionIndex))
+            // Force layout and navigate in the same task, before ResizeObserver runs.
+            resize('750px', '300px')
+            await view.goTo(view.lastLocation.cfi)
+            const paired = [view.lastLocation.fraction, reader.navHUD.getScrubberFraction()]
+            resize('300px', '600px')
+            await view.next()
+            resize('750px', '300px')
+            await view.prev()
+            return {paired, turns, index: renderer.currentIndex}
+        }''')
+        self.assertEqual(result, {'paired': [0.5, 0.5], 'turns': [1], 'index': 1})
+
     def test_fixed_layout_rtl_spreads_keep_physical_page_order_on_turns(self):
-        page = self.open_spine_fixture(fixed_layout=True, spread='both', rtl=True, repeat_first=True)
+        page = self.open_spine_fixture(fixed_layout=True, spread='both', rtl=True, repeat_items=('one',))
         page.evaluate('reader.closeSideBar()')
 
         def assert_paired_pages():
@@ -1144,6 +1224,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page = self.open_spine_fixture(fixed_layout=True, spread='both')
         page.evaluate('reader.closeSideBar()')
         self.assertEqual(page.evaluate('reader.view.renderer.getContents().map(page => page.index)'), [0, 1])
+        self.assertEqual(page.evaluate('reader.view.lastLocation.fraction'), 1)
         self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml")'))
         self.assert_fixed_layout_history(page)
 

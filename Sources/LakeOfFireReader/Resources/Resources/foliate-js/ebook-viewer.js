@@ -9723,6 +9723,12 @@ class Reader {
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
         this.#listen(this.view, 'relocate', this.#onRelocate.bind(this))
+        this.#listen(this.view, 'spreadchange', ({ detail }) => {
+            if (detail !== this.view?.lastLocation || !Number.isFinite(detail?.fraction)) return;
+            this.navHUD?.refreshSpreadProgress(detail);
+            this.lastPercentValue = Math.round(detail.fraction * 100);
+            this.#syncPercentJump();
+        })
 
         const {
             book
