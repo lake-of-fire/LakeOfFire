@@ -60,6 +60,14 @@ private actor LibraryBoundaryEnumeration {
     }
 }
 
+private let fileLibraryInstallationIdentifier = "file-library-test"
+
+private func installFileLibraryJournalIdentity(for configuration: Realm.Configuration) {
+    // An install without an identity keeps the previously registered provider.
+    BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+        installationIdentifier: fileLibraryInstallationIdentifier)
+}
+
 private final class FirstFileDeletionIdentity: @unchecked Sendable {
     private let lock = NSLock()
     private var didRead = false
@@ -68,7 +76,7 @@ private final class FirstFileDeletionIdentity: @unchecked Sendable {
         try lock.withLock {
             guard !didRead else { throw BigSyncMutationIdentityError.unavailable }
             didRead = true
-            return .init(installationIdentifier: "file-deletion-test", replicaBindingGenerationIdentifier: nil)
+            return .init(installationIdentifier: fileLibraryInstallationIdentifier, replicaBindingGenerationIdentifier: nil)
         }
     }
 }
@@ -96,7 +104,7 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
         var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
         configuration.objectTypes = [ContentFile.self, ContentPackageFile.self, BigSyncPendingMutation.self]
-        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [])
+        installFileLibraryJournalIdentity(for: configuration)
         let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
         manager.historyRealmConfigurationOverride = configuration
         manager.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
@@ -630,7 +638,7 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertEqual(package.modifiedAt, packageModifiedAt)
             XCTAssertEqual(f.manager.files?.map(\.compoundKey), [record.compoundKey])
 
-            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            installFileLibraryJournalIdentity(for: f.configuration)
             try await f.manager.delete(readerFileURL: record.url)
             f.realm.refresh()
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
@@ -652,7 +660,9 @@ extension ReaderFileLibraryBoundaryTests {
             f.realm.refresh()
             XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
             XCTAssertTrue(f.realm.objects(BigSyncPendingMutation.self).isEmpty)
-            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            let copied = f.library.appendingPathComponent("fresh.txt")
+            XCTAssertEqual(try Data(contentsOf: copied), Data("original bytes".utf8))
+            installFileLibraryJournalIdentity(for: f.configuration)
             try await f.manager.refreshAllFilesMetadata(force: true)
             f.realm.refresh()
             let file = try XCTUnwrap(f.realm.objects(ContentFile.self).first)
@@ -678,7 +688,7 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertFalse(record.isDeleted)
             XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
 
-            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            installFileLibraryJournalIdentity(for: f.configuration)
             try await f.manager.delete(readerFileURL: backing)
             await f.manager.inventoryRefreshQueue?.waitForIdle()
             f.realm.refresh()

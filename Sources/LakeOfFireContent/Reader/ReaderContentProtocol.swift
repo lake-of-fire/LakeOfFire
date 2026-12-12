@@ -96,6 +96,9 @@ public protocol ReaderContentProtocol: RealmSwift.Object, ObjectKeyIdentifiable,
     var author: String { get set }
     var imageUrl: URL? { get set }
     var sourceIconURL: URL? { get set }
+    // Use the persisted legacy field on Bookmark and its subclasses. Without
+    // a requirement, generic HTML access always calls the nil default below.
+    var htmlContent: String? { get set }
     var content: Data? { get set }
     var publicationDate: Date? { get set }
     var readerContentKindRawValue: String { get set }
