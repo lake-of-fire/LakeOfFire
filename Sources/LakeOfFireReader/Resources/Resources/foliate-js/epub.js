@@ -612,6 +612,7 @@ class Encryption {
 }
 
 class Resources {
+    #spineItemRefs
     constructor({
         opf,
         resolveHref
@@ -625,7 +626,7 @@ class Resources {
 
         const $manifest = $(opf.documentElement, 'manifest')
         const $spine = $(opf.documentElement, 'spine')
-        const $$itemref = $spine ? $$($spine, 'itemref') : []
+        this.#spineItemRefs = $spine ? $$($spine, 'itemref') : []
 
         this.manifest = ($manifest ? $$($manifest, 'item') : [])
             .map(getAttributes('href', 'id', 'media-type', 'properties', 'media-overlay'))
@@ -634,7 +635,7 @@ class Resources {
                 item.properties = item.properties?.split(/\s/)
                 return item
             })
-        this.spine = $$itemref
+        this.spine = this.#spineItemRefs
             .map(getAttributes('idref', 'id', 'linear', 'properties'))
             .map(item => (item.properties = item.properties?.split(/\s/), item))
         this.pageProgressionDirection = $spine
@@ -666,7 +667,7 @@ class Resources {
             this.getItemByHref(uriToArchivePath(this.guide
                 ?.find(ref => ref.type.includes('cover'))?.href ?? ''))
 
-        this.cfis = $$itemref.length ? CFI.fromElements($$itemref) : []
+        this.cfis = this.#spineItemRefs.length ? CFI.fromElements(this.#spineItemRefs) : []
     }
     getItemByID(id) {
         if (!id) return
@@ -682,15 +683,16 @@ class Resources {
         const parts = CFI.parse(cfi)
         const top = (parts.parent ?? parts).shift()
         let $itemref = CFI.toElement(this.opf, top)
-        // make sure it's an idref; if not, try again without the ID assertion
+        // Make sure it's an itemref. Otherwise retry without the ID assertion
         // mainly because Epub.js used to generate wrong ID assertions
         // https://github.com/futurepress/epub.js/issues/1236
         if ($itemref && $itemref.localName !== 'itemref' && Array.isArray(top) && top.length > 0) {
             top[top.length - 1].id = null
             $itemref = CFI.toElement(this.opf, top)
         }
-        const idref = $itemref?.getAttribute('idref')
-        const index = this.spine.findIndex(item => item.idref === idref)
+        // A CFI identifies a particular spine occurrence. Several itemrefs
+        // can point to the same manifest resource via the same idref.
+        const index = this.#spineItemRefs.indexOf($itemref)
         // A section-only CFI is emitted before a rendered range is available.
         // It still names the section start after its OPF path is consumed.
         const sectionStart = Array.isArray(parts) && parts.every(path => path.length === 0)

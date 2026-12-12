@@ -115,7 +115,7 @@ test('EPUB.loadMediaOverlay and EPUB.getCover return null when targets are absen
 })
 
 // Keep the original OPF spine for persisted CFIs even when a section is unusable.
-const packageWithBrokenItem = (includeBrokenSection = true) => new Map([
+const packageWithBrokenItem = (includeBrokenSection = true, extraItemRefs = []) => new Map([
     ['META-INF/container.xml', xmlDocument(element('container', NS.container, {}, [
         element('rootfile', NS.container, {
             'full-path': 'OPS/book.opf', 'media-type': 'application/oebps-package+xml',
@@ -131,6 +131,7 @@ const packageWithBrokenItem = (includeBrokenSection = true) => new Map([
         element('spine', NS.opf, {}, [
             ...(includeBrokenSection ? [element('itemref', NS.opf, { idref: 'broken' })] : []),
             element('itemref', NS.opf, { idref: 'chapter' }),
+            ...extraItemRefs,
         ]),
     ]))],
 ])
@@ -147,6 +148,24 @@ test('a missing resource path skips only that spine entry and preserves later lo
         assert.equal(book.resolveHref('OPS/chapter.xhtml').index, 0)
         assert.equal(book.resolveCFI(book.resources.cfis[1]).index, 0)
         assert.equal(book.resolveCFI(book.resources.cfis[0]).index, -1)
+    } finally { book.destroy() }
+})
+
+test('a saved CFI returns to the correct occurrence of a repeated chapter', async () => {
+    const book = makeFixtureBook(packageWithBrokenItem(true, [
+        element('itemref', NS.opf, { idref: 'chapter' }),
+    ]))
+    try {
+        await book.init()
+        const [first, second] = book.sections
+        assert.equal(first.href, second.href)
+        assert.notEqual(first.cfi, second.cfi)
+        assert.equal(book.resolveCFI(first.cfi).index, 0)
+        assert.equal(book.resolveCFI(second.cfi).index, 1)
+        // Older exporters asserted the manifest ID instead of the itemref ID.
+        assert.equal(book.resolveCFI('epubcfi(/6/6[chapter]!/4/2/1:3)').index, 1)
+        // A plain link carries no spine position and still opens the first occurrence.
+        assert.equal(book.resolveHref(second.href).index, 0)
     } finally { book.destroy() }
 })
 
