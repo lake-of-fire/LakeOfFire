@@ -6,7 +6,7 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 // use the real platform. Only archive reads are controlled.
 export async function runSVGResourceReferences() {
     const svgNS = 'http://www.w3.org/2000/svg'
-    const source = `<svg xmlns="${svgNS}" xmlns:xlink="http://www.w3.org/1999/xlink">
+    const source = `<svg xmlns="${svgNS}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:s="${svgNS}" xmlns:foreign="urn:foreign">
       <image id="modern" href="pixel.svg"/>
       <image id="legacy" xlink:href="pixel.svg"/>
       <image id="precedence" href="pixel.svg" xlink:href="missing.svg"/>
@@ -14,11 +14,23 @@ export async function runSVGResourceReferences() {
       <use id="local" href="#shape"/>
       <filter id="filter"><feImage id="filterImage" href="pixel.svg"/></filter>
       <a id="navigation" href="chapter.xhtml#target"><text>Next</text></a>
+      <s:image id="prefixed" href="pixel.svg"/>
+      <linearGradient id="gradient" href="sprite.svg#shape"/>
+      <radialGradient id="radial" href="sprite.svg#shape"/>
+      <s:pattern id="pattern" href="sprite.svg#shape"/>
+      <textPath id="textPath" href="sprite.svg#shape"/>
+      <mpath id="motion" href="sprite.svg#shape"/>
+      <foreign:image id="foreign" href="missing.svg"/>
+      <script id="script" href="missing.svg"/>
+      <image id="unavailable" href="unavailable.svg#picture"/>
+      <use id="legacyUnavailable" xlink:href="unavailable.svg#shape"/>
+      <a id="legacyNavigation" xlink:href="pixel.svg"><text>Open</text></a>
       <g id="shape"><rect width="1" height="1"/></g>
     </svg>`
     const pixels = `<svg xmlns="${svgNS}" width="1" height="1"><rect width="1" height="1" fill="red"/></svg>`
     const texts = new Map([
         ['OPS/art.svg', source],
+        ['OPS/unavailable.svg', null],
         ['OPS/pixel.svg', pixels],
         ['OPS/sprite.svg', `<svg xmlns="${svgNS}"><g id="shape"><rect width="1" height="1"/></g></svg>`],
     ])
@@ -39,6 +51,16 @@ export async function runSVGResourceReferences() {
         check(href('filterImage') === href('modern'), 'Filter image href must share the packaged resource')
         check(href('external')?.startsWith('blob:') && href('external').endsWith('#shape'),
             'External SVG use resolves the archive resource and preserves its fragment')
+        check(href('prefixed') === href('modern'), 'Prefixed SVG resource names resolve in their namespace')
+        for (const id of ['gradient', 'radial', 'pattern', 'textPath', 'motion']) {
+            check(href(id) === href('external'), 'Broader SVG resource users preserve shared fragment URLs: ' + id)
+        }
+        check(href('foreign') === 'missing.svg', 'Foreign resource-like elements remain authored')
+        check(href('script') === 'missing.svg', 'Script href remains authored')
+        check(href('unavailable') === 'unavailable.svg#picture', 'Null replacements preserve the original reference')
+        const xlink = id => doc.getElementById(id).getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+        check(xlink('legacyUnavailable') === 'unavailable.svg#shape', 'Unavailable legacy references stay authored')
+        check(xlink('legacyNavigation') === 'pixel.svg', 'Legacy navigation is not an image dependency')
         check(href('local') === '#shape', 'Local fragment references remain local')
         check(href('navigation') === 'chapter.xhtml#target', 'SVG navigation links remain authored')
         check(doc.getElementById('legacy').getAttributeNS('http://www.w3.org/1999/xlink', 'href')

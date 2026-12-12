@@ -15,6 +15,11 @@ const NS = {
     SVG: 'http://www.w3.org/2000/svg',
 }
 
+// Navigation and script links remain authored. Match prefixed SVG names by namespace.
+const svgResourceElements = new Set([
+    'image', 'use', 'feImage', 'linearGradient', 'radialGradient', 'pattern', 'textPath', 'mpath',
+])
+
 const MIME = {
     XML: 'application/xml',
     NCX: 'application/x-dtbncx+xml',
@@ -1006,20 +1011,22 @@ export class Loader {
                 let child = doc.firstChild
                 while (child instanceof ProcessingInstruction) {
                     if (child.data) {
-                        const replacedData = await replaceSeries(child.data,
-                            /(?:^|\s*)(href\s*=\s*['"])([^'"]*)(['"])/i,
-                            (_, p1, p2, p3) => this.loadHref(p2, href, parents)
-                            .then(p2 => `${p1}${p2}${p3}`))
-                        child.replaceWith(doc.createProcessingInstruction(
-                            child.target, replacedData))
+                        child.data = await replaceSeries(child.data,
+                            /((?:^|\s)href\s*=\s*['"])([^'"]*)(['"])/i,
+                            async (match, prefix, path, suffix) => {
+                                const loaded = await this.loadHref(path, href, parents)
+                                return loaded == null ? match : prefix + loaded + suffix
+                            })
                     }
                     child = child.nextSibling
                 }
             }
             // replace hrefs (excluding anchors)
             // TODO: srcset?
-            const replace = async (el, attr) => el.setAttribute(attr,
-                await this.loadHref(el.getAttribute(attr), href, parents))
+            const replace = async (el, attr) => {
+                const loaded = await this.loadHref(el.getAttribute(attr), href, parents)
+                if (loaded != null) el.setAttribute(attr, loaded)
+            }
             for (const el of doc.querySelectorAll('link[href]')) await replace(el, 'href')
             manabiEpubReaderLoadLog('epub.loadReplaced.links', {
                 href,
@@ -1034,14 +1041,15 @@ export class Loader {
             })
             for (const el of doc.querySelectorAll('[poster]')) await replace(el, 'poster')
             for (const el of doc.querySelectorAll('object[data]')) await replace(el, 'data')
-            // SVG 2 resource links use href; xlink:href is only the legacy form.
-            // Navigation anchors and same-document fragment references stay authored.
-            for (const el of doc.querySelectorAll('image[href], use[href], feImage[href]')) {
-                if (el.namespaceURI === NS.SVG) await replace(el, 'href')
-            }
-            for (const el of Array.from(doc.getElementsByTagName('*'))
-                .filter(el => !el.hasAttribute('href') && el.hasAttributeNS(NS.XLINK, 'href'))) {
-                el.setAttributeNS(NS.XLINK, 'href', await this.loadHref(el.getAttributeNS(NS.XLINK, 'href'), href, parents))
+            for (const el of Array.from(doc.getElementsByTagName('*'))) {
+                if (el.namespaceURI !== NS.SVG || !svgResourceElements.has(el.localName)) continue
+                if (el.hasAttribute('href')) {
+                    await replace(el, 'href')
+                } else if (el.hasAttributeNS(NS.XLINK, 'href')) {
+                    const path = el.getAttributeNS(NS.XLINK, 'href')
+                    const loaded = await this.loadHref(path, href, parents)
+                    if (loaded != null) el.setAttributeNS(NS.XLINK, 'xlink:href', loaded)
+                }
             }
             // replace inline styles
             for (const el of doc.getElementsByTagName('style'))
@@ -1182,11 +1190,12 @@ export class Loader {
             `(^|[^${pathCharacterClass}])(${urls.map(regexEscape).join('|')})(?![${pathCharacterClass}])([?#][^\\s"'\\x60<>]*)?`,
             'g'
         )
-        return replaceSeries(str, regex, async (_match, prefix, url, suffix = '') => {
+        return replaceSeries(str, regex, async (match, prefix, url, suffix = '') => {
             const replacement = await this.loadItem(
                 assetMap.get(url),
                 parents.concat(href)
             )
+            if (replacement == null) return match
             const { fragment } = splitInternalResourceReference(suffix)
             return `${prefix}${replacement}${fragment}`
         })
