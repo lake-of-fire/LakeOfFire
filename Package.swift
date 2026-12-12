@@ -169,6 +169,7 @@ let package = Package(
                 "LakeOfFireCore",
                 "LakeOfFireAdblock",
                 .product(name: "BigSyncKit", package: "BigSyncKit"),
+                .product(name: "DebouncedOnChange", package: "DebouncedOnChange"),
                 .product(name: "ExpandableText", package: "swiftui-expandable-text"),
                 .product(name: "JapaneseLanguageTools", package: "JapaneseLanguageTools"),
                 .product(name: "LRUCache", package: "LRUCache"),
