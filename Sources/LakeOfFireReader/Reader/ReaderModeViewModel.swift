@@ -1753,7 +1753,19 @@ public class ReaderModeViewModel: ObservableObject {
         let accountBoundaryID: AccountSessionBoundaryID?
         weak var navigator: WebViewNavigator?
         let navigationIntent: WebViewNavigator.NavigationIntent
+        var issuedDataNavigation: WebViewNavigator.IssuedDataNavigationIdentity? = nil
         var contentIsCurrent: (@MainActor () -> Bool)? = nil
+
+        @MainActor
+        func ownsNavigation(in candidate: WebViewNavigator) -> Bool {
+            guard navigator === candidate else { return false }
+            // Main-frame policy advances the resolver intent even for our
+            // own HTML. Only the exact issued load survives that callback.
+            if let issuedDataNavigation {
+                return candidate.isCurrent(issuedDataNavigation)
+            }
+            return candidate.isCurrent(navigationIntent)
+        }
     }
 
     private struct ActiveRender {
@@ -1978,10 +1990,8 @@ public class ReaderModeViewModel: ObservableObject {
             else { return false }
             if let completed = completedRenderOwner, completed.key == renderKey,
                completed.generation == renderGeneration {
-                guard let renderNavigator = completed.navigator, renderNavigator === admittedNavigator else {
-                    return false
-                }
-                return renderNavigator.isCurrent(completed.navigationIntent)
+                guard let admittedNavigator else { return false }
+                return completed.ownsNavigation(in: admittedNavigator)
             }
             if let active = activeRendersByURL[renderKey] {
                 guard let renderNavigator = active.navigator, renderNavigator === admittedNavigator else {
@@ -2936,18 +2946,19 @@ public class ReaderModeViewModel: ObservableObject {
 
     private func recordOwnedHTMLDispatch(
         for url: URL, generation: UUID, navigator: WebViewNavigator,
+        issued: WebViewNavigator.IssuedDataNavigationIdentity,
         contentIsCurrent: @escaping @MainActor () -> Bool
     ) {
         guard isCurrentRender(for: url, generation: generation) else { return }
         let key = canonicalRenderKey(url)
         guard let render = activeRendersByURL[key], render.loadRevision == readerModeLoadRevision,
-              render.navigator === navigator else { return }
+              render.navigator === navigator, navigator.isCurrent(issued) else { return }
         activeRendersByURL[key]?.hasDispatchedHTML = true
         completedRenderOwner = CompletedRenderOwner(
             key: key, generation: generation, loadRevision: render.loadRevision,
             accountSession: render.accountSession, accountBoundaryID: render.accountBoundaryID,
             navigator: navigator, navigationIntent: navigator.navigationIntent,
-            contentIsCurrent: contentIsCurrent
+            issuedDataNavigation: issued, contentIsCurrent: contentIsCurrent
         )
     }
 
@@ -3044,10 +3055,13 @@ public class ReaderModeViewModel: ObservableObject {
         // at the same URL needs its own render instead of inheriting or waiting
         // for an obsolete task that will correctly discard its output.
         if hasActiveRender(for: canonicalURL), let render = activeRendersByURL[key] {
-            let dispatchedIntent = completedRenderOwner.flatMap {
-                $0.generation == render.generation ? $0.navigationIntent : nil
+            let ownsNavigation: Bool
+            if let completed = completedRenderOwner, completed.generation == render.generation {
+                ownsNavigation = completed.ownsNavigation(in: navigator)
+            } else {
+                ownsNavigation = render.navigator === navigator && navigator.isCurrent(render.navigationIntent)
             }
-            if render.navigator === navigator, navigator.isCurrent(dispatchedIntent ?? render.navigationIntent) {
+            if ownsNavigation {
                 return false
             }
             retireRender(forKey: key, ifOwnedBy: render.generation)
@@ -3560,13 +3574,13 @@ public class ReaderModeViewModel: ObservableObject {
                 characterEncodingName: "UTF-8",
                 baseURL: displayURL
             )
-            guard navigator.issuedDataNavigationIdentity != nil, ownsContent() else {
+            guard let issued = navigator.issuedDataNavigationIdentity, ownsContent() else {
                 cancelReaderModeLoad(for: contentURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
                                      originatingContentIsCurrent: originatingContentIsCurrent)
                 return
             }
             recordOwnedHTMLDispatch(
-                for: contentURL, generation: renderGeneration, navigator: navigator
+                for: contentURL, generation: renderGeneration, navigator: navigator, issued: issued
             ) { [weak self, weak readerContent] in
                 guard let self, let readerContent else { return false }
                 return selectionIsCurrent() && !content.isInvalidated
@@ -4158,7 +4172,7 @@ public class ReaderModeViewModel: ObservableObject {
                         return
                     }
                     recordOwnedHTMLDispatch(
-                        for: requestedURL, generation: renderGeneration, navigator: navigator
+                        for: requestedURL, generation: renderGeneration, navigator: navigator, issued: issued
                     ) { [weak self, weak readerContent] in
                         guard let self, let readerContent else { return false }
                         return selectionIsCurrent() && !content.isInvalidated

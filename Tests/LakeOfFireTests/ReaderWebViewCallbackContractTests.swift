@@ -1711,6 +1711,15 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             return
         }
 
+        // Main-frame policy acknowledges our data load before WebKit commits.
+        // Resolver reservations turn over, but the issued document still owns
+        // readiness until an actual successor takes its place.
+        let issued = try XCTUnwrap(fixture.handler.navigator.issuedDataNavigationIdentity)
+        let reservation = fixture.handler.navigator.navigationIntent
+        fixture.handler.navigator.beginNavigationIntent()
+        XCTAssertFalse(fixture.handler.navigator.isCurrent(reservation))
+        XCTAssertTrue(fixture.handler.navigator.isCurrent(issued))
+
         // Native URL publication may arrive before physical commit, while its
         // semantic commit is suspended, or after expectation consumption. All
         // deliveries of this exact intent belong to the prepared document.
