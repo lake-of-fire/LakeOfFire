@@ -143,6 +143,8 @@ BRIDGE = '''(() => {
         window.manabi_bookReadingStateDidUpdate(request.requestID,{ok:true,accountPresentation,state,context,nativeRefresh,location:{sectionURL:request.sectionURL,isEndPage:request.isEndPage,locationRevision:request.locationRevision}});
     };
     handlers.ebookBookReadingState = {postMessage(payload) { queueMicrotask(()=>publishState(payload)); }};
+    window.finishRequests = [];
+    handlers.ebookFinishBookRequest = {postMessage(payload) { finishRequests.push(payload); }};
     handlers.ebookBookAction = {postMessage(payload) { bookActionRequests.push(payload); }};
     window.webkit = {messageHandlers:handlers};
     window.replyToBookAction = async(request,ok) => {
@@ -163,6 +165,38 @@ BRIDGE = '''(() => {
             finished:persistedProgress.articleMarkedAsFinished,navigation,...(ok?{}:{error:'Simulated native write failure'})});
     };
 })();'''
+
+ARTICLE_PRODUCER = '''
+window.articleProducerToken = 'article-A';
+const issuedArticleProducerOwners = new WeakSet();
+window.manabiArticleProducer = {
+    captureIfReady() {
+        if (!window.articleProducerToken) return null;
+        const owner = Object.freeze({
+            token: window.articleProducerToken,
+            frameURL: window.location.href.split('#', 1)[0],
+            documentStartedAtMs: window.performance.timeOrigin,
+        });
+        issuedArticleProducerOwners.add(owner);
+        return owner;
+    },
+    capture() { return this.captureIfReady(); },
+    onInvalidated(owner, callback) { return () => {}; },
+    own(payload, owner) {
+        if (!issuedArticleProducerOwners.has(owner)) throw new Error('stale producer owner');
+        Object.defineProperty(payload, 'readerArticleProducer', {
+            value: Object.freeze({...owner}), enumerable: true,
+            writable: false, configurable: false,
+        });
+        return payload;
+    },
+    isCurrent(owner) {
+        return issuedArticleProducerOwners.has(owner)
+            && owner.token === window.articleProducerToken;
+    },
+    ready() { return Promise.resolve(this.captureIfReady()); },
+};
+'''
 
 class ViewerAssetServer(ThreadingHTTPServer):
     # A browser discovers the complete ES module graph concurrently. The
@@ -993,7 +1027,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)
         errors = []; page.on('pageerror', lambda error: errors.append(str(error)))
-        page.add_init_script(BRIDGE)
+        page.add_init_script(BRIDGE + ARTICLE_PRODUCER)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
         page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
@@ -1035,14 +1069,28 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('JSON.stringify({sections:reader.view.book.sections.map(x=>x.id),toc:reader.view.book.toc})'), topology_before)
         self.assertEqual(page.evaluate('bookActionRequests.length'), 0)
         page.get_by_role('button', name='Finish Book', exact=True).click()
-        self.assertEqual(page.evaluate('bookActionRequests.length'), 1)
-        self.assertEqual(page.evaluate('bookActionRequests[0].action'), 'finishBook')
+        # The shell requests confirmation. Only the native presenter calls
+        # perform with that same end-page context after the user approves.
+        self.assertEqual(page.evaluate('finishRequests.length'), 1)
+        self.assertTrue(page.evaluate('finishRequests[0].context.isEndPage'))
+        self.assertEqual(page.evaluate('bookActionRequests.length'), 0)
         self.assertEqual(page.evaluate('JSON.stringify(persistedProgress)'), marks_before)
         self.assertEqual(page.get_by_role('heading', name='End of Book', exact=True).count(), 1)
-        page.evaluate('replyToBookAction(bookActionRequests[0],false)')
-        page.get_by_role('alert').wait_for()
-        page.get_by_role('button', name='Finish Book', exact=True).click()
-        page.evaluate('replyToBookAction(bookActionRequests[1],true)')
+        for index, success in enumerate([False, True]):
+            if index:
+                page.get_by_role('button', name='Finish Book', exact=True).click()
+                self.assertEqual(page.evaluate('finishRequests.length'), 2)
+            result = page.evaluate("""async ok => {
+                const {context} = finishRequests.at(-1)
+                const pending = reader.bookActionBridge.perform('finishBook', context)
+                await replyToBookAction(bookActionRequests.at(-1), ok)
+                return await pending
+            }""", success)
+            self.assertEqual(page.evaluate('bookActionRequests.length'), index + 1)
+            self.assertEqual(page.evaluate('bookActionRequests.at(-1).action'), 'finishBook')
+            self.assertEqual(result['ok'], success)
+            if not success:
+                self.assertEqual(page.evaluate('JSON.stringify(persistedProgress)'), marks_before)
         page.get_by_role('heading', name='Finished', exact=True).wait_for()
         self.assertEqual(page.evaluate('persistedProgress.readSegmentIdentifiers'), ['previously-read-segment'])
         self.assertEqual(page.evaluate('persistedProgress.sentenceIdentifiersRead'), ['previously-read-sentence'])

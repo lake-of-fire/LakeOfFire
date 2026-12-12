@@ -18,37 +18,7 @@ class BookArticleProducerTests(unittest.TestCase):
         self.addCleanup(page.close)
         self.errors = []
         page.on('pageerror', lambda error: self.errors.append(str(error)))
-        page.add_init_script(shell.BRIDGE + '''
-            window.articleProducerToken = 'article-A';
-            const issuedArticleProducerOwners = new WeakSet();
-            window.manabiArticleProducer = {
-                captureIfReady() {
-                    if (!window.articleProducerToken) return null;
-                    const owner = Object.freeze({
-                        token: window.articleProducerToken,
-                        frameURL: window.location.href.split('#', 1)[0],
-                        documentStartedAtMs: window.performance.timeOrigin,
-                    });
-                    issuedArticleProducerOwners.add(owner);
-                    return owner;
-                },
-                capture() { return this.captureIfReady(); },
-                onInvalidated(owner, callback) { return () => {}; },
-                own(payload, owner) {
-                    if (!issuedArticleProducerOwners.has(owner)) throw new Error('stale producer owner');
-                    Object.defineProperty(payload, 'readerArticleProducer', {
-                        value: Object.freeze({...owner}), enumerable: true,
-                        writable: false, configurable: false,
-                    });
-                    return payload;
-                },
-                isCurrent(owner) {
-                    return issuedArticleProducerOwners.has(owner)
-                        && owner.token === window.articleProducerToken;
-                },
-                ready() { return Promise.resolve(this.captureIfReady()); },
-            };
-        ''')
+        page.add_init_script(shell.BRIDGE + shell.ARTICLE_PRODUCER)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
         page.evaluate('(token) => { articleProducerToken = token; }', initial_token)
