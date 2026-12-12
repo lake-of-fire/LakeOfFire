@@ -1546,7 +1546,7 @@ test('terminal unavailability supersedes an identical transient page invalidatio
 
 for (const interruption of ['none', 'expired', 'retired', 'retired before reply', 'replaced account']) {
     test('contextual Unmark after native Mark with ' + interruption, async t => {
-        const f = fixture(), book = bookRuntimeFixture(f)
+        const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
         t.after(() => book.runtime.close())
         f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
         f.context.nativeMarkReadCommandMessage = nativeMarkReadCommandMessage
@@ -1554,15 +1554,23 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         const marked = f.reader.pageTrackingStates[0]
         marked.payload.nativeSidecarContentFingerprint = 'verified'
         marked.visibleStableSegmentIDs = ['page-segment']
-        f.reader.nativeMarkReadRequestCoordinator.request = async request => {
-            f.requests.push(request)
-            if (interruption === 'retired before reply') assert.equal(f.reader.testRetireOffer(2), false)
-            return { success: true, cancellationRequested: true, context: request.context,
-                nativeResult: { stateSnapshotSequence: f.requests.length + 1,
-                    recentMarkUndoAvailable: true, manualSupportRevision: 'rev-2',
-                    recentMarkUndoRemainingMilliseconds: 9000 } }
-        }
-        assert.equal(await f.reader.markVisiblePageAsRead('page', '1:1'), true)
+        // The coordinator adds sectionId and the observation token at native handoff.
+        const complete = (message, result) => f.reader.applyMarkSectionAsReadResult({
+            requestID: message.requestID, sectionId: message.sectionId,
+            manualReadPendingProtocol: 1,
+            manualReadPendingObservationToken: message.manualReadPendingObservationToken,
+            manualReadPendingState: 'finished', success: true, ...result,
+        })
+        const mark = f.reader.markVisiblePageAsRead('page', '1:1')
+        assert.equal(f.requests.length, 1)
+        const markMessage = f.requests[0].message
+        assert.match(markMessage.sectionId, /^ebook-page:visible-screen:\d+$/)
+        if (interruption === 'retired before reply') assert.equal(f.reader.testRetireOffer(2), false)
+        assert.equal(complete(markMessage, {
+            stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
+            manualSupportRevision: 'rev-2', recentMarkUndoRemainingMilliseconds: 9000,
+        }), true)
+        assert.equal(await mark, true)
         const reply = book.response(2, '1:1', ['page-segment'])
         Object.assign(reply.state, { manualSupportRevision: 'rev-2', manualOverlayUnmarkEnabled: true,
             ownedManualSegmentIDs: ['page-segment'], ownedManualSentenceIDs: [] })
@@ -1590,17 +1598,21 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         } else if (interruption === 'replaced account') {
             book.runtime.state.setAccountPresentation('2:1')
         }
-        const result = await f.reader.unmarkVisiblePageAsRead('page', '1:1')
-        assert.equal(result, interruption === 'none')
-        assert.equal(f.requests.length, result ? 2 : 1)
-        if (result) {
+        const unmark = f.reader.unmarkVisiblePageAsRead('page', '1:1')
+        // Demand hydration crosses the VM Promise boundary before posting.
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(f.requests.length, interruption === 'none' ? 2 : 1)
+        if (interruption === 'none') {
             const { message } = f.requests[1]
-            assert.match(message.sectionId, /^ebook-page:/)
+            assert.equal(message.sectionId, markMessage.sectionId)
+            assert.notEqual(message.requestID, markMessage.requestID)
             assert.equal(message.desiredState, 'unmarked')
             assert.equal(message.expectedManualSupportRevision, 'rev-2')
             assert.deepEqual(Array.from(message.stableSegmentIDs), ['page-segment'])
-            assert.equal(f.reader.testRetireOffer(2), false)
+            assert.equal(complete(message, { stateSnapshotSequence: 3 }), true)
         }
+        assert.equal(await unmark, interruption === 'none')
+        if (interruption === 'none') assert.equal(f.reader.testRetireOffer(2), false)
         assert.deepEqual(f.moves, [])
     })
 }
