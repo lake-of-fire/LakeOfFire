@@ -1157,12 +1157,12 @@
                     display: none !important;
                 }
                 #loading-indicator {
-                    background: rgba(255, 255, 255, 1);
+                    background: var(--theme-background-color, white);
                     transition: none;
                 }
                 @media (prefers-color-scheme: dark) {
                     #loading-indicator {
-                        background: rgba(0, 0, 0, 1);
+                        background: var(--theme-background-color, black);
                     }
                 }
                 #dimming-overlay {
