@@ -55,11 +55,11 @@ final class LibraryConfigurationConsolidationTests: XCTestCase, @unchecked Senda
             realm.add([deleted, existing, newScript])
         }
 
-        try realm.write { library.reconcileUserScriptIDs() }
+        try realm.write { try library.reconcileUserScriptIDs() }
         XCTAssertEqual(Array(library.userScriptIDs), [existing.id, unresolvedID, newScript.id])
         let generation = try XCTUnwrap(pendingMutation(for: library, in: realm)?.generation)
         let modifiedAt = library.modifiedAt
-        try realm.write { library.reconcileUserScriptIDs() }
+        try realm.write { try library.reconcileUserScriptIDs() }
         XCTAssertEqual(pendingMutation(for: library, in: realm)?.generation, generation)
         XCTAssertEqual(library.modifiedAt, modifiedAt)
     }

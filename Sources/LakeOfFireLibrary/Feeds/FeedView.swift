@@ -397,7 +397,7 @@ public struct FeedView: View {
         guard feed.entryContentKind != .contentListing else { return }
         let canonicalFeedURLKey = feed.canonicalFollowingFeedURLKey
         try await Realm.asyncWrite(configuration: ReaderContentLoader.feedEntryRealmConfiguration) { realm in
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 canonicalFeedURLKey: canonicalFeedURLKey,
                 isFollowed: isFollowed,
                 in: realm

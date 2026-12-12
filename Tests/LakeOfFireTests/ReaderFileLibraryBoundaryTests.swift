@@ -60,6 +60,19 @@ private actor LibraryBoundaryEnumeration {
     }
 }
 
+private final class FirstFileDeletionIdentity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didRead = false
+
+    func read() throws -> BigSyncMutationJournalIdentity {
+        try lock.withLock {
+            guard !didRead else { throw BigSyncMutationIdentityError.unavailable }
+            didRead = true
+            return .init(installationIdentifier: "file-deletion-test", replicaBindingGenerationIdentifier: nil)
+        }
+    }
+}
+
 /// Exercises the production manager, local filesystem, Realm index and journal.
 /// Only clock/scheduling and a held enumeration are injected. No network or
 /// production account is used. These tests require the native package graph.
@@ -561,6 +574,130 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertFalse(record.isDeleted)
             XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
             XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+        }
+    }
+
+    func testFileIdentityFailurePreservesThePayloadBeforeRemoval() async throws {
+        try await withFixture { f in
+            let url = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: url)
+            let record = try self.indexedDeletionRecord(f)
+            let generation = try self.journalGeneration(f, record: record)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                try await f.manager.delete(readerFileURL: record.url)
+                XCTFail("Missing identity must prevent removal")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+            f.realm.refresh()
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
+        }
+    }
+
+    func testPackageTombstoneIdentityFailureInsideRemovalAccessorPreservesPayloadAndBothRows() async throws {
+        try await withFixture { f in
+            let url = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: url)
+            let record = try self.indexedDeletionRecord(f)
+            let package = ContentPackageFile()
+            package.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/delete.txt?entry=1"))
+            package.packageContentFileID = record.compoundKey
+            package.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(package)
+                try package.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            let packageModifiedAt = package.modifiedAt
+            let identity = FirstFileDeletionIdentity()
+            do {
+                try await f.manager.delete(
+                    readerFileURL: record.url,
+                    statusLoader: { try await f.manager.cloudDriveSyncStatus(forReaderBackingURL: $0) },
+                    beforeRemovalAdmission: {
+                        BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                            mutationJournalIdentityProvider: { try identity.read() })
+                    }
+                )
+                XCTFail("A late package journal failure must prevent removal")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            XCTAssertFalse(package.isDeleted)
+            XCTAssertEqual(package.modifiedAt, packageModifiedAt)
+            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [record.compoundKey])
+
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            try await f.manager.delete(readerFileURL: record.url)
+            f.realm.refresh()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertTrue(record.isDeleted)
+            XCTAssertTrue(package.isDeleted)
+        }
+    }
+
+    func testFileImportRollsBackMetadataAndCanIndexTheCopiedFileOnRetry() async throws {
+        try await withFixture { f in
+            let source = f.root.appendingPathComponent("fresh.txt")
+            try self.write("original bytes", to: source)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                _ = try await f.manager.importFile(fileURL: source, fromDownloadURL: nil)
+                XCTFail("Missing identity must abort creation of the index row")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            f.realm.refresh()
+            XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
+            XCTAssertTrue(f.realm.objects(BigSyncPendingMutation.self).isEmpty)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            f.realm.refresh()
+            let file = try XCTUnwrap(f.realm.objects(ContentFile.self).first)
+            XCTAssertEqual(file.url.lastPathComponent, "fresh.txt")
+            XCTAssertFalse(file.isDeleted)
+            XCTAssertFalse(try self.journalGeneration(f, record: file).isEmpty)
+        }
+    }
+
+    func testFailedFileTombstoneRetainsThePendingGenerationUntilRetry() async throws {
+        try await withFixture { f in
+            let record = try self.indexedDeletionRecord(f)
+            let backing = record.url
+            let generation = try self.journalGeneration(f, record: record)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                try await f.manager.delete(readerFileURL: backing)
+                XCTFail("Missing identity must abort the index write")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            await f.manager.inventoryRefreshQueue?.waitForIdle()
+            f.realm.refresh()
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
+
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [])
+            try await f.manager.delete(readerFileURL: backing)
+            await f.manager.inventoryRefreshQueue?.waitForIdle()
+            f.realm.refresh()
+            XCTAssertTrue(record.isDeleted)
+            XCTAssertNotEqual(try self.journalGeneration(f, record: record), generation)
+        }
+    }
+
+    func testFileDiscoveryCannotReplaceAnUnrelatedShortKey() async throws {
+        try await withFixture { f in
+            let original = try self.indexedDeletionRecord(f, name: "14fvu6x.txt")
+            let generation = try self.journalGeneration(f, record: original)
+            let other = URL(string: "reader-file://file/load/local/1ufqmqw.txt")!
+            XCTAssertEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
+            try self.write("another file", to: f.library.appendingPathComponent("1ufqmqw.txt"))
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            f.realm.refresh()
+            XCTAssertFalse(original.isDeleted)
+            XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
+            XCTAssertEqual(try self.journalGeneration(f, record: original), generation)
         }
     }
 

@@ -982,7 +982,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             if shouldPreserveFullContentOriginal && !observedObject.isReaderModeOfferHidden {
                                 observedObject.isReaderModeOfferHidden = true
                             }
-                            observedObject.refreshChangeMetadata(explicitlyModified: true)
+                            try observedObject.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                     }
 
@@ -1106,7 +1106,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         try await content.asyncWrite { _, content in
                             guard !Task.isCancelled else { return }
                             content.imageUrl = result.newImageURL
-                            content.refreshChangeMetadata(explicitlyModified: true)
+                            try content.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                     }
                 } catch {

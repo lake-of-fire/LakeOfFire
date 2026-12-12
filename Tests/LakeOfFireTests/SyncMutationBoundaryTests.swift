@@ -35,7 +35,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let timestamp = Date(timeIntervalSinceReferenceDate: 50_000)
 
         try realm.write {
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -69,7 +69,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         try realm.write {
             realm.add(first)
             realm.add(duplicate)
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -84,7 +84,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         )
 
         try realm.write {
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -130,7 +130,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let timestamp = Date(timeIntervalSinceReferenceDate: 51_000)
 
         try realm.write {
-            Feed.setShowsUnseenBadge(
+            try Feed.setShowsUnseenBadge(
                 false,
                 forCategoryID: categoryID,
                 in: realm,
@@ -149,7 +149,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try Realm(configuration: configuration)
         let addedAt = Date(timeIntervalSinceReferenceDate: 52_000)
         let catalog: OPDSCatalog = try realm.write {
-            OPDSCatalog.add(
+            try OPDSCatalog.add(
                 title: "Library",
                 url: "https://example.com/opds",
                 to: realm,
@@ -162,7 +162,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
 
         let deletedAt = Date(timeIntervalSinceReferenceDate: 53_000)
         try realm.write {
-            catalog.softDelete(at: deletedAt)
+            try catalog.softDelete(at: deletedAt)
         }
 
         XCTAssertTrue(catalog.isDeleted)

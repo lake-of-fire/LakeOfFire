@@ -1,4 +1,5 @@
 import Foundation
+import CloudKit
 import LakeOfFireCore
 import RealmSwift
 import RealmSwiftGaps
@@ -33,11 +34,24 @@ public struct ReaderBookmarkIdentity: Hashable, Sendable {
     }
 }
 
-enum ReaderContentIdentityError: LocalizedError {
+enum ReaderContentIdentityError: LocalizedError, BigSyncInboundSemanticValidationFailure {
     case conflictingURL
+    case malformedInboundIdentity
 
     var errorDescription: String? {
-        "This address shares a storage key with another item. The existing item was left unchanged."
+        switch self {
+        case .conflictingURL:
+            "This address shares a storage key with another item. The existing item was left unchanged."
+        case .malformedInboundIdentity:
+            "The synced item is missing a valid address or storage key."
+        }
+    }
+
+    var bigSyncValidationCode: String {
+        switch self {
+        case .conflictingURL: "reader-content-url-collision"
+        case .malformedInboundIdentity: "reader-content-malformed-identity"
+        }
     }
 }
 
@@ -158,6 +172,83 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
             }
             completedSuccessfully = true
         }
+    }
+}
+
+extension Bookmark: BigSyncInboundSemanticIdentityValidating {
+    public static func validateInboundSemanticRecord(_ record: CKRecord) throws {
+        _ = try inboundURL(record)
+    }
+
+    public static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
+        let incoming = try inboundURL(record)
+        guard let existingObject else { return }
+        guard let existing = existingObject as? Bookmark,
+              BigSyncRecordIdentity.recordName(for: existing) == record.recordID.recordName else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        if existing.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8) { return }
+
+        guard !(existing is ContentFile), !(existing is ContentPackageFile) else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
+        let storedAddress = HistoryRecord.canonicalHistoryURL(for: existing.url)
+        let incomingAddress = HistoryRecord.canonicalHistoryURL(for: incoming)
+        if storedAddress.absoluteString.utf8.elementsEqual(incomingAddress.absoluteString.utf8) { return }
+        if let storedKey = storedAddress.snippetKey, let incomingKey = incomingAddress.snippetKey,
+           storedKey.utf8.elementsEqual(incomingKey.utf8) { return }
+
+        let key = existing.compoundKey
+        // Clipboard import can rebind a URL-keyed History row to the snippet
+        // route for its persisted key. The shortened key alone cannot identify
+        // which original route was rebound.
+        let clipboardRebinding = existing is HistoryRecord
+            && ReaderContentLoader.snippetURL(key: key).map { reboundURL in
+                [(storedAddress, incomingAddress), (incomingAddress, storedAddress)].contains { original, rebound in
+                    original.isSnippetURL && rebound.absoluteString.utf8.elementsEqual(reboundURL.absoluteString.utf8)
+                        && makeReaderContentCompoundKey(url: original, html: nil) == key
+                }
+            } == true
+
+        // HTML-keyed bookmarks can come from different snippets of the same
+        // body. Require the full body to match when neither address proves
+        // that relationship. The legacy key is only a shortened hash.
+        let htmlRebinding = (storedAddress.snippetKey != nil || storedAddress.absoluteString == "about:blank")
+            && (incomingAddress.snippetKey != nil || incomingAddress.absoluteString == "about:blank")
+            && ReaderBookmarkIdentity(existing) == ReaderBookmarkIdentity(key: key, url: incoming)
+        guard clipboardRebinding || htmlRebinding,
+              let storedHTML = existing.html, !storedHTML.isEmpty,
+              let incomingHTML = try inboundHTML(record),
+              storedHTML.utf8.elementsEqual(incomingHTML.utf8) else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
+    }
+
+    private static func inboundURL(_ record: CKRecord) throws -> URL {
+        let prefix = className() + "."
+        let name = record.recordID.recordName
+        // The primary key travels in the record name. Its historical value
+        // may come from a URL, HTML, or an assigned snippet identifier.
+        guard record.recordType == className(), name.hasPrefix(prefix), name.count > prefix.count,
+              let address = record["url"] as? String, !address.isEmpty,
+              let url = URL(string: address), url.readerContentURL != nil,
+              url.absoluteString.utf8.elementsEqual(address.utf8) else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        return url
+    }
+
+    private static func inboundHTML(_ record: CKRecord) throws -> String? {
+        if let legacyHTML = record["htmlContent"] as? String { return legacyHTML }
+        if let data = record["content"] as? Data { return contentToHTML(content: data) }
+        guard let asset = record["content"] as? CKAsset, let fileURL = asset.fileURL else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        } catch {
+            throw BigSyncSemanticAdmissionUnavailable(entityType: record.recordType)
+        }
+        return contentToHTML(content: data)
     }
 }
 

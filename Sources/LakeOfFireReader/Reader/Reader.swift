@@ -817,7 +817,7 @@ fileprivate struct PageMetadataModifier: ViewModifier {
                                 return
                             }
                             content.imageUrl = imageURL
-                            content.refreshChangeMetadata(explicitlyModified: true)
+                            try content.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                     }
                 }

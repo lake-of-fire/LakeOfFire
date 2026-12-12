@@ -35,7 +35,9 @@ class LibraryScriptsListViewModel: ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryDataQueue)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.refreshData()
+                        libraryWriteTask("Failed to refresh library scripts") { [weak self] in
+                            try await self?.refreshData().value
+                        }
                     }
                 })
                 .store(in: &cancellables)
@@ -102,10 +104,10 @@ class LibraryScriptsListViewModel: ObservableObject {
         }
         let configurationID = libraryConfiguration?.id
         let configurationCreatedAt = libraryConfiguration?.createdAt
-        return Task { @MainActor in
+        return libraryWriteTask("Failed to remove script") {
             guard let configurationID, let configurationCreatedAt else { return }
             for scriptID in scriptIDs {
-                try await deleteScript(
+                try await self.deleteScript(
                     scriptID: scriptID,
                     configurationID: configurationID,
                     configurationCreatedAt: configurationCreatedAt
@@ -141,7 +143,7 @@ class LibraryScriptsListViewModel: ObservableObject {
         guard reorderedIDs != originalEditableIDs else { return nil }
         let configurationID = libraryConfiguration.id
         let configurationCreatedAt = libraryConfiguration.createdAt
-        return Task { @MainActor in
+        return libraryWriteTask("Failed to reorder scripts") { [realmConfiguration] in
             try await Task { @RealmBackgroundActor [realmConfiguration] in
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
                 try await realm.asyncWritePreservingOwnership {
@@ -176,7 +178,7 @@ class LibraryScriptsListViewModel: ObservableObject {
                           nextRawIDs != originalIDs else { return }
                     libraryConfiguration.userScriptIDs.removeAll()
                     libraryConfiguration.userScriptIDs.append(objectsIn: nextRawIDs)
-                    libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
+                    try libraryConfiguration.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }.value
         }
@@ -210,17 +212,17 @@ class LibraryScriptsListViewModel: ObservableObject {
                 let script = realm.object(ofType: UserScript.self, forPrimaryKey: scriptID),
                 script.isUserEditable,
                 !script.isDeleted else { return }
+                let timestamp = Date()
                 if let index = libraryConfiguration.userScriptIDs.firstIndex(of: scriptID) {
                     libraryConfiguration.userScriptIDs.remove(at: index)
-                    libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
+                    try libraryConfiguration.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
                 if script.isArchived {
                     script.isDeleted = true
-                    script.refreshChangeMetadata(explicitlyModified: true)
                 } else {
                     script.isArchived = true
-                    script.refreshChangeMetadata(explicitlyModified: true)
                 }
+                try script.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }.value
     }
@@ -380,7 +382,7 @@ struct LibraryScriptsListView: View {
     @ViewBuilder
     func addScriptButton(scrollProxy: ScrollViewProxy) -> some View {
         let button = Button {
-            Task { @MainActor in
+            libraryWriteTask("Failed to create script") {
                 let scriptID = try await viewModel.createScript()
                 scrollProxy.scrollTo("library-sidebar-\(scriptID.uuidString)")
             }

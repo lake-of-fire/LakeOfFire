@@ -424,14 +424,18 @@ public class ReaderViewModel: NSObject, ObservableObject {
                     for: contentRef.realmConfiguration,
                     storageAdmission: contentRef.storageAdmission
                 )
-                try await realm.asyncRefresh()
+                while realm.isInWriteTransaction {
+                    try Task.checkCancellation()
+                    try await realm.asyncWritePreservingOwnership {}
+                }
+                guard let content = realm.resolve(historyRef) else { return }
                 try await realm.asyncWritePreservingOwnership {
                     try contentRef.validateStorage()
                     try Task.checkCancellation()
-                    guard let content = realm.resolve(historyRef),
-                          !content.isDeleted, content.url == historyURL else { return }
-                    content.lastVisitedAt = Date()
-                    content.refreshChangeMetadata(explicitlyModified: true)
+                    guard !content.isInvalidated, !content.isDeleted, content.url == historyURL else { return }
+                    let timestamp = Date()
+                    content.lastVisitedAt = timestamp
+                    try content.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }()
         }
@@ -552,7 +556,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
                     if let author {
                         content.author = author
                     }
-                    content.refreshChangeMetadata(explicitlyModified: true)
+                    try content.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
                 try await refreshTitleInWebView(content: content)
             } else if targetURL.isEBookURL {
