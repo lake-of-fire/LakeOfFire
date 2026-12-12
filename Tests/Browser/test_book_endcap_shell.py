@@ -1461,6 +1461,51 @@ class BookEndcapShellTests(unittest.TestCase):
             wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
             self.assertEqual(position(), expected, direction)
 
+    def open_forward_history_fixture(self, *, fixed_layout):
+        page = self.open_spine_fixture(fixed_layout=fixed_layout, repeat_items=('one', 'two'))
+        page.evaluate('reader.closeSideBar()')
+        for percent, section in [(35, 1), (87, 3)]:
+            self.assertTrue(page.evaluate('p => manabiGoToReaderPercent(p)', percent))
+            wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.sectionIndex === {section}')
+        for section in [1, 0]:
+            self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+            wait_for_reader(page, f'!reader.navHUD.pendingRelocateJump && reader.navHUD.currentLocationDescriptor?.sectionIndex === {section}')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [3, 1])
+        return page
+
+    def assert_forward_skips_displayed_page(self, page):
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("forward")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 3)
+        self.assertFalse(page.evaluate('reader.navHUD._relocateButtonEnabled("forward")'))
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 1)
+
+    def test_manual_page_turn_reaches_first_forward_entry(self):
+        self.check_forward_after_page_turn(fixed_layout=False)
+
+    def test_fixed_layout_page_turn_reaches_first_forward_entry(self):
+        self.check_forward_after_page_turn(fixed_layout=True)
+
+    def check_forward_after_page_turn(self, *, fixed_layout):
+        page = self.open_forward_history_fixture(fixed_layout=fixed_layout)
+        self.assertTrue(page.evaluate('reader.view.next()'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        # A forward page turn hides the controls in the paginator.
+        page.evaluate('reader.navHUD.setHideNavigationDueToScroll(false)')
+        self.assertTrue(page.evaluate('reader.navHUD._relocateButtonEnabled("forward")'))
+        self.assert_forward_skips_displayed_page(page)
+
+    def test_cancelled_preview_does_not_block_forward_history(self):
+        page = self.open_forward_history_fixture(fixed_layout=True)
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiScheduleReaderFractionGoTo(0.35, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.35, true, "owner")'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [3, 1])
+        self.assert_forward_skips_displayed_page(page)
+
     def test_unavailable_or_refused_history_jumps_report_failure(self):
         page = self.open_toc_fixture()
         self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
