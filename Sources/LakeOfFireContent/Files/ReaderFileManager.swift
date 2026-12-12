@@ -196,6 +196,7 @@ public class ReaderFileManager: ObservableObject {
     private struct InventoryCandidate: Sendable {
         let id: String
         let url: URL
+        let createdAt: Date
         let modifiedAt: Date
     }
 
@@ -652,11 +653,12 @@ public class ReaderFileManager: ObservableObject {
     }
 
     /// The public command and native boundary tests share the same executor.
-    /// Tests can supply availability and observe final synchronous admission;
-    /// neither seam replaces native coordination or the production selection check.
+    /// Tests can supply availability and observe final synchronous admission.
+    /// Fault injection after removal exercises recovery before Realm commit.
     @RealmBackgroundActor
     func delete(readerFileURL contentURL: URL, statusLoader: DeleteStatusLoader,
-                beforeRemovalAdmission: (() throws -> Void)? = nil
+                beforeRemovalAdmission: (() throws -> Void)? = nil,
+                afterNativeRemoval: (() throws -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
         // Capture the drive and Realm before the first availability handoff.
@@ -738,13 +740,14 @@ public class ReaderFileManager: ObservableObject {
                 }
                 // Native removal succeeded. Settle the index synchronously so
                 // cancellation after removal cannot roll back its tombstones.
+                try afterNativeRemoval?()
                 try realm.commitWrite()
             } else {
                 // An earlier missing status cannot authorize tombstoning a
                 // reimport that reached the path while the writer was queued.
-                if let path = pathContext.activeRootURL, try Self.fileSystemEntryExists(at: path) {
+                guard try confirmsPayloadAbsence(readerBackingURL, selection: selection) else {
                     throw ReaderFileDeleteError.removeFailed(
-                        underlyingDescription: "A file now exists at the selected path. Refresh the library before retrying."
+                        underlyingDescription: "File absence could not be confirmed. Refresh the library before retrying."
                     )
                 }
                 try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
@@ -1261,6 +1264,7 @@ public class ReaderFileManager: ObservableObject {
                         InventoryCandidate(
                             id: file.compoundKey,
                             url: file.url,
+                            createdAt: file.createdAt,
                             modifiedAt: file.modifiedAt
                         )
                     )
@@ -1326,15 +1330,17 @@ public class ReaderFileManager: ObservableObject {
                               ),
                               !file.isDeleted,
                               file.url == candidate.url,
-                              file.modifiedAt == candidate.modifiedAt
+                              file.createdAt == candidate.createdAt,
+                              file.modifiedAt == candidate.modifiedAt,
+                              (try? self.confirmsPayloadAbsence(canonical, selection: selection)) == true
                         else {
                             continue
                         }
-                        file.isDeleted = true
-                        try file.refreshChangeMetadataThrowing(
-                            explicitlyModified: true,
-                            at: date
-                        )
+                        // A crash after native removal rolls the whole Realm
+                        // transaction back. The surviving index is our durable
+                        // work list. Finish the same operation on the next
+                        // complete inventory, without removing any more bytes.
+                        try self.tombstoneFileAndEntries(file, at: date, in: realm)
                     }
                     try self.validateMetadataRefreshSelection(selection)
                 }
@@ -1875,15 +1881,47 @@ public class ReaderFileManager: ObservableObject {
             })
         let timestamp = Date()
         for existing in contentFiles {
-            existing.isDeleted = true
-            try existing.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
-            let packageContentFiles = realm.objects(ContentPackageFile.self)
-                .where { $0.packageContentFileID == existing.compoundKey && !$0.isDeleted }
-            for packageContentFile in packageContentFiles {
-                packageContentFile.isDeleted = true
-                try packageContentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            try tombstoneFileAndEntries(existing, at: timestamp, in: realm)
+        }
+    }
+
+    @RealmBackgroundActor
+    private func tombstoneFileAndEntries(_ file: ContentFile, at timestamp: Date, in realm: Realm) throws {
+        precondition(realm.isInWriteTransaction)
+        file.isDeleted = true
+        try file.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+        guard realm.schema.objectSchema.contains(where: { $0.className == ContentPackageFile.className() }) else {
+            return
+        }
+        let parent = file.compoundKey
+        let entries = Array(realm.objects(ContentPackageFile.self)
+            .where { $0.packageContentFileID == parent && !$0.isDeleted })
+        for entry in entries {
+            entry.isDeleted = true
+            try entry.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+        }
+    }
+
+    // A successful enumeration alone cannot distinguish an actual removal
+    // from a replacement that arrived after enumeration or an evicted iCloud
+    // package. An unavailable drive must retain its index for a later scan.
+    private func confirmsPayloadAbsence(_ canonical: URL, selection: MetadataRefreshSelection) throws -> Bool {
+        let context = try readerBackingPathContext(for: canonical)
+        let drive = context.storageLocation == .local ? selection.localDrive : selection.cloudDrive
+        guard let drive, drive.isConnected, let payload = context.activeRootURL,
+              try Self.fileSystemEntryExists(at: drive.rootDirectory),
+              try !Self.fileSystemEntryExists(at: payload) else { return false }
+        if context.storageLocation == .icloud {
+            let root = drive.rootDirectory.standardizedFileURL.pathComponents
+            var current = payload.standardizedFileURL
+            while current.pathComponents.count > root.count {
+                let placeholder = current.deletingLastPathComponent()
+                    .appendingPathComponent("." + current.lastPathComponent + ".icloud")
+                if try Self.fileSystemEntryExists(at: placeholder) { return false }
+                current.deleteLastPathComponent()
             }
         }
+        return drive.isConnected && deletionSelectionIsCurrent(context, drive: drive, selection: selection)
     }
     
     private static func extractRelativePath(fileURL: URL) throws -> RootRelativePath {

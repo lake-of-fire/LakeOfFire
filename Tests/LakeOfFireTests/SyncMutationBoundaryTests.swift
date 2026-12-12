@@ -301,9 +301,10 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let original = Bookmark()
         original.url = URL(string: prefix + "14fvu6x")!
         original.title = "Original"
-        original.updateCompoundKey()
+        original.compoundKey = ReaderPersistentIdentity.legacy(original.url.absoluteString)
         let other = makeHistory(url: prefix + "1ufqmqw")
-        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        XCTAssertEqual(original.compoundKey, ReaderPersistentIdentity.legacy(other.url.absoluteString))
+        XCTAssertNotEqual(original.compoundKey, other.compoundKey)
         try await realm.asyncWrite {
             realm.add(original)
             try original.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -315,18 +316,18 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertFalse(cache.isBookmarked(other))
         cache.setIsBookmarked(false, for: other)
         XCTAssertTrue(cache.isBookmarked(original))
-        do {
-            try await other.addBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize replacement")
-        } catch ReaderContentIdentityError.conflictingURL {}
-        do {
-            _ = try await other.toggleBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize a toggle")
-        } catch ReaderContentIdentityError.conflictingURL {}
-        do {
-            _ = try await other.removeBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize deletion")
-        } catch ReaderContentIdentityError.conflictingURL {}
+        let same = makeHistory(url: original.url.absoluteString)
+        XCTAssertTrue(same.bookmarkExists(realmConfiguration: configuration))
+        XCTAssertTrue(cache.isBookmarked(same))
+        try await other.addBookmark(realmConfiguration: configuration)
+        try await realm.asyncRefresh()
+        XCTAssertEqual(realm.objects(Bookmark.self).count, 2)
+        XCTAssertTrue(other.bookmarkExists(realmConfiguration: configuration))
+        let toggled = try await other.toggleBookmark(realmConfiguration: configuration)
+        XCTAssertFalse(toggled)
+        try await other.addBookmark(realmConfiguration: configuration)
+        let removed = try await other.removeBookmark(realmConfiguration: configuration)
+        XCTAssertTrue(removed)
         try await realm.asyncRefresh()
         XCTAssertEqual(original.title, "Original")
         XCTAssertFalse(original.isDeleted)
@@ -370,12 +371,13 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try await Realm.open(configuration: configuration)
         let original = Bookmark()
         original.html = "<p>14fvu6x</p>"
-        original.updateCompoundKey()
+        original.compoundKey = ReaderPersistentIdentity.legacy(try XCTUnwrap(original.html))
         original.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: original.compoundKey))
         let other = makeHistory(url: original.url.absoluteString)
         other.html = "<p>1ufqmqw</p>"
         other.updateCompoundKey()
-        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        XCTAssertEqual(original.compoundKey, ReaderPersistentIdentity.legacy(try XCTUnwrap(other.html)))
+        XCTAssertNotEqual(original.compoundKey, other.compoundKey)
         try await realm.asyncWrite {
             realm.add(original)
             try original.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -409,7 +411,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
         let stored = HistoryRecord()
         stored.html = "<p>14fvu6x</p>"
-        stored.updateCompoundKey()
+        stored.compoundKey = ReaderPersistentIdentity.legacy(try XCTUnwrap(stored.html))
         stored.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: stored.compoundKey))
         try await realm.asyncWrite {
             realm.add(stored)
@@ -420,7 +422,8 @@ final class SyncMutationBoundaryTests: XCTestCase {
         source.url = stored.url
         source.html = "<p>1ufqmqw</p>"
         source.updateCompoundKey()
-        XCTAssertEqual(source.compoundKey, stored.compoundKey)
+        XCTAssertNotEqual(source.compoundKey, stored.compoundKey)
+        XCTAssertEqual(stored.compoundKey, ReaderPersistentIdentity.legacy(try XCTUnwrap(source.html)))
         do {
             _ = try await source.addHistoryRecord(realmConfiguration: configuration, pageURL: source.url,
                                                   bookmarkRealmConfiguration: configuration)

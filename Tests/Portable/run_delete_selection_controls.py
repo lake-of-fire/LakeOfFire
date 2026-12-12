@@ -70,6 +70,8 @@ enum ReaderFileDeleteError: Error {
 }
 final class CloudDrive: @unchecked Sendable {
     let root: URL
+    var rootDirectory: URL { root }
+    var isConnected: Bool { true }
     var beforeDirectory: (@Sendable () async -> Void)?
     var beforeRemoval: (() -> Void)?
     var removes = 0
@@ -301,6 +303,8 @@ def fixture(source, repaired):
     pieces.append(declaration(source, '    private func validateDeletionSelection('))
     pieces.append(declaration(source, '    private static func sameHistoryRealm('))
     if repaired and uses_owned_delete_write:
+        if 'confirmsPayloadAbsence(' in delete:
+            pieces.append(declaration(source, '    private func confirmsPayloadAbsence('))
         if checks_payload_identity:
             pieces.extend(declaration(source, marker) for marker in (
                 '    private struct DeletionPayloadIdentity:',

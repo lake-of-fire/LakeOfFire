@@ -1026,9 +1026,12 @@ public struct ReaderContentLoader {
                           existing.content == data else { throw CancellationError() }
                     return existing
                 }
-                _ = try HistoryRecord.existingContent(
+                if let incumbent = try HistoryRecord.existingContent(
                     forKey: historyRecord.compoundKey, url: historyRecord.url,
-                    html: allowContentMatch ? normalizedHTML : nil, in: historyRealm)
+                    html: allowContentMatch ? normalizedHTML : nil, in: historyRealm) {
+                    historyRecord.compoundKey = incumbent.compoundKey
+                    historyRecord.url = incumbent.url
+                }
                 historyRealm.add(historyRecord, update: .modified)
                 try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return historyRecord

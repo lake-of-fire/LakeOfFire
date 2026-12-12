@@ -31,7 +31,7 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
     }
     
     public static func makeCompoundKey(url: URL) -> String {
-        return String(format: "%02X", stableHash(url.absoluteString))
+        ReaderPersistentIdentity.url(url)
     }
     
     func updateCompoundKey() {
@@ -44,8 +44,11 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
         let key = makeCompoundKey(url: url)
         return try await realm.asyncWritePreservingOwnership {
             let status: MediaStatus
-            if let existing = realm.object(ofType: MediaStatus.self, forPrimaryKey: key) {
-                guard existing.url.absoluteString == url.absoluteString else {
+            let legacy = realm.object(ofType: MediaStatus.self,
+                forPrimaryKey: ReaderPersistentIdentity.legacy(url.absoluteString))
+            if let existing = realm.object(ofType: MediaStatus.self, forPrimaryKey: key)
+                ?? legacy.flatMap({ $0.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) ? $0 : nil }) {
+                guard existing.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) else {
                     throw ReaderContentIdentityError.conflictingURL
                 }
                 guard existing.isDeleted else { return existing }

@@ -1811,21 +1811,17 @@ public extension Feed {
         let iconUrl = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
-        let incomingIDs = deleteOrphans ? Set(snapshots.map(\.compoundKey)) : []
         try await { @RealmBackgroundActor in
             let actor = RealmBackgroundActor.shared
             let admission = actor.captureStorageAdmission(for: realmConfiguration)
             let realm = try await actor.cachedRealm(for: realmConfiguration, storageAdmission: admission)
             let batchSize = 128
             var didCommitAnyBatch = false
-            let orphanIDs: [String]
+            var orphanIDs = Set<String>()
             if deleteOrphans {
                 await realm.asyncRefresh()
-                orphanIDs = realm.objects(FeedEntry.self)
-                    .where { $0.feedID == feedID && !$0.isDeleted }
-                    .compactMap { incomingIDs.contains($0.compoundKey) ? nil : $0.compoundKey }
-            } else {
-                orphanIDs = []
+                orphanIDs = Set(realm.objects(FeedEntry.self)
+                    .where { $0.feedID == feedID && !$0.isDeleted }.map(\.compoundKey))
             }
 
             for start in stride(from: 0, to: snapshots.count, by: batchSize) {
@@ -1839,6 +1835,9 @@ public extension Feed {
                       !feed.isDeleted, feed.rssUrl == expectedRSSURL,
                       FeedRefreshRegistry.shared.isCurrent(refreshLease) else { throw CancellationError() }
                 let changedEntries = try await filterEntriesToPersist(realm: realm, entries: entries)
+                // Remove the verified physical identity, including unchanged
+                // entries that still own a released bookmark/history link.
+                if deleteOrphans { orphanIDs.subtract(entries.map(\.compoundKey)) }
                 if didCommitAnyBatch && changedEntries.isEmpty {
                     await Task.yield()
                     continue
@@ -1851,6 +1850,7 @@ public extension Feed {
                     if !didCommitAnyBatch { feed.retireFetchMetadata() }
                     for entry in changedEntries {
                         if let existing = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) {
+                            guard entry.matchesFeedIdentity(existing) else { throw ReaderContentIdentityError.conflictingURL }
                             entry.createdAt = existing.createdAt
                         }
                     }
@@ -1881,8 +1881,9 @@ public extension Feed {
 
             // Preserve all old entries until the incoming snapshot is complete.
             let orphanTimestamp = Date()
-            for start in stride(from: 0, to: orphanIDs.count, by: batchSize) {
-                let keys = Array(orphanIDs[start..<min(start + batchSize, orphanIDs.count)])
+            let remaining = Array(orphanIDs)
+            for start in stride(from: 0, to: remaining.count, by: batchSize) {
+                let keys = Array(remaining[start..<min(start + batchSize, remaining.count)])
                 let didCommit = try await realm.asyncWritePreservingOwnership {
                     guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
                           let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
@@ -1962,7 +1963,6 @@ public extension Feed {
             
             let existingEntryIDs = existingEntries.map(\.compoundKey)
             
-            var incomingIDs = [String]()
             let feedEntries: [FeedEntry] = atomItems.reversed().compactMap { (item) -> FeedEntry? in
                 var url: URL?
                 var htmlURL: URL?
@@ -2082,10 +2082,10 @@ public extension Feed {
                 feedEntry.redditTranslationsUrl = redditTranslationsUrl
                 feedEntry.redditTranslationsTitle = redditTranslationsTitle
                 feedEntry.updateCompoundKey()
-                incomingIDs.append(feedEntry.compoundKey)
                 return feedEntry
             }
             let entriesToPersist = try await filterEntriesToPersist(realm: realm, entries: feedEntries)
+            let incomingIDs = feedEntries.map(\.compoundKey)
             // A prior attempt may have committed these entries but failed to mirror them.
             // Replay the fetched body through the idempotent mirror writer, independently
             // of the entry diff; only changed entries are written to the feed Realm.
@@ -2121,6 +2121,7 @@ public extension Feed {
                     }
                     for entry in entriesToPersist {
                         if let existing = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) {
+                            guard entry.matchesFeedIdentity(existing) else { throw ReaderContentIdentityError.conflictingURL }
                             entry.createdAt = existing.createdAt
                         }
                     }
@@ -2366,9 +2367,27 @@ public extension Feed {
     }
 }
 
+private extension FeedEntry {
+    func matchesFeedIdentity(_ row: FeedEntry) -> Bool {
+        guard url.absoluteString.utf8.elementsEqual(row.url.absoluteString.utf8) else { return false }
+        return !url.canUseHTMLForReaderContentKey || content == row.content
+    }
+
+    func resolveLegacyIdentity(in realm: Realm) {
+        precondition(self.realm == nil)
+        let body = url.canUseHTMLForReaderContentKey ? html : nil
+        guard let previous = legacyReaderContentCompoundKey(url: url, html: body),
+              let incumbent = realm.object(ofType: FeedEntry.self, forPrimaryKey: previous),
+              matchesFeedIdentity(incumbent),
+              realm.object(ofType: FeedEntry.self, forPrimaryKey: compoundKey) == nil else { return }
+        compoundKey = previous
+    }
+}
+
 @RealmBackgroundActor
 fileprivate func filterEntriesToPersist(realm: Realm, entries: [FeedEntry]) async throws -> [FeedEntry] {
     var differentEntries: [FeedEntry] = []
+    for entry in entries { entry.resolveLegacyIdentity(in: realm) }
     let compoundKeys = entries.map { $0.compoundKey }
     
     let existingEntries = realm.objects(FeedEntry.self).where { $0.compoundKey.in(compoundKeys) }

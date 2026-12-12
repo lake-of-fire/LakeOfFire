@@ -1,4 +1,5 @@
 import Foundation
+@_exported import LakeOfFireShareSupport
 import struct LakeKit.AccountSessionAccess
 import struct LakeKit.AccountSessionSnapshot
 import LakeOfFireCore
@@ -982,24 +983,16 @@ private struct ReaderHistorySourceSnapshot {
     }
 }
 
-extension URL {
-    var canUseHTMLForReaderContentKey: Bool {
-        absoluteString.hasPrefix("about:") || absoluteString.hasPrefix("internal://local")
-    }
+public func makeReaderContentCompoundKey(url: URL?, html: String?) -> String? {
+    ReaderShareUtilities.makeCompoundKey(url: url, html: html)
 }
 
-public func makeReaderContentCompoundKey(url: URL?, html: String?) -> String? {
-    guard url != nil || html != nil else {
-//        fatalError("Needs either url or htmlContent.")
-        return nil
-    }
-    var key = ""
+/// For historical migrations and exact-evidence compatibility lookups only.
+public func legacyReaderContentCompoundKey(url: URL?, html: String?) -> String? {
     if let url, !url.canUseHTMLForReaderContentKey || html == nil {
-        key.append(String(format: "%02X", stableHash(url.absoluteString)))
-    } else if let html = html {
-        key.append((String(format: "%02X", stableHash(html))))
+        return ReaderPersistentIdentity.legacy(url.absoluteString)
     }
-    return key
+    return html.map(ReaderPersistentIdentity.legacy)
 }
 
 /// Settle an already admitted, validated write before releasing Session's
