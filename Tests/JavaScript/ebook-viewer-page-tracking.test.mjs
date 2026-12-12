@@ -19,6 +19,48 @@ const classStart = source.indexOf('class Reader {')
 const classEnd = source.indexOf('\n}\n', classStart)
 const readerClass = source.slice(classStart, classEnd)
 
+function evaluateViewerDeclarations(context, ...boundaries) {
+    for (const [from, to] of boundaries) {
+        const start = source.indexOf(from)
+        const end = source.indexOf(to, start)
+        if (start < 0 || end < 0) throw new Error('Missing viewer declaration for ' + from)
+        vm.runInContext(source.slice(start, end), context)
+    }
+}
+
+test('status hydration follows appearance, visibility and subscription changes on an unchanged page', () => {
+    let hydrations = 0
+    const { context, doc } = fixture()
+    evaluateViewerDeclarations(context,
+        ['const visibleSegmentPreparedEntrySignature =', 'const normalizeArticleReadingProgress ='],
+        ['const isEbookContentDocument =', 'const orderedSegmentNodesForDocument ='],
+        ['const visibleTrackingSignatureForResult =', 'const buildVisiblePageTrackingStates ='])
+    const hydrate = vm.runInContext('hydrateVisibleTrackingStatusesForVisibleSegments', context)
+    doc.body.dataset = {}
+    doc.documentElement = { dataset: {} }
+    doc.defaultView.manabi_hydrateVisibleTrackingStatuses = () => { hydrations += 1 }
+    const result = { preparedVisiblePayload: true, visibleSegments: [
+        { segmentIdentifier: 'segment', primaryEntryIDs: [1] },
+    ] }
+    hydrate(doc, result)
+    assert.equal(hydrations, 1)
+    for (const [field, value] of Object.entries({
+        mnbTrackingHighlightsEnabled: 'false', mnbLearningStatusVisibility: 'hidden',
+        mnbStatusFilter: 'known', mnbShowKnown: 'true', mnbShowFamiliar: 'true',
+        mnbSubscriptionIsActive: 'true', mnbEbookSubscriptionPreviewPage: 'true', mnbColorScheme: 'dark',
+    })) {
+        const before = hydrations
+        const dataset = field === 'mnbColorScheme' ? doc.documentElement.dataset : doc.body.dataset
+        dataset[field] = value
+        hydrate(doc, result)
+        assert.equal(hydrations, before + 1, field)
+        assert.equal(hydrate(doc, result).skippedByParent, true)
+        delete dataset[field]
+        hydrate(doc, result)
+        assert.equal(hydrations, before + 2, field)
+    }
+})
+
 function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false } = {}) {
     const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = [], fractionSchedulers = []
     const userInputMarks = []
