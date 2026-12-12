@@ -1466,36 +1466,92 @@ class View {
             // !important width would survive a return to horizontal writing.
             element.setAttribute('data-mnb-vertical-media-wrapper', '')
         };
-        for (const el of doc?.body?.querySelectorAll?.('img, svg, video') || []) {
-            imageCount += 1;
-            // Never treat a limit from the previous axis as publisher CSS.
-            if (!this.#sourceMediaLimits.has(el)) {
-                this.#sourceMediaLimits.set(el, { inlineMaxHeight: el.style.maxHeight, inlineMaxWidth: el.style.maxWidth })
+        const media = doc?.body?.querySelectorAll?.('img, svg, video') || []
+        // Restore the publisher's limits before resolving stylesheet rules
+        // (including em-sized inline symbols) at the current font and viewport.
+        for (const el of media) {
+            const source = this.#sourceMediaLimits.get(el)
+            if (source) {
+                for (const rule of source) el.style.setProperty(...rule)
+            } else {
+                this.#sourceMediaLimits.set(el, ['max-height', 'max-width'].map(name =>
+                    [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]))
             }
-            const { inlineMaxHeight, inlineMaxWidth } = this.#sourceMediaLimits.get(el)
+        }
+        const forcedVertical = vertical && !this.#isCacheWarmer
+            && doc?.body?.dataset.mnbForcedWritingDirection === 'vertical'
+            && !doc.body.classList.contains('reader-is-single-media-element-without-text')
+        const columnLength = Math.trunc(this.layout?.columnWidth || 0)
+        const illustrationHeight = Math.min(horizontalMaxHeight, columnLength) * 0.32
+        const wrappedImages = new Set()
+        const illustrationWidths = new Map()
+        // Batch style reads before changing media sizes. Float only simple art
+        // followed by ordinary prose. WebKit can mispaginate cleared floats.
+        if (forcedVertical && this._column && numericHeight > numericWidth) {
+            // A previous wrap replaces the publisher’s margins and float.
+            // Restore them before measuring a resized page or larger type.
+            for (const figure of doc.body.querySelectorAll('figure[data-mnb-wrap-illustration]')) {
+                figure.removeAttribute('data-mnb-wrap-illustration')
+            }
+            for (const img of media) {
+                const figure = img.parentElement
+                if (img.localName !== 'img' || figure?.localName !== 'figure'
+                    || figure.childElementCount !== 1 || hasSubstantiveDirectText(figure)) continue
+                const prose = figure.nextElementSibling
+                if (prose?.localName !== 'p' || prose.querySelector(mediaSelector)
+                    || !hasSubstantiveTextExcludingMedia(prose)) continue
+                const text = getComputedStyle(prose)
+                const art = getComputedStyle(figure)
+                const image = getComputedStyle(img)
+                if (text.writingMode !== 'vertical-rl' || text.display !== 'block'
+                    || art.writingMode !== text.writingMode || image.clear !== 'none' || image.float !== 'none'
+                    || text.clear !== 'none' || text.float !== 'none' || art.clear !== 'none'
+                    || art.float !== 'none') continue
+                // JLReq-d recommends avoiding wraps of ten characters or fewer.
+                // Reserve the figure's 1em bottom margin and first-line indent.
+                const advance = parseFloat(text.fontSize) + Math.max(0, parseFloat(text.letterSpacing) || 0)
+                const indent = parseFloat(text.textIndent) * (text.textIndent.endsWith('%') ? columnLength / 100 : 1)
+                // The paragraph may be shorter than the page (e.g. max-inline-size).
+                const available = Math.min(columnLength, prose.clientHeight)
+                const remaining = available - illustrationHeight - parseFloat(art.fontSize)
+                    - Math.max(0, indent) - parseFloat(text.paddingTop) - parseFloat(text.paddingBottom)
+                if (remaining >= 11 * advance) {
+                    wrappedImages.add(img)
+                } else {
+                    // If a modest reduction leaves two full lines beside
+                    // the art, avoid stranding a single line on this page.
+                    const width = numericWidth - parseFloat(art.marginLeft) - parseFloat(art.marginRight)
+                        - 2 * parseFloat(text.lineHeight) - 1
+                    if (width >= numericWidth * 0.36 && width < numericWidth * 0.5) illustrationWidths.set(img, width)
+                }
+            }
+        }
+        const sizeLimit = (source, cap) => {
+            if (source === 'none' || source === cap) return cap
+            const limit = `min(${source}, ${cap})`
+            return CSS.supports('max-width', limit) ? limit : cap
+        }
+        const limits = new Map()
+        for (const el of media) {
+            const { maxWidth, maxHeight } = getComputedStyle(el)
+            limits.set(el, { maxWidth, maxHeight })
+        }
+        for (const el of media) {
+            imageCount += 1;
+            const { maxWidth, maxHeight } = limits.get(el)
             // Leave space for adjacent text on small vertical pages. Covers
             // and full-page artwork keep the entire page.
             const figure = el.closest('figure')
-            const inlineIllustration = figure && vertical && doc.body.dataset.mnbForcedWritingDirection === 'vertical'
-                && !doc.body.classList.contains('reader-is-single-media-element-without-text')
-            // In vertical-rl, float:left places the illustration at inline-start
-            // (the top). Leave enough text below it for a useful line.
-            const wrapIllustration = inlineIllustration && this._column && numericHeight > numericWidth
-                && el.localName === 'img' && el.parentElement === figure
-                && figure.childElementCount === 1 && !hasSubstantiveDirectText(figure)
+            const inlineIllustration = figure && forcedVertical
+            const wrapIllustration = wrappedImages.has(el)
             if (figure) figure.toggleAttribute('data-mnb-wrap-illustration', !!wrapIllustration)
             const mediaWidth = inlineIllustration
-                ? Math.min(verticalMaxWidth, numericWidth * (wrapIllustration ? 0.45 : 0.5))
+                ? Math.min(verticalMaxWidth, illustrationWidths.get(el) ?? numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
-            const sourceMaxHeight = inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px'
-                ? inlineMaxHeight : '100%'
-            const verticalMaxHeight = wrapIllustration
-                ? `min(${sourceMaxHeight}, ${horizontalMaxHeight * 0.32}px)` : sourceMaxHeight
+            const verticalMaxHeight = wrapIllustration ? `${illustrationHeight}px` : '100%'
             Object.assign(el.style, {
-                maxHeight: vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`,
-                maxWidth: vertical
-                    ? `${mediaWidth}px`
-                    : (inlineMaxWidth && inlineMaxWidth !== 'none' && inlineMaxWidth !== '0px' ? inlineMaxWidth : '100%'),
+                maxHeight: sizeLimit(maxHeight, vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`),
+                maxWidth: sizeLimit(maxWidth, vertical ? `${mediaWidth}px` : '100%'),
                 objectFit: 'contain',
                 pageBreakInside: vertical ? 'auto' : 'avoid',
                 breakInside: vertical ? 'auto' : 'avoid',
@@ -1507,7 +1563,10 @@ class View {
                 parentMediaCount = parent.querySelectorAll?.('img, svg, video')?.length ?? 0;
                 parentMediaCounts.set(parent, parentMediaCount);
             }
-            if (parent && parent !== doc.body && !hasSubstantiveDirectText(parent) && parentMediaCount === 1) {
+            // A figcaption is nested text. Keep the author's break rules
+            // instead of resetting this figure as an image-only wrapper.
+            if (parent && parent !== doc.body && !hasSubstantiveDirectText(parent) && parentMediaCount === 1
+                && !(parent === figure && figure.querySelector('figcaption'))) {
                 Object.assign(parent.style, {
                     pageBreakInside: vertical ? 'auto' : 'avoid',
                     breakInside: vertical ? 'auto' : 'avoid',
@@ -2410,7 +2469,8 @@ export class Paginator extends HTMLElement {
 
         // Continuously fire relocate during scroll
         this.#liveScrollListener = debounce(async () => {
-            if (this.#destroyed || this.#snapshotPeekActive || !this.#view || this.#view.isLoading) return;
+            if (this.#destroyed || this.#snapshotPeekActive || this.bookEndcap?.visible
+                || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
                 const index = this.#index;
                 let fraction = 0;
@@ -2421,6 +2481,7 @@ export class Paginator extends HTMLElement {
                     const { page, pages } = metrics;
                     fraction = (page - 1) / (pages - 2);
                 }
+                if (this.bookEndcap?.visible) return
                 // Don't include all details, just enough for the slider
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
@@ -2650,9 +2711,7 @@ export class Paginator extends HTMLElement {
                 this.#pendingProvisionalRelocation = null
                 return detail
             },
-            publishRelocation: detail => {
-                this.dispatchEvent(new CustomEvent('relocate', { detail }))
-            },
+            publishRelocation: detail => this.#publishRelocation(detail),
         })
     }
     #unloadViewDocument(view, reason = 'paginator.view.unload') {
@@ -2676,7 +2735,14 @@ export class Paginator extends HTMLElement {
         }))
         return true
     }
-    #publishRelocation(detail) {
+    #publishRelocation(detail, navigationOwner = null) {
+        const endcap = this.bookEndcap
+        if (endcap?.visible) {
+            // The hidden publication can reanchor behind the endcap. Only
+            // the Book Action's own scroll can supply its destination receipt.
+            if (navigationOwner?.endcap === endcap) navigationOwner.endcapRelocation = detail
+            return false
+        }
         const state = this.#view ? this.#viewDocumentDetails.get(this.#view) : null
         if (state && state.committed !== true) {
             this.#pendingProvisionalRelocation = {
@@ -5330,9 +5396,10 @@ export class Paginator extends HTMLElement {
         }
         // Layout-driven reanchoring can run while a section request is loading.
         // Only navigation-scoped scroll work may publish that request's receipt.
-        const relocationID = typeof requireCurrent === 'function'
-            ? (this.#directNavigationOwner?.relocationID ?? null)
+        const navigationOwner = typeof requireCurrent === 'function'
+            ? this.#directNavigationOwner
             : null
+        const relocationID = navigationOwner?.relocationID ?? null
         if (
             typeof relocationID === 'string'
             && relocationID.length > 0
@@ -5375,7 +5442,7 @@ export class Paginator extends HTMLElement {
                     ...visibleRangeDiagnostics,
                 }));
                 requireCurrent?.()
-                this.#publishRelocation(detail)
+                this.#publishRelocation(detail, navigationOwner)
                 requireCurrent?.()
                 return
             }
@@ -5425,7 +5492,7 @@ export class Paginator extends HTMLElement {
         }
         requireCurrent?.()
         this.#lastRelocateDispatchSignature = relocateSignature
-        this.#publishRelocation(detail)
+        this.#publishRelocation(detail, navigationOwner)
         requireCurrent?.()
     }
     #logicalDirectionForSwipeDelta(dx, input = 'touch') {
@@ -5981,6 +6048,17 @@ export class Paginator extends HTMLElement {
         visibleCommitCompleted = true
         this.#commitViewDocument(this.#view, requireCurrent)
         requireCurrent()
+        const endcap = navigationOwner?.endcap
+        if (endcap) {
+            if (this.bookEndcap !== endcap) throw new PaginatorDirectNavigationCancelled()
+            endcap.leave({ restoreFocus: false })
+            requireCurrent()
+            if (this.bookEndcap?.visible) throw new PaginatorDirectNavigationCancelled()
+            if (navigationOwner.endcapRelocation) {
+                this.#publishRelocation(navigationOwner.endcapRelocation)
+                requireCurrent()
+            }
+        }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.didDisplay.dispatch', {
             index,
             anchorKind: displayAnchorKind,
@@ -6391,6 +6469,8 @@ export class Paginator extends HTMLElement {
             id: ++this.#directNavigationSequence,
             lifecycleGeneration: this.#lifecycleGeneration,
             relocationID,
+            endcap: null,
+            endcapRelocation: null,
             predecessorSettled: previousOwner?.settled ?? Promise.resolve(),
             settled,
             resolveSettled,
@@ -6505,7 +6585,9 @@ export class Paginator extends HTMLElement {
             if (!Number.isInteger(resolved?.index) || !this.#canGoToIndex(resolved.index)) {
                 return false
             }
-            this.bookEndcap?.leave({ restoreFocus: false })
+            if (resolved.bookAction === true) {
+                if (this.bookEndcap?.visible) owner.endcap = this.bookEndcap
+            } else this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goTo(resolved, owner)
         } catch (error) {
             if (error instanceof PaginatorDirectNavigationCancelled) {

@@ -84,9 +84,86 @@ function fixture(t) {
         for (const doc of [a, b]) doc.defaultView.manabi_invalidateBookReadingScope = () => { doc.defaultView.manabi_bookReadingScope = null }
         try { runtime.close() } catch (_) {}
     })
-    return { runtime, reader, view, host, renderer, document, a, b, requests, commands, projections,
+    return { runtime, reader, view, host, renderer, document, handlers: window.webkit.messageHandlers,
+        a, b, requests, commands, projections,
         invalidations, visibility, timers, hooks, publish, response }
 }
+
+for (const outcome of ['timeout', 'pending publication']) {
+    test(`native Finish Book recovers the original command after ${outcome}`, async t => {
+        const f = fixture(t)
+        const { endcap, bridge } = f.runtime
+        const checks = []
+        f.handlers.ebookFinishBookRequest = { postMessage: request => checks.push(request) }
+        endcap.enter()
+        assert.equal(f.publish(), true)
+        assert.equal(await endcap.activate(), true)
+        assert.equal(checks.length, 1)
+        assert.equal(f.commands.length, 0)
+        const { contextID, locationRevision } = checks[0].context
+        assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), true)
+        const finishing = f.runtime.finishFromEndcap(checks[0].context)
+        const command = f.commands[0]
+        assert.equal(command.action, 'finishBook')
+        assert.equal(command.kind, 'command')
+        assert.equal(endcap.busy, true)
+        const reply = { requestID: command.requestID, accountPresentation: '1:1', ok: true, committed: true }
+        if (outcome === 'timeout') {
+            assert.equal(f.timers.size, 1)
+            Array.from(f.timers.values())[0]()
+        } else {
+            assert.equal(bridge.acknowledge(command.deliveryID, { ...reply, pending: true }), true)
+        }
+        assert.equal(await finishing, false)
+        f.runtime.setEndcapBusy(false, null, contextID, locationRevision)
+        assert.equal(endcap.button.textContent, 'Check Status')
+        assert.equal(endcap.button.disabled, false)
+        const checking = endcap.activate()
+        assert.deepEqual(f.commands.map(message => message.kind), ['command', 'status'])
+        assert.equal(checks.length, 1)
+        assert.equal(f.commands[1].requestID, command.requestID)
+        assert.equal(bridge.acknowledge(f.commands[1].deliveryID, reply), true)
+        assert.equal(await checking, true)
+        assert.equal(bridge.recoveryInfo, null)
+        assert.equal(endcap.busy, false)
+    })
+}
+
+test('an old Finish Book confirmation cannot consume a later endcap visit', async t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const previous = state.captureContext()
+    endcap.leave()
+    endcap.enter()
+    assert.equal(f.publish(2), true)
+    const current = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, previous.contextID, previous.locationRevision), false)
+    assert.equal(f.runtime.setEndcapBusy(true, null, current.contextID, current.locationRevision), true)
+    assert.equal(f.runtime.setEndcapBusy(false, 'late error', previous.contextID, previous.locationRevision), false)
+    assert.equal(await f.runtime.finishFromEndcap(previous), false)
+    assert.equal(endcap.busy, true)
+    assert.equal(f.commands.length, 0)
+    assert.equal(endcap.error.hidden, true)
+})
+
+test('publishing a new endcap context retires the previous native busy state', t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const { contextID, locationRevision } = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), true)
+    state.refresh()
+    assert.equal(f.publish(2), true)
+    assert.equal(state.locationRevision, locationRevision)
+    assert.equal(endcap.busy, false)
+    assert.equal(endcap.button.disabled, false)
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), false)
+    assert.equal(f.runtime.setEndcapBusy(false, 'stale', contextID, locationRevision), false)
+    assert.equal(endcap.error.hidden, true)
+})
 
 for (const phase of ['invalidate', 'publication', 'close']) {
     test(`one broken hidden frame cannot block ${phase} of the displayed end page`, t => {

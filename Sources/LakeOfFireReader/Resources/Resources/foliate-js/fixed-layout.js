@@ -662,6 +662,12 @@ export class FixedLayout extends HTMLElement {
         }
         return null
     }
+    #leaveCommittedEndcap(endcap, transaction) {
+        if (!endcap) return true
+        if (!this.#isCurrentNavigation(transaction) || this.bookEndcap !== endcap) return false
+        endcap.leave({ restoreFocus: false })
+        return this.#isCurrentNavigation(transaction) && !this.bookEndcap?.visible
+    }
     async #goToSpread(index, side, reason, transaction, confirmDestination = false) {
         if (!this.#isCurrentNavigation(transaction)) {
             return fixedLayoutNonOwningResult(
@@ -675,6 +681,7 @@ export class FixedLayout extends HTMLElement {
             : (side === 'left' ? !!spread.left : side === 'right' ? !!spread.right : false)
         if (!hasRequestedSide) return false
         const resolvedSide = side
+        const endcap = confirmDestination && this.bookEndcap?.visible ? this.bookEndcap : null
         if (index === this.#index) {
             const previousSectionIndex = this.index
             if (!this.#render(resolvedSide)) return false
@@ -687,6 +694,9 @@ export class FixedLayout extends HTMLElement {
             // An explicit BookAction owns a destination confirmation even when
             // it is already selected. Page turns still report only movement.
             const completed = moved || confirmDestination
+            if (!this.#leaveCommittedEndcap(endcap, transaction)) {
+                return fixedLayoutNonOwningResult(transaction.reason ?? 'fixedLayoutNavigationSuperseded')
+            }
             this.#finishNavigation(transaction)
             if (completed) this.#reportLocation(reason, transaction.relocationID)
             return completed
@@ -742,10 +752,14 @@ export class FixedLayout extends HTMLElement {
         const committedSectionIndex = this.index
         const committedFrames = [this.#center, this.#left, this.#right]
         this.#commitSectionLeases(sectionLeases)
+        const leftEndcap = this.#leaveCommittedEndcap(endcap, transaction)
         this.#finishNavigation(transaction)
         for (const frame of committedFrames) {
             if (this.#activeContainer !== committedContainer) break
             this.#publishFrameLoadAndCommit(frame, committedContainer)
+        }
+        if (!leftEndcap || (endcap && this.bookEndcap?.visible)) {
+            return fixedLayoutNonOwningResult(transaction.reason ?? 'fixedLayoutNavigationSuperseded')
         }
         if (
             this.#activeContainer === committedContainer
@@ -795,7 +809,7 @@ export class FixedLayout extends HTMLElement {
             if (!section) return false
             const spreadTarget = this.getSpreadOf(section)
             if (!spreadTarget) return false
-            this.bookEndcap?.leave({ restoreFocus: false })
+            if (resolved.bookAction !== true) this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goToSpread(
                 spreadTarget.index,
                 spreadTarget.side,

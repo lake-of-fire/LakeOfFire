@@ -16903,8 +16903,8 @@ window.manabi_applyMarkSectionAsReadResult = (result) => {
 // The host replies to this reader's request ID; another reader cannot consume it.
 window.manabi_bookActionDidComplete = (requestID, result) =>
     globalThis.reader?.bookActionBridge?.acknowledge(requestID, result) ?? false;
-window.manabi_setBookEndcapBusy = (busy, message = null) =>
-    globalThis.reader?.bookEndcap?.setExternalBusy?.(busy, message) ?? false;
+window.manabi_setBookEndcapBusy = (busy, message, contextID, locationRevision) =>
+    globalThis.reader?.bookReadingRuntime?.setEndcapBusy(busy, message, contextID, locationRevision) ?? false;
 
 window.manabi_bookAccountPresentationDidChange = stamp =>
     globalThis.reader?.bookReadingRuntime?.accountDidChange(stamp) ?? false;

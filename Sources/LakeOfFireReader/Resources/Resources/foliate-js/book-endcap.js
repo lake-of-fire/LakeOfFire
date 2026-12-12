@@ -158,8 +158,23 @@ export class BookEndcap {
         this.#render()
     }
 
-    async activate() {
-        if (this.#destroyed || !this.#visibility.visible || this.#busy || this.#externalBusy || (!this.#ready && !this.#recovery)) return false
+    activate() {
+        return this.#activate(null)
+    }
+
+    // Native has completed its unread-chapter check and any confirmation.
+    // Transfer its busy state to the same command/recovery path as a direct
+    // action, without asking it to present another confirmation.
+    performConfirmedFinish(perform) {
+        return this.#activate(perform)
+    }
+
+    async #activate(confirmedFinish) {
+        if (this.#destroyed || !this.#visibility.visible || this.#busy || (!this.#ready && !this.#recovery)) return false
+        if (confirmedFinish) {
+            if (!this.#externalBusy || this.#finished || this.#recovery) return false
+            this.#externalBusy = false
+        } else if (this.#externalBusy) return false
         const generation = this.#generation, finished = this.#finished
         const recovery = this.#recovery, visit = this.#visibility
         const admissionRevision = this.#admissionRevision
@@ -175,7 +190,7 @@ export class BookEndcap {
             // Busy rendering and replaceable callback lookup can retire the
             // activation. Never capture a new account's command from that click.
             if (!mayDispatch()) return false
-            const perform = recovery ? this.recoverAction : this.performAction
+            const perform = recovery ? this.recoverAction : (confirmedFinish ?? this.performAction)
             if (!mayDispatch()) return false
             if (typeof perform !== 'function') throw new Error('Book Actions are unavailable. Reopen the book and try again.')
             const result = await Reflect.apply(perform, this, [recovery ? { ...recovery } : action])
