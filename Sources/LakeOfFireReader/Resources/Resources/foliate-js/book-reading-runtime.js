@@ -207,7 +207,10 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         return ownsReceipt() && receipt.key === key && key === selectedKey
     }
     const requestEndcapAction = action => {
-        if (action === 'finishBook' && typeof handlers.ebookFinishBookRequest?.postMessage === 'function') {
+        // An unresolved toolbar command already owns the bridge. Let perform()
+        // return its recovery identity before native can offer to mark chapters.
+        if (action === 'finishBook' && !bridge.recoveryInfo
+            && typeof handlers.ebookFinishBookRequest?.postMessage === 'function') {
             const context = state.captureContext()
             if (!context) {
                 return Promise.reject(new Error('Book actions are not ready. Try again after the book loads.'))
@@ -242,7 +245,8 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
                 return true
             }
             const context = state.context
-            if (!context?.isEndPage || contextID !== context.contextID
+            // The toolbar may have started a command while confirmation was open.
+            if (bridge.recoveryInfo || !context?.isEndPage || contextID !== context.contextID
                 || locationRevision !== state.locationRevision || endcap.finished) return false
             const check = finishCheck = { contextID, locationRevision }
             endcap.setExternalBusy(true)
