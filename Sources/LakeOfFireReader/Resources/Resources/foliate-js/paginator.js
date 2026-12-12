@@ -2219,7 +2219,7 @@ export class Paginator extends HTMLElement {
 
         // Continuously fire relocate during scroll
         this.#liveScrollListener = debounce(async () => {
-            if (this.#destroyed || !this.#view || this.#view.isLoading) return;
+            if (this.#destroyed || this.bookEndcap?.visible || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
                 const index = this.#index;
                 let fraction = 0;
@@ -2230,6 +2230,7 @@ export class Paginator extends HTMLElement {
                     const { page, pages } = metrics;
                     fraction = (page - 1) / (pages - 2);
                 }
+                if (this.bookEndcap?.visible) return
                 // Don't include all details, just enough for the slider
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
@@ -2445,9 +2446,7 @@ export class Paginator extends HTMLElement {
                 this.#pendingProvisionalRelocation = null
                 return detail
             },
-            publishRelocation: detail => {
-                this.dispatchEvent(new CustomEvent('relocate', { detail }))
-            },
+            publishRelocation: detail => this.#publishRelocation(detail),
         })
     }
     #unloadViewDocument(view, reason = 'paginator.view.unload') {
@@ -2471,7 +2470,14 @@ export class Paginator extends HTMLElement {
         }))
         return true
     }
-    #publishRelocation(detail) {
+    #publishRelocation(detail, navigationOwner = null) {
+        const endcap = this.bookEndcap
+        if (endcap?.visible) {
+            // The hidden publication can reanchor behind the endcap. Only
+            // the owning navigation's scroll can supply its destination receipt.
+            if (navigationOwner?.endcap === endcap) navigationOwner.endcapRelocation = detail
+            return false
+        }
         const state = this.#view ? this.#viewDocumentDetails.get(this.#view) : null
         if (state && state.committed !== true) {
             this.#pendingProvisionalRelocation = {
@@ -4864,10 +4870,21 @@ export class Paginator extends HTMLElement {
             }
         }
         const rects = anchorNode.getClientRects?.()
-        if (!rects) return { rect: null, source: 'none' }
-        const rect = Array.from(rects)
-            .find(r => r.width > 0 && r.height > 0) || rects[0] || null
-        return { rect, source: rect ? 'client-rects' : 'none' }
+        const rect = Array.from(rects ?? [])
+            .find(r => r.width > 0 && r.height > 0) || rects?.[0]
+        if (rect) return { rect, source: 'client-rects' }
+        // A display:contents wrapper has no box of its own. Its first
+        // rendered child can still locate a link or collapsed CFI.
+        if (anchorNode.nodeType === 1 && anchorNode.ownerDocument?.createRange) {
+            const contents = anchorNode.ownerDocument.createRange()
+            contents.selectNodeContents(anchorNode)
+            for (const childRect of contents.getClientRects()) {
+                if (childRect.width > 0 && childRect.height > 0) {
+                    return { rect: childRect, source: 'contents' }
+                }
+            }
+        }
+        return { rect: null, source: 'none' }
     }
     async #scrollToAnchor(anchor, reason = 'anchor', requireCurrent = null) {
         const startedAt = manabiPerfNow()
@@ -4876,19 +4893,25 @@ export class Paginator extends HTMLElement {
         //        console.log('#scrollToAnchor0...', anchor)
         try {
             requireCurrent?.()
-            this.#anchor = anchor
             const anchorNode = uncollapse(anchor)
             // if anchor is an element or a range
             if (anchorNode?.getBoundingClientRect || anchorNode?.getClientRects) {
                 const anchorRect = this.#rectForAnchorNode(anchorNode, reason)
                 const rect = anchorRect.rect
                 rectSource = anchorRect.source
-                if (!rect) return
+                if (!rect) {
+                    // A hidden fragment cannot confirm a navigation. Reject it
+                    // before replacing the reflow anchor or the displayed view.
+                    if (requireCurrent) throw new PaginatorDirectNavigationCancelled('rendererDestinationUnavailable')
+                    return
+                }
+                this.#anchor = anchor
                 await this.#scrollToRect(rect, reason, requireCurrent)
                 requireCurrent?.()
                 return
             }
             // if anchor is a fraction
+            this.#anchor = anchor
             const metrics = await this.pageMetrics()
             requireCurrent?.()
             if (this.scrolled) {
@@ -5055,9 +5078,10 @@ export class Paginator extends HTMLElement {
         }
         // Layout-driven reanchoring can run while a section request is loading.
         // Only navigation-scoped scroll work may publish that request's receipt.
-        const relocationID = typeof requireCurrent === 'function'
-            ? (this.#directNavigationOwner?.relocationID ?? null)
+        const navigationOwner = typeof requireCurrent === 'function'
+            ? this.#directNavigationOwner
             : null
+        const relocationID = navigationOwner?.relocationID ?? null
         if (
             typeof relocationID === 'string'
             && relocationID.length > 0
@@ -5100,7 +5124,7 @@ export class Paginator extends HTMLElement {
                     ...visibleRangeDiagnostics,
                 }));
                 requireCurrent?.()
-                this.#publishRelocation(detail)
+                this.#publishRelocation(detail, navigationOwner)
                 requireCurrent?.()
                 return
             }
@@ -5150,7 +5174,7 @@ export class Paginator extends HTMLElement {
         }
         requireCurrent?.()
         this.#lastRelocateDispatchSignature = relocateSignature
-        this.#publishRelocation(detail)
+        this.#publishRelocation(detail, navigationOwner)
         requireCurrent?.()
     }
     #logicalDirectionForSwipeDelta(dx, input = 'touch') {
@@ -5272,6 +5296,7 @@ export class Paginator extends HTMLElement {
         let displayError = null
         let previousIndexForRollback = null
         let previousViewForRollback = null
+        let previousLayout = null
         let stagedView = null
         let visibleCommitCompleted = false
         const shouldLogReaderLoad = manabiShouldLogPaginatorReaderLoad(this.#isCacheWarmer)
@@ -5407,6 +5432,23 @@ export class Paginator extends HTMLElement {
                 this.#invalidateVisibleRangeCache()
                 const previousView = this.#view
                 const replacingLoadedDocument = previousIndex !== index && !!previousView?.document?.body
+                if (replacingLoadedDocument) {
+                    // Staging a chapter with another writing mode can change
+                    // the shared scroll axis and clamp the outgoing offset.
+                    previousLayout = {
+                        left: this.#container.scrollLeft,
+                        top: this.#container.scrollTop,
+                        anchor: this.#anchor,
+                        vertical: this.#vertical,
+                        verticalRTL: this.#verticalRTL,
+                        rtl: this.#rtl,
+                        dir: this.getAttribute('dir'),
+                        verticalPaginated: this.#top.classList.contains('mnb-vertical-paginated'),
+                        topMargin: this.#topMargin,
+                        bottomMargin: this.#bottomMargin,
+                        typography: this.#lastTypographyRenderSignature,
+                    }
+                }
                 const view = this.#createView({ replacement: replacingLoadedDocument })
                 loadingView = view
                 stagedView = view
@@ -5633,6 +5675,11 @@ export class Paginator extends HTMLElement {
                 elapsedMs: manabiRound(manabiPerfNow() - displayStartedAt, 1),
             }))
         }
+        // An anchor without layout geometry can finish scrolling without
+        // relocating. Roll back before revealing or unloading either view.
+        if (navigationOwner?.endcap && !navigationOwner.endcapRelocation) {
+            throw new PaginatorDirectNavigationCancelled('rendererDestinationUnavailable')
+        }
         this.#suspendOnExpandAnchor = false
         if (hasFocus) this.focusView()
         if (hiddenOldViewForSectionSwap && this.#view?.element) {
@@ -5668,6 +5715,15 @@ export class Paginator extends HTMLElement {
         visibleCommitCompleted = true
         this.#commitViewDocument(this.#view, requireCurrent)
         requireCurrent()
+        const endcap = navigationOwner?.endcap
+        if (endcap) {
+            if (this.bookEndcap !== endcap) throw new PaginatorDirectNavigationCancelled()
+            endcap.leave({ restoreFocus: false })
+            requireCurrent()
+            if (this.bookEndcap?.visible) throw new PaginatorDirectNavigationCancelled()
+            this.#publishRelocation(navigationOwner.endcapRelocation)
+            requireCurrent()
+        }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.didDisplay.dispatch', {
             index,
             anchorKind: displayAnchorKind,
@@ -5729,6 +5785,24 @@ export class Paginator extends HTMLElement {
                         replacementView: previousViewForRollback,
                         reason: 'paginator.display.precommit-failed',
                     })
+                }
+                if (previousLayout && this.#view === previousViewForRollback && this.#isLifecycleCurrent(lifecycleGeneration)) {
+                    this.#anchor = previousLayout.anchor
+                    this.#vertical = previousLayout.vertical
+                    this.#verticalRTL = previousLayout.verticalRTL
+                    this.#rtl = previousLayout.rtl
+                    this.#topMargin = previousLayout.topMargin
+                    this.#bottomMargin = previousLayout.bottomMargin
+                    this.#lastTypographyRenderSignature = previousLayout.typography
+                    this.#top.classList.toggle('vertical', previousLayout.vertical)
+                    this.#top.classList.toggle('mnb-vertical-paginated', previousLayout.verticalPaginated)
+                    if (previousLayout.dir == null) this.removeAttribute('dir')
+                    else this.setAttribute('dir', previousLayout.dir)
+                    this.#container.scrollLeft = previousLayout.left
+                    this.#container.scrollTop = previousLayout.top
+                    this.#cachedSizes = this.#cachedVerticalPaginatedSizes = this.#cachedStart = null
+                    this.#sizesPromise = this.#viewSizePromise = null
+                    this.#invalidateVisibleRangeCache()
                 }
                 if (
                     Number.isInteger(previousIndexForRollback)
@@ -5812,7 +5886,8 @@ export class Paginator extends HTMLElement {
         let navigation = null
         try {
             this.#requireNavigationCurrent(navigationOwner, lifecycleGeneration)
-            if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select) {
+            if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select
+                && !navigationOwner?.endcap) {
                 return false
             }
             navigation = { willLoadNewIndex, index, currentIndex, anchorKind, select: !!select }
@@ -6019,6 +6094,8 @@ export class Paginator extends HTMLElement {
             id: ++this.#directNavigationSequence,
             lifecycleGeneration: this.#lifecycleGeneration,
             relocationID,
+            endcap: null,
+            endcapRelocation: null,
             predecessorSettled: previousOwner?.settled ?? Promise.resolve(),
             settled,
             resolveSettled,
@@ -6132,7 +6209,9 @@ export class Paginator extends HTMLElement {
             if (!Number.isInteger(resolved?.index) || !this.#canGoToIndex(resolved.index)) {
                 return false
             }
-            this.bookEndcap?.leave({ restoreFocus: false })
+            if (resolved.bookAction === true || options?.requireNavigationReceipt === true) {
+                if (this.bookEndcap?.visible) owner.endcap = this.bookEndcap
+            } else this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goTo(resolved, owner)
         } catch (error) {
             if (error instanceof PaginatorDirectNavigationCancelled) {
