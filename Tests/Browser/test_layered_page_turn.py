@@ -1535,6 +1535,59 @@ class LayeredPageTurnTests(unittest.TestCase):
         check('vertical-rl', 1)
         self.assertTrue(page.evaluate('paginator.atEnd()'))
 
+    def test_vertical_direction_keeps_captioned_figure_on_one_page(self):
+        def chapter(name):
+            # The image fits on page one but its caption would spill onto page two.
+            intro = ('<div style="block-size:180px;margin:0">図版と解説</div>'
+                     '<figure class="mnb-media-wrapper" style="break-inside:avoid;margin:0">'
+                     '<img width="140" style="display:block" alt="湖" src="data:image/svg+xml,'
+                     '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27400%27%20height=%27400%27%3E%3C/svg%3E"/>'
+                     '<figcaption>朝の湖のほとり</figcaption></figure>')
+            return (shell.prepared_chapter(name)
+                    .replace('<p>', '<div id="reader-content">' + intro + '<p>')
+                    .replace('</p>', '</p></div>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+        page.evaluate('paginator.next()')
+        page.evaluate("""async () => {
+            const doc = originalDocument
+            const frame = doc.defaultView.frameElement.getBoundingClientRect()
+            if ((await paginator.pageMetrics()).page !== 2) throw Error('Expected the second page')
+            for (const item of [doc.querySelector('figure img'), doc.querySelector('figcaption')]) {
+                const box = item.getBoundingClientRect()
+                if (!box.width || !box.height || box.left + frame.left < 0 || box.top + frame.top < 0
+                    || box.right + frame.left > innerWidth || box.bottom + frame.top > innerHeight)
+                    throw Error(item.localName + ' separated from its figure')
+            }
+        }""")
+
+    def test_writing_direction_keeps_publisher_limits_on_inline_images(self):
+        def chapter(name):
+            image = ('<img alt="晴れ" src="data:image/svg+xml,'
+                     '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27400%27%20height=%27400%27%3E%3C/svg%3E"/>')
+            icons = ''.join(image.replace('<img', '<img ' + rule) for rule in (
+                'style="max-width:1em"', 'style="max-height:1em"', 'class="weather"'))
+            return (shell.prepared_chapter(name).replace('</style>', '.weather{max-height:1em;max-width:1em}</style>')
+                    .replace('</p>', '天気予報' + icons + '</p>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+        for direction in ['vertical', 'horizontal', 'original', 'vertical']:
+            with self.subTest(direction=direction):
+                page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
+                sizes = page.evaluate("""() => Array.from(originalDocument.images, img => {
+                    const box = img.getBoundingClientRect()
+                    const em = parseFloat(getComputedStyle(img).fontSize)
+                    return [box.width / em, box.height / em]
+                })""")
+                self.assertEqual(len(sizes), 3)
+                for width, height in sizes:
+                    self.assertAlmostEqual(width, 1, delta=0.05)
+                    self.assertAlmostEqual(height, 1, delta=0.05)
+
     def test_vertical_illustration_leaves_room_for_text_below(self):
         def chapter(name):
             image = ('<figure><img width="245" alt="湖" src="data:image/svg+xml,'

@@ -1467,6 +1467,17 @@ class View {
             element.setAttribute('data-mnb-vertical-media-wrapper', '')
         };
         const media = doc?.body?.querySelectorAll?.('img, svg, video') || []
+        // Restore the publisher's limits before resolving stylesheet rules
+        // (including em-sized inline symbols) at the current font and viewport.
+        for (const el of media) {
+            const source = this.#sourceMediaLimits.get(el)
+            if (source) {
+                for (const rule of source) el.style.setProperty(...rule)
+            } else {
+                this.#sourceMediaLimits.set(el, ['max-height', 'max-width'].map(name =>
+                    [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]))
+            }
+        }
         const forcedVertical = vertical && !this.#isCacheWarmer
             && doc?.body?.dataset.mnbForcedWritingDirection === 'vertical'
             && !doc.body.classList.contains('reader-is-single-media-element-without-text')
@@ -1515,13 +1526,19 @@ class View {
                 }
             }
         }
+        const sizeLimit = (source, cap) => {
+            if (source === 'none' || source === cap) return cap
+            const limit = `min(${source}, ${cap})`
+            return CSS.supports('max-width', limit) ? limit : cap
+        }
+        const limits = new Map()
+        for (const el of media) {
+            const { maxWidth, maxHeight } = getComputedStyle(el)
+            limits.set(el, { maxWidth, maxHeight })
+        }
         for (const el of media) {
             imageCount += 1;
-            // Never treat a limit from the previous axis as publisher CSS.
-            if (!this.#sourceMediaLimits.has(el)) {
-                this.#sourceMediaLimits.set(el, { inlineMaxHeight: el.style.maxHeight, inlineMaxWidth: el.style.maxWidth })
-            }
-            const { inlineMaxHeight, inlineMaxWidth } = this.#sourceMediaLimits.get(el)
+            const { maxWidth, maxHeight } = limits.get(el)
             // Leave space for adjacent text on small vertical pages. Covers
             // and full-page artwork keep the entire page.
             const figure = el.closest('figure')
@@ -1531,15 +1548,10 @@ class View {
             const mediaWidth = inlineIllustration
                 ? Math.min(verticalMaxWidth, illustrationWidths.get(el) ?? numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
-            const sourceMaxHeight = inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px'
-                ? inlineMaxHeight : '100%'
-            const verticalMaxHeight = wrapIllustration
-                ? `min(${sourceMaxHeight}, ${illustrationHeight}px)` : sourceMaxHeight
+            const verticalMaxHeight = wrapIllustration ? `${illustrationHeight}px` : '100%'
             Object.assign(el.style, {
-                maxHeight: vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`,
-                maxWidth: vertical
-                    ? `${mediaWidth}px`
-                    : (inlineMaxWidth && inlineMaxWidth !== 'none' && inlineMaxWidth !== '0px' ? inlineMaxWidth : '100%'),
+                maxHeight: sizeLimit(maxHeight, vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`),
+                maxWidth: sizeLimit(maxWidth, vertical ? `${mediaWidth}px` : '100%'),
                 objectFit: 'contain',
                 pageBreakInside: vertical ? 'auto' : 'avoid',
                 breakInside: vertical ? 'auto' : 'avoid',
@@ -1551,7 +1563,10 @@ class View {
                 parentMediaCount = parent.querySelectorAll?.('img, svg, video')?.length ?? 0;
                 parentMediaCounts.set(parent, parentMediaCount);
             }
-            if (parent && parent !== doc.body && !hasSubstantiveDirectText(parent) && parentMediaCount === 1) {
+            // A figcaption is nested text. Keep the author's break rules
+            // instead of resetting this figure as an image-only wrapper.
+            if (parent && parent !== doc.body && !hasSubstantiveDirectText(parent) && parentMediaCount === 1
+                && !(parent === figure && figure.querySelector('figcaption'))) {
                 Object.assign(parent.style, {
                     pageBreakInside: vertical ? 'auto' : 'avoid',
                     breakInside: vertical ? 'auto' : 'avoid',
