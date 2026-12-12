@@ -61,6 +61,63 @@ test('status hydration follows appearance, visibility and subscription changes o
     }
 })
 
+test('late metadata replaces prepared segments and published lookup IDs for the same range', () => {
+    const { context, doc, reader, visibleRange } = fixture()
+    evaluateViewerDeclarations(context,
+        ['const segmentEntryIDsForMetadata =', 'const visibleSegmentPreparedEntrySignature ='],
+        ['const isEbookContentDocument =', 'const orderedSegmentNodesForDocument ='],
+        ['let visibleSegmentCollectionNodeID =', 'const shouldInvalidateVisibleSegmentGeometryForReason ='],
+        ['const buildVisiblePageLookupIndex =', 'const normalizedComputedWritingMode ='])
+    const cacheKey = vm.runInContext('visibleSegmentCollectionCacheKey', context)
+    const node = { id: 'word' }
+    let entry = 1
+    let collections = 0
+    Object.assign(context, {
+        requestNativeVisibleTrackedWordsPrime() {},
+        segmentIdentifierForNode: () => 'stable-word',
+        visibleLookupIndexNeedsSidecarRefresh: () => false,
+        collectVisibleSegmentNodesFromRange() {
+            collections += 1
+            return {
+                segmentMetadataBootstrap: { byID: new Map() },
+                visibleSegments: entry ? [{ node, sentenceIdentifier: 'sentence',
+                    segmentMetadata: { sid: 'stable-word', j: [entry] } }] : [],
+                segmentCandidateSource: entry ? 'range' : 'ebook-bounded-empty',
+            }
+        },
+    })
+    const collect = (prepareLookupIndex = true) => reader.visiblePageSegmentResult(doc, visibleRange,
+        'fixture', { hydrateStatuses: false, postLookupTargets: false, prepareLookupIndex })
+    const metadataKey = () => cacheKey(doc, visibleRange, null)
+    const geometryKey = () => cacheKey(doc, visibleRange, null, { includeSegmentMetadata: false })
+    const initialKey = metadataKey(), initialGeometry = geometryKey()
+    const initial = collect()
+    assert.equal(collect(), initial)
+    assert.equal(collections, 1)
+    assert.ok(doc.manabiVisiblePageLookupIndex.idsByEntryID.has('1'))
+    entry = 2
+    doc.manabiExternalSegmentSidecar = { signature: 'new', payload: {} }
+    assert.notEqual(metadataKey(), initialKey)
+    assert.equal(geometryKey(), initialGeometry)
+    const updated = collect(false)
+    assert.notEqual(updated, initial)
+    assert.equal(updated.visibleSegments[0].primaryEntryIDs[0], 2)
+    assert.equal(doc.manabiVisiblePageLookupIndex, null)
+    assert.equal(doc.defaultView.__manabiVisiblePageLookupIndex, null)
+    assert.equal(collect(), updated)
+    assert.equal(collections, 2)
+    assert.ok(doc.manabiVisiblePageLookupIndex.idsByEntryID.has('2'))
+    assert.equal(doc.manabiVisiblePageLookupIndex.idsByEntryID.has('1'), false)
+    entry = null
+    doc.manabiExternalSegmentSidecar = { signature: 'replacement', payload: {} }
+    assert.equal(collect().visibleSegments.length, 0, 'an empty collection cannot resurrect the previous sidecar')
+    assert.equal(doc.manabiVisiblePageLookupIndex.idsByEntryID.size, 0)
+    entry = 3
+    doc.location.href += '#changed'
+    assert.equal(collect().visibleSegments[0].primaryEntryIDs[0], 3)
+    assert.equal(collections, 4)
+})
+
 function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false } = {}) {
     const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = [], fractionSchedulers = []
     const userInputMarks = []
@@ -163,6 +220,9 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         requestAnimationFrame: () => 1,
         setTimeout: (callback, delay) => { const id = ++timerSequence; timers.set(id, { callback, delay }); return id },
     })
+    evaluateViewerDeclarations(context,
+        ['const manabiSegmentMetadataSidecarSnapshot =', 'const manabiSidecarNumberArray ='])
+    const documentKey = vm.runInContext('visibleSegmentDocumentKey', context)
     context.window = context
     context.addEventListener = lifecycle.addEventListener.bind(lifecycle)
     context.removeEventListener = lifecycle.removeEventListener.bind(lifecycle)
@@ -207,7 +267,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     const installPage = (sentence, isRead = false) => {
         const states = [state(sentence, isRead)]
         reader.visiblePageSegmentSnapshot = {
-            doc, visibleRange, generation: reader.visiblePageCollectionGeneration,
+            doc, documentKey: documentKey(doc), visibleRange, generation: reader.visiblePageCollectionGeneration,
             includeSegmentMetadata: true, includeClientRects: false,
             result: { signature: sentence, states, visibleSegments: [] },
         }

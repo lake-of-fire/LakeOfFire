@@ -345,6 +345,13 @@ const manabiSegmentMetadataSidecarSnapshot = (doc) => {
     return snapshot;
 };
 
+// A document can acquire its external sidecar after the first collection.
+// Geometry-only reveal probes must stay independent of metadata loading.
+const visibleSegmentDocumentKey = (doc, includeSegmentMetadata = true) => JSON.stringify([
+    doc?.location?.href || doc?.URL || '',
+    includeSegmentMetadata ? manabiSegmentMetadataSidecarSnapshot(doc).sidecarSignature : null,
+]);
+
 const manabiSidecarNumberArray = (value) => Array.isArray(value)
     ? value.filter(item => typeof item === 'number' && Number.isFinite(item))
     : [];
@@ -3260,6 +3267,7 @@ const visibleSegmentCollectionCacheKey = (doc, visibleRange, visibleBounds, {
 } = {}) => {
     const view = doc?.defaultView ?? null;
     return [
+        visibleSegmentDocumentKey(doc, includeSegmentMetadata),
         view?.__manabiVisibleSegmentCollectionGeneration ?? 0,
         view?.__manabiReaderRenderToken ?? '',
         includeClientRects ? 'rects' : 'bounds',
@@ -4390,6 +4398,7 @@ const buildVisiblePageLookupIndex = (doc, visibleSegmentsResult, reason = 'unspe
         indexSegmentNode(node, item, 'visible');
     }
     const index = {
+        documentKey: visibleSegmentDocumentKey(doc),
         byElementID,
         bySegmentIdentifier,
         idsByEntryID,
@@ -4776,6 +4785,7 @@ const visibleTrackingSignatureForResult = (doc, visibleSegmentsResult, extraPart
     const trackingEnabledForSignature = doc?.body?.dataset?.mnbTrackingEnabled === 'true'
         || (isEbookDoc && doc?.manabi_trackedWordsInitialized === true);
     return [
+        visibleSegmentDocumentKey(doc),
         visibleSegments
             .map((item) => item?.node?.id || item?.segmentIdentifier || item?.node?.getAttribute?.('id') || '')
             .join(','),
@@ -6822,13 +6832,8 @@ class Reader {
         this.#bindGlobal(window, 'manabiRefreshVisibleTrackingStatuses', async (reason = 'manual') => {
             const docs = this.#lookupContentWindows().map((view) => view.document).filter(isDocumentLike);
             for (const doc of docs) {
-                const snapshot = this.visiblePageSegmentSnapshot;
-                if (
-                    snapshot
-                    && snapshot.generation === this.visiblePageCollectionGeneration
-                    && snapshot.doc === doc
-                    && (snapshot.result?.visibleSegments?.length ?? 0) > 0
-                ) {
+                const snapshot = this.#currentVisiblePageSnapshot(doc);
+                if ((snapshot?.result?.visibleSegments?.length ?? 0) > 0) {
                     this.#restoreVisiblePageLookupIndex(
                         doc,
                         snapshot,
@@ -7299,9 +7304,7 @@ class Reader {
                 optimisticReadSegmentCount: this.optimisticReadSegmentIdentifiers.size,
             };
         }
-        const snapshotVisibleSegments = this.visiblePageSegmentSnapshot?.doc === doc
-            ? (this.visiblePageSegmentSnapshot?.result?.visibleSegments ?? [])
-            : [];
+        const snapshotVisibleSegments = this.#currentVisiblePageSnapshot(doc)?.result?.visibleSegments ?? [];
         const segmentNodes = snapshotVisibleSegments.length > 0
             ? snapshotVisibleSegments
                 .map((item) => item?.node ?? null)
@@ -8787,6 +8790,15 @@ class Reader {
         // paint. The deferred visible-target refresh finishes that work after reveal.
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
+    #currentVisiblePageSnapshot(doc, documentKey = null) {
+        const snapshot = this.visiblePageSegmentSnapshot;
+        if (!snapshot || snapshot.doc !== doc || snapshot.generation !== this.visiblePageCollectionGeneration) {
+            return null;
+        }
+        // Callers without a specific collection key need prepared metadata.
+        if (documentKey === null && !snapshot.includeSegmentMetadata) return null;
+        return snapshot.documentKey === (documentKey ?? visibleSegmentDocumentKey(doc)) ? snapshot : null;
+    }
     visiblePageSegmentResult(doc, visibleRange = null, reason = 'visible-page-segment-result', options = {}) {
         return this.#visiblePageSegmentResult(doc, visibleRange, reason, options);
     }
@@ -8817,10 +8829,18 @@ class Reader {
         if (doc?.defaultView) {
             doc.defaultView.__manabiVisibleSegmentCollectionGeneration = this.visiblePageCollectionGeneration;
         }
-        const snapshot = this.visiblePageSegmentSnapshot;
+        const documentKey = visibleSegmentDocumentKey(doc, includeSegmentMetadata);
+        const snapshot = this.#currentVisiblePageSnapshot(doc, documentKey);
+        // A tracking-only collection may defer rebuilding the index. Withdraw
+        // the old publication immediately so a lookup cannot use stale IDs.
+        const published = doc?.manabiVisiblePageLookupIndex;
+        if (includeSegmentMetadata && published && published.documentKey !== documentKey) {
+            doc.manabiVisiblePageLookupIndex = null;
+            if (doc.defaultView?.__manabiVisiblePageLookupIndex === published) {
+                doc.defaultView.__manabiVisiblePageLookupIndex = null;
+            }
+        }
         if (snapshot
-            && snapshot.generation === this.visiblePageCollectionGeneration
-            && snapshot.doc === doc
             && snapshot.visibleRange === collectionVisibleRange
             && snapshot.includeSegmentMetadata === includeSegmentMetadata
             && (snapshot.includeClientRects === effectiveIncludeClientRects || (snapshot.includeClientRects === true && effectiveIncludeClientRects === false))) {
@@ -8874,7 +8894,6 @@ class Reader {
             );
         if (isEmptyBroadEbookResult
             && snapshot
-            && snapshot.doc === doc
             && snapshot.includeSegmentMetadata === includeSegmentMetadata
             && (snapshot.result?.visibleSegments?.length ?? 0) > 0) {
             this.#restoreVisiblePageLookupIndex(doc, snapshot, `${reason}:preserved`, prepareLookupIndex, {
@@ -8891,6 +8910,7 @@ class Reader {
         this.visiblePageSegmentSnapshot = {
             generation: this.visiblePageCollectionGeneration,
             doc,
+            documentKey,
             visibleRange: collectionVisibleRange,
             includeClientRects: effectiveIncludeClientRects,
             includeSegmentMetadata,
@@ -12140,12 +12160,8 @@ class Reader {
             return;
         }
         const visibleRange = isDocumentLike(doc) ? this.#visibleRangeForDocument(doc) : null;
-        const visibleSnapshot = this.visiblePageSegmentSnapshot;
-        const visibleSegmentsResult = isDocumentLike(doc)
-            && visibleSnapshot
-            && visibleSnapshot.generation === this.visiblePageCollectionGeneration
-            && visibleSnapshot.doc === doc
-            && visibleSnapshot.visibleRange === visibleRange
+        const visibleSnapshot = isDocumentLike(doc) ? this.#currentVisiblePageSnapshot(doc) : null;
+        const visibleSegmentsResult = visibleSnapshot && visibleSnapshot.visibleRange === visibleRange
             ? visibleSnapshot.result
             : null;
         const visibleJapaneseTextState = getVisibleJapaneseTextStateForRenderer(
