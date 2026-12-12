@@ -190,6 +190,11 @@ export const compare = (a, b) => {
 const isTextNode = ({ nodeType }) => nodeType === 3 || nodeType === 4
 const isElementNode = ({ nodeType }) => nodeType === 1
 
+// The empty Japanese spacing marker only changes advance. Adjacent
+// text fragments must remain a single CFI text chunk across versions.
+const isLayoutMarker = node => node.localName?.toLowerCase() === 'reader-sentinel'
+    || (node.localName === 'mnb-kern' && !node.firstChild)
+
 // child nodes are organized such that the result is always
 //     [element, text, element, text, ..., element],
 // regardless of the actual structure in the document;
@@ -200,7 +205,7 @@ const indexChildNodes = (node, childNodes = node?.childNodes) => {
     const nodes = Array.from(childNodes)
     // "content other than element and character data is ignored"
     .filter(node =>
-            (isTextNode(node) || (isElementNode(node) && node.localName?.toLowerCase() !== 'reader-sentinel')))
+            (isTextNode(node) || (isElementNode(node) && !isLayoutMarker(node))))
     .reduce((arr, node) => {
         let last = arr[arr.length - 1]
         if (!last) arr.push(node)
@@ -237,9 +242,8 @@ const partsToNode = (node, parts) => {
     for (const { index: rawIndex } of parts) {
         let index = rawIndex
         let newNode = getNodeByIndex(node, index)
-        // skip over 'reader-sentinel' elements
-        while (Array.isArray(newNode) ? false :
-               newNode?.nodeType === 1 && newNode.localName?.toLowerCase() === 'reader-sentinel') {
+        // Skip over layout markers.
+        while (newNode?.nodeType === 1 && isLayoutMarker(newNode)) {
             // increment index and get the next node
             index++
             newNode = getNodeByIndex(node, index)
@@ -273,7 +277,7 @@ const nodeToParts = (node, offset) => {
     if (!node || !node.parentNode || node === node.ownerDocument?.documentElement || node.parentNode === node.ownerDocument) {
         return []
     }
-    if (node.nodeType === 1 && node.localName?.toLowerCase() === 'reader-sentinel') {
+    if (node.nodeType === 1 && isLayoutMarker(node)) {
         return nodeToParts(node.parentNode, offset);
     }
     const { parentNode, id } = node
