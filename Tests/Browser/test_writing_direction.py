@@ -122,7 +122,12 @@ class WritingDirectionTests(unittest.TestCase):
         page.evaluate("""() => {
             const d = originalDocument, f = d.defaultView.frameElement.getBoundingClientRect()
             window.readingPoint = d.caretRangeFromPoint(innerWidth / 2 - f.left, innerHeight / 2 - f.top)
-            readingPoint.setEnd(readingPoint.startContainer, readingPoint.startOffset + 1)
+            // WebKit can place the caret just after the paragraph's final glyph.
+            const text = readingPoint.startContainer
+            if (text.nodeType !== Node.TEXT_NODE || !text.length) throw Error('No visible text at the center')
+            const start = Math.min(readingPoint.startOffset, text.length - 1)
+            readingPoint.setStart(text, start)
+            readingPoint.setEnd(text, start + 1)
         }""")
         page.evaluate('setEbookViewerWritingDirection("horizontal")')
         self.assertEqual(check('horizontal-tb')[1], before[1])
@@ -176,6 +181,38 @@ class WritingDirectionTests(unittest.TestCase):
             return [paginator.displayedIndex, paginator.navigationInFlight, paginator.scrolled,
                 getComputedStyle(doc.querySelector('m-t')).writingMode]
         }"""), [1, False, False, 'vertical-rl'])
+
+    def test_vertical_illustration_leaves_room_for_text_below(self):
+        def chapter(name):
+            image = ('<figure><img width="245" alt="湖" src="data:image/svg+xml,'
+                     '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27400%27%20height=%27200%27%3E%3C/svg%3E"/></figure>')
+            prose = '<p>' + '遠くの山から湖の上へと霧が流れてきた。' * 20 + '</p>'
+            return shell.prepared_chapter(name).replace('</p>', '</p>' + image + prose)
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection':'vertical', 'readerFontSize':20})
+        for direction in ['vertical', 'horizontal', 'vertical', 'original']:
+            page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
+            if direction != 'vertical':
+                self.assertEqual(page.evaluate("getComputedStyle(originalDocument.querySelector('figure')).float"), 'none')
+                continue
+            page.evaluate('''() => {
+                const d = originalDocument
+                const img = d.querySelector('img').getBoundingClientRect()
+                const frame = d.defaultView.frameElement.getBoundingClientRect()
+                if (getComputedStyle(d.querySelector('figure')).breakInside !== 'avoid')
+                    throw Error('Illustration can split across pages')
+                if (img.top + frame.top < 0 || img.bottom + frame.top > innerHeight * .4
+                    || img.left + frame.left < 0 || img.right + frame.left > innerWidth || img.width < 80)
+                    throw Error('Illustration outside the opening page')
+                const range = d.createRange()
+                range.selectNodeContents(d.querySelector('figure + p'))
+                const lines = [...range.getClientRects()].filter(box =>
+                    box.left < img.right && box.right > img.left && box.top + frame.top < innerHeight)
+                if (!lines.length || lines.some(box => box.top < img.bottom + 8))
+                    throw Error('Missing or overlapping text under illustration')
+            }''')
 
     def test_duplicate_open_cannot_desynchronize_the_live_direction(self):
         page = self.open_reader(presentation={'writingDirection': 'horizontal'})

@@ -232,6 +232,16 @@ body.reader-vertical-writing:not(.reader-is-single-media-element-without-text) :
     page-break-inside: auto !important;
     -webkit-column-break-inside: auto !important;
 }
+/* In a tall vertical column, reserve the top of the column for a small
+   illustration. The following lines can continue below it. Short columns,
+   captions, covers and the publisher's original layout keep normal flow. */
+body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration] {
+    float: left !important;
+    margin: 0 0 1em .8em !important;
+    height: fit-content !important;
+    -webkit-column-break-inside: avoid !important;
+    break-inside: avoid !important;
+}
 body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     /*
        In vertical WebKit layout, line-height fixes the paragraph grid, but
