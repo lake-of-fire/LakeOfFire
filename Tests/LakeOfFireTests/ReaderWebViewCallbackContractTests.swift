@@ -716,6 +716,38 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         }
     }
 
+    func testDelayedRestoreAudioRequiresUninterruptedDocumentAndSelection() async throws {
+        for action in ["continue", "dismiss", "select", "replace"] {
+            let navigator = WebViewNavigator()
+            let media = ReaderMediaPlayerViewModel()
+            let url = try XCTUnwrap(URL(string: "https://example.invalid/delayed"))
+            let record = HistoryRecord()
+            record.url = url
+            record.updateCompoundKey()
+            record.autoOpenMediaPlayer = false
+            var state = WebViewState.empty
+            state.pageURL = url
+            var allowsPresentation = true
+            navigator.load(URLRequest(url: url))
+            media.requestRecordedAudioRestore(
+                attempt: UUID(), url: url, request: try XCTUnwrap(navigator.latestRequestReceipt),
+                allowsPresentation: { allowsPresentation }
+            )
+            media.beginCommittedPlaybackLoad(at: url, navigator: navigator)
+            try await media.onNavigationCommitted(content: record, newState: state)
+            XCTAssertFalse(media.isMediaPlayerPresented)
+            if action == "dismiss" { media.closePlaybackPresentation() }
+            if action == "select" { allowsPresentation = false }
+            if action == "replace" { media.beginCommittedPlaybackLoad(at: url, navigator: navigator) }
+
+            record.voiceAudioURLs.append(try XCTUnwrap(URL(string: "https://example.invalid/late.mp3")))
+            try await media.onNavigationCommitted(content: record, newState: state, startsNewDocument: false)
+            XCTAssertEqual(media.isMediaPlayerPresented, action == "continue", action)
+            XCTAssertNil(media.autoplayRequestToken)
+            XCTAssertFalse(media.isPlaying)
+        }
+    }
+
     func testStaleCommittedLoaderReceiptPreservesSameURLRetry() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let source = try XCTUnwrap(URL(string: "reader-file://file/load/local/retry.html"))

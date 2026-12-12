@@ -101,9 +101,12 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private let readAloudVoiceResolver: (String, String) -> AVSpeechSynthesisVoice?
     @Published public private(set) var currentContentLoadID = UUID()
     private var pendingRecordedRestore: (
-        attempt: UUID, url: URL, request: WebViewNavigator.NavigationDispatchReceipt
+        attempt: UUID, url: URL, request: WebViewNavigator.NavigationDispatchReceipt,
+        allowsPresentation: @MainActor () -> Bool
     )?
-    private var recordedRestoreLoadID: UUID?
+    private var committedRecordedRestore: (
+        loadID: UUID, revision: UInt64, allowsPresentation: @MainActor () -> Bool
+    )?
     private var automaticRefreshPlayback: (
         contentKey: String, loadID: UUID, intent: WebViewNavigator.IssuedNavigationIdentity,
         contentIsCurrent: @Sendable () -> Bool
@@ -348,10 +351,11 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     /// Only an accepted startup request can open controls without a stored
     /// auto-open preference. The selected record supplies audio at commit.
     public func requestRecordedAudioRestore(
-        attempt: UUID, url: URL, request: WebViewNavigator.NavigationDispatchReceipt
+        attempt: UUID, url: URL, request: WebViewNavigator.NavigationDispatchReceipt,
+        allowsPresentation: @escaping @MainActor () -> Bool = { true }
     ) {
         guard currentContentKey == nil, !isMediaPlayerPresented, !isPreparingReadAloud else { return }
-        pendingRecordedRestore = (attempt, url, request)
+        pendingRecordedRestore = (attempt, url, request, allowsPresentation)
     }
 
     public func cancelRecordedAudioRestore(attempt: UUID) {
@@ -371,8 +375,28 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         if let restore, restore.url.matchesReaderURL(url),
            navigator.latestRequestReceipt == restore.request,
            navigator.isCurrent(restore.request.issuedNavigationIdentity) {
-            recordedRestoreLoadID = currentContentLoadID
+            committedRecordedRestore = (currentContentLoadID, playbackInteractionRevision, restore.allowsPresentation)
         }
+    }
+
+    /// A loader may commit before the selected record supplies its audio.
+    /// Only the same uninterrupted reader and presentation may consume it.
+    private func handleCommittedRecordedRestore(_ urls: [URL], pageURL: URL) -> Bool {
+        guard let restore = committedRecordedRestore else { return false }
+        guard restore.loadID == currentContentLoadID, !pageURL.isNativeReaderView else {
+            committedRecordedRestore = nil
+            return false
+        }
+        guard !urls.isEmpty else { return true }
+        committedRecordedRestore = nil
+        if urls != audioURLs { audioURLs = urls }
+        // Publishing metadata can synchronously trigger a newer user decision.
+        // Consume this restore even then, so auto-open cannot override it.
+        if restore.loadID == currentContentLoadID, restore.revision == playbackInteractionRevision,
+           !isPreparingReadAloud, restore.allowsPresentation() {
+            transitionToRecordedAudioPresentation(reason: "initialRestore")
+        }
+        return true
     }
 
     @MainActor
@@ -384,6 +408,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let incomingContentKey = content.compoundKey
         let voiceAudioURLs = content.resolvedVoiceAudioURLs
         if !startsNewDocument, currentContentKey == incomingContentKey {
+            if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) { return }
             // Internal rendering stages may temporarily omit media metadata.
             if !voiceAudioURLs.isEmpty, voiceAudioURLs != audioURLs { audioURLs = voiceAudioURLs }
             return
@@ -391,13 +416,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         if currentContentKey != nil { invalidatePlaybackForDocumentLoad() }
         currentContentKey = incomingContentKey
         currentContentURL = content.url
-        let restoresRecordedAudio = recordedRestoreLoadID == currentContentLoadID
-        recordedRestoreLoadID = nil
-        if restoresRecordedAudio, !voiceAudioURLs.isEmpty, !newState.pageURL.isNativeReaderView {
-            audioURLs = voiceAudioURLs
-            transitionToRecordedAudioPresentation(reason: "initialRestore")
-            return
-        }
+        if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) { return }
         if !newState.pageURL.isNativeReaderView, newState.pageURL.host != nil, !newState.pageURL.isFileURL {
             if voiceAudioURLs != audioURLs {
                 audioURLs = voiceAudioURLs
@@ -501,6 +520,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func closePlaybackPresentation() {
+        pendingRecordedRestore = nil
+        committedRecordedRestore = nil
         if isPreparingReadAloud { cancelReadAloudPreparation() }
         cancelAutoplayRequest(reason: "closePlaybackPresentation")
         if playbackSource == .aiTextToSpeech {
@@ -798,7 +819,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     func invalidatePlaybackForDocumentLoad() {
         pendingRecordedRestore = nil
-        recordedRestoreLoadID = nil
+        committedRecordedRestore = nil
         automaticRefreshPlayback = nil
         playbackInteractionRevision &+= 1
         currentContentLoadID = UUID()
