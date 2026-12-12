@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CryptoKit
 import SwiftUI
 import Combine
@@ -167,10 +168,16 @@ public class ReaderFileManager: ObservableObject {
         let cloudDrive: CloudDrive?
         let initializationIdentifier: UUID?
         let realmConfiguration: Realm.Configuration
+        let storageAdmission: RealmStorageAdmission
+
+        var ownsStorage: Bool {
+            storageAdmission.matchesCurrentStorageIdentity {
+                RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+            }
+        }
 
         var queueScope: String {
-            let realm = realmConfiguration.inMemoryIdentifier.map { "memory:\($0)" }
-                ?? "file:\(realmConfiguration.fileURL?.standardizedFileURL.absoluteString ?? "")"
+            let realm = storageAdmission.scopeIdentity
             return "\(realm)|\(localDrive.map { String(describing: ObjectIdentifier($0)) } ?? "nil")"
                 + "|\(cloudDrive.map { String(describing: ObjectIdentifier($0)) } ?? "nil")"
                 + "|\(initializationIdentifier?.uuidString ?? "nil")"
@@ -620,11 +627,17 @@ public class ReaderFileManager: ObservableObject {
     
     typealias DeleteStatusLoader = @MainActor (URL) async throws -> CloudDriveSyncStatus
 
-    private struct DeletionPayloadIdentity: Equatable {
-        let device: UInt64
-        let inode: UInt64
-        let createdAt: Date?
+    private struct DeletionEntryRevision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: time_t
+        let modifiedNanoseconds: Int
+        let changedSeconds: time_t
+        let changedNanoseconds: Int
     }
+
+    private typealias DeletionPayloadIdentity = [Data: DeletionEntryRevision]
 
     @RealmBackgroundActor
     public func delete(readerFileURL contentURL: URL) async throws {
@@ -647,12 +660,6 @@ public class ReaderFileManager: ObservableObject {
         // Capture the drive and Realm before the first availability handoff.
         // A storage replacement can revoke both parts of the operation.
         let selection = captureSelection(realmConfiguration: resolvedHistoryRealmConfiguration)
-        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: selection.realmConfiguration)
-        func validateStorage() throws {
-            guard admission.matchesCurrentStorageIdentity({
-                RealmBackgroundActor.shared.realmCacheKey(for: selection.realmConfiguration)
-            }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
-        }
         guard let readerBackingURL = canonicalReaderBackingURL(for: contentURL) else {
             throw ReaderFileDeleteError.removeFailed()
         }
@@ -660,7 +667,10 @@ public class ReaderFileManager: ObservableObject {
         let drive = pathContext.storageLocation == .local
             ? selection.localDrive : selection.cloudDrive
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
-        let selectedPayload = try pathContext.activeRootURL.flatMap { try Self.deletionPayloadIdentity(at: $0) }
+        let isCloud = pathContext.storageLocation == .icloud
+        let selectedPayload = try pathContext.activeRootURL.flatMap {
+            try deletionPayloadIdentity(at: $0, isCloud: isCloud)
+        }
         let status: CloudDriveSyncStatus
         do {
             status = try await statusLoader(readerBackingURL)
@@ -697,10 +707,9 @@ public class ReaderFileManager: ObservableObject {
 
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
         let realm = try await RealmBackgroundActor.shared.cachedRealm(
-            for: selection.realmConfiguration, storageAdmission: admission
+            for: selection.realmConfiguration, storageAdmission: selection.storageAdmission
         )
         try await realm.asyncWritePreservingOwnership {
-            try validateStorage()
             try validateDeletionSelection(pathContext, drive: drive, selection: selection)
             if let removal {
                 do {
@@ -708,16 +717,16 @@ public class ReaderFileManager: ObservableObject {
                         at: pathContext.relativePath, isDirectory: removal.isDirectory
                     ) {
                         try beforeRemovalAdmission?()
-                        try validateStorage()
                         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
                         try Self.validateContainedPath(pathContext.relativePath, within: removal.drive.rootDirectory)
-                        guard try Self.deletionPayloadIdentity(at: removal.url) == removal.identity else {
+                        try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
+                        // The journal write is still reversible. Check the payload last,
+                        // including changes that arrived while constructing tombstones.
+                        guard try deletionPayloadIdentity(at: removal.url, isCloud: isCloud) == removal.identity else {
                             throw ReaderFileDeleteError.removeFailed(
                                 underlyingDescription: "The file at the selected path changed. Refresh the library before retrying."
                             )
                         }
-                        try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
-                        try validateStorage()
                         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
                     }
                 } catch is CancellationError {
@@ -743,7 +752,6 @@ public class ReaderFileManager: ObservableObject {
                     )
                 }
                 try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
-                try validateStorage()
                 try validateDeletionSelection(pathContext, drive: drive, selection: selection)
             }
         }
@@ -778,6 +786,7 @@ public class ReaderFileManager: ObservableObject {
         deletionDriveIsCurrent(context, drive: drive)
             && initializationID == selection.initializationIdentifier
             && Self.sameHistoryRealm(resolvedHistoryRealmConfiguration, selection.realmConfiguration)
+            && selection.ownsStorage
     }
 
     private func validateDeletionSelection(
@@ -1115,9 +1124,11 @@ public class ReaderFileManager: ObservableObject {
     }
     
     private func captureSelection(realmConfiguration: Realm.Configuration) -> MetadataRefreshSelection {
-        stateLock.withLock {
+        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
+        return stateLock.withLock {
             MetadataRefreshSelection(localDrive: _localDrive, cloudDrive: _cloudDrive,
-                initializationIdentifier: _initializationID, realmConfiguration: realmConfiguration)
+                initializationIdentifier: _initializationID, realmConfiguration: realmConfiguration,
+                storageAdmission: admission)
         }
     }
 
@@ -1131,6 +1142,13 @@ public class ReaderFileManager: ObservableObject {
     }
 
     private func validateMetadataRefreshSelection(_ selection: MetadataRefreshSelection) throws {
+        try validateRefreshDrivesAndConfiguration(selection)
+        guard selection.ownsStorage else { throw CancellationError() }
+    }
+
+    // Inside synchronous loops the enclosing operation checks the physical
+    // Realm before and after the batch. Avoid a filesystem lookup per row.
+    private func validateRefreshDrivesAndConfiguration(_ selection: MetadataRefreshSelection) throws {
         try Task.checkCancellation()
         guard localDrive === selection.localDrive, cloudDrive === selection.cloudDrive,
               initializationID == selection.initializationIdentifier,
@@ -1174,7 +1192,7 @@ public class ReaderFileManager: ObservableObject {
             throw ReaderFileManagerError.incompleteMetadataScan
         }
         guard let references = try await makeContentFileReferences(
-            for: scan.contentFileIDs, realmConfiguration: selection.realmConfiguration,
+            for: scan.contentFileIDs, selection: selection,
             requireComplete: true
         ) else { throw ReaderFileManagerError.incompleteMetadataScan }
         try validateMetadataRefreshSelection(selection)
@@ -1252,7 +1270,7 @@ public class ReaderFileManager: ObservableObject {
             let candidates: [InventoryCandidate] = try await {
                 @RealmBackgroundActor in
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                    for: realmConfiguration
+                    for: realmConfiguration, storageAdmission: selection.storageAdmission
                 )
                 let results = realm.objects(ContentFile.self).where {
                     !$0.isDeleted
@@ -1312,7 +1330,7 @@ public class ReaderFileManager: ObservableObject {
             let activeIDs: [String] = try await {
                 @RealmBackgroundActor in
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                    for: realmConfiguration
+                    for: realmConfiguration, storageAdmission: selection.storageAdmission
                 )
                 try await realm.asyncWritePreservingOwnership {
                     try self.validateMetadataRefreshSelection(selection)
@@ -1411,8 +1429,7 @@ public class ReaderFileManager: ObservableObject {
         )
         try self.validateMetadataRefreshSelection(selection)
         let references = try await makeContentFileReferences(
-            for: scan.contentFileIDs,
-            realmConfiguration: realmConfiguration
+            for: scan.contentFileIDs, selection: selection
         )
         try self.validateMetadataRefreshSelection(selection)
         return references
@@ -1494,7 +1511,7 @@ public class ReaderFileManager: ObservableObject {
             }
             try self.validateMetadataRefreshSelection(selection)
             for url in urls {
-                try self.validateMetadataRefreshSelection(selection)
+                try self.validateRefreshDrivesAndConfiguration(selection)
                 var tryRelativePath = RootRelativePath(path: url.relativePath)
                 if let relativePath, !relativePath.path.isEmpty {
                     tryRelativePath.path = relativePath.path + "/" + tryRelativePath.path
@@ -1619,14 +1636,14 @@ public class ReaderFileManager: ObservableObject {
                 var updatedFiles = [ContentFile]()
                 var metadataScan = MetadataScanResult()
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                    for: realmConfiguration
+                    for: realmConfiguration, storageAdmission: selection.storageAdmission
                 )
 
                 let processingStartedAt = Date()
                 try await realm.asyncWritePreservingOwnership {
                     try self.validateMetadataRefreshSelection(selection)
                     for (readerFileURL, relativePath, drive) in filesToUpdate {
-                        try self.validateMetadataRefreshSelection(selection)
+                        try self.validateRefreshDrivesAndConfiguration(selection)
                         // Enumeration and URL mapping can suspend before this
                         // independent write. An old path is not evidence that
                         // a deleted payload still exists: do not create/revive
@@ -1706,12 +1723,12 @@ public class ReaderFileManager: ObservableObject {
     @RealmBackgroundActor
     private func makeContentFileReferences(
         for contentFileIDs: [String]?,
-        realmConfiguration: Realm.Configuration,
+        selection: MetadataRefreshSelection,
         requireComplete: Bool = false
     ) async throws -> [ThreadSafeReference<ContentFile>]? {
         guard let contentFileIDs else { return nil }
         let realm = try await RealmBackgroundActor.shared.cachedRealm(
-            for: realmConfiguration
+            for: selection.realmConfiguration, storageAdmission: selection.storageAdmission
         )
         let files = contentFileIDs.compactMap {
             realm.object(ofType: ContentFile.self, forPrimaryKey: $0)
@@ -2167,7 +2184,7 @@ public class ReaderFileManager: ObservableObject {
 
         // Missing/downloading components dominate transfer activity. Only a fully
         // readable package may be reported as uploading to read consumers.
-        if hasDownloadingPayload {
+        if hasDownloadingPayload && missingPayloadURLs.isEmpty {
             return ReaderBackingAvailability(status: .downloading, localURL: activeRootURL, requestedDownload: false)
         }
 
@@ -2189,6 +2206,8 @@ public class ReaderFileManager: ObservableObject {
         }
 
         if !missingPayloadURLs.isEmpty {
+            // A transfer elsewhere in a package cannot make an evicted
+            // component eligible for recursive deletion.
             return ReaderBackingAvailability(status: .cloudOnly, localURL: activeRootURL, requestedDownload: false)
         }
 
@@ -2217,14 +2236,14 @@ public class ReaderFileManager: ObservableObject {
         }
         try Task.checkCancellation()
         let name = url.lastPathComponent
-        let isICloudPlaceholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
+        if name.hasPrefix(".") && name.hasSuffix(".icloud") { return .notLocal }
         guard let values = try? url.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemIsDownloadingKey,
             .ubiquitousItemIsUploadingKey,
             .ubiquitousItemDownloadingStatusKey,
         ]) else {
-            return isICloudPlaceholder ? .notLocal : .current
+            return .current
         }
         if values.isUbiquitousItem == true {
             if values.ubiquitousItemIsUploading == true {
@@ -2233,12 +2252,12 @@ public class ReaderFileManager: ObservableObject {
             if values.ubiquitousItemIsDownloading == true {
                 return .downloading
             }
-            if values.ubiquitousItemDownloadingStatus == .current && !isICloudPlaceholder {
+            if values.ubiquitousItemDownloadingStatus == .current {
                 return .current
             }
             return .notLocal
         }
-        return isICloudPlaceholder ? .notLocal : .current
+        return .current
     }
 
     private static func requiredPayloadURLs(at rootURL: URL) throws -> [URL] {
@@ -2318,18 +2337,51 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
-    private static func deletionPayloadIdentity(at url: URL) throws -> DeletionPayloadIdentity? {
-        guard let attributes = try fileSystemAttributes(at: url) else { return nil }
-        guard let device = attributes[.systemNumber] as? NSNumber,
-              let inode = attributes[.systemFileNumber] as? NSNumber else {
-            throw ReaderFileDeleteError.removeFailed(
-                underlyingDescription: "The selected file’s identity could not be verified."
+    // A directory inode alone cannot identify an EPUB revision. Snapshot
+    // metadata for every item that recursive removal would consume, including
+    // hidden files, without opening book contents or following symbolic links.
+    private func deletionPayloadIdentity(at root: URL, isCloud: Bool) throws -> DeletionPayloadIdentity? {
+        var revisions = DeletionPayloadIdentity()
+        var pending = [root]
+        while let url = pending.popLast() {
+            try Task.checkCancellation()
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                let code = errno
+                if code == ENOENT && revisions.isEmpty { return nil }
+                throw ReaderFileDeleteError.removeFailed(
+                    underlyingDescription: "The selected file’s contents could not be verified."
+                )
+            }
+            let kind = info.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFDIR else {
+                throw ReaderFileDeleteError.removeFailed(
+                    underlyingDescription: "The selection contains an unsupported file or link."
+                )
+            }
+            if isCloud {
+                let name = url.lastPathComponent
+                if name.hasPrefix(".") && name.hasSuffix(".icloud") {
+                    throw ReaderFileDeleteError.blockedCloudOnly
+                }
+                if kind == S_IFREG, try payloadStateProvider(url) == .notLocal {
+                    throw ReaderFileDeleteError.blockedCloudOnly
+                }
+            }
+            revisions[Data(url.path.utf8)] = DeletionEntryRevision(
+                device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                changedSeconds: info.st_ctimespec.tv_sec, changedNanoseconds: info.st_ctimespec.tv_nsec
             )
+            if kind == S_IFDIR {
+                // Propagate enumeration failures. An incomplete listing cannot
+                // establish that all package members are still local and unchanged.
+                pending += try FileManager.default.contentsOfDirectory(
+                    at: url, includingPropertiesForKeys: nil, options: []
+                )
+            }
         }
-        return DeletionPayloadIdentity(
-            device: device.uint64Value, inode: inode.uint64Value,
-            createdAt: attributes[.creationDate] as? Date
-        )
+        return revisions
     }
 
     private static func fileSystemEntryExists(at url: URL) throws -> Bool {

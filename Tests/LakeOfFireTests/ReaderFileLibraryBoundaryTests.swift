@@ -802,6 +802,56 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
+    func testDownloadingChapterDoesNotAuthorizeDeletingCloudOnlySibling() async throws {
+        let manager = ReaderFileManager(payloadStateProvider: { url in
+            url.lastPathComponent == "downloading.xhtml" ? .downloading : .notLocal
+        })
+        try await withFixture(manager: manager) { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            let chapter = root.appendingPathComponent("book.epub/OPS/downloading.xhtml")
+            let sibling = root.appendingPathComponent("book.epub/OPS/evicted.xhtml")
+            try self.write("transfer", to: chapter)
+            try self.write("unavailable", to: sibling)
+            manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/book.epub"))
+            let status = try await manager.cloudDriveSyncStatus(forReaderBackingURL: url)
+            XCTAssertEqual(status, .cloudOnly)
+            do {
+                try await manager.delete(readerFileURL: url, statusLoader: { _ in .downloading })
+                XCTFail("Even a stale transfer status must not admit an incomplete package")
+            } catch ReaderFileDeleteError.blockedCloudOnly { }
+            XCTAssertEqual(try Data(contentsOf: chapter), Data("transfer".utf8))
+            XCTAssertEqual(try Data(contentsOf: sibling), Data("unavailable".utf8))
+        }
+    }
+
+    func testPlaceholderAppearingDuringRemovalOverridesUploadingState() async throws {
+        let manager = ReaderFileManager(payloadStateProvider: { _ in .uploading })
+        try await withFixture(manager: manager) { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            let chapter = root.appendingPathComponent("book.epub/OPS/chapter.xhtml")
+            let placeholder = root.appendingPathComponent("book.epub/OPS/.cover.jpg.icloud")
+            try self.write("chapter", to: chapter)
+            manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/book.epub"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await manager.delete(readerFileURL: row.url, statusLoader: { _ in .uploading },
+                    beforeRemovalAdmission: { try Data("evicted".utf8).write(to: placeholder) })
+                XCTFail("A late placeholder must prevent removal and roll back the tombstone")
+            } catch ReaderFileDeleteError.blockedCloudOnly { }
+            XCTAssertEqual(try Data(contentsOf: chapter), Data("chapter".utf8))
+            XCTAssertEqual(try Data(contentsOf: placeholder), Data("evicted".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
     func testCloudPlaceholderProtectsMissingChildOnRefreshAndExplicitRetry() async throws {
         try await withFixture { f in
             let root = f.root.appendingPathComponent("cloud", isDirectory: true)
@@ -1114,6 +1164,58 @@ extension ReaderFileLibraryBoundaryTests {
                            "Neither discovered metadata nor old orphan tombstones may commit")
             XCTAssertFalse(orphan.isDeleted)
             XCTAssertEqual(f.manager.files?.map(\.compoundKey), [replacement.compoundKey])
+        }
+    }
+
+    func testInventoryRejectsRestoredCopyAtSameRealmPath() async throws {
+        let enumeration = LibraryBoundaryEnumeration()
+        let manager = ReaderFileManager(payloadStateProvider: { _ in .current },
+            directoryContentsProvider: { try await enumeration.read($0) })
+        try await withFixture(manager: manager) { f in
+            let live = f.root.appendingPathComponent("live", isDirectory: true)
+            let restored = f.root.appendingPathComponent("restored", isDirectory: true)
+            let previous = f.root.appendingPathComponent("previous", isDirectory: true)
+            for directory in [live, restored] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let configuration = Realm.Configuration(
+                fileURL: live.appendingPathComponent("index.realm"),
+                objectTypes: [ContentFile.self, ContentPackageFile.self, BigSyncPendingMutation.self]
+            )
+            installFileLibraryJournalIdentity(for: configuration)
+            let before = try autoreleasepool {
+                let realm = try Realm(configuration: configuration)
+                let row = ContentFile()
+                row.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/orphan.txt"))
+                row.updateCompoundKey()
+                try realm.write {
+                    realm.add(row)
+                    try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }
+                try realm.writeCopy(toFile: restored.appendingPathComponent("index.realm"))
+                return self.refreshStorageSnapshot(realm)
+            }
+            manager.historyRealmConfigurationOverride = configuration
+            let scan = Task { @MainActor in try await manager.refreshAllFilesMetadata(force: true) }
+            await enumeration.entered.wait()
+            do {
+                // Release the background handle before swapping the complete
+                // store. A restored copy has the same keys, dates and URLs.
+                await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+                try FileManager.default.moveItem(at: live, to: previous)
+                try FileManager.default.moveItem(at: restored, to: live)
+                await enumeration.release.open()
+                try await self.requireStaleRefreshCancellation(scan)
+                let replacement = try await Realm(configuration: configuration, actor: MainActor.shared)
+                XCTAssertEqual(self.refreshStorageSnapshot(replacement), before)
+                XCTAssertNil(manager.files)
+            } catch {
+                await enumeration.release.open()
+                _ = try? await scan.value
+                await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+                throw error
+            }
+            await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
         }
     }
 
@@ -1828,6 +1930,35 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertEqual(try Data(contentsOf: originalPayload), Data("original bytes".utf8))
             XCTAssertEqual(try Data(contentsOf: targetPayload), Data("replacement bytes".utf8))
             XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testDeleteRejectsInPlaceEditAndNestedChapterReplacement() async throws {
+        for isBook in [false, true] {
+            try await withFixture { f in
+                let name = isBook ? "delete.epub" : "delete.txt"
+                let root = f.library.appendingPathComponent(name, isDirectory: isBook)
+                let file = isBook ? root.appendingPathComponent("OPS/chapter.xhtml") : root
+                try self.write("original", to: file)
+                let record = try self.indexedDeletionRecord(f, name: name)
+                let before = self.refreshStorageSnapshot(f.realm)
+                do {
+                    try await f.manager.delete(readerFileURL: record.url, statusLoader: { _ in .localOnly },
+                        beforeRemovalAdmission: {
+                            if isBook {
+                                try Data("new chapter".utf8).write(to: file, options: .atomic)
+                            } else {
+                                let handle = try FileHandle(forWritingTo: file)
+                                defer { try? handle.close() }
+                                try handle.write(contentsOf: Data("changed in place".utf8))
+                            }
+                        })
+                    XCTFail("A stable root does not authorize deleting a changed payload")
+                } catch ReaderFileDeleteError.removeFailed { }
+                let expected = isBook ? "new chapter" : "changed in place"
+                XCTAssertEqual(try Data(contentsOf: file), Data(expected.utf8))
+                XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            }
         }
     }
 
