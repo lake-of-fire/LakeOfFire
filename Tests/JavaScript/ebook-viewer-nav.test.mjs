@@ -85,6 +85,53 @@ test('late refusal of an already confirmed jump cannot cancel its successor', as
     assert.equal(hud.relocateStacks.back.length, 1)
 })
 
+test('history can revisit a page after a temporary collapse to a single page', async () => {
+    const hud = historyHUD(async () => true)
+    const saved = { sectionIndex: 0, localSectionIndex: 2, rendererTotal: 5 }
+    hud.relocateStacks.back.push(saved)
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 1 }
+    await hud.handleRelocate({ sectionIndex: 0, reason: 'anchor' })
+    assert.equal(hud._relocateButtonEnabled('back'), false)
+    assert.deepEqual(hud.relocateStacks.back, [saved])
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 5 }
+    await hud.handleRelocate({ sectionIndex: 0, reason: 'anchor' })
+    assert.equal(hud._relocateButtonEnabled('back'), true)
+})
+
+test('repagination preserves a one-page chapter’s precise CFI destination', () => {
+    const hud = historyHUD()
+    hud.currentLocationDescriptor = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 4 }
+    const saved = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 1, cfi: 'epubcfi(/6/2!/4/2/1:5)' }
+    hud.relocateStacks.back.push(saved)
+    assert.equal(hud._relocateButtonEnabled('back'), true)
+    saved.cfi = null
+    assert.equal(hud._relocateButtonEnabled('back'), false)
+})
+
+test('a confirmed jump preserves collapsed destinations in traversal order after reflow', async () => {
+    const hud = historyHUD(async () => true)
+    const earlier = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 1 }
+    const first = { sectionIndex: 1, localSectionIndex: 1, rendererTotal: 5 }
+    const second = { ...first, localSectionIndex: 3 }
+    hud.relocateStacks.back.push(earlier, first, second)
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 1 }
+    await hud.handleRelocate({ sectionIndex: 1, reason: 'anchor' })
+
+    const jump = async (direction, section, local, total) => {
+        assert.equal(await hud._handleRelocateJump(direction), true)
+        const pending = hud.pendingRelocateJump
+        assert.equal(pending.targetDescriptor.sectionIndex, section)
+        assert.equal(pending.targetDescriptor.localSectionIndex, local)
+        hud.rendererPageSnapshot = { scrolled: false, current: local + 1, total }
+        await hud.handleRelocate({ sectionIndex: section, reason: 'navigation',
+            relocationID: pending.relocationID })
+    }
+    await jump('back', 0, 0, 1)
+    // Return to the original layout before revisiting the saved pages.
+    await jump('forward', 1, 1, 5)
+    await jump('forward', 1, 3, 5)
+})
+
 for (const direction of ['back', 'forward']) {
     test(`${direction} skips the displayed page only on a confirmed jump`, async () => {
         const hud = historyHUD(async () => false)
