@@ -5683,7 +5683,12 @@ export class Paginator extends HTMLElement {
             verticalRTL: this.#verticalRTL,
             rtl: this.#rtl,
             topVerticalClass: this.#top?.classList?.contains?.('vertical') === true,
-            topDir: this.#top?.getAttribute?.('dir') ?? null,
+            verticalGrid: this.#top?.classList?.contains?.('mnb-vertical-paginated') === true,
+            hostDir: this.getAttribute('dir'),
+            topMargin: this.#topMargin,
+            bottomMargin: this.#bottomMargin,
+            renderSize: this.#lastRenderContainerSize,
+            typographySignature: this.#lastTypographyRenderSignature,
         }
         let stagedView = null
         let visibleCommitCompleted = false
@@ -6217,13 +6222,22 @@ export class Paginator extends HTMLElement {
                     this.#verticalRTL = previousDirectionForRollback.verticalRTL
                     this.#rtl = previousDirectionForRollback.rtl
                     this.#top?.classList?.toggle?.('vertical', previousDirectionForRollback.topVerticalClass)
-                    if (previousDirectionForRollback.topDir != null) {
-                        this.#top?.setAttribute?.('dir', previousDirectionForRollback.topDir)
+                    // Restore the grid and host direction first. Otherwise the
+                    // destination's scroll axis or RTL sign can clamp the saved offset.
+                    this.#top?.classList?.toggle?.('mnb-vertical-paginated', previousDirectionForRollback.verticalGrid)
+                    if (previousDirectionForRollback.hostDir != null) {
+                        this.setAttribute('dir', previousDirectionForRollback.hostDir)
                     } else {
-                        this.#top?.removeAttribute?.('dir')
+                        this.removeAttribute('dir')
                     }
+                    this.#topMargin = previousDirectionForRollback.topMargin
+                    this.#bottomMargin = previousDirectionForRollback.bottomMargin
+                    this.#lastRenderContainerSize = previousDirectionForRollback.renderSize
+                    this.#lastTypographyRenderSignature = previousDirectionForRollback.typographySignature
                 }
                 if (previousContainerScroll && this.#container) {
+                    this.#cachedSizes = this.#cachedVerticalPaginatedSizes = null
+                    this.#sizesPromise = this.#viewSizePromise = null
                     this.#container.scrollLeft = previousContainerScroll.left
                     this.#container.scrollTop = previousContainerScroll.top
                     this.#cachedStart = null

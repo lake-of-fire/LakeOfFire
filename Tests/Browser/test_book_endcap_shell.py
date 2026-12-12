@@ -1263,6 +1263,54 @@ class BookEndcapShellTests(unittest.TestCase):
             return index === 0 && page === pages - 2
         }'''))
 
+    def test_failed_chapter_jump_restores_both_text_directions(self):
+        self.check_failed_direction_change('direction: rtl')
+
+    def test_failed_chapter_jump_restores_vertical_pagination(self):
+        self.check_failed_direction_change('writing-mode: vertical-rl')
+
+    def check_failed_direction_change(self, second_style):
+        def chapter(name):
+            paragraphs = '<p>読みます。</p>' * 120
+            content = paragraphs + '<p id="middle">中間です。</p>' + paragraphs
+            src = prepared_chapter(name).replace('</body>', content + '</body>')
+            if name == 'two' and second_style == 'direction: rtl':
+                return src.replace('<html ', '<html dir="rtl" ')
+            style = second_style if name == 'two' else 'writing-mode: horizontal-tb'
+            return src.replace('</style>', f'html,body {{ {style} !important }}</style>')
+
+        page = self.open_spine_fixture(chapter_factory=chapter)
+        page.evaluate('reader.closeSideBar()')
+        for index, (source, target) in enumerate([('one', 'two'), ('two', 'one')]):
+            self.assertTrue(page.evaluate('href => manabiGoToReaderHref(href)', f'OPS/{source}.xhtml#middle'))
+            wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.sectionIndex === {index} && reader.navHUD.rendererTextPage > 1')
+            result = page.evaluate('''async href => {
+                const renderer = reader.view.renderer
+                const root = renderer.getContents()[0].doc.defaultView.frameElement.getRootNode()
+                const container = root.getElementById('container')
+                const snapshot = async () => {
+                    const metrics = await renderer.pageMetrics()
+                    return {
+                        dir: renderer.dir, vertical: metrics.vertical,
+                        verticalGrid: root.getElementById('top').classList.contains('mnb-vertical-paginated'),
+                        left: container.scrollLeft, top: container.scrollTop,
+                        index: metrics.index, page: metrics.page, label: reader.navHUD.rendererTextPage,
+                    }
+                }
+                const before = await snapshot()
+                const accepted = await manabiGoToReaderHref(href)
+                return { before, accepted, after: await snapshot() }
+            }''', f'OPS/{target}.xhtml#mnb-segment-metadata')
+            self.assertFalse(result['accepted'])
+            before = result['before']
+            self.assertEqual(before['dir'], 'rtl' if index and second_style == 'direction: rtl' else 'ltr')
+            self.assertEqual(before['vertical'], bool(index and second_style == 'writing-mode: vertical-rl'))
+            self.assertEqual(result['after'], before)
+            self.assertTrue(page.evaluate('reader.view.next()'))
+            self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'] + 1)
+            self.assertTrue(page.evaluate('reader.view.prev()'))
+            self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'])
+
     def test_hidden_fragment_preserves_current_chapter_and_history(self):
         page = self.open_toc_fixture(long_chapters=True)
         page.evaluate('reader.closeSideBar()')
