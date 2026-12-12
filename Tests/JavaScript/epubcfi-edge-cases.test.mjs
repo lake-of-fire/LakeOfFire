@@ -67,6 +67,21 @@ test('epubcfi.toRange skips reader-sentinel without mutating const index', () =>
     assert.equal(range.startOffset, 2)
 })
 
+test('Japanese spacing markers preserve text offsets and subsequent element CFIs', () => {
+    const left = makeNode({ nodeType: 3, nodeValue: '朝。' })
+    const right = makeNode({ nodeType: 3, nodeValue: '」次の朝' })
+    const marker = makeNode({ nodeType: 1, localName: 'mnb-kern' })
+    const word = makeNode({ nodeType: 1, localName: 'm-m' })
+    const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [left, marker, right, word] })
+    const doc = makeDocument([p])
+    const saved = 'epubcfi(/2/2/1:3)'
+    const range = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(range.startContainer, right)
+    assert.equal(range.startOffset, 1)
+    assert.equal(CFI.fromRange({ ...range, collapsed: true }), saved)
+    assert.equal(CFI.toRange(doc, CFI.parse('epubcfi(/2/2/2)')).startContainer, word)
+})
+
 test('epubcfi.toRange clamps overflowing text offset instead of throwing', () => {
     const text = makeNode({ nodeType: 3, nodeValue: '猫' })
     const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })

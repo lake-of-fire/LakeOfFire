@@ -11,6 +11,11 @@ body:lang(ja),
     word-break: normal;
     overflow-wrap: normal;
 }
+@supports not (text-spacing-trim: normal) {
+    mnb-kern:empty {
+        margin-inline-end: -.5em;
+    }
+}
 /* https://github.com/whatwg/html/issues/5426 */
 @media (prefers-color-scheme: dark) {
     a:link {
