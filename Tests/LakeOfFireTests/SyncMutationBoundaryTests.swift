@@ -35,7 +35,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let timestamp = Date(timeIntervalSinceReferenceDate: 50_000)
 
         try realm.write {
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -69,7 +69,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         try realm.write {
             realm.add(first)
             realm.add(duplicate)
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -84,7 +84,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         )
 
         try realm.write {
-            Feed.setFollowingStatusForFeedGroup(
+            try Feed.setFollowingStatusForFeedGroup(
                 containing: first,
                 isFollowed: true,
                 in: realm,
@@ -130,7 +130,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let timestamp = Date(timeIntervalSinceReferenceDate: 51_000)
 
         try realm.write {
-            Feed.setShowsUnseenBadge(
+            try Feed.setShowsUnseenBadge(
                 false,
                 forCategoryID: categoryID,
                 in: realm,
@@ -149,7 +149,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try Realm(configuration: configuration)
         let addedAt = Date(timeIntervalSinceReferenceDate: 52_000)
         let catalog: OPDSCatalog = try realm.write {
-            OPDSCatalog.add(
+            try OPDSCatalog.add(
                 title: "Library",
                 url: "https://example.com/opds",
                 to: realm,
@@ -162,7 +162,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
 
         let deletedAt = Date(timeIntervalSinceReferenceDate: 53_000)
         try realm.write {
-            catalog.softDelete(at: deletedAt)
+            try catalog.softDelete(at: deletedAt)
         }
 
         XCTAssertTrue(catalog.isDeleted)
@@ -244,6 +244,109 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertTrue(second.isDeleted)
         XCTAssertEqual(pendingMutation(for: first, in: realm)?.changedAt, deletionDate)
         XCTAssertEqual(pendingMutation(for: second, in: realm)?.changedAt, deletionDate)
+    }
+
+    @RealmBackgroundActor
+    func testBookmarkIdentityFailureRollsBackCreationUpdateAndRemovalThenRetries() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        let url = URL(string: "https://example.com/identity-unavailable")!
+        func setIdentityAvailable(_ available: Bool) {
+            BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: {
+                    guard available else { throw BigSyncMutationIdentityError.unavailable }
+                    return .init(installationIdentifier: "bookmark-test", replicaBindingGenerationIdentifier: "binding")
+                })
+        }
+        setIdentityAvailable(false)
+        do {
+            _ = try await addBookmark(url: url, title: "Failed", configuration: configuration)
+            XCTFail("Missing journal identity must abort creation")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        XCTAssertTrue(realm.objects(Bookmark.self).isEmpty)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        setIdentityAvailable(true)
+        let saved = try await addBookmark(url: url, title: "Original", configuration: configuration)
+        let generation = try XCTUnwrap(pendingMutation(for: saved, in: realm)?.generation)
+        setIdentityAvailable(false)
+        do {
+            _ = try await addBookmark(url: url, title: "Rejected", configuration: configuration)
+            XCTFail("Missing journal identity must abort replacement")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        do {
+            try await Bookmark.removeAll(realmConfiguration: configuration)
+            XCTFail("Missing journal identity must abort deletion")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        XCTAssertEqual(saved.title, "Original")
+        XCTAssertFalse(saved.isDeleted)
+        XCTAssertEqual(pendingMutation(for: saved, in: realm)?.generation, generation)
+        setIdentityAvailable(true)
+        try await Bookmark.removeAll(realmConfiguration: configuration)
+        XCTAssertTrue(saved.isDeleted)
+        XCTAssertNotEqual(pendingMutation(for: saved, in: realm)?.generation, generation)
+    }
+
+    @MainActor
+    func testCollidingAddressesCannotReplaceOrDeleteAnotherBookmark() async throws {
+        for prefix in ["https://example.com/articles/", "file:///articles/"] {
+            try await checkCollidingBookmarks(prefix: prefix)
+        }
+    }
+
+    @MainActor
+    private func checkCollidingBookmarks(prefix: String) async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
+        let realm = try await Realm.open(configuration: configuration)
+        let original = Bookmark()
+        original.url = URL(string: prefix + "14fvu6x")!
+        original.title = "Original"
+        original.updateCompoundKey()
+        let other = makeHistory(url: prefix + "1ufqmqw")
+        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        try await realm.asyncWrite {
+            realm.add(original)
+            try original.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let generation = try XCTUnwrap(pendingMutation(for: original, in: realm)?.generation)
+        XCTAssertFalse(other.bookmarkExists(realmConfiguration: configuration))
+        let cache = BookmarkStatusCache()
+        cache.setIsBookmarked(true, for: original)
+        XCTAssertFalse(cache.isBookmarked(other))
+        cache.setIsBookmarked(false, for: other)
+        XCTAssertTrue(cache.isBookmarked(original))
+        do {
+            try await other.addBookmark(realmConfiguration: configuration)
+            XCTFail("A hash collision cannot authorize replacement")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        do {
+            _ = try await other.toggleBookmark(realmConfiguration: configuration)
+            XCTFail("A hash collision cannot authorize a toggle")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        do {
+            _ = try await other.removeBookmark(realmConfiguration: configuration)
+            XCTFail("A hash collision cannot authorize deletion")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        try await realm.asyncRefresh()
+        XCTAssertEqual(original.title, "Original")
+        XCTAssertFalse(original.isDeleted)
+        XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
+    }
+
+    @RealmBackgroundActor
+    func testHTMLKeyedBookmarkKeepsItsIdentityAcrossSnippetURLs() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        let html = "<p>猫</p>"
+        let key = try XCTUnwrap(Bookmark.makePrimaryKey(html: html))
+        let bookmark = Bookmark()
+        bookmark.compoundKey = key
+        bookmark.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: key))
+        bookmark.html = html
+        try await realm.asyncWrite { realm.add(bookmark) }
+        let legacy = URL(string: "about:snippet?key=" + key)!
+        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: nil, in: realm), bookmark)
+        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: legacy, in: realm), bookmark)
     }
 
     @RealmBackgroundActor

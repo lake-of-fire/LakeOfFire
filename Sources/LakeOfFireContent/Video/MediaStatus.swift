@@ -40,35 +40,25 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
     
     @RealmBackgroundActor
     public static func getOrCreate(url: URL) async throws -> MediaStatus {
-         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: LibraryDataManager.realmConfiguration) 
-
-        if let mediaStatus = realm.object(ofType: MediaStatus.self, forPrimaryKey: MediaStatus.makeCompoundKey(url: url)) {
-            if mediaStatus.isDeleted {
-//                await realm.asyncRefresh()
-                var didCommit = false
-                try await realm.asyncWritePreservingOwnership {
-                    guard !Task.isCancelled else { return }
-                    mediaStatus.isDeleted = false
-                    mediaStatus.refreshChangeMetadata(explicitlyModified: true)
-                    didCommit = true
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: LibraryDataManager.realmConfiguration)
+        let key = makeCompoundKey(url: url)
+        return try await realm.asyncWritePreservingOwnership {
+            let status: MediaStatus
+            if let existing = realm.object(ofType: MediaStatus.self, forPrimaryKey: key) {
+                guard existing.url.absoluteString == url.absoluteString else {
+                    throw ReaderContentIdentityError.conflictingURL
                 }
-                guard didCommit else { throw CancellationError() }
+                guard existing.isDeleted else { return existing }
+                status = existing
+                status.isDeleted = false
+            } else {
+                status = MediaStatus()
+                status.url = url
+                status.compoundKey = key
+                realm.add(status)
             }
-            return mediaStatus
+            try status.refreshChangeMetadataThrowing(explicitlyModified: true)
+            return status
         }
-        
-        let mediaStatus = MediaStatus()
-        mediaStatus.url = url
-        mediaStatus.updateCompoundKey()
-//        await realm.asyncRefresh()
-        var didCommit = false
-        try await realm.asyncWritePreservingOwnership {
-            guard !Task.isCancelled else { return }
-            realm.add(mediaStatus, update: .modified)
-            mediaStatus.refreshChangeMetadata(explicitlyModified: true)
-            didCommit = true
-        }
-        guard didCommit else { throw CancellationError() }
-        return mediaStatus
     }
 }

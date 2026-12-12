@@ -534,8 +534,8 @@ public extension Feed {
         isFollowed: Bool,
         in realm: Realm,
         now: Date = Date()
-    ) {
-        setFollowingStatusForFeedGroup(
+    ) throws {
+        try setFollowingStatusForFeedGroup(
             canonicalFeedURLKey: feed.canonicalFollowingFeedURLKey,
             isFollowed: isFollowed,
             in: realm,
@@ -548,7 +548,7 @@ public extension Feed {
         isFollowed: Bool,
         in realm: Realm,
         now: Date = Date()
-    ) {
+    ) throws {
         let feeds = Array(realm.objects(Feed.self)
             .where { !$0.isDeleted }
         )
@@ -576,7 +576,7 @@ public extension Feed {
             if let ordinal = plan.followingOrdinal {
                 feed.followingOrdinal = ordinal
             }
-            feed.refreshChangeMetadata(
+            try feed.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: now
             )
@@ -588,7 +588,7 @@ public extension Feed {
         forCategoryID categoryID: UUID,
         in realm: Realm,
         now: Date = Date()
-    ) {
+    ) throws {
         let visibleFeeds = realm.objects(Feed.self)
             .where {
                 $0.categoryID == categoryID
@@ -598,7 +598,7 @@ public extension Feed {
             }
         for feed in visibleFeeds {
             feed.showsUnseenBadge = showsUnseenBadge
-            feed.refreshChangeMetadata(
+            try feed.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: now
             )
@@ -1038,11 +1038,11 @@ public class FeedEntry: Object, ObjectKeyIdentifiable, ReaderContentProtocol, Ch
                 ), existingImageURL != url {
                     try await { @RealmBackgroundActor in
                         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-                        guard let entry = realm.object(ofType: FeedEntry.self, forPrimaryKey: ref) else { return }
-                        //await realm.asyncRefresh()
                         try await realm.asyncWritePreservingOwnership {
+                            guard let entry = realm.object(ofType: FeedEntry.self, forPrimaryKey: ref),
+                                  !entry.isDeleted, entry.imageUrl == existingImageURL else { return }
                             entry.imageUrl = url
-                            entry.refreshChangeMetadata(explicitlyModified: true)
+                            try entry.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                     }()
                     return url
@@ -2110,13 +2110,13 @@ public extension Feed {
                             .where { !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
                         for orphan in collectionOrphans {
                             orphan.isDeleted = true
-                            orphan.refreshChangeMetadata(explicitlyModified: true)
+                            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                         let orphans = realm.objects(FeedEntry.self)
                             .where { !$0.isDeleted && $0.compoundKey.in(existingEntryIDs) && !$0.compoundKey.in(incomingIDs) }
                         for orphan in orphans {
                             orphan.isDeleted = true
-                            orphan.refreshChangeMetadata(explicitlyModified: true)
+                            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                     }
                     for entry in entriesToPersist {
@@ -2622,8 +2622,11 @@ fileprivate func syncRelatedReaderContent(
         await sourceRealm.asyncRefresh()
         try await realm.asyncWritePreservingOwnership {
             try checkOwnership()
+            guard !object.isInvalidated, !object.isDeleted,
+                  HistoryRecord.canonicalHistoryURL(for: object.url) == HistoryRecord.canonicalHistoryURL(for: payload.url)
+            else { return }
             if applyPayload(payload, to: object) {
-                object.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
     }

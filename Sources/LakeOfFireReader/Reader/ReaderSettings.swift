@@ -136,9 +136,10 @@ public struct DataSettingsForm: View {
                              let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.historyRealmConfiguration)
 //                            await realm.asyncRefresh()
                             try await realm.asyncWritePreservingOwnership {
+                                let timestamp = Date()
                                 for record in realm.objects(HistoryRecord.self).where({ !$0.isDeleted }) {
                                     record.isDeleted = true
-                                    record.refreshChangeMetadata(explicitlyModified: true)
+                                    try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                                 }
                             }
 //                            realm.refresh() // ?
@@ -161,9 +162,10 @@ public struct DataSettingsForm: View {
                             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: LibraryDataManager.realmConfiguration) 
 //                            await realm.asyncRefresh()
                             try await realm.asyncWritePreservingOwnership {
+                                let timestamp = Date()
                                 for entry in realm.objects(FeedEntry.self).where({ !$0.isDeleted }) {
                                     entry.isDeleted = true
-                                    entry.refreshChangeMetadata(explicitlyModified: true)
+                                    try entry.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                                 }
                             }
 //                            realm.refresh() // ?

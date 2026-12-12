@@ -35,13 +35,32 @@ import Darwin
 
 @globalActor actor RealmBackgroundActor {
     static let shared = RealmBackgroundActor()
+    func cachedRealm(for configuration: Realm.Configuration) async throws -> Realm { Realm() }
 }
-enum Realm {
+final class Realm: Sendable {
     struct Configuration: Sendable {
         var inMemoryIdentifier: String?
         var fileURL: URL?
     }
+    @RealmBackgroundActor var publishIndexWrite: (() -> Void)?
+
+    @RealmBackgroundActor func asyncWritePreservingOwnership(_ operation: () throws -> Void) async throws {
+        await DeleteWriteObservation.beforeIndex?()
+        try operation()
+        try commitWrite()
+        await DeleteWriteObservation.afterIndex?()
+    }
+
+    @RealmBackgroundActor func commitWrite() throws {
+        publishIndexWrite?()
+        publishIndexWrite = nil
+    }
 }
+enum DeleteWriteObservation {
+    @TaskLocal static var beforeIndex: (@Sendable () async -> Void)?
+    @TaskLocal static var afterIndex: (@Sendable () async -> Void)?
+}
+enum BigSyncMutationIdentityError: Error { case unavailable }
 struct RootRelativePath: Sendable { let path: String }
 enum CloudDriveSyncStatus: Sendable { case localOnly, fileMissing, cloudOnly, loadingStatus }
 enum ReaderFileManagerError: Error { case driveMissing }
@@ -147,15 +166,19 @@ struct CheckFailure: Error, CustomStringConvertible {
         let shouldReject = ["realm", "initialization", "drive"].contains(change) && stage != "afterCommit"
         var rejected = false
         do {
-            try await manager.delete(readerFileURL: URL(string: "reader-file://file/load/local/delete.txt")!, statusLoader: { _ in
-                if stage == "status" { await changeOwner() }
-                return missing ? .fileMissing : .localOnly
-            })
+            try await DeleteWriteObservation.$beforeIndex.withValue(manager.beforeIndex) {
+                try await DeleteWriteObservation.$afterIndex.withValue(manager.afterIndex) {
+                    try await manager.delete(readerFileURL: URL(string: "reader-file://file/load/local/delete.txt")!, statusLoader: { _ in
+                        if stage == "status" { await changeOwner() }
+                        return missing ? .fileMissing : .localOnly
+                    })
+                }
+            }
         } catch ReaderFileDeleteError.removeFailed {
             rejected = true
         }
         try require(rejected == shouldReject, "rejection differs from original selection ownership")
-        let physicallyRemoved = !missing && !(shouldReject && ["status", "directory", "removal"].contains(stage))
+        let physicallyRemoved = !missing && (!shouldReject || (!usesOwnedDeleteWrite && stage == "index"))
         try require(drive.removes == (physicallyRemoved ? 1 : 0), "physical removal happened at the wrong phase")
         try require(manager.indexWrites == (shouldReject ? 0 : 1), "obsolete index phase was accepted or committed truth was lost")
         if !missing && !physicallyRemoved {
@@ -228,12 +251,28 @@ def fixture(source, repaired):
         '    private struct MetadataRefreshSelection',
     )]
     pieces.append('    typealias DeleteStatusLoader = @MainActor (URL) async throws -> CloudDriveSyncStatus')
-    pieces.append('    @RealmBackgroundActor\n' + declaration(source, '    func delete(readerFileURL contentURL: URL, statusLoader:'))
+    delete = declaration(source, '    func delete(readerFileURL contentURL: URL, statusLoader:')
+    uses_owned_delete_write = 'realm.asyncWritePreservingOwnership' in delete
+    pieces.append('    @RealmBackgroundActor\n' + delete)
     pieces.append(declaration(source, '    private func deletionDriveIsCurrent('))
     if repaired: pieces.append(declaration(source, '    private func deletionSelectionIsCurrent('))
     pieces.append(declaration(source, '    private func validateDeletionSelection('))
     pieces.append(declaration(source, '    private static func sameHistoryRealm('))
-    if repaired:
+    if repaired and uses_owned_delete_write:
+        pieces.append(r'''
+    @RealmBackgroundActor private func markDeleted(contentURL: URL, pathContext: ReaderBackingPathContext,
+        in realm: Realm) throws {
+        realm.publishIndexWrite = { self.indexWrites += 1 }
+    }
+    private static func fileSystemEntryExists(at url: URL) throws -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+    @MainActor private func removeDeletedFileFromPublishedFiles(matching url: URL,
+        pathContext: ReaderBackingPathContext, drive: CloudDrive?, selection: MetadataRefreshSelection) {
+        if deletionSelectionIsCurrent(pathContext, drive: drive, selection: selection) { publications += 1 }
+    }
+''')
+    elif repaired:
         pieces.append(r'''
     @RealmBackgroundActor private func markDeleted(contentURL: URL, pathContext: ReaderBackingPathContext,
         drive: CloudDrive?, selection: MetadataRefreshSelection) async throws {
@@ -261,7 +300,8 @@ def fixture(source, repaired):
         if deletionDriveIsCurrent(pathContext, drive: drive), Self.sameHistoryRealm(configuration, realmConfiguration) { publications += 1 }
     }
 ''')
-    return PREAMBLE + '\n'.join(pieces) + POST
+    ownership_flag = 'let usesOwnedDeleteWrite = ' + str(uses_owned_delete_write).lower() + '\n'
+    return ownership_flag + PREAMBLE + '\n'.join(pieces) + POST
 
 
 def run(source_path, output, repaired, optimized):

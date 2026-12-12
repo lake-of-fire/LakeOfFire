@@ -16,6 +16,24 @@ import OpenGraph
 import RealmSwiftGaps
 import SwiftUtilities
 
+@MainActor
+@discardableResult
+func libraryWriteTask(
+    _ failureMessage: String,
+    operation: @escaping @MainActor () async throws -> Void
+) -> Task<Void, Error> {
+    Task {
+        do {
+            try await operation()
+        } catch {
+            if !(error is CancellationError) {
+                print("\(failureMessage): \(error)")
+            }
+            throw error
+        }
+    }
+}
+
 // SwiftUI state belongs to the originating storage and record, including when two
 // Realms contain the same UUIDs.
 @RealmBackgroundActor
@@ -135,7 +153,7 @@ struct UserScriptAllowedDomainEditor {
                   let domain = realm.object(ofType: UserScriptAllowedDomain.self, forPrimaryKey: domainID),
                   !domain.isDeleted, domain.domain != text else { return }
             domain.domain = text
-            domain.refreshChangeMetadata(explicitlyModified: true)
+            try domain.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 }
@@ -159,7 +177,7 @@ struct UserScriptAllowedDomainCell: View {
             .onChange(of: domainText, debounceTime: 0.3) { text in
                 guard hasLoadedDomain else { return }
                 let editor = editor
-                Task { @RealmBackgroundActor in
+                libraryWriteTask("Failed to update script domain") {
                     try await editor.write(text)
                 }
             }

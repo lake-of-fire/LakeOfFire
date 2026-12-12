@@ -43,7 +43,7 @@ private struct LibraryCategoryFieldCommand: Sendable {
                 category.backgroundImageUrl = url
             default: return
             }
-            category.refreshChangeMetadata(explicitlyModified: true)
+            try category.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 }
@@ -220,9 +220,9 @@ class LibraryCategoryViewModel: ObservableObject {
                   displayedFeedIDs.indices.contains(offset) else { return nil }
             return displayedFeedIDs[offset]
         }
-        return Task { @MainActor in
+        return libraryWriteTask("Failed to delete feed") {
             for feedID in feedIDs {
-                try await deleteFeed(feedID: feedID)
+                try await self.deleteFeed(feedID: feedID)
             }
         }
     }
@@ -236,7 +236,7 @@ class LibraryCategoryViewModel: ObservableObject {
                       feed.isUserEditable(),
                       !feed.isDeleted else { return }
                 feed.isDeleted = true
-                feed.refreshChangeMetadata(explicitlyModified: true)
+                try feed.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
         }.value
     }
@@ -335,19 +335,19 @@ struct LibraryCategoryView: View {
                 if matchingDistinctFeed(category: category, feed: feed) != nil {
                     Menu(category.title) {
                         Button("Overwrite Existing Feed") {
-                            Task {
+                            libraryWriteTask("Failed to duplicate feed") {
                                 try await libraryManagerViewModel.duplicate(feed: ThreadSafeReference(to: feed), inCategory: ThreadSafeReference(to: category), overwriteExisting: true)
                             }
                         }
                         Button("Duplicate") {
-                            Task {
+                            libraryWriteTask("Failed to duplicate feed") {
                                 try await libraryManagerViewModel.duplicate(feed: ThreadSafeReference(to: feed), inCategory: ThreadSafeReference(to: category), overwriteExisting: false)
                             }
                         }
                     }
                 } else {
                     Button {
-                        Task {
+                        libraryWriteTask("Failed to duplicate feed") {
                             try await libraryManagerViewModel.duplicate(feed: ThreadSafeReference(to: feed), inCategory: ThreadSafeReference(to: category), overwriteExisting: false)
                         }
                     } label: {
@@ -395,7 +395,7 @@ struct LibraryCategoryView: View {
                     if libraryCategoryViewModel.showRestoreButton {
                         Section("Archive") {
                             Button {
-                                Task {
+                                libraryWriteTask("Failed to restore library category") {
                                     try await libraryCategoryViewModel.restoreCategory()
                                 }
                             } label: {
@@ -451,7 +451,7 @@ struct LibraryCategoryView: View {
                                     if isFeedUserEditable {
                                         Divider()
                                         Button(role: .destructive) {
-                                            Task {
+                                            libraryWriteTask("Failed to delete feed") {
                                                 try await libraryCategoryViewModel.deleteFeed(feed)
                                             }
                                         } label: {
@@ -550,7 +550,7 @@ struct LibraryCategoryView: View {
     }
 
     private func createFeed(scrollProxy: ScrollViewProxy) {
-        Task { @MainActor in
+        libraryWriteTask("Failed to create feed") {
             guard let feedID = try await libraryCategoryViewModel.createFeed() else { return }
             scrollProxy.scrollTo("library-sidebar-\(feedID.uuidString)")
         }
@@ -560,7 +560,7 @@ struct LibraryCategoryView: View {
         Menu {
             if libraryCategoryViewModel.showDeleteButton {
                 Button(role: .destructive) {
-                    Task {
+                    libraryWriteTask("Failed to remove library category") {
                         try await libraryCategoryViewModel.deleteCategory()
                     }
                 } label: {

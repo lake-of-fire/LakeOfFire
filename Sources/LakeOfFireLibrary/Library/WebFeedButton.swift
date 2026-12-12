@@ -47,7 +47,11 @@ final class WebFeedButtonLibraryState: ObservableObject {
                     .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryDataQueue)
                     .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                         Task { @RealmBackgroundActor [weak self] in
-                            try await self?.refreshLibraryConfiguration(realmConfiguration: realmConfiguration)
+                            do {
+                                try await self?.refreshLibraryConfiguration(realmConfiguration: realmConfiguration)
+                            } catch {
+                                print("Failed to refresh the feed menu's library configuration: \(error)")
+                            }
                         }
                     })
                     .store(in: &cancellables)
@@ -140,7 +144,7 @@ struct WebFeedMenuAddButtons: View {
             Group {
                 ForEach(userCategories) { category in
                     Button {
-                        Task { @MainActor in
+                        libraryWriteTask("Failed to add feed to library") {
                             try await libraryViewModel.add(rssURL: url, title: title, toCategory: ThreadSafeReference(to: category))
 #if os(macOS)
                             openWindow(id: "user-library")
@@ -155,7 +159,7 @@ struct WebFeedMenuAddButtons: View {
             }
         } else {
             Button {
-                Task { @MainActor in
+                libraryWriteTask("Failed to add feed to library") {
                     try await libraryViewModel.add(rssURL: url, title: title)
 #if os(macOS)
                     openWindow(id: "user-library")

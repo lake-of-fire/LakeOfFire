@@ -632,12 +632,14 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                if toggling, let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)), !bookmark.isDeleted {
+                if toggling, let bookmark = try Bookmark.existingContent(
+                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                ), !bookmark.isDeleted {
                     bookmark.isDeleted = true
-                    bookmark.refreshChangeMetadata(explicitlyModified: true)
+                    try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
                     return false
                 }
-                _ = Bookmark.add(
+                _ = try Bookmark.add(
                     url: url,
                     title: title,
                     imageUrl: imageURL,
@@ -693,11 +695,13 @@ public extension ReaderContentProtocol {
                         throw RealmBackgroundActorError.realmFileChangedDuringOpen
                     }
                     if realm != historyRealm { realm.refresh() }
-                    guard let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)), !bookmark.isDeleted else { return }
+                    guard let bookmark = try Bookmark.existingContent(
+                        forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                    ), !bookmark.isDeleted else { return }
                     guard let current = historyRealm.resolve(historyReference),
                           !current.isDeleted, current.isDemoted != false else { return }
                     current.isDemoted = false
-                    current.refreshChangeMetadata(explicitlyModified: true)
+                    try current.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }
             return true
@@ -734,20 +738,22 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                guard let bookmark = realm.object(
-                    ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)
+                guard let bookmark = try Bookmark.existingContent(
+                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
                 ), !bookmark.isDeleted else { return false }
                 bookmark.isDeleted = true
-                bookmark.refreshChangeMetadata(explicitlyModified: true)
+                try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return true
             }
         }()
     }
     
     func bookmarkExists(realmConfiguration: Realm.Configuration) -> Bool {
-        let realm = try! Realm(configuration: realmConfiguration)
-        let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        return !(realm.object(ofType: Bookmark.self, forPrimaryKey: pk)?.isDeleted ?? true)
+        guard let realm = try? Realm(configuration: realmConfiguration),
+              let bookmark = try? Bookmark.existingContent(
+                forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+              ) else { return false }
+        return !bookmark.isDeleted
     }
     
     func fetchBookmarks(realmConfiguration: Realm.Configuration) -> [Bookmark] {
@@ -798,8 +804,8 @@ public extension ReaderContentProtocol {
             if bookmarkRealm != realm && bookmarkRealm != sourceRealm { bookmarkRealm.refresh() }
             let timestamp = Date()
             let matchingRecords = HistoryRecord.records(matching: historyURL, in: realm)
-            let canonical = HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html)
-                .flatMap { realm.object(ofType: HistoryRecord.self, forPrimaryKey: $0) }
+            let canonical = try HistoryRecord.existingContent(
+                forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html), url: historyURL, in: realm)
             let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                         SortDescriptor(keyPath: "compoundKey", ascending: true)]
             let record = matchingRecords.where({ !$0.isDeleted }).sorted(by: sort).first
@@ -823,7 +829,7 @@ public extension ReaderContentProtocol {
                 for linked in HistoryRecord.openedRecords(matching: snapshot.url, in: realm)
                     .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedIDs) }) {
                     linked.bookmarkID = bookmarkID
-                    if linked !== record { linked.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+                    if linked !== record { try linked.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
                 }
             }
             if isNew {
@@ -832,7 +838,7 @@ public extension ReaderContentProtocol {
                 record.isDemoted = !(record.isReaderModeByDefault || record.isReaderModeAvailable
                     || record.rssContainsFullContent || record.isFromClipboard || record.isPhysicalMedia || bookmarked)
             }
-            record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+            try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             return record.compoundKey
         }
         guard let record = realm.object(ofType: HistoryRecord.self, forPrimaryKey: recordKey), !record.isDeleted else {
@@ -974,13 +980,19 @@ private struct ReaderHistorySourceSnapshot {
     }
 }
 
+extension URL {
+    var canUseHTMLForReaderContentKey: Bool {
+        absoluteString.hasPrefix("about:") || absoluteString.hasPrefix("internal://local")
+    }
+}
+
 public func makeReaderContentCompoundKey(url: URL?, html: String?) -> String? {
     guard url != nil || html != nil else {
 //        fatalError("Needs either url or htmlContent.")
         return nil
     }
     var key = ""
-    if let url = url, !(url.absoluteString.hasPrefix("about:") || url.absoluteString.hasPrefix("internal://local")) || html == nil {
+    if let url, !url.canUseHTMLForReaderContentKey || html == nil {
         key.append(String(format: "%02X", stableHash(url.absoluteString)))
     } else if let html = html {
         key.append((String(format: "%02X", stableHash(html))))
