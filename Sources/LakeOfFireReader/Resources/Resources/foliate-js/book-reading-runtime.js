@@ -71,6 +71,12 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
     // One observation identifies the displayed document and its renderer.
     // Equal-valued replacement followed by restoration is still a new observation.
     let endcap, bridge, observed = { document: null, renderer: null }
+    let finishCheck = null
+    const releaseFinishCheck = (message = null) => {
+        if (!finishCheck) return
+        finishCheck = null
+        endcap?.setExternalBusy(false, message)
+    }
     const state = new BookReadingStateController({
         postMessage: body => handlers.ebookBookReadingState.postMessage(body),
         documentStartedAtMs, topWindowURL: window.location.href,
@@ -89,6 +95,8 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
             // close owns a captured roster and must not enumerate a replacement.
             if (closed) return
             const isCurrent = () => scopeReceipts === invalidation && state.context === null
+            releaseFinishCheck()
+            if (!isCurrent()) return
             clearDocumentScopes(isCurrent)
             if (!isCurrent()) return
             try { endcap?.setReady(false) } catch (_) {}
@@ -128,6 +136,9 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
                 if (project != null && Reflect.apply(project, frame, [frameProjection]) === false) return false
             }
             if (!isCurrent()) return
+            if (finishCheck && (finishCheck.contextID !== context.contextID
+                || finishCheck.locationRevision !== state.locationRevision)) releaseFinishCheck()
+            if (!isCurrent()) return
             endcap?.setFinished(projection.finished)
             if (!isCurrent()) return
             endcap?.setReady(context.isEndPage)
@@ -142,7 +153,10 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         onCommandAdmission: () => reader.observeNativeNavigationIntent?.(),
         // Both owners change before timer cleanup may synchronously publish a
         // fresh account sample. It must not be disabled by an older reset.
-        onAccountChange: () => endcap?.accountDidChange(),
+        onAccountChange: () => {
+            finishCheck = null
+            endcap?.accountDidChange()
+        },
     })
     const updateLocation = (moved = false) => {
         if (closed) return false
@@ -211,6 +225,7 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         performAction: requestEndcapAction, recoverAction: recovery => bridge.recover(recovery),
         onChange: visible => {
             if (closed) return
+            if (!visible) finishCheck = null
             updateLocation()
             if (!closed && reader.view === view && endcap.visible === visible) onVisibility(visible)
         },
@@ -218,6 +233,27 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
     view.renderer.bookEndcap = endcap
     return {
         state, bridge, endcap, updateLocation,
+        setEndcapBusy(busy, message, contextID, locationRevision) {
+            if (closed || !endcap.visible) return false
+            if (!busy) {
+                if (!finishCheck || contextID !== finishCheck.contextID
+                    || locationRevision !== finishCheck.locationRevision) return false
+                releaseFinishCheck(message)
+                return true
+            }
+            const context = state.context
+            if (!context?.isEndPage || contextID !== context.contextID
+                || locationRevision !== state.locationRevision || endcap.finished) return false
+            const check = finishCheck = { contextID, locationRevision }
+            endcap.setExternalBusy(true)
+            return finishCheck === check
+        },
+        finishFromEndcap(context) {
+            if (closed || !context?.isEndPage || context.locationRevision !== state.locationRevision
+                || !finishCheck || finishCheck.contextID !== context.contextID
+                || finishCheck.locationRevision !== context.locationRevision) return false
+            return endcap.performConfirmedFinish(() => bridge.perform('finishBook', context))
+        },
         accountDidChange(stamp) {
             if (!state.setAccountPresentation(stamp)) return false
             // Native withdrew its old account bind. Request a new account-owned
