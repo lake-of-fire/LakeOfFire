@@ -16847,10 +16847,13 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
         && navHUD?.scrubSession === session
         && (session?.ownerID ?? null) === ownerID
         && (!session || readerProgressScrubOwnerMatches(scrubReader, session, ownerID));
-    const finalizeScrubSession = (committed) => {
+    const finalizeScrubSession = (committed, relocationID = null) => {
         if (!scrubSessionIsCurrent()) return false;
+        const confirmedPage = committed && view?.isFixedLayout && relocationID
+            && view.lastLocation?.relocationID === relocationID
+            ? navHUD?._makeLocationDescriptor?.(view.lastLocation) : null;
         const descriptor = committed
-            ? (navHUD?._descriptorFromFraction?.(clampedFraction) ?? { fraction: clampedFraction })
+            ? (confirmedPage ?? navHUD?._descriptorFromFraction?.(clampedFraction) ?? { fraction: clampedFraction })
             : navHUD?.getCurrentLocationDescriptor?.();
         navHUD?.endProgressScrubSession?.(descriptor, {
             cancel: !committed,
@@ -16873,7 +16876,7 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
             if (accepted !== true) {
                 navHUD?.cancelExplicitRelocateHistoryMutation?.(explicitRelocateOwnership);
             }
-            return finalizeScrubSession(accepted === true);
+            return finalizeScrubSession(accepted === true, explicitRelocateOwnership?.relocationID);
         } catch (error) {
             navHUD?.cancelExplicitRelocateHistoryMutation?.(explicitRelocateOwnership);
             console.error(error);

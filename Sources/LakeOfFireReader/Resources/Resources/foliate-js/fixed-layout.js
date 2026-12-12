@@ -82,7 +82,7 @@ export class FixedLayout extends HTMLElement {
     #index = -1
     defaultViewport
     spread
-    #portrait = false
+    #singlePage = false
     #left
     #right
     #center
@@ -350,12 +350,15 @@ export class FixedLayout extends HTMLElement {
         const rightFrame = center ?? right
         const target = side === 'left' ? leftFrame : rightFrame
         const { width, height } = this.getBoundingClientRect()
-        const portrait = this.spread !== 'both' && this.spread !== 'portrait'
-            && height > width
+        const portrait = height > width
+        // A centered page occupies the whole viewport. Only paired pages
+        // need a second slot, including a blank side of a spread.
+        const singlePage = !!center || (this.spread === 'portrait'
+            ? !portrait : this.spread !== 'both' && portrait)
         const blankWidth = leftFrame.width ?? rightFrame.width
         const blankHeight = leftFrame.height ?? rightFrame.height
 
-        const scale = portrait
+        const scale = singlePage
             ? Math.min(
                 width / (target.width ?? blankWidth),
                 height / (target.height ?? blankHeight))
@@ -380,7 +383,7 @@ export class FixedLayout extends HTMLElement {
                 overflow: 'hidden',
                 display: 'block',
             })
-            if (portrait && frame !== target) {
+            if (singlePage && frame !== target) {
                 element.style.display = 'none'
             }
         }
@@ -390,7 +393,7 @@ export class FixedLayout extends HTMLElement {
             transform(leftFrame)
             transform(rightFrame)
         }
-        return { portrait }
+        return { singlePage }
     }
     #render(side = this.#side) {
         const layout = this.#layoutFrames({
@@ -400,7 +403,7 @@ export class FixedLayout extends HTMLElement {
         }, side)
         if (!layout) return false
         this.#side = side
-        this.#portrait = layout.portrait
+        this.#singlePage = layout.singlePage
         return true
     }
     #commitSectionLeases(leases) {
@@ -514,7 +517,7 @@ export class FixedLayout extends HTMLElement {
         this.#right = nextRight
         this.#center = nextCenter
         this.#side = resolvedSide
-        this.#portrait = layout.portrait
+        this.#singlePage = layout.singlePage
         this.#index = index
         Object.assign(container.style, {
             position: '',
@@ -531,7 +534,7 @@ export class FixedLayout extends HTMLElement {
     }
     #goLeft() {
         if (this.#center || this.#left?.blank) return false
-        if (this.#portrait && this.#left?.element?.style?.display === 'none') {
+        if (this.#singlePage && this.#left?.element?.style?.display === 'none') {
             this.#render('left')
             return true
         }
@@ -539,7 +542,7 @@ export class FixedLayout extends HTMLElement {
     }
     #goRight() {
         if (this.#center || this.#right?.blank) return false
-        if (this.#portrait && this.#right?.element?.style?.display === 'none') {
+        if (this.#singlePage && this.#right?.element?.style?.display === 'none') {
             this.#render('right')
             return true
         }

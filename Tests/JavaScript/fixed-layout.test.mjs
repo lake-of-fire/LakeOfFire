@@ -1041,6 +1041,48 @@ test('fixed layout portrait side navigation recomputes scale for the selected pa
     }
 })
 
+for (const spread of ['none', 'both']) {
+    test(`fixed layout fits a centered page to the whole landscape viewport with spread=${spread}`, async t => {
+        globalThis.__fixedLayoutBounds = { width: 1000, height: 800 }
+        t.after(() => { globalThis.__fixedLayoutBounds = null })
+        const layout = new FixedLayout()
+        t.after(() => layout.destroy())
+        layout.open({
+            dir: 'ltr',
+            rendition: { spread, viewport: { width: 1200, height: 800 } },
+            sections: [{ linear: 'yes', pageSpread: 'center', load: async () => 'wide-page' }],
+        })
+        assert.equal(await layout.goTo({ index: 0 }), true)
+        const [page] = layout.getContents()
+        assert.equal(page.element.style.width, '1000px')
+        assert.equal(page.iframe.style.transform, `scale(${1000 / 1200})`)
+    })
+}
+
+test('portrait-only spreads switch to individual pages in landscape', async t => {
+    globalThis.__fixedLayoutBounds = { width: 800, height: 1000 }
+    t.after(() => { globalThis.__fixedLayoutBounds = null })
+    const layout = new FixedLayout()
+    t.after(() => layout.destroy())
+    layout.open({
+        dir: 'ltr',
+        rendition: { spread: 'portrait', viewport: { width: 600, height: 800 } },
+        sections: [0, 1].map(index => ({ linear: 'yes', load: async () => 'page-' + index })),
+    })
+    const visible = () => layout.getContents().filter(page => page.element.style.display === 'block').map(page => page.index)
+    assert.equal(await layout.goTo({ index: 0 }), true)
+    assert.deepEqual(visible(), [0, 1])
+    globalThis.__fixedLayoutBounds = { width: 1000, height: 800 }
+    globalThis.__fixedLayoutResizeObserverCallback()
+    assert.deepEqual(visible(), [0])
+    assert.equal(await layout.next(), true)
+    assert.deepEqual(visible(), [1])
+    assert.equal(await layout.prev(), true)
+    assert.deepEqual(visible(), [0])
+    assert.equal(await layout.next(), true)
+    assert.deepEqual(visible(), [1])
+})
+
 test('fixed layout landscape turns operate on complete spreads without false side movement', async () => {
     globalThis.__fixedLayoutBounds = { width: 1200, height: 800 }
     try {
