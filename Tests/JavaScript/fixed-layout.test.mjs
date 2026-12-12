@@ -251,6 +251,21 @@ async function fixedLayoutEndcapFixture(t, loadBeginning) {
     return { layout, endcap, events }
 }
 
+test('fixed layout confirms an explicit restore without treating an ordinary same-page jump as movement', async t => {
+    const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, async () => {
+        throw new Error('beginning load failed')
+    })
+    const options = { requireNavigationReceipt: true, relocationID: 'restore' }
+    assert.equal(await layout.goTo({ index: 0 }, options), false)
+    assert.equal(endcap.visible, true)
+    assert.deepEqual(events, [])
+
+    assert.equal(await layout.goTo({ index: 2 }, options), true)
+    assert.deepEqual(events, [['leave', 2], ['relocate', 2, 'restore', false]])
+    assert.equal(await layout.goTo({ index: 2 }, { relocationID: 'ordinary' }), false)
+    assert.equal(events.length, 2)
+})
+
 test('fixed layout keeps the endcap on failed Book Action navigation and leaves on committed retry', async t => {
     let attempts = 0
     const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, async () => {

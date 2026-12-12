@@ -691,8 +691,8 @@ export class FixedLayout extends HTMLElement {
                 )
             }
             const moved = this.index !== previousSectionIndex
-            // An explicit BookAction owns a destination confirmation even when
-            // it is already selected. Page turns still report only movement.
+            // Book actions and restores can confirm an already selected page.
+            // Ordinary page turns still report only movement.
             const completed = moved || confirmDestination
             if (!this.#leaveCommittedEndcap(endcap, transaction)) {
                 return fixedLayoutNonOwningResult(transaction.reason ?? 'fixedLayoutNavigationSuperseded')
@@ -809,13 +809,14 @@ export class FixedLayout extends HTMLElement {
             if (!section) return false
             const spreadTarget = this.getSpreadOf(section)
             if (!spreadTarget) return false
-            if (resolved.bookAction !== true) this.bookEndcap?.leave({ restoreFocus: false })
+            const confirmDestination = resolved.bookAction === true || options?.requireNavigationReceipt === true
+            if (!confirmDestination) this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goToSpread(
                 spreadTarget.index,
                 spreadTarget.side,
                 undefined,
                 transaction,
-                resolved.bookAction === true
+                confirmDestination
             )
         }, options)
     }
