@@ -884,7 +884,25 @@ export class NavigationHUD {
 
     _relocateButtonEnabled(direction) {
         if (this.hideNavigationDueToScroll || this.isProcessingRelocateJump) return false;
-        return !!this.relocateStacks?.[direction]?.length;
+        return this._relocateTargetIndex(direction) >= 0;
+    }
+
+    _relocateTargetIndex(direction) {
+        const stack = this.relocateStacks?.[direction];
+        let index = (stack?.length ?? 0) - 1;
+        const current = this.currentLocationDescriptor;
+        // A cancelled preview can leave the displayed page on either stack.
+        // Skip only exact page matches, never a coincident completion fraction.
+        if (this.rendererPageSnapshot?.scrolled === true
+            || !Number.isInteger(current?.sectionIndex)
+            || !Number.isInteger(current.localSectionIndex)
+            || !Number.isInteger(current.rendererTotal)) return index;
+        while (index >= 0 && stack[index].sectionIndex === current.sectionIndex
+            && stack[index].localSectionIndex === current.localSectionIndex
+            && stack[index].rendererTotal === current.rendererTotal) {
+            index--;
+        }
+        return index;
     }
 
     _updateCompactPercent(detail) {
@@ -901,7 +919,18 @@ export class NavigationHUD {
         this._postNativeOverlayState('compact-percent');
     }
 
+    refreshSpreadProgress(detail) {
+        if (this.destroyed || this.lastRelocateDetail !== detail) return;
+        this.currentLocationDescriptor = this._makeLocationDescriptor(detail);
+        this._updatePrimaryLine(detail);
+    }
+
     _fractionForPercent(detail) {
+        // Estimated text locations describe the start of a fixed page, not
+        // how far the visible spread extends through the book.
+        if (this.getRenderer?.()?.localName === 'foliate-fxl' && Number.isFinite(detail?.fraction)) {
+            return Math.max(0, Math.min(1, detail.fraction));
+        }
         const snapshotFraction = this._fractionFromRendererSnapshot();
         const descriptor = this._makeLocationDescriptor(detail)
             ?? this._cloneDescriptor(this.currentLocationDescriptor)
@@ -1008,6 +1037,9 @@ export class NavigationHUD {
     }
 
     getScrubberFraction(detail = null) {
+        if (this.getRenderer?.()?.localName === 'foliate-fxl') {
+            return this._fractionForPercent(detail ?? this.lastRelocateDetail);
+        }
         if (detail) {
             const computed = this._scrubberFractionFromMetrics({
                 ...this.getPageEstimate(detail),
@@ -1881,10 +1913,8 @@ export class NavigationHUD {
 
     _updateRelocateButtons(source = 'unknown') {
         if (this.destroyed) return;
-        const backStack = this.relocateStacks.back;
-        const forwardStack = this.relocateStacks.forward;
-        const showBack = !this.hideNavigationDueToScroll && backStack.length > 0;
-        const showForward = !this.hideNavigationDueToScroll && forwardStack.length > 0;
+        const showBack = this._relocateButtonEnabled('back');
+        const showForward = this._relocateButtonEnabled('forward');
         this._postNativeOverlayState(`relocate-buttons:${source}`);
         if (!this.hideNavigationDueToScroll) {
             this._updateSectionProgress({ source: 'relocate-buttons' });
@@ -1959,8 +1989,9 @@ export class NavigationHUD {
             return;
         }
         const stack = this.relocateStacks?.[direction];
-        if (stack?.length) {
-            stack.pop();
+        // Consume the target and any skipped pages only on its own receipt.
+        if (stack?.[pending.targetIndex] === pending.targetEntry) {
+            stack.splice(pending.targetIndex, pending.entryCount);
         }
         const opposite = direction === 'back' ? 'forward' : 'back';
         if (pending.preJumpDescriptor) {
@@ -1986,7 +2017,9 @@ export class NavigationHUD {
         if (this.destroyed || !stack?.length || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
             return false;
         }
-        const descriptor = this._cloneDescriptor(stack[stack.length - 1]);
+        const targetIndex = this._relocateTargetIndex(direction);
+        if (targetIndex < 0) return false;
+        const descriptor = this._cloneDescriptor(stack[targetIndex]);
         if (!descriptor) return false;
 
         const explicitRelocateOwnership = this.requestExplicitRelocateHistoryMutation?.(
@@ -2000,6 +2033,9 @@ export class NavigationHUD {
         const pending = {
             direction,
             relocationID: explicitRelocateOwnership?.relocationID ?? null,
+            targetIndex,
+            targetEntry: stack[targetIndex],
+            entryCount: stack.length - targetIndex,
             targetDescriptor: descriptor,
             preJumpDescriptor,
         };

@@ -123,7 +123,7 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
                 for historyRecord in HistoryRecord.openedRecords(matching: url, in: realm)
                     .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedBookmarkIDs) }) {
                     historyRecord.bookmarkID = targetBookmarkID
-                    historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }
             completedSuccessfully = true
@@ -185,7 +185,7 @@ public extension Bookmark {
             guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                 throw RealmBackgroundActorError.realmFileChangedDuringOpen
             }
-            return add(
+            return try add(
                 url: url,
                 title: title,
                 imageUrl: imageUrl,
@@ -234,7 +234,7 @@ public extension Bookmark {
         autoOpenMediaPlayer: Bool = false,
         realm: Realm,
         configure: (Bookmark) -> Void = { _ in }
-    ) -> Bookmark {
+    ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
         let pk = Bookmark.makePrimaryKey(url: url, html: html)
         if let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: pk) {
@@ -261,7 +261,7 @@ public extension Bookmark {
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
             bookmark.isDeleted = false
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         } else {
             let bookmark = Bookmark()
@@ -295,7 +295,7 @@ public extension Bookmark {
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
             realm.add(bookmark, update: .modified)
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         }
     }
@@ -321,7 +321,7 @@ public extension Bookmark {
             )
             for record in activeRecords {
                 record.isDeleted = true
-                record.refreshChangeMetadata(
+                try record.refreshChangeMetadataThrowing(
                     explicitlyModified: true,
                     at: date
                 )

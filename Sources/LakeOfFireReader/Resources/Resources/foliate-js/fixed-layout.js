@@ -1,11 +1,14 @@
-const parseViewport = str => str
-    ?.split(/[,;\s]/) // NOTE: technically, only the comma is valid
-    ?.filter(x => x)
-    ?.map(x => x.split('=').map(x => x.trim()))
+const viewportDimension = value => {
+    if (typeof value === 'number') return value
+    if (typeof value !== 'string') return NaN
+    const text = value.trim()
+    return /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:px)?$/i.test(text)
+        ? parseFloat(text) : NaN
+}
 
 const normalizedViewport = value => {
-    const width = parseFloat(value?.width)
-    const height = parseFloat(value?.height)
+    const width = viewportDimension(value?.width)
+    const height = viewportDimension(value?.height)
     return Number.isFinite(width) && width > 0
         && Number.isFinite(height) && height > 0
         ? { width, height }
@@ -13,18 +16,26 @@ const normalizedViewport = value => {
 }
 
 const parsedViewport = value => {
-    try {
-        return normalizedViewport(Object.fromEntries(parseViewport(value) ?? []))
-    } catch (_error) {
-        return null
+    if (typeof value !== 'string') return null
+    const dimensions = {}
+    for (const [, key, dimension] of value.matchAll(/(?:^|[,;\s])(width|height)\s*=\s*([^,;\s]+)/gi)) {
+        dimensions[key.toLowerCase()] = dimension
     }
+    return normalizedViewport(dimensions)
 }
 
 const getViewport = (doc, viewport) => {
-    // use `viewBox` for SVG
-    if (doc.documentElement?.namespaceURI === 'http://www.w3.org/2000/svg'
-        && doc.documentElement.localName === 'svg') {
-        const values = doc.documentElement.getAttribute('viewBox')
+    const root = doc.documentElement
+    if (root?.namespaceURI === 'http://www.w3.org/2000/svg' && root.localName === 'svg') {
+        // Read the CSS cascade while the iframe is still hidden. Absolute
+        // lengths resolve to pixels, while percentages remain relative or
+        // resolve to zero. The viewBox supplies the intrinsic ratio below.
+        const style = doc.defaultView?.getComputedStyle?.(root)
+        const width = viewportDimension(style?.width || root.getAttribute('width'))
+        const height = viewportDimension(style?.height || root.getAttribute('height'))
+        const dimensions = normalizedViewport({ width, height })
+        if (dimensions) return dimensions
+        const values = root.getAttribute('viewBox')
             ?.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '')
             .split(/[\t\n\r ]*,[\t\n\r ]*|[\t\n\r ]+/) ?? []
         const valid = values.length === 4 && values.every(value =>
@@ -33,12 +44,18 @@ const getViewport = (doc, viewport) => {
         const svgViewport = valid
             ? normalizedViewport({ width: values[2], height: values[3] })
             : null
-        if (svgViewport) return svgViewport
+        if (svgViewport) {
+            // One fixed dimension plus the intrinsic ratio sizes the other axis.
+            const ratio = svgViewport.width / svgViewport.height
+            if (width > 0) return normalizedViewport({ width, height: width / ratio }) ?? svgViewport
+            if (height > 0) return normalizedViewport({ width: height * ratio, height }) ?? svgViewport
+            return svgViewport
+        }
     }
 
     // get `viewport` `meta` element. Invalid web-style values such as
     // `width=device-width` must not outrank a valid rendition fallback.
-    const metadataViewport = parsedViewport(doc.querySelector('meta[name="viewport"]')
+    const metadataViewport = parsedViewport(doc.querySelector('meta[name="viewport" i]')
         ?.getAttribute('content'))
     if (metadataViewport) return metadataViewport
 
@@ -278,6 +295,11 @@ export class FixedLayout extends HTMLElement {
         this.#requireCurrentNavigation(transaction)
         const element = document.createElement('div')
         element.style.position = 'relative'
+        if (!src) {
+            // Reserve the missing side without creating an about:blank document.
+            container.append(element)
+            return { blank: true, element }
+        }
         const iframe = document.createElement('iframe')
         element.append(iframe)
         Object.assign(iframe.style, {
@@ -292,7 +314,6 @@ export class FixedLayout extends HTMLElement {
         iframe.setAttribute('part', 'filter')
         iframe.dataset.index = String(index)
         container.append(element)
-        if (!src) return { blank: true, element, iframe }
         return new Promise((resolve, reject) => {
             let settled = false
             const finish = () => {
@@ -342,6 +363,10 @@ export class FixedLayout extends HTMLElement {
             iframe.src = src
         })
     }
+    #usesSinglePage({ width, height }) {
+        const portrait = height > width
+        return this.spread === 'portrait' ? !portrait : this.spread !== 'both' && portrait
+    }
     #layoutFrames({ left, right, center }, side) {
         if (!side) return null
         if (!center && (!left || !right)) return null
@@ -349,11 +374,9 @@ export class FixedLayout extends HTMLElement {
         const rightFrame = center ?? right
         const target = side === 'left' ? leftFrame : rightFrame
         const { width, height } = this.getBoundingClientRect()
-        const portrait = height > width
         // A centered page occupies the whole viewport. Only paired pages
         // need a second slot, including a blank side of a spread.
-        const singlePage = !!center || (this.spread === 'portrait'
-            ? !portrait : this.spread !== 'both' && portrait)
+        const singlePage = !!center || this.#usesSinglePage({ width, height })
         const blankWidth = leftFrame.width ?? rightFrame.width
         const blankHeight = leftFrame.height ?? rightFrame.height
 
@@ -369,7 +392,7 @@ export class FixedLayout extends HTMLElement {
 
         const transform = frame => {
             const { element, iframe, width: frameWidth, height: frameHeight } = frame
-            Object.assign(iframe.style, {
+            if (iframe) Object.assign(iframe.style, {
                 width: `${frameWidth}px`,
                 height: `${frameHeight}px`,
                 transform: `scale(${scale})`,
@@ -401,8 +424,15 @@ export class FixedLayout extends HTMLElement {
             center: this.#center,
         }, side)
         if (!layout) return false
+        // A same-page jump can reflow the spread before ResizeObserver runs.
+        // Actual side changes publish their own navigation receipt instead.
+        const resized = side === this.#side && this.#singlePage !== layout.singlePage
+        const previousEnd = resized ? this.visibleEndIndex : null
         this.#side = side
         this.#singlePage = layout.singlePage
+        if (resized && this.visibleEndIndex !== previousEnd) {
+            this.dispatchEvent(new CustomEvent('spreadchange'))
+        }
         return true
     }
     #commitSectionLeases(leases) {
@@ -462,6 +492,9 @@ export class FixedLayout extends HTMLElement {
         const container = document.createElement('div')
         Object.assign(container.style, {
             display: 'flex',
+            // Pages are already appended in physical left-to-right order.
+            // Inheriting the book direction would reverse RTL spreads twice.
+            direction: 'ltr',
             justifyContent: 'center',
             alignItems: 'center',
             width: '100%',
@@ -531,21 +564,11 @@ export class FixedLayout extends HTMLElement {
         previousContainer?.remove()
         return true
     }
-    #goLeft() {
-        if (this.#center || this.#left?.blank) return false
-        if (this.#singlePage && this.#left?.element?.style?.display === 'none') {
-            this.#render('left')
-            return true
-        }
-        return false
-    }
-    #goRight() {
-        if (this.#center || this.#right?.blank) return false
-        if (this.#singlePage && this.#right?.element?.style?.display === 'none') {
-            this.#render('right')
-            return true
-        }
-        return false
+    #turnToSide(side) {
+        const frame = side === 'left' ? this.#left : this.#right
+        if (!frame || frame.blank || this.#side === side) return false
+        // A turn may arrive between a viewport change and its resize callback.
+        return this.#usesSinglePage(this.getBoundingClientRect()) && this.#render(side)
     }
     open(book) {
         this.#cancelNavigation(this.#navigationTransaction, 'fixedLayoutNavigationReset')
@@ -616,6 +639,11 @@ export class FixedLayout extends HTMLElement {
     }
     get currentIndex() {
         return this.index
+    }
+    get visibleEndIndex() {
+        if (this.#singlePage || this.#center) return this.index
+        // The later spine item ends the spread in either reading direction.
+        return Math.max(this.#left?.index ?? -1, this.#right?.index ?? -1)
     }
     #reportLocation(reason, relocationID = null) {
         const detail = {
@@ -829,8 +857,7 @@ export class FixedLayout extends HTMLElement {
                 return fixedLayoutNonOwningResult(transaction.reason)
             }
             if (this.bookEndcap?.visible) return false
-            const s = this.rtl ? this.#goLeft() : this.#goRight()
-            if (s) {
+            if (this.#turnToSide(this.rtl ? 'left' : 'right')) {
                 this.#finishNavigation(transaction)
                 this.#reportLocation('page', transaction.relocationID)
                 return true
@@ -857,8 +884,7 @@ export class FixedLayout extends HTMLElement {
                 this.bookEndcap.leave()
                 return { authoritativeNoMove: true, endcapNavigation: true }
             }
-            const s = this.rtl ? this.#goRight() : this.#goLeft()
-            if (s) {
+            if (this.#turnToSide(this.rtl ? 'right' : 'left')) {
                 this.#finishNavigation(transaction)
                 this.#reportLocation('page', transaction.relocationID)
                 return true
@@ -875,7 +901,7 @@ export class FixedLayout extends HTMLElement {
     getContents() {
         const frames = this.#center
             ? [this.#center]
-            : [this.#left, this.#right].filter(Boolean)
+            : [this.#left, this.#right].filter(frame => frame && !frame.blank)
         return frames.map(frame => ({
             doc: frame.iframe.contentDocument,
             iframe: frame.iframe,

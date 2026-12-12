@@ -371,6 +371,15 @@ export class View extends HTMLElement {
                 this.#emit('document-unload', e.detail)
             })
             this.#listenToRenderer(renderer, 'relocate', e => this.#onRelocate(e.detail))
+            if (this.isFixedLayout) this.#listenToRenderer(renderer, 'spreadchange', () => {
+                const location = this.lastLocation
+                if (!location || location.index !== renderer.currentIndex || !this.#sectionProgress) return
+                // Resizing does not navigate. Preserve the current receipt and
+                // location identity without replaying relocation side effects.
+                Object.assign(location, this.#sectionProgress.getProgress(
+                    location.index, location.fractionInSection, location.pageFraction, renderer.visibleEndIndex))
+                this.#emit('spreadchange', location)
+            })
             this.#listenToRenderer(renderer, 'create-overlayer', e =>
                 e.detail.attach(this.#createOverlayer(e.detail)))
             //        this.renderer.addEventListener('setViewTransition', e => {
@@ -468,7 +477,8 @@ export class View extends HTMLElement {
         pageTurnDirection,
         relocationID,
     }) {
-        const progress = this.#sectionProgress?.getProgress(index, fraction, size) ?? {}
+        const progress = this.#sectionProgress?.getProgress(
+            index, fraction, size, this.renderer.visibleEndIndex) ?? {}
         const tocItem = this.#tocProgress?.getProgress(index, range)
         const pageItem = this.#pageProgress?.getProgress(index, range)
         const cfi = this.getCFI(index, range)

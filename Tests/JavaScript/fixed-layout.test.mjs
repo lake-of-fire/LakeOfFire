@@ -44,7 +44,7 @@ class FakeIFrame extends FakeElement {
         this.contentDocument = {
             documentElement: { nodeName: 'html' },
             querySelector: selector => {
-                if (selector !== 'meta[name="viewport"]') return null
+                if (selector !== 'meta[name="viewport" i]') return null
                 const content = globalThis.__fixedLayoutViewportBySource?.get?.(this._src)
                 return content == null ? null : {
                     getAttribute: name => name === 'content' ? content : null,
@@ -544,8 +544,14 @@ for (const {
         assert.equal(await layout.goTo({ index: 0 }), true)
         assert.equal(await layout.next(), true)
         assert.equal(layout.currentIndex, 1)
-        const destination = layout.getContents().find(content => content.index === 1)
-        assert.equal(destination?.element.style.display, 'block')
+        const [destination] = layout.getContents()
+        assert.deepEqual(layout.getContents().map(content => content.index), [1])
+        assert.equal(destination.element.style.display, 'block')
+        const slots = destination.element.parentElement.children
+        assert.equal(slots.length, 2)
+        const blank = slots[trailingSide === 'right' ? 0 : 1]
+        assert.equal(blank.children.length, 0)
+        assert.equal(blank.style.display, 'none')
         assert.equal(await layout.next(), false)
         assert.equal(await layout.prev(), true)
         assert.equal(layout.currentIndex, 0)
@@ -911,6 +917,29 @@ test('fixed layout converts staged iframe error events into truthful no-movement
     }
 })
 
+
+for (const [metadata, expectedWidth] of [
+    ['width = 1200, height = 800', 1200],
+    ['Height=800; WIDTH = 1200px', 1200],
+    ['width=1200 height=800', 1200],
+    ['width=100%,height=800', 900],
+    ['width=1200oops,height=800', 900],
+]) {
+    test(`fixed layout resolves document viewport ${metadata} before the book fallback`, async t => {
+        globalThis.__fixedLayoutViewportBySource = new Map([['page', metadata]])
+        t.after(() => { globalThis.__fixedLayoutViewportBySource = null })
+        const layout = new FixedLayout()
+        t.after(() => layout.destroy())
+        layout.open({
+            rendition: { spread: 'none', viewport: 'width = 900, height = 800' },
+            sections: [{ linear: 'yes', load: async () => 'page' }],
+        })
+        assert.equal(await layout.goTo({ index: 0 }), true)
+        const [content] = layout.getContents()
+        assert.equal(content.iframe.style.width, `${expectedWidth}px`)
+        assert.equal(content.iframe.style.height, '800px')
+    })
+}
 
 test('fixed layout ignores invalid document viewport metadata in favor of a valid rendition viewport', async () => {
     globalThis.__fixedLayoutBounds = { width: 600, height: 900 }
