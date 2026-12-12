@@ -85,7 +85,6 @@ import {
     makeSyntheticRestoreLocator,
     makeRestoreTransactionSupersededError,
     parseSyntheticRestoreLocator,
-    parseSpineOnlyEpubCFI,
     coerceRestoreFraction,
     resolveRestoreLocator,
     fractionRestoreLocationSatisfied,
@@ -2923,6 +2922,34 @@ const manabiFractionFromLocation = (location) => (
         ? location.fraction
         : null
 );
+
+// A spine step counts OPF itemrefs, including missing manifest entries.
+// Only the opened book can translate that step to a displayed section.
+const resolveSpineRestoreIndex = (view, cfi, locator) => {
+    if (!Number.isInteger(locator.spineSectionIndex) || locator.usesFraction) {
+        return locator.spineSectionIndex;
+    }
+    const index = view.resolveNavigation(cfi.trim())?.index;
+    return Number.isInteger(index) && index >= 0 && index < view.book.sections.length ? index : -1;
+};
+
+const restoreSectionStart = (view, index) => index < 0
+    ? false
+    : view.renderer.goTo({ index, anchor: 0 }, { requireNavigationReceipt: true });
+
+const openFirstSection = view => {
+    if (typeof view.renderer.firstSection === 'function') return view.renderer.firstSection();
+    // Fixed-layout renderers only expose indexed navigation.
+    return restoreSectionStart(view, view.book.sections.findIndex(section => section.linear !== 'no'));
+};
+
+// View publishes a new location object on each relocation. Only skip a duplicate
+// restore while its original location is still current, without retaining a range.
+const handledRestoreByLocation = new WeakMap();
+const recordHandledRestore = (location, handled) => {
+    if (location) handledRestoreByLocation.set(location, handled);
+    globalThis.__manabiInitialRestoreHandled = handled;
+};
 
 const manabiCreateInitialRestoreResult = ({
     requestID = null,
@@ -12210,7 +12237,9 @@ class Reader {
         const initialRestoreFraction = initialLocator.fraction;
         const hasInitialRestoreFraction = initialRestoreFraction != null && initialRestoreFraction >= 0;
         const syntheticInitialRestore = initialLocator.synthetic;
-        const spineOnlyInitialRestoreSectionIndex = initialLocator.spineSectionIndex;
+        const spineOnlyInitialRestoreSectionIndex = resolveSpineRestoreIndex(
+            this.view, initialRestore?.cfi, initialLocator
+        );
         const hasSpineOnlyInitialRestore = Number.isInteger(spineOnlyInitialRestoreSectionIndex);
         const initialRestoreCFI = initialLocator.cfi;
         const hasInitialRestoreCFI = initialRestoreCFI.length > 0;
@@ -12383,16 +12412,20 @@ class Reader {
                         fraction: initialRestoreFraction,
                     };
                     operation = () => this.view.goToFraction(initialRestoreFraction, { requireNavigationReceipt: true });
+                } else if (spineOnlyInitialRestoreSectionIndex < 0) {
+                    // Open a readable fallback without confirming the missing bookmark.
+                    intent = { source: reason, target: 'renderer.firstSection' };
+                    operation = async () => {
+                        await openFirstSection(this.view);
+                        return false;
+                    };
                 } else {
                     intent = {
                         source: `${reason}.initialRestoreSpineCFI`,
                         target: 'renderer.goTo',
                         sectionIndex: spineOnlyInitialRestoreSectionIndex,
                     };
-                    operation = () => this.view.renderer.goTo?.({
-                        index: spineOnlyInitialRestoreSectionIndex,
-                        anchor: 0,
-                    }, { requireNavigationReceipt: true });
+                    operation = () => restoreSectionStart(this.view, spineOnlyInitialRestoreSectionIndex);
                 }
             } else if (hasInitialRestoreCFI) {
                 intent = {
@@ -12413,7 +12446,7 @@ class Reader {
                     source: reason,
                     target: 'renderer.firstSection',
                 };
-                operation = () => this.view.renderer.firstSection?.();
+                operation = () => openFirstSection(this.view);
             }
             globalThis.__manabiRestoreDebugLog?.('ebook.initialDisplay.navigationIntent', {
                 reason,
@@ -12485,7 +12518,8 @@ class Reader {
                 })
                 : (navigationResult?.ok === true && pendingNavigationHasVisibleContent);
             const spineOnlyRestoreIsPreciseEnough =
-                !hasSpineOnlyInitialRestore || hasInitialRestoreFraction;
+                !hasSpineOnlyInitialRestore || hasInitialRestoreFraction
+                || (spineOnlyInitialRestoreSectionIndex >= 0 && settledSectionIndex === spineOnlyInitialRestoreSectionIndex);
             const initialRestoreWillBeMarkedHandled =
                 initialRestoreRequested
                 && initialRestoreFractionSatisfied
@@ -12557,7 +12591,8 @@ class Reader {
                 this.completeLastPositionLoad('initial-display-restore-satisfied');
                 clearInitialRestoreRenderReadyGate('initialDisplay.restoreSatisfied');
                 markReaderRenderReady('initialDisplay.restoreSatisfied');
-                globalThis.__manabiInitialRestoreHandled = {
+                recordHandledRestore(location, {
+                    usedFraction: initialRestoreUsesFraction,
                     cfi: typeof initialRestore?.cfi === 'string' ? initialRestore.cfi : '',
                     fractionalCompletion: terminalRestoreResult.handledFractionalCompletion,
                     sectionIndex: syntheticInitialRestore?.sectionIndex ?? settledSectionIndex,
@@ -12565,7 +12600,7 @@ class Reader {
                     rendererTotal: syntheticInitialRestore?.rendererTotal ?? null,
                     fractionalAnchorSuppressed: !!syntheticInitialRestore,
                     handledAtMs: Date.now(),
-                };
+                });
                 globalThis.__manabiRestoreDebugLog?.('ebook.initialDisplay.handledSet', {
                     reason,
                     restoreLocatorKind,
@@ -16118,7 +16153,7 @@ window.loadLastPosition = async ({
             return waitedState;
         };
         const syntheticRestoreLocator = locator.synthetic;
-        const spineOnlyRestoreSectionIndex = locator.spineSectionIndex;
+        const spineOnlyRestoreSectionIndex = resolveSpineRestoreIndex(restoreReader.view, cfi, locator);
         const hasPreciseCFI = locator.cfi.length > 0;
         restoreLocatorKind = locator.kind;
         globalThis.__manabiRestoreDebugLog?.('ebook.loadLastPosition.normalizedRestore', {
@@ -16263,6 +16298,9 @@ window.loadLastPosition = async ({
         });
         if (
             initialRestoreHandled
+            && !restoreReader.bookEndcap?.visible
+            && initialRestoreHandled.usedFraction === restoreUsesFraction
+            && handledRestoreByLocation.get(initialState?.detail) === initialRestoreHandled
             && initialRestoreCfiMatches
             && initialRestoreFractionMatches
             && initialRestoreCurrentFractionMatches
@@ -16356,10 +16394,7 @@ window.loadLastPosition = async ({
                 if (hasFractionalCompletion) {
                     return restoreReader.view.goToFraction(fractionalCompletion, { requireNavigationReceipt: true });
                 }
-                return restoreReader.view.renderer.goTo?.({
-                    index: spineOnlyRestoreSectionIndex,
-                    anchor: 0,
-                }, { requireNavigationReceipt: true });
+                return restoreSectionStart(restoreReader.view, spineOnlyRestoreSectionIndex);
             }, {
                 throwOnError: false,
             });
@@ -16533,7 +16568,8 @@ window.loadLastPosition = async ({
             || hasFractionalCompletion
         );
         if (restoredExplicitPosition) {
-            globalThis.__manabiInitialRestoreHandled = {
+            recordHandledRestore(doneState.detail, {
+                usedFraction: restoreUsesFraction,
                 cfi: typeof cfi === 'string' ? cfi : '',
                 fractionalCompletion: typeof doneState.currentFraction === 'number'
                     ? doneState.currentFraction
@@ -16544,7 +16580,7 @@ window.loadLastPosition = async ({
                 fractionalAnchorSuppressed: !!syntheticRestoreLocator,
                 handledAtMs: Date.now(),
                 source: 'loadLastPosition',
-            };
+            });
         }
         if (hasExplicitRestoreTarget) {
             manabiPublishInitialRestoreResult(manabiCreateInitialRestoreResult({
