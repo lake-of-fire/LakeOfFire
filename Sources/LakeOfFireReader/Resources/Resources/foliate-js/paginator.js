@@ -1392,10 +1392,10 @@ class View {
             manabiSetStyleIfChanged(this.#iframe.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
-        this.setImageSize()
-        // Reveal immediately before expand performs the first geometry read. The
-        // resulting layout therefore uses the final column and media styles once.
+        // Native chapters start with display:none. Remove it before measuring
+        // caption ranges and the line length available below an illustration.
         manabiRevealPaginatorDocument(doc)
+        this.setImageSize()
         // Don't infinite loop.
         //        if (!this.needsRenderForMutation) {
         //        console.log("columnize... await expand")

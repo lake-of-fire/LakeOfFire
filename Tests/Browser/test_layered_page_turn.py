@@ -1642,13 +1642,48 @@ class LayeredPageTurnTests(unittest.TestCase):
                     throw Error('Missing or overlapping text under illustration')
             }''')
 
+    def test_illustrated_page_keeps_lookup_geometry_before_sparse_sample(self):
+        def chapter(name):
+            words = [f'<m-m id="word{i}"><m-t>空</m-t></m-m>' for i in range(100)]
+            art = '<figure style="height:100px;margin:0"><figcaption>白い帆</figcaption></figure>'
+            content = '<p>' + ''.join(words[:16]) + '</p>' + art + '<p>' + ''.join(words[16:])
+            return shell.prepared_chapter(name).replace('<p>', content)
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 20})
+        page.evaluate("""() => {
+            const doc = originalDocument
+            // Image and whitespace can leave samples only in the lower paragraph.
+            // Exercise geometry alone, without manufacturing dictionary metadata.
+            const sample = doc.getElementById('word25')
+            const frame = doc.defaultView.frameElement.getBoundingClientRect()
+            const rect = sample.getBoundingClientRect()
+            if (!rect.width || rect.bottom + frame.top > innerHeight) throw Error('Sample outside page')
+            const saved = doc.elementFromPoint
+            try {
+                doc.elementFromPoint = () => sample
+                const result = reader.visiblePageSegmentResult(doc, null, 'illustration-gap', {
+                    includeSegmentMetadata: false, viewportSampleDensity: 'sparse',
+                    hydrateStatuses: false, postLookupTargets: false, prepareLookupIndex: false,
+                })
+                if (!result.visibleSegments.some(item => item.node.id === 'word0'))
+                    throw Error('Opening word missing from visible targets')
+            } finally {
+                doc.elementFromPoint = saved
+            }
+        }""")
+
     def test_short_caption_leaves_reading_space_under_its_figure(self):
         def chapter(name):
             art = ('<figure class="mnb-media-wrapper"><img alt="湖" src="data:image/svg+xml,'
                    '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27720%27%20height=%27360%27%3E%3C/svg%3E"/>'
                    '<figcaption>朝の光に浮かぶ白い帆</figcaption></figure>')
             prose = '<p>' + '遠くの山から湖の上へと霧が流れてきた。' * 12 + '</p>'
-            return (shell.prepared_chapter(name).replace('</p>', '</p></div>')
+            # EbookHTMLResponseMetadata hides native chapters until pagination.
+            bootstrap = '<style id="mnb-paginator-layout-bootstrap">html{display:none!important}</style>'
+            return (shell.prepared_chapter(name).replace('</head>', bootstrap + '</head>')
+                    .replace('</p>', '</p></div>')
                     .replace('<p>', '<div id="reader-content">' + art + prose + '<p>'))
 
         self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
