@@ -299,11 +299,15 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
         let realm = try await Realm.open(configuration: configuration)
         let original = Bookmark()
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        defer { ReaderContentLoader.historyRealmConfiguration = previousHistory }
+        ReaderContentLoader.historyRealmConfiguration = configuration
         original.url = URL(string: prefix + "14fvu6x")!
         original.title = "Original"
-        original.updateCompoundKey()
+        original.compoundKey = ReaderPersistentIdentity.legacy(original.url.absoluteString)
         let other = makeHistory(url: prefix + "1ufqmqw")
-        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        XCTAssertEqual(original.compoundKey, ReaderPersistentIdentity.legacy(other.url.absoluteString))
+        XCTAssertNotEqual(original.compoundKey, other.compoundKey)
         try await realm.asyncWrite {
             realm.add(original)
             try original.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -315,18 +319,18 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertFalse(cache.isBookmarked(other))
         cache.setIsBookmarked(false, for: other)
         XCTAssertTrue(cache.isBookmarked(original))
-        do {
-            try await other.addBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize replacement")
-        } catch ReaderContentIdentityError.conflictingURL {}
-        do {
-            _ = try await other.toggleBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize a toggle")
-        } catch ReaderContentIdentityError.conflictingURL {}
-        do {
-            _ = try await other.removeBookmark(realmConfiguration: configuration)
-            XCTFail("A hash collision cannot authorize deletion")
-        } catch ReaderContentIdentityError.conflictingURL {}
+        let same = makeHistory(url: original.url.absoluteString)
+        XCTAssertTrue(same.bookmarkExists(realmConfiguration: configuration))
+        XCTAssertTrue(cache.isBookmarked(same))
+        try await other.addBookmark(realmConfiguration: configuration)
+        try await realm.asyncRefresh()
+        XCTAssertEqual(realm.objects(Bookmark.self).count, 2)
+        XCTAssertTrue(other.bookmarkExists(realmConfiguration: configuration))
+        let toggled = try await other.toggleBookmark(realmConfiguration: configuration)
+        XCTAssertFalse(toggled)
+        try await other.addBookmark(realmConfiguration: configuration)
+        let removed = try await other.removeBookmark(realmConfiguration: configuration)
+        XCTAssertTrue(removed)
         try await realm.asyncRefresh()
         XCTAssertEqual(original.title, "Original")
         XCTAssertFalse(original.isDeleted)
@@ -378,12 +382,13 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try await Realm.open(configuration: configuration)
         let original = Bookmark()
         original.html = "<p>14fvu6x</p>"
-        original.updateCompoundKey()
+        original.compoundKey = ReaderPersistentIdentity.legacy(try XCTUnwrap(original.html))
         original.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: original.compoundKey))
         let other = makeHistory(url: original.url.absoluteString)
         other.html = "<p>1ufqmqw</p>"
         other.updateCompoundKey()
-        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        XCTAssertEqual(original.compoundKey, ReaderPersistentIdentity.legacy(try XCTUnwrap(other.html)))
+        XCTAssertNotEqual(original.compoundKey, other.compoundKey)
         try await realm.asyncWrite {
             realm.add(original)
             try original.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -409,6 +414,20 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertEqual(original.html, "<p>14fvu6x</p>")
         XCTAssertFalse(original.isDeleted)
         XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
+
+        let exact = Bookmark()
+        exact.compoundKey = other.compoundKey
+        exact.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: exact.compoundKey))
+        exact.html = other.html
+        try await realm.asyncWrite { realm.add(exact) }
+
+        let didRemoveExact = try await other.removeBookmark(realmConfiguration: configuration)
+        XCTAssertTrue(didRemoveExact)
+        try await realm.asyncRefresh()
+        XCTAssertTrue(exact.isDeleted)
+        XCTAssertNotNil(pendingMutation(for: exact, in: realm))
+        XCTAssertFalse(original.isDeleted)
+        XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
     }
 
     @RealmBackgroundActor
@@ -417,7 +436,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
         let stored = HistoryRecord()
         stored.html = "<p>14fvu6x</p>"
-        stored.updateCompoundKey()
+        stored.compoundKey = ReaderPersistentIdentity.legacy(try XCTUnwrap(stored.html))
         stored.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: stored.compoundKey))
         try await realm.asyncWrite {
             realm.add(stored)
@@ -428,7 +447,8 @@ final class SyncMutationBoundaryTests: XCTestCase {
         source.url = stored.url
         source.html = "<p>1ufqmqw</p>"
         source.updateCompoundKey()
-        XCTAssertEqual(source.compoundKey, stored.compoundKey)
+        XCTAssertNotEqual(source.compoundKey, stored.compoundKey)
+        XCTAssertEqual(stored.compoundKey, ReaderPersistentIdentity.legacy(try XCTUnwrap(source.html)))
         do {
             _ = try await source.addHistoryRecord(realmConfiguration: configuration, pageURL: source.url,
                                                   bookmarkRealmConfiguration: configuration)
@@ -452,6 +472,113 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let legacy = URL(string: "about:snippet?key=" + key)!
         XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: nil, html: html, in: realm), bookmark)
         XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: legacy, html: html, in: realm), bookmark)
+    }
+
+    @MainActor
+    func testRemoveAndToggleJournalBothExactBookmarkAliases() async throws {
+        for toggling in [false, true] {
+            let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+            let realm = try await Realm.open(configuration: configuration)
+            let source = makeHistory(url: "https://example.com/delayed-legacy-bookmark")
+            let current = Bookmark()
+            current.url = source.url
+            current.updateCompoundKey()
+            try await realm.asyncWrite { realm.add(current) }
+
+            let legacy = Bookmark()
+            legacy.url = current.url
+            legacy.compoundKey = ReaderPersistentIdentity.legacy(legacy.url.absoluteString)
+            try await realm.asyncWrite { realm.add(legacy) }
+            XCTAssertNotEqual(current.compoundKey, legacy.compoundKey)
+            XCTAssertTrue(source.bookmarkExists(realmConfiguration: configuration))
+            if toggling {
+                let isSaved = try await source.toggleBookmark(realmConfiguration: configuration)
+                XCTAssertFalse(isSaved)
+            } else {
+                let didRemove = try await source.removeBookmark(realmConfiguration: configuration)
+                XCTAssertTrue(didRemove)
+            }
+
+            try await realm.asyncRefresh()
+            XCTAssertTrue(current.isDeleted)
+            XCTAssertTrue(legacy.isDeleted)
+            XCTAssertFalse(source.bookmarkExists(realmConfiguration: configuration))
+            let currentMutation = try XCTUnwrap(pendingMutation(for: current, in: realm))
+            let legacyMutation = try XCTUnwrap(pendingMutation(for: legacy, in: realm))
+            XCTAssertEqual(currentMutation.changedAt, legacyMutation.changedAt)
+            XCTAssertEqual(current.explicitlyModifiedAt, legacy.explicitlyModifiedAt)
+            XCTAssertEqual(currentMutation.changedAt, current.explicitlyModifiedAt)
+        }
+    }
+
+    @MainActor
+    func testCurrentSnippetTombstoneDoesNotHideLiveLegacyAlias() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+        let realm = try await Realm.open(configuration: configuration)
+        let html = "<p>Legacy bookmark arrived after deletion.</p>"
+        let current = Bookmark()
+        current.html = html
+        current.updateCompoundKey()
+        current.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: current.compoundKey))
+        try await realm.asyncWrite {
+            realm.add(current)
+            current.isDeleted = true
+            try current.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let generation = try XCTUnwrap(pendingMutation(for: current, in: realm)?.generation)
+
+        let legacy = Bookmark()
+        legacy.htmlContent = html
+        legacy.compoundKey = ReaderPersistentIdentity.legacy(html)
+        legacy.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: legacy.compoundKey))
+        try await realm.asyncWrite { realm.add(legacy) }
+
+        let source = makeHistory(url: current.url.absoluteString)
+        source.html = html
+        XCTAssertTrue(source.bookmarkExists(realmConfiguration: configuration))
+        let isSaved = try await source.toggleBookmark(realmConfiguration: configuration)
+        XCTAssertFalse(isSaved)
+        try await realm.asyncRefresh()
+        XCTAssertTrue(current.isDeleted)
+        XCTAssertTrue(legacy.isDeleted)
+        XCTAssertEqual(pendingMutation(for: current, in: realm)?.generation, generation)
+        let legacyMutation = try XCTUnwrap(pendingMutation(for: legacy, in: realm))
+        XCTAssertEqual(legacyMutation.changedAt, legacy.explicitlyModifiedAt)
+        XCTAssertFalse(source.bookmarkExists(realmConfiguration: configuration))
+    }
+
+    @RealmBackgroundActor
+    func testDataOnlySnippetAddResurrectsExactLegacyBookmark() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        let html = "<p>猫</p>"
+        let data = try XCTUnwrap(html.readerContentData)
+        let legacy = Bookmark()
+        legacy.htmlContent = html
+        legacy.compoundKey = ReaderPersistentIdentity.legacy(html)
+        legacy.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: legacy.compoundKey))
+        legacy.isDeleted = true
+        try await realm.asyncWrite { realm.add(legacy) }
+
+        let saved = try await Bookmark.add(
+            title: "Restored from data",
+            content: data,
+            isFromClipboard: true,
+            rssContainsFullContent: false,
+            isReaderModeByDefault: false,
+            isReaderModeAvailable: true,
+            isReaderModeOfferHidden: false,
+            realmConfiguration: configuration
+        )
+
+        XCTAssertEqual(saved.compoundKey, legacy.compoundKey)
+        XCTAssertEqual(saved.url, legacy.url)
+        XCTAssertEqual(saved.title, "Restored from data")
+        XCTAssertEqual(saved.html, html)
+        XCTAssertEqual(saved.content, data)
+        XCTAssertFalse(saved.isDeleted)
+        XCTAssertEqual(realm.objects(Bookmark.self).count, 1)
+        XCTAssertNotNil(pendingMutation(for: legacy, in: realm))
     }
 
     @RealmBackgroundActor

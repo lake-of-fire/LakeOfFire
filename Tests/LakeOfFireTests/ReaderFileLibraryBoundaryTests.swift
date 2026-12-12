@@ -474,10 +474,11 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
 
 @MainActor
 extension ReaderFileLibraryBoundaryTests {
-    private func indexedDeletionRecord(_ f: Fixture, name: String = "delete.txt") throws -> ContentFile {
+    private func indexedDeletionRecord(_ f: Fixture, name: String = "delete.txt", legacy: Bool = false) throws -> ContentFile {
         let record = ContentFile()
         record.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/" + name))
-        record.updateCompoundKey()
+        if legacy { record.compoundKey = ReaderPersistentIdentity.legacy(record.url.absoluteString) }
+        else { record.updateCompoundKey() }
         try f.realm.write {
             f.realm.add(record)
             record.refreshChangeMetadata(explicitlyModified: true)
@@ -698,25 +699,122 @@ extension ReaderFileLibraryBoundaryTests {
 
     func testFileDiscoveryIsolatesShortKeyCollisionFromUnrelatedFiles() async throws {
         try await withFixture { f in
-            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt")
+            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt", legacy: true)
             let missing = try self.indexedDeletionRecord(f, name: "Books/missing.txt")
-            let generation = try self.journalGeneration(f, record: original)
+            try self.write("original file", to: f.library.appendingPathComponent("Books/14fvu6x.txt"))
             let other = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/1ufqmqw.txt"))
             let newcomer = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/newcomer.txt"))
-            XCTAssertEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
+            XCTAssertEqual(ReaderPersistentIdentity.legacy(other.absoluteString), original.compoundKey)
+            XCTAssertNotEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
             try self.write("colliding file", to: f.library.appendingPathComponent("Books/1ufqmqw.txt"))
             try self.write("unrelated new file", to: f.library.appendingPathComponent("Books/newcomer.txt"))
             try await f.manager.refreshAllFilesMetadata(force: true)
             f.realm.refresh()
             XCTAssertFalse(original.isDeleted)
             XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
-            XCTAssertEqual(try self.journalGeneration(f, record: original), generation)
+            XCTAssertEqual(f.realm.objects(ContentFile.self).filter { $0.url == original.url }.count, 1)
             XCTAssertTrue(missing.isDeleted)
-            XCTAssertFalse(f.realm.objects(ContentFile.self).contains { $0.url == other })
+            let second = try XCTUnwrap(f.realm.object(ofType: ContentFile.self,
+                forPrimaryKey: ReaderPersistentIdentity.url(other)))
+            XCTAssertEqual(second.url, other)
+            XCTAssertFalse(second.isDeleted)
             let indexed = try XCTUnwrap(f.realm.objects(ContentFile.self).first { $0.url == newcomer })
             XCTAssertFalse(indexed.isDeleted)
             XCTAssertTrue(f.manager.files?.contains { $0.url == newcomer } ?? false)
             XCTAssertFalse(try self.journalGeneration(f, record: indexed).isEmpty)
+        }
+    }
+
+    func testCloudPlaceholderProtectsMissingChildOnRefreshAndExplicitRetry() async throws {
+        try await withFixture { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            try self.write("placeholder", to: root.appendingPathComponent(".Books.icloud"))
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/Books/offline.txt"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            do {
+                try await f.manager.delete(readerFileURL: row.url, statusLoader: { _ in .fileMissing })
+                XCTFail("An evicted parent is not proof of deletion")
+            } catch ReaderFileDeleteError.removeFailed {}
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testCloudPlaceholderMaterializedDuringDeleteRetryKeepsIndex() async throws {
+        try await withFixture { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            let payload = root.appendingPathComponent("Books/offline.txt")
+            let placeholder = payload.deletingLastPathComponent().appendingPathComponent(".offline.txt.icloud")
+            try self.write("materialized bytes", to: placeholder)
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/Books/offline.txt"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await f.manager.delete(
+                    readerFileURL: row.url, statusLoader: { _ in .fileMissing },
+                    beforePlaceholderProbe: { try FileManager.default.moveItem(at: placeholder, to: payload) }
+                )
+                XCTFail("A file that materialized during the absence check must remain indexed")
+            } catch ReaderFileDeleteError.removeFailed {}
+            XCTAssertEqual(try Data(contentsOf: payload), Data("materialized bytes".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testFreshInventoryCompletesInterruptedNativeDeleteExactlyOnce() async throws {
+        enum Interrupted: Swift.Error { case beforeCommit }
+        try await withFixture { f in
+            let payload = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: payload)
+            let parent = try self.indexedDeletionRecord(f)
+            let child = ContentPackageFile()
+            child.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/delete.txt?entry=1"))
+            child.packageContentFileID = parent.compoundKey
+            child.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(child)
+                try child.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await f.manager.delete(readerFileURL: parent.url,
+                    statusLoader: { _ in .availableLocally },
+                    afterNativeRemoval: { throw Interrupted.beforeCommit })
+                XCTFail("The interruption must roll back the index transaction")
+            } catch Interrupted.beforeCommit {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: payload.path))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            XCTAssertFalse(child.isDeleted)
+
+            let restarted = ReaderFileManager()
+            restarted.localDrive = f.manager.localDrive
+            restarted.historyRealmConfigurationOverride = f.configuration
+            restarted.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
+            try await restarted.refreshAllFilesMetadata(force: true)
+            let recovered = self.refreshStorageSnapshot(f.realm)
+            XCTAssertTrue(parent.isDeleted)
+            XCTAssertTrue(child.isDeleted)
+            XCTAssertEqual(parent.modifiedAt, child.modifiedAt)
+            XCTAssertEqual(recovered.journals.count, 2)
+            for (name, generation) in before.journals {
+                XCTAssertNotEqual(recovered.journals[name], generation)
+            }
+            try await restarted.refreshAllFilesMetadata(force: true)
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), recovered)
         }
     }
 

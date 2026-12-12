@@ -48,7 +48,6 @@ public final class BookmarkStatusCache: ObservableObject {
             guard let self else { return }
             do {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
-                await self.refresh(from: realm)
                 realm.objects(Bookmark.self)
                     .collectionPublisher(keyPaths: ["isDeleted", "compoundKey", "url", "content", "htmlContent"])
                     .subscribe(on: bookmarksQueue)
@@ -63,6 +62,7 @@ public final class BookmarkStatusCache: ObservableObject {
                         }
                     })
                     .store(in: &cancellables)
+                await self.refresh(from: realm)
             } catch {
                 await MainActor.run { [weak self] in
                     self?.hasStartedObservation = false
@@ -74,6 +74,9 @@ public final class BookmarkStatusCache: ObservableObject {
 
     @RealmBackgroundActor
     private func refresh(from realm: Realm) async {
+        // Notifications arrive on bookmarksQueue. Advance the actor's cached
+        // Realm before deriving identities, including edits to a snippet body.
+        realm.refresh()
         let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map { ReaderBookmarkIdentity($0) })
         await MainActor.run { [weak self] in
             guard let self, bookmarks != keys else { return }

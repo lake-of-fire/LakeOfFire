@@ -21,14 +21,15 @@ public struct ReaderBookmarkIdentity: Hashable, Sendable {
     private let bodyDigest: Data?
 
     public init(_ content: any ReaderContentProtocol) {
-        key = content.compoundKey
-        address = Self.address(forKey: key, url: content.url)
+        address = Self.address(forKey: content.compoundKey, url: content.url)
+        // Cache identity must agree across released and new physical rows.
+        key = address == nil ? "html" : ReaderPersistentIdentity.url(content.url)
         bodyDigest = address == nil ? content.html.map { Data(SHA256.hash(data: Data($0.utf8))) } : nil
     }
 
     fileprivate static func address(forKey key: String, url: URL?) -> String? {
         guard let url else { return nil }
-        if url.canUseHTMLForReaderContentKey, makeReaderContentCompoundKey(url: url, html: nil) != key {
+        if url.canUseHTMLForReaderContentKey, !ReaderPersistentIdentity.matchesURL(key, url) {
             return nil
         }
         return url.absoluteString
@@ -209,10 +210,10 @@ extension Bookmark: BigSyncInboundSemanticIdentityValidating {
             // Editing a snippet in place normally changes its hash while
             // leaving the URL and primary key unchanged.
             if storedAddress.canUseHTMLForReaderContentKey, let storedHTML = existing.html,
-               makeReaderContentCompoundKey(url: nil, html: storedHTML) == key {
+               legacyReaderContentCompoundKey(url: nil, html: storedHTML) == key {
                 if let body = try inboundHTML(record) {
                     if !storedHTML.utf8.elementsEqual(body.utf8),
-                       makeReaderContentCompoundKey(url: nil, html: body) == key {
+                       legacyReaderContentCompoundKey(url: nil, html: body) == key {
                         throw ReaderContentIdentityError.conflictingURL
                     }
                 } else if storedAddress.snippetKey == key || storedAddress.absoluteString == "about:blank" {
@@ -229,7 +230,7 @@ extension Bookmark: BigSyncInboundSemanticIdentityValidating {
             && ReaderContentLoader.snippetURL(key: key).map { reboundURL in
                 [(storedAddress, incomingAddress), (incomingAddress, storedAddress)].contains { original, rebound in
                     original.isSnippetURL && rebound.absoluteString.utf8.elementsEqual(reboundURL.absoluteString.utf8)
-                        && makeReaderContentCompoundKey(url: original, html: nil) == key
+                        && ReaderPersistentIdentity.matchesURL(key, original)
                 }
             } == true
 
@@ -291,11 +292,59 @@ extension Bookmark: SyncSkippablePropertiesModel {
 
 public extension Bookmark {
     internal static func existingContent(forKey key: String?, url: URL?, html: String? = nil, in realm: Realm) throws -> Self? {
-        guard let key, let existing = realm.object(ofType: Self.self, forPrimaryKey: key) else {
+        let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
+        if let primary, Self.self != Bookmark.self || !primary.isDeleted { return primary }
+
+        let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
+        if let legacy, !legacy.isDeleted { return legacy }
+        return primary ?? legacy
+    }
+
+    internal static func removeMatchingContent(url: URL, html: String?, in realm: Realm) throws -> Bool {
+        precondition(realm.isInWriteTransaction)
+        let key = makePrimaryKey(url: url, html: html)
+        let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
+        let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
+        let live = [primary, legacy].compactMap { $0 }.filter { !$0.isDeleted }
+        guard !live.isEmpty else { return false }
+
+        let timestamp = Date()
+        for bookmark in live {
+            bookmark.isDeleted = true
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+        }
+        return true
+    }
+
+    private static func primaryContent(forKey key: String?, url: URL?, html: String?, in realm: Realm) throws -> Self? {
+        guard let key, let row = realm.object(ofType: Self.self, forPrimaryKey: key) else { return nil }
+        try validateIdentity(row, key: key, url: url, html: html)
+        return row
+    }
+
+    private static func legacyContent(
+        forKey key: String?, url: URL?, html: String?, in realm: Realm, hasValidatedPrimary: Bool
+    ) throws -> Self? {
+        guard let key, key.hasPrefix("v2"), key == makeReaderContentCompoundKey(url: url, html: html),
+              let old = legacyReaderContentCompoundKey(url: url, html: html),
+              let row = realm.object(ofType: Self.self, forPrimaryKey: old) else { return nil }
+        do {
+            try validateIdentity(row, key: old, url: url, html: html)
+            return row
+        } catch ReaderContentIdentityError.conflictingURL {
+            // A verified primary can be used independently of an unrelated
+            // legacy row. Otherwise, refuse to create at an ambiguous route.
+            if !hasValidatedPrimary, let url, row.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) {
+                throw ReaderContentIdentityError.conflictingURL
+            }
             return nil
         }
+    }
+
+    private static func validateIdentity(_ existing: Bookmark, key: String, url: URL?, html: String?) throws {
         let address = ReaderBookmarkIdentity.address(forKey: key, url: url)
-        guard ReaderBookmarkIdentity.address(forKey: key, url: existing.url) == address else {
+        let stored = ReaderBookmarkIdentity.address(forKey: key, url: existing.url)
+        guard stored.map({ Data($0.utf8) }) == address.map({ Data($0.utf8) }) else {
             throw ReaderContentIdentityError.conflictingURL
         }
         if address == nil, Self.self == Bookmark.self || (Self.self == HistoryRecord.self && html != nil) {
@@ -306,7 +355,6 @@ public extension Bookmark {
                 throw ReaderContentIdentityError.conflictingURL
             }
         }
-        return existing
     }
 
     @RealmBackgroundActor
@@ -404,8 +452,9 @@ public extension Bookmark {
         configure: (Bookmark) -> Void = { _ in }
     ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
-        let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: html, in: realm) {
+        let identityHTML = html ?? ((url?.canUseHTMLForReaderContentKey ?? true) ? contentToHTML(content: content) : nil)
+        let pk = Bookmark.makePrimaryKey(url: url, html: identityHTML)
+        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: identityHTML, in: realm) {
             bookmark.title = title
             bookmark.imageUrl = imageUrl
             bookmark.sourceIconURL = sourceIconURL

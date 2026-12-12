@@ -80,6 +80,7 @@ let package = Package(
         .target(
             name: "LakeOfFireContent",
             dependencies: [
+                "LakeOfFireShareSupport",
                 "LakeOfFireCore",
                 "LakeOfFireAdblock",
                 .product(name: "BigSyncKit", package: "BigSyncKit"),

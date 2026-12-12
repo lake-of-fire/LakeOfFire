@@ -45,9 +45,15 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
         orphan.title = "Cached entry"
         orphan.html = "Cached body"
         orphan.updateCompoundKey()
+        let legacy = FeedEntry()
+        legacy.feedID = feed.id
+        legacy.url = URL(string: "https://example.com/article-90")!
+        legacy.compoundKey = ReaderPersistentIdentity.legacy(legacy.url.absoluteString)
+        legacy.title = "Before migration"
         try realm.write {
             realm.add(feed)
             realm.add(orphan)
+            realm.add(legacy)
         }
 
         let items = (0..<130).map { index in
@@ -90,6 +96,9 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
         await realm.asyncRefresh()
         XCTAssertEqual(realm.objects(FeedEntry.self).filter { $0.feedID == feed.id && !$0.isDeleted }.count, 130)
         XCTAssertTrue(orphan.isDeleted)
+        XCTAssertFalse(legacy.isDeleted)
+        XCTAssertEqual(legacy.title, "Article 90")
+        XCTAssertNil(realm.object(ofType: FeedEntry.self, forPrimaryKey: ReaderPersistentIdentity.url(legacy.url)))
         XCTAssertEqual(feed.lastFetchedETag, "\"new\"")
     }
 
