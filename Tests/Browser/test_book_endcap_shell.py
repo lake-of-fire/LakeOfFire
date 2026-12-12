@@ -1263,6 +1263,57 @@ class BookEndcapShellTests(unittest.TestCase):
             return index === 0 && page === pages - 2
         }'''))
 
+    def test_hidden_fragment_preserves_current_chapter_and_history(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+
+        def position():
+            return page.evaluate('''async () => {
+                const {view, navHUD} = reader
+                const metrics = await view.renderer.pageMetrics()
+                return {
+                    displayed: view.renderer.displayedIndex, section: metrics.index, page: metrics.page,
+                    location: view.lastLocation.index, hudSection: navHUD.currentLocationDescriptor.sectionIndex,
+                    hudPage: navHUD.rendererTextPage, back: navHUD.relocateStacks.back.length,
+                    forward: navHUD.relocateStacks.forward.length,
+                }
+            }''')
+
+        origin = position()
+        for chapter in ['one', 'two']:
+            with self.subTest(chapter=chapter):
+                href = f'OPS/{chapter}.xhtml#mnb-segment-metadata'
+                self.assertFalse(page.evaluate('href => manabiGoToReaderHref(href)', href))
+                self.assertEqual(position(), origin)
+        self.assertTrue(page.evaluate('reader.view.next()'))
+        self.assertEqual(position()['page'], origin['page'] + 1)
+        self.assertTrue(page.evaluate('reader.view.prev()'))
+        self.assertEqual(position(), origin)
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(position(), {**origin, 'forward': 1})
+
+    def test_fragment_on_boxless_wrapper_uses_visible_text(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.rendererPageSnapshot?.total > 6')
+        boxes = page.evaluate('''() => {
+            const doc = reader.view.renderer.getContents()[0].doc
+            const target = doc.getElementById('middle')
+            target.style.setProperty('display', 'contents', 'important')
+            return target.getClientRects().length
+        }''')
+        self.assertEqual(boxes, 0)
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), 1)
+
     def test_same_chapter_navigation_resolves_fragments_and_chapter_start(self):
         page = self.open_toc_fixture(long_chapters=True)
         page.evaluate('reader.closeSideBar()')

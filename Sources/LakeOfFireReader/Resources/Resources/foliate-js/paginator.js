@@ -5239,10 +5239,21 @@ export class Paginator extends HTMLElement {
             }
         }
         const rects = anchorNode.getClientRects?.()
-        if (!rects) return { rect: null, source: 'none' }
-        const rect = Array.from(rects)
-            .find(r => r.width > 0 && r.height > 0) || rects[0] || null
-        return { rect, source: rect ? 'client-rects' : 'none' }
+        const rect = Array.from(rects ?? [])
+            .find(r => r.width > 0 && r.height > 0) || rects?.[0]
+        if (rect) return { rect, source: 'client-rects' }
+        // A display:contents wrapper has no box of its own. Its first
+        // rendered child can still locate a link or collapsed CFI.
+        if (anchorNode.nodeType === 1 && anchorNode.ownerDocument?.createRange) {
+            const contents = anchorNode.ownerDocument.createRange()
+            contents.selectNodeContents(anchorNode)
+            for (const childRect of contents.getClientRects()) {
+                if (childRect.width > 0 && childRect.height > 0) {
+                    return { rect: childRect, source: 'contents' }
+                }
+            }
+        }
+        return { rect: null, source: 'none' }
     }
     async #scrollToAnchor(anchor, reason = 'anchor', requireCurrent = null) {
         const startedAt = manabiPerfNow()
@@ -5251,19 +5262,25 @@ export class Paginator extends HTMLElement {
         //        console.log('#scrollToAnchor0...', anchor)
         try {
             requireCurrent?.()
-            this.#anchor = anchor
             const anchorNode = uncollapse(anchor)
             // if anchor is an element or a range
             if (anchorNode?.getBoundingClientRect || anchorNode?.getClientRects) {
                 const anchorRect = this.#rectForAnchorNode(anchorNode, reason)
                 const rect = anchorRect.rect
                 rectSource = anchorRect.source
-                if (!rect) return
+                if (!rect) {
+                    // A hidden fragment cannot confirm a navigation. Reject it
+                    // before replacing the reflow anchor or the displayed view.
+                    if (requireCurrent) throw new PaginatorDirectNavigationCancelled('rendererDestinationUnavailable')
+                    return
+                }
+                this.#anchor = anchor
                 await this.#scrollToRect(rect, reason, requireCurrent)
                 requireCurrent?.()
                 return
             }
             // if anchor is a fraction
+            this.#anchor = anchor
             const metrics = await this.pageMetrics()
             requireCurrent?.()
             if (this.scrolled) {
@@ -5810,6 +5827,13 @@ export class Paginator extends HTMLElement {
                 if (replacingLoadedDocument) {
                     hiddenOldViewForSectionSwap = true
                     previousViewForSectionSwap = previousView
+                    // Loading a different writing mode or collapsing the old
+                    // iframe can clamp the container's scroll offset to zero.
+                    previousViewCollapsedStyle = previousView.element.getAttribute('style')
+                    previousContainerScroll = {
+                        left: this.#container.scrollLeft,
+                        top: this.#container.scrollTop,
+                    }
                     Object.assign(view.element.style, {
                         position: 'absolute',
                         inset: '0',
@@ -5893,7 +5917,6 @@ export class Paginator extends HTMLElement {
                     // WebKit browsing context and breaks pre-commit rollback).
                     const prevEl = previousViewForSectionSwap?.element
                     if (prevEl) {
-                        previousViewCollapsedStyle = prevEl.getAttribute('style')
                         Object.assign(prevEl.style, {
                             position: 'absolute',
                             inset: '0',
@@ -5906,10 +5929,6 @@ export class Paginator extends HTMLElement {
                         })
                     }
                     if (this.#container) {
-                        previousContainerScroll = {
-                            left: this.#container.scrollLeft,
-                            top: this.#container.scrollTop,
-                        }
                         this.#container.scrollLeft = 0
                         this.#container.scrollTop = 0
                     }
@@ -6207,6 +6226,8 @@ export class Paginator extends HTMLElement {
                 if (previousContainerScroll && this.#container) {
                     this.#container.scrollLeft = previousContainerScroll.left
                     this.#container.scrollTop = previousContainerScroll.top
+                    this.#cachedStart = null
+                    this.#invalidateVisibleRangeCache()
                 }
                 if (
                     Number.isInteger(previousIndexForRollback)
