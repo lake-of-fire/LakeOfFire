@@ -11,7 +11,7 @@ const makeClassList = initial => {
     }
 }
 
-const makeDocument = ({ direction = null, verticalClass = false } = {}) => {
+const makeDocument = ({ direction = null, verticalClass = false, rootClasses = [] } = {}) => {
     const attributes = new Map()
     if (direction) attributes.set('data-mnb-writing-direction', direction)
     const body = {
@@ -20,7 +20,7 @@ const makeDocument = ({ direction = null, verticalClass = false } = {}) => {
         getAttribute: name => attributes.get(name) ?? null,
     }
     const documentElement = {
-        classList: makeClassList([]),
+        classList: makeClassList(rootClasses),
         getAttribute: () => null,
     }
     return { body, documentElement, getElementById: () => null }
@@ -35,6 +35,29 @@ test('preserves an explicit document writing direction', () => {
     assert.equal(applied, false)
     assert.equal(document.body.dataset.mnbWritingDirection, 'vertical')
     assert.equal(document.body.classList.contains('reader-vertical-writing'), true)
+})
+
+test('preserves an explicit horizontal html.hltr title page when returning from a vertical chapter', () => {
+    const document = makeDocument({ rootClasses: ['hltr'] })
+    const applied = applyObservedWritingDirectionToDocument(document, {
+        __manabiObservedBookWritingDirection: 'vertical',
+        __manabiObservedBookWritingMode: 'vertical-rl',
+    })
+
+    assert.equal(applied, false)
+    assert.equal(document.documentElement.classList.contains('vrtl'), false)
+    assert.equal(document.body.classList.contains('reader-vertical-writing'), false)
+    assert.equal(document.body.dataset.mnbFoliateWritingDirection, undefined)
+})
+
+test('a processed section direction takes precedence over the previous chapter', () => {
+    const doc = makeDocument()
+    doc.location = { search: '?mnbWritingMode=horizontal-tb&mnbWritingDirection=horizontal' }
+    assert.equal(applyObservedWritingDirectionToDocument(doc, {
+        __manabiObservedBookWritingDirection: 'vertical',
+        __manabiObservedBookWritingMode: 'vertical-rl',
+    }), false)
+    assert.equal(doc.documentElement.classList.contains('vrtl'), false)
 })
 
 test('applies an observed vertical direction only when the document has no local signal', () => {

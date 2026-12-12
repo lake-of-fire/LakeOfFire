@@ -1,0 +1,300 @@
+"""Writing direction in the paginated viewer using the native-sidecar fixture.
+
+Run with python3 -m unittest discover -s Tests/Browser -p test_writing_direction.py.
+Set PAGE_TURN_BROWSER=webkit for desktop WebKit coverage.
+Use Python Playwright 1.62 or newer with its matching browser installation.
+"""
+from functools import partial
+from threading import Thread
+import os
+import unittest
+from playwright.sync_api import sync_playwright
+import test_book_endcap_shell as shell
+from browser_wait import wait_for_reader
+from prepared_book_fixture import prepared_segment
+
+
+class WritingDirectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = shell.ViewerAssetServer(('127.0.0.1', 0), partial(shell.Handler, directory=str(shell.ROOT)))
+        cls.addClassCleanup(cls.server.server_close)
+        Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.server.shutdown)
+        cls.pw = sync_playwright().start()
+        cls.addClassCleanup(cls.pw.stop)
+        engine = os.environ.get('PAGE_TURN_BROWSER', 'chromium')
+        options = {'headless': True}
+        if engine == 'webkit' and os.environ.get('WEBKIT_PATH'):
+            options['executable_path'] = os.environ['WEBKIT_PATH']
+        if engine == 'chromium':
+            options.update(executable_path=os.environ.get('CHROMIUM_PATH'), args=['--disable-features=MacAppCodeSignClone'])
+        cls.browser = getattr(cls.pw, engine).launch(**options)
+        cls.addClassCleanup(cls.browser.close)
+
+    def new_reader_page(self):
+        page = self.browser.new_page(viewport={'width': 390, 'height': 844})
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+
+        def close_and_check_errors():
+            try:
+                page.close()
+            finally:
+                self.assertEqual(errors, [], 'Reader page emitted uncaught JavaScript errors')
+
+        self.addCleanup(close_and_check_errors)
+        return page
+
+    def open_reader(self, presentation):
+        page = self.new_reader_page()
+        page.set_default_timeout(15000)
+        page.add_init_script(shell.BRIDGE + """
+            window.paginatorRoots = new WeakMap();
+            const attach = Element.prototype.attachShadow;
+            Element.prototype.attachShadow = function(options) {
+                const root = attach.call(this, options);
+                if (this.localName === 'foliate-paginator') paginatorRoots.set(this, root);
+                return root;
+            };
+        """)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        options = {'layoutMode': 'paginated', 'readerPresentationState': presentation}
+        page.evaluate('options => loadEBook({url:location.origin+"/fixture.epub", ...options})', options)
+        wait_for_reader(page, 'globalThis.reader?.view?.renderer?.getContents?.().length > 0 && reader.bookEndcap')
+        page.evaluate('loadLastPosition({})')
+        page.locator('#loading-indicator').wait_for(state='hidden', timeout=15000)
+        wait_for_reader(page, 'reader.initialDisplaySettled')
+        page.evaluate("""() => {
+            window.paginator = reader.view.renderer;
+            window.originalDocument = paginator.getContents()[0].doc;
+        }""")
+        return page
+
+    def test_book_writing_direction_reflows_pages_and_restores_each_chapter(self):
+        def chapter(name):
+            # Native processing can give a chapter both a direction hint and
+            # publisher CSS. An override must take precedence over both.
+            title, metadata = prepared_segment(name, '湖の朝')
+            root_class = 'hltr' if name == 'one' else 'vrtl'
+            mode = 'horizontal-tb' if name == 'one' else 'vertical-rl'
+            direction = 'horizontal' if name == 'one' else 'vertical'
+            body = ''.join(f'<p>第{i}段　山の向こうから朝日が差し込み、湖面が明るく輝き始めた。'
+                           '遠くで小鳥の鳴く声が聞こえた。</p>' for i in range(80))
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja" class="{root_class}">
+                <head><title>{name}</title></head>
+                <body data-is-ebook="true" data-mnb-writing-direction="{direction}"
+                    data-mnb-foliate-writing-mode="{mode}" style="writing-mode:{mode} !important">
+                <h1>{title}</h1>
+                <figure style="margin:0"><img width="245" alt="湖" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='400'%20height='200'%3E%3C/svg%3E"/></figure>
+                {body}{metadata}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+
+        def check(mode, index=0):
+            state = page.evaluate("""async () => {
+                const d = paginator.getContents()[0].doc
+                const m = await paginator.pageMetrics()
+                return [paginator.displayedIndex, getComputedStyle(d.body).writingMode,
+                    d.body.dataset.mnbFoliateWritingMode, paginator.scrolled, m.pages > 4,
+                    m.page, paginator.bookDir]
+            }""")
+            self.assertEqual(state[:5], [index, mode, mode, False, True])
+            return state[5:]
+
+        self.assertEqual(check('vertical-rl')[0], 1)
+        self.assertTrue(page.evaluate("""() => {
+            const d = originalDocument
+            const img = d.querySelector('img').getBoundingClientRect()
+            const f = d.defaultView.frameElement.getBoundingClientRect()
+            return img.width > 0 && img.left + f.left >= 0 && img.right + f.left <= innerWidth
+                && img.top + f.top >= 0 && img.bottom + f.top <= innerHeight
+        }"""))
+        # These programmatic turns have no human delay between them.
+        page.evaluate('paginator.next()')
+        self.assertEqual(check('vertical-rl')[0], 2)
+        page.evaluate('paginator.next(undefined, {bypassPostTurnDuplicateSuppression:true})')
+        before = check('vertical-rl')
+        self.assertEqual(before[0], 3)
+        page.evaluate("""() => {
+            const d = originalDocument, f = d.defaultView.frameElement.getBoundingClientRect()
+            window.readingPoint = d.caretRangeFromPoint(innerWidth / 2 - f.left, innerHeight / 2 - f.top)
+            readingPoint.setEnd(readingPoint.startContainer, readingPoint.startOffset + 1)
+        }""")
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        self.assertEqual(check('horizontal-tb')[1], before[1])
+        self.assertTrue(page.evaluate("""() => {
+            const f = originalDocument.defaultView.frameElement.getBoundingClientRect()
+            const point = readingPoint.getBoundingClientRect()
+            return point.left + f.left >= 0 && point.right + f.left <= innerWidth
+                && point.top + f.top >= 0 && point.bottom + f.top <= innerHeight
+        }"""))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertEqual(check('vertical-rl'), before)
+        page.evaluate('setEbookViewerWritingDirection("original")')
+        check('horizontal-tb')
+        self.assertTrue(page.evaluate("""() => originalDocument.body.style.writingMode === 'horizontal-tb'
+            && originalDocument.body.style.getPropertyPriority('writing-mode') === 'important'
+            && !originalDocument.body.hasAttribute('data-mnb-forced-writing-direction')"""))
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        page.evaluate('paginator.goTo({index:1,anchor:0})')
+        check('horizontal-tb', 1)
+        self.assertFalse(page.evaluate("paginator.getContents()[0].doc.documentElement.matches('.vrtl')"))
+        page.evaluate('setEbookViewerWritingDirection("original")')
+        check('vertical-rl', 1)
+        self.assertTrue(page.evaluate("paginator.getContents()[0].doc.documentElement.matches('.vrtl')"))
+        page.evaluate("""Promise.all(['horizontal','vertical','horizontal'].map(
+            direction => setEbookViewerWritingDirection(direction)))""")
+        check('horizontal-tb', 1)
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        self.assertTrue(page.evaluate('paginator.atEnd()'))
+        page.evaluate('paginator.next()')
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        page.evaluate('paginator.prev()')
+        self.assertFalse(page.evaluate('reader.bookEndcap.visible'))
+        check('vertical-rl', 1)
+        self.assertTrue(page.evaluate('paginator.atEnd()'))
+
+    def test_switch_while_navigating_applies_to_the_destination(self):
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        page.evaluate("""async () => {
+            let release
+            const target = new Promise(resolve => { release = resolve })
+            const navigation = paginator.goTo(target)
+            if (!paginator.navigationInFlight) throw Error('Expected pending navigation')
+            const change = setEbookViewerWritingDirection('vertical')
+            release({index:1, anchor:0})
+            await Promise.all([navigation, change])
+        }""")
+        self.assertEqual(page.evaluate("""() => {
+            const doc = paginator.getContents()[0].doc
+            return [paginator.displayedIndex, paginator.navigationInFlight, paginator.scrolled,
+                getComputedStyle(doc.querySelector('m-t')).writingMode]
+        }"""), [1, False, False, 'vertical-rl'])
+
+    def test_duplicate_open_cannot_desynchronize_the_live_direction(self):
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        page.evaluate('''loadEBook({url:location.origin+"/fixture.epub", layoutMode:"paginated",
+            readerPresentationState:{writingDirection:"vertical"}})''')
+        self.assertTrue(page.evaluate('reader.view.renderer === paginator'))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertEqual(page.evaluate('getComputedStyle(originalDocument.body).writingMode'), 'vertical-rl')
+
+    def test_override_reaches_publisher_blocks_and_preserves_horizontal_islands(self):
+        def chapter(name):
+            return (shell.prepared_chapter(name)
+                    .replace('</head>', '<style>#chapter p{writing-mode:vertical-rl !important}</style></head>')
+                    .replace('<p>', '<main id="chapter" style="writing-mode:vertical-rl !important"><p>')
+                    .replace('</p>', '</p><div data-mnb-horizontal-writing-island="true" '
+                                     'style="writing-mode:horizontal-tb">ABC</div></main>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        self.assertEqual(page.evaluate('originalDocument.contentType'), 'application/xhtml+xml')
+        for preference, expected in [('horizontal', 'horizontal-tb'), ('vertical', 'vertical-rl'),
+                                     ('horizontal', 'horizontal-tb'), ('original', 'vertical-rl')]:
+            page.evaluate('value => setEbookViewerWritingDirection(value)', preference)
+            self.assertEqual(page.evaluate('''() => ['main','p','m-t','main div'].map(selector =>
+                getComputedStyle(originalDocument.querySelector(selector)).writingMode)'''),
+                [expected, expected, expected, 'horizontal-tb'])
+        self.assertEqual(page.evaluate('''originalDocument.querySelector('main').style
+            .getPropertyPriority('writing-mode')'''), 'important')
+
+    def test_direction_fallback_respects_chapter_stylesheets(self):
+        for mode in ['horizontal-tb', 'vertical-lr', None]:
+            with self.subTest(mode=mode):
+                def chapter(name):
+                    text, metadata = prepared_segment(name, '山の向こうから朝日が差し込む。')
+                    source = 'vertical-rl' if name == 'one' else mode
+                    css = f'html,body{{writing-mode:{source}}}' if source else ''
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>{css}</style></head>
+                        <body data-is-ebook="true"><p>{text}</p>{metadata}</body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+                page.evaluate('paginator.goTo({index:1,anchor:0})')
+                for preference, expected in [('horizontal', 'horizontal-tb'), ('original', mode or 'vertical-rl'),
+                                             ('vertical', 'vertical-rl'), ('original', mode or 'vertical-rl')]:
+                    page.evaluate('value => setEbookViewerWritingDirection(value)', preference)
+                    actual = page.evaluate("""() => {
+                        const doc = paginator.getContents()[0].doc
+                        return [getComputedStyle(doc.querySelector('p')).writingMode,
+                            doc.body.dataset.mnbFoliateWritingMode]
+                    }""")
+                    self.assertEqual(actual, [expected, expected])
+
+    def test_rotation_after_a_page_turn_keeps_the_reading_position(self):
+        def chapter(name):
+            first, metadata = prepared_segment(name, '湖の上に朝日が昇った。')
+            text = ''.join(f'<p>第{i}段　湖の上に朝日が昇り、風に吹かれた小舟が岸へ近づいてきた。</p>'
+                           for i in range(100))
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title></head><body data-is-ebook="true"><p>{first}</p>{text}{metadata}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        for direction in ['vertical', 'horizontal']:
+            with self.subTest(direction=direction):
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 20})
+                page.evaluate("""async () => {
+                    for (let i = 0; i < 4; i++) await paginator.next(undefined, {bypassPostTurnDuplicateSuppression:true})
+                    await new Promise(requestAnimationFrame)
+                    const doc = originalDocument
+                    const frame = doc.defaultView.frameElement
+                    const area = paginatorRoots.get(paginator).querySelector('#container').getBoundingClientRect()
+                    const box = frame.getBoundingClientRect()
+                    const hit = doc.caretRangeFromPoint(area.x + area.width / 2 - box.x, area.y + area.height / 2 - box.y)
+                    window.passage = hit.startContainer.parentElement.closest('p')
+                    window.passageVisible = () => {
+                        const bounds = frame.getBoundingClientRect()
+                        const range = doc.createRange()
+                        range.selectNodeContents(passage)
+                        return [...range.getClientRects()].some(rect =>
+                            rect.right + bounds.x > 28 && rect.left + bounds.x < innerWidth - 28
+                            && rect.bottom + bounds.y > 38 && rect.top + bounds.y < innerHeight - 38)
+                    }
+                }""")
+                before = page.evaluate('paginator.pageMetrics()')
+                self.assertEqual(before['page'], 5)
+                self.assertTrue(page.evaluate('passageVisible()'))
+                for width, height in [(844, 390), (390, 844)]:
+                    page.set_viewport_size({'width': width, 'height': height})
+                    wait_for_reader(page, '''parseFloat(originalDocument.documentElement.style.width)
+                        === paginatorRoots.get(paginator).querySelector('#container').clientWidth''')
+                    wait_for_reader(page, 'passageVisible()')
+                    page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+                    self.assertTrue(page.evaluate('passageVisible()'))
+                self.assertEqual(page.evaluate('paginator.pageMetrics()')['page'], before['page'])
+
+    def test_book_writing_direction_preserves_cover_insets(self):
+        def chapter(name):
+            return '''<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head>
+                <body data-is-ebook="true"><div data-mnb-reader-content-root="">
+                <img width="1200" alt="Cover" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='1200'%20height='700'%3E%3C/svg%3E"/>
+                </div></body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical'})
+        for direction in ('vertical', 'horizontal', 'original'):
+            page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
+            mode, left, right, top, bottom = page.evaluate("""() => {
+                const doc = originalDocument
+                const box = doc.body.getBoundingClientRect()
+                const img = doc.querySelector('img').getBoundingClientRect()
+                return [getComputedStyle(doc.body).writingMode, img.left - box.left,
+                    box.right - img.right, img.top - box.top, box.bottom - img.bottom]
+            }""")
+            self.assertEqual(mode, 'horizontal-tb')
+            self.assertGreater(left, 0)
+            self.assertAlmostEqual(left, right, delta=2)
+            self.assertAlmostEqual(top, bottom, delta=2)
