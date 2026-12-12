@@ -701,13 +701,6 @@ class View {
         const cover = MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION && this.isSingleMediaElementWithoutText()
         const resolved = this.#chapterDirection(this.#isCacheWarmer || cover
             ? 'original' : globalThis.__manabiEbookViewerWritingDirection)
-        // Match the foreground chapter and its turn preview before measuring
-        // pages. The spacing is independent of subsequent direction changes.
-        if (original && !this.#isCacheWarmer && !cover) {
-            const doc = this.document
-            const typography = globalThis.manabiTategakiText ?? doc.defaultView?.manabiTategakiText
-            typography?.kernJapanesePunctuation?.(doc.body)
-        }
         this.#vertical = resolved.vertical
         this.#verticalRTL = resolved.verticalRTL
         this.#rtl = resolved.rtl
@@ -1288,6 +1281,16 @@ class View {
             }
         }
     }
+    #prepareTextLayout(doc) {
+        // Native chapters start with display:none. Resolve publisher font
+        // features after the direction class and final styles are in place,
+        // before measuring either the foreground page or its slide preview.
+        manabiRevealPaginatorDocument(doc)
+        // A same-direction reflow can toggle a publisher media query too.
+        if (this.#isCacheWarmer || this.isSingleMediaElementWithoutText()) return
+        const typography = globalThis.manabiTategakiText ?? doc.defaultView?.manabiTategakiText
+        typography?.kernJapanesePunctuation?.(doc.body)
+    }
     async scrolled({
         gap,
         columnWidth
@@ -1334,10 +1337,8 @@ class View {
             [vertical ? 'max-height' : 'max-width']: `${columnWidth}px`,
             'margin': 'auto',
         })
+        this.#prepareTextLayout(doc)
         this.setImageSize()
-        // Direct processed-section responses start hidden so WebKit does not lay
-        // out source styles before these final paginator styles are installed.
-        manabiRevealPaginatorDocument(doc)
         this.#debouncedExpand()
         //        await this.expand()
     }
@@ -1399,9 +1400,7 @@ class View {
             manabiSetStyleIfChanged(this.#iframe.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
-        // Native chapters start with display:none. Remove it before measuring
-        // caption ranges and the line length available below an illustration.
-        manabiRevealPaginatorDocument(doc)
+        this.#prepareTextLayout(doc)
         this.setImageSize()
         // Don't infinite loop.
         //        if (!this.needsRenderForMutation) {
