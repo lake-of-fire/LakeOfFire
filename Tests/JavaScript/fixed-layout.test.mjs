@@ -221,6 +221,89 @@ test('fixed layout superseded same-destination BookAction cannot issue an old re
     } finally { layout.destroy() }
 })
 
+async function fixedLayoutEndcapFixture(t, loadBeginning) {
+    const layout = new FixedLayout()
+    t.after(() => layout.destroy())
+    layout.open({
+        dir: 'ltr',
+        rendition: { spread: 'none', viewport: { width: 1000, height: 1000 } },
+        sections: [
+            { linear: 'yes', load: loadBeginning },
+            { linear: 'yes', load: async () => 'middle-page' },
+            { linear: 'yes', load: async () => 'last-page' },
+        ],
+    })
+    assert.equal(await layout.goTo({ index: 2 }), true)
+    const events = []
+    const endcap = layout.bookEndcap = {
+        visible: true,
+        leave() {
+            if (!this.visible) return false
+            this.visible = false
+            events.push(['leave', layout.currentIndex])
+            this.onLeave?.()
+            return true
+        },
+    }
+    layout.addEventListener('relocate', ({ detail }) => {
+        events.push(['relocate', detail.index, detail.relocationID, endcap.visible])
+    })
+    return { layout, endcap, events }
+}
+
+test('fixed layout keeps the endcap on failed Book Action navigation and leaves on committed retry', async t => {
+    let attempts = 0
+    const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, async () => {
+        if (++attempts === 1) throw new Error('beginning load failed')
+        return 'beginning-page'
+    })
+    const target = { index: 0, bookAction: true }
+    assert.equal(await layout.goTo(target, { relocationID: 'failed' }), false)
+    assert.equal(endcap.visible, true)
+    assert.equal(layout.currentIndex, 2)
+    assert.deepEqual(events, [])
+
+    assert.equal(await layout.goTo(target, { relocationID: 'retry' }), true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 0, 'retry', false]])
+
+    endcap.visible = true
+    events.length = 0
+    assert.equal(await layout.goTo(target, { relocationID: 'same-spread' }), true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 0, 'same-spread', false]])
+})
+
+test('fixed layout lets ordinary navigation supersede a Book Action staging behind the endcap', async t => {
+    let beginLoad
+    let finishLoad
+    const loadStarted = new Promise(resolve => { beginLoad = resolve })
+    const source = new Promise(resolve => { finishLoad = resolve })
+    t.after(() => finishLoad('late-beginning-page'))
+    const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, () => {
+        beginLoad()
+        return source
+    })
+    const pending = layout.goTo({ index: 0, bookAction: true }, { relocationID: 'old' })
+    await loadStarted
+    assert.equal(endcap.visible, true)
+    const successor = layout.goTo({ index: 1 }, { relocationID: 'user' })
+    assert.equal((await pending).superseded, true)
+    assert.equal(await successor, true)
+    finishLoad('late-beginning-page')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(events, [['leave', 2], ['relocate', 1, 'user', false]])
+    assert.equal(layout.currentIndex, 1)
+})
+
+test('fixed layout rechecks ownership when leaving the endcap reenters navigation', async t => {
+    const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, async () => 'beginning-page')
+    let successor
+    endcap.onLeave = () => { successor = layout.goTo({ index: 1 }, { relocationID: 'user' }) }
+    const result = await layout.goTo({ index: 0, bookAction: true }, { relocationID: 'old' })
+    assert.equal(result.superseded, true)
+    assert.equal(await successor, true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 1, 'user', false]])
+})
+
 test('fixed layout reports the selected page when relocating within an existing spread', async () => {
     const sections = [
         { linear: 'yes', load: async () => 'page-0' },
