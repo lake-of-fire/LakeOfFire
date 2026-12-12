@@ -12,7 +12,7 @@ const createExpanderIcon = () => {
     return svg
 }
 
-const createTOCItemElement = (list, map, entriesByElement, onclick, onChapterAction) => {
+const createTOCItemElement = (list, map, entriesByElement, groups, setExpanded, onclick, onChapterAction) => {
     let count = 0
     const makeID = () => `toc-element-${count++}`
     const createItem = ({ label, href, subitems }, depth = 0) => {
@@ -73,13 +73,14 @@ const createTOCItemElement = (list, map, entriesByElement, onclick, onChapterAct
             expander.onclick = event => {
                 event.preventDefault()
                 event.stopPropagation()
-                const expanded = a.getAttribute('aria-expanded')
-                a.setAttribute('aria-expanded', expanded === 'true' ? 'false' : 'true')
+                setExpanded(a, ol.hidden)
             }
             a.prepend(expander)
             const ol = document.createElement('ol')
             ol.id = makeID()
             ol.setAttribute('role', 'group')
+            ol.hidden = true
+            groups.set(a, ol)
             a.setAttribute('aria-owns', ol.id)
             ol.replaceChildren(...subitems.map(item => createItem(item, depth + 1)))
             li.append(ol)
@@ -96,12 +97,14 @@ export const createTOCView = (toc, onclick, onChapterAction = null) => {
     const list = []
     const map = new Map()
     const entries = []
-    const createItem = createTOCItemElement(list, map, entries, onclick, onChapterAction)
-    $toc.replaceChildren(...toc.map(item => createItem(item)))
+    const groups = new Map()
 
     const isTreeItem = item => item?.getAttribute('role') === 'treeitem'
     const getParents = function* (el) {
         for (let parent = el.parentNode; parent && parent !== $toc; parent = parent.parentNode) {
+            // Only groups have an owning treeitem. A preceding list item
+            // is a sibling even when its first child is a collapsed anchor.
+            if (parent.getAttribute('role') !== 'group') continue
             const prev = parent.previousElementSibling
             const item = isTreeItem(prev)
                 ? prev
@@ -110,46 +113,46 @@ export const createTOCView = (toc, onclick, onChapterAction = null) => {
         }
     }
 
-    let currentItem, currentVisibleParent
-    $toc.addEventListener('focusout', () => {
-        if (!currentItem) return
-        // reset parent focus from last time
-        if (currentVisibleParent) currentVisibleParent.tabIndex = -1
-        // if current item is visible, let it have the focus
-        if (currentItem.offsetParent) {
-            currentItem.tabIndex = 0
-            return
-        }
-        // current item is hidden; give focus to the nearest visible parent
-        for (const item of getParents(currentItem)) {
-            if (item.offsetParent) {
-                item.tabIndex = 0
-                currentVisibleParent = item
-                break
-            }
-        }
-    })
-
-    const setCurrentHref = href => {
-        if (currentItem) {
-            currentItem.removeAttribute('aria-current')
-            currentItem.tabIndex = -1
-        }
-        const el = map.get(href)
-        if (!el) {
-            currentItem = list[0]
-            if (currentItem) currentItem.tabIndex = 0
-            return
-        }
-        for (const item of getParents(el))
-            item.setAttribute('aria-expanded', 'true')
-        el.setAttribute('aria-current', 'page')
-        el.tabIndex = 0
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        currentItem = el
+    const isVisible = item => {
+        for (const parent of getParents(item))
+            if (groups.get(parent)?.hidden) return false
+        return true
     }
 
-    const acceptNode = node => isTreeItem(node) && node.offsetParent
+    let currentItem, tabStop
+    const updateTabStop = () => {
+        if (tabStop) tabStop.tabIndex = -1
+        tabStop = currentItem
+        if (currentItem && !isVisible(currentItem))
+            tabStop = [...getParents(currentItem)].find(isVisible)
+        if (tabStop) tabStop.tabIndex = 0
+    }
+
+    const setExpanded = (item, expanded) => {
+        const group = groups.get(item)
+        if (!group || group.hidden === !expanded) return
+        if (!expanded && group.contains(document.activeElement)) item.focus()
+        item.setAttribute('aria-expanded', String(expanded))
+        group.hidden = !expanded
+        updateTabStop()
+    }
+
+    const createItem = createTOCItemElement(list, map, entries, groups, setExpanded, onclick, onChapterAction)
+    $toc.replaceChildren(...toc.map(item => createItem(item)))
+
+    const setCurrentHref = href => {
+        currentItem?.removeAttribute('aria-current')
+        const el = map.get(href)
+        currentItem = el ?? list[0]
+        if (el) {
+            for (const item of getParents(el)) setExpanded(item, true)
+            el.setAttribute('aria-current', 'page')
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+        updateTabStop()
+    }
+
+    const acceptNode = node => isTreeItem(node) && isVisible(node)
         ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
     const iter = document.createTreeWalker($toc, 1, { acceptNode })
     const getIter = current => (iter.currentNode = current, iter)
@@ -173,15 +176,14 @@ export const createTOCView = (toc, onclick, onChapterAction = null) => {
                 break
             case 'ArrowLeft':
                 if (currentTarget.getAttribute('aria-expanded') === 'true')
-                    currentTarget.setAttribute('aria-expanded', 'false')
+                    setExpanded(currentTarget, false)
                 else getParents(currentTarget).next()?.value?.focus()
                 stop = true
                 break
             case 'ArrowRight':
                 if (currentTarget.getAttribute('aria-expanded') === 'true')
                     getIter(currentTarget).nextNode()?.focus()
-                else if (currentTarget.getAttribute('aria-owns'))
-                    currentTarget.setAttribute('aria-expanded', 'true')
+                else setExpanded(currentTarget, true)
                 stop = true
                 break
             case 'Home':
@@ -190,7 +192,7 @@ export const createTOCView = (toc, onclick, onChapterAction = null) => {
                 break
             case 'End': {
                 const last = list[list.length - 1]
-                if (last.offsetParent) last.focus()
+                if (isVisible(last)) last.focus()
                 else getIter(last).previousNode()?.focus()
                 stop = true
                 break
