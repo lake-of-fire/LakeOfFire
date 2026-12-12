@@ -246,13 +246,28 @@ figure.mnb-media-wrapper:is(#reader-content, [data-mnb-reader-content-root], #re
 }
 /* In a tall vertical column, reserve the top of the column for a small
    illustration. The following lines can continue below it. Short columns,
-   captions, covers and the publisher's original layout keep normal flow. */
+   long captions, covers and the publisher's original layout keep normal flow. */
 body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration] {
     float: left !important;
     margin: 0 0 1em .8em !important;
     height: fit-content !important;
     -webkit-column-break-inside: avoid !important;
     break-inside: avoid !important;
+}
+/* Center the landscape illustration alongside its caption. A compact
+   measure keeps the prose close under the image. Prefer publisher styles. */
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure:is([data-mnb-wrap-illustration="compact-caption"], [data-mnb-wrap-illustration="caption"])) {
+    text-align: center;
+}
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure:is([data-mnb-wrap-illustration="compact-caption"], [data-mnb-wrap-illustration="caption"]) > figcaption) {
+    font-size: .84em;
+    margin-inline: auto;
+    line-break: strict;
+    text-align: start;
+}
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration="compact-caption"] > figcaption) {
+    max-height: 6em;
+    min-height: min-content;
 }
 body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     /*
