@@ -946,6 +946,54 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
+    def open_toc_fixture(self):
+        page = self.browser.new_page(viewport={'width': 390, 'height': 844})
+        self.addCleanup(page.close)
+        page.add_init_script(BRIDGE)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
+        wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
+        page.evaluate('reader.openSideBar()')
+        return page
+
+    def test_sidebar_selects_the_current_chapter_on_open_and_relocation(self):
+        page = self.open_toc_fixture()
+        def selected():
+            return page.locator('#toc-view [role=treeitem]').evaluate_all('''items => items.map(item =>
+                [item.dataset.tocHref, item.getAttribute('aria-current'), item.tabIndex])''')
+        self.assertEqual(selected(), [['OPS/one.xhtml', 'page', 0], ['OPS/two.xhtml', None, -1]])
+        page.evaluate('reader.view.goTo("OPS/two.xhtml")')
+        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/two.xhtml"')
+        self.assertEqual(selected(), [['OPS/one.xhtml', None, -1], ['OPS/two.xhtml', 'page', 0]])
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('reader.view.goTo("OPS/one.xhtml")')
+        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/one.xhtml"')
+        page.evaluate('reader.openSideBar()')
+        self.assertEqual(selected(), [['OPS/one.xhtml', 'page', 0], ['OPS/two.xhtml', None, -1]])
+
+    def test_sidebar_keyboard_navigation_does_not_turn_the_book(self):
+        page = self.open_toc_fixture()
+        page.focus('#side-bar-close-button')
+        for key in ['ArrowRight', 'l', 'ArrowLeft', 'h']:
+            consumed = page.evaluate('''key => !document.activeElement.dispatchEvent(
+                new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))''', key)
+            self.assertTrue(consumed, key)
+        self.assertFalse(page.evaluate('window.manabiHandlePhysicalArrowKey("right")'))
+        page.keyboard.press('Tab')
+        self.assertEqual(page.evaluate('document.activeElement.id'), 'percent-jump-input')
+        self.assertTrue(page.evaluate('''document.activeElement.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))'''))
+        page.keyboard.press('Tab')
+        self.assertEqual(page.evaluate('document.activeElement.dataset.tocHref'), 'OPS/one.xhtml')
+        page.keyboard.press('ArrowDown')
+        self.assertEqual(page.evaluate('document.activeElement.dataset.tocHref'), 'OPS/two.xhtml')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        page.keyboard.press('Escape')
+        page.locator('#side-bar').wait_for(state='hidden', timeout=3000)
+        page.keyboard.press('ArrowRight')
+        wait_for_reader(page, 'reader.view.renderer.displayedIndex === 1')
+
     def test_initial_zero_fraction_restore_is_satisfied_at_first_page(self):
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)

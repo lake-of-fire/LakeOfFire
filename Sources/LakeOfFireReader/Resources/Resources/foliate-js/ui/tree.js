@@ -152,6 +152,9 @@ export const createTOCView = (toc, onclick, onChapterAction = null) => {
         updateTabStop()
     }
 
+    // The viewer can open the tree before the first relocation arrives.
+    setCurrentHref(null)
+
     const acceptNode = node => isTreeItem(node) && isVisible(node)
         ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
     const iter = document.createTreeWalker($toc, 1, { acceptNode })

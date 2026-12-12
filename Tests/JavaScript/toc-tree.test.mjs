@@ -206,3 +206,17 @@ test('linked TOC parents collapse their groups, keep focus visible, and reopen f
     assert.equal(section.tabIndex, -1)
     assert.equal(next.tabIndex, 0)
 })
+
+test('a newly created tree has a keyboard entry before any location is known', () => {
+    const toc = createTOCView([
+        { label: 'Part one', subitems: [{ label: 'First', href: 'first' }] },
+        { label: 'Second', href: 'second' },
+    ], () => {})
+    const [part, second] = toc.element.children.map(li => li.firstElementChild)
+    assert.equal(part.tabIndex, 0)
+    assert.equal(part.getAttribute('aria-current'), null)
+    assert.equal(second.tabIndex, -1)
+    toc.setCurrentHref('second')
+    assert.equal(part.tabIndex, -1)
+    assert.equal(second.tabIndex, 0)
+})
