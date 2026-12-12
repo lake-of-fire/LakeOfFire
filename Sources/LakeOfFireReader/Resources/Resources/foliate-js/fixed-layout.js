@@ -279,6 +279,11 @@ export class FixedLayout extends HTMLElement {
         this.#requireCurrentNavigation(transaction)
         const element = document.createElement('div')
         element.style.position = 'relative'
+        if (!src) {
+            // Reserve the missing side without creating an about:blank document.
+            container.append(element)
+            return { blank: true, element }
+        }
         const iframe = document.createElement('iframe')
         element.append(iframe)
         Object.assign(iframe.style, {
@@ -293,7 +298,6 @@ export class FixedLayout extends HTMLElement {
         iframe.setAttribute('part', 'filter')
         iframe.dataset.index = String(index)
         container.append(element)
-        if (!src) return { blank: true, element, iframe }
         return new Promise((resolve, reject) => {
             let settled = false
             const finish = () => {
@@ -370,7 +374,7 @@ export class FixedLayout extends HTMLElement {
 
         const transform = frame => {
             const { element, iframe, width: frameWidth, height: frameHeight } = frame
-            Object.assign(iframe.style, {
+            if (iframe) Object.assign(iframe.style, {
                 width: `${frameWidth}px`,
                 height: `${frameHeight}px`,
                 transform: `scale(${scale})`,
@@ -463,6 +467,9 @@ export class FixedLayout extends HTMLElement {
         const container = document.createElement('div')
         Object.assign(container.style, {
             display: 'flex',
+            // Pages are already appended in physical left-to-right order.
+            // Inheriting the book direction would reverse RTL spreads twice.
+            direction: 'ltr',
             justifyContent: 'center',
             alignItems: 'center',
             width: '100%',
@@ -875,7 +882,7 @@ export class FixedLayout extends HTMLElement {
     getContents() {
         const frames = this.#center
             ? [this.#center]
-            : [this.#left, this.#right].filter(Boolean)
+            : [this.#left, this.#right].filter(frame => frame && !frame.blank)
         return frames.map(frame => ({
             doc: frame.iframe.contentDocument,
             iframe: frame.iframe,

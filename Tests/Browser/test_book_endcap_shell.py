@@ -20,7 +20,8 @@ from prepared_book_fixture import prepared_chapter
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / 'Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 
-def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False, fixed_layout=False, nonlinear_cover=False, spread='none'):
+def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False,
+              fixed_layout=False, nonlinear_cover=False, spread='none', repeat_first=False):
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
@@ -35,10 +36,12 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rt
                               f'<meta property="rendition:spread">{spread}</meta></metadata>')
         if nonlinear_cover:
             opf = opf.replace('<itemref idref="one"/>', '<itemref idref="one" linear="no"/>')
-        if rtl:
-            opf = opf.replace('<spine>', '<spine page-progression-direction="rtl">')
         if missing_spine_entry:
             opf = opf.replace('<spine>', '<spine><itemref idref="missing"/>')
+        if rtl:
+            opf = opf.replace('<spine>', '<spine page-progression-direction="rtl">')
+        if repeat_first:
+            opf = opf.replace('</spine>', '<itemref idref="one"/></spine>')
         archive.writestr('OPS/book.opf', opf)
         archive.writestr('OPS/nav.xhtml', '''<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><ol><li><a href="one.xhtml">First Chapter</a></li><li><a href="two.xhtml">Last Chapter</a></li></ol></nav></body></html>''')
         for name in ['one', 'two']:
@@ -901,10 +904,10 @@ class BookEndcapShellTests(unittest.TestCase):
                 self.assertEqual(results['direction'], direction)
                 page.close()
 
-    def open_spine_fixture(self, initial_cfi=None, *, fixed_layout=False, fraction=None, nonlinear_cover=False, spread='none'):
+    def open_spine_fixture(self, initial_cfi=None, *, fraction=None, **book_options):
         self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
         self.server.epub_fixtures['/missing-spine-entry.epub'] = make_epub(
-            missing_spine_entry=True, fixed_layout=fixed_layout, nonlinear_cover=nonlinear_cover, spread=spread)
+            missing_spine_entry=True, **book_options)
         self.addCleanup(self.server.epub_fixtures.pop, '/missing-spine-entry.epub')
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)
@@ -1216,6 +1219,38 @@ class BookEndcapShellTests(unittest.TestCase):
             wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
             self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), index, direction)
             self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), f'epubcfi(/6/{4 + 2 * index})')
+
+    def test_fixed_layout_rtl_spreads_keep_physical_page_order_on_turns(self):
+        page = self.open_spine_fixture(fixed_layout=True, spread='both', rtl=True, repeat_first=True)
+        page.evaluate('reader.closeSideBar()')
+
+        def assert_paired_pages():
+            pages = page.evaluate('''() => reader.view.renderer.getContents().map(({ index, iframe }) => {
+                const { left, right, width, height } = iframe.getBoundingClientRect()
+                return { index, left, right, width, height }
+            }).sort((a, b) => a.index - b.index)''')
+            self.assertEqual([p['index'] for p in pages], [0, 1])
+            self.assertTrue(all(p['width'] > 0 and p['height'] > 0 for p in pages))
+            self.assertLessEqual(pages[1]['right'], pages[0]['left'] + 0.5)
+
+        self.assertEqual(page.evaluate('reader.view.book.dir'), 'rtl')
+        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/4)')
+        assert_paired_pages()
+        page.keyboard.press('ArrowLeft')
+        wait_for_reader(page, 'reader.view.renderer.currentIndex === 2')
+        self.assertEqual(page.evaluate('reader.view.renderer.getContents().map(page => page.index)'), [2])
+        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/8)')
+        # The unpaired final page still occupies the right side of the spread.
+        self.assertTrue(page.evaluate('''() => {
+            const renderer = reader.view.renderer
+            const bounds = renderer.getBoundingClientRect()
+            const [page] = renderer.getContents()
+            return page.iframe.getBoundingClientRect().left >= bounds.left + bounds.width / 2 - 1
+                && page.element.parentElement.querySelectorAll('iframe').length === 1
+        }'''))
+        page.keyboard.press('ArrowRight')
+        wait_for_reader(page, 'reader.view.renderer.currentIndex === 1')
+        assert_paired_pages()
 
     def test_fixed_layout_history_repeats_between_sides_of_a_spread(self):
         page = self.open_spine_fixture(fixed_layout=True, spread='both')
