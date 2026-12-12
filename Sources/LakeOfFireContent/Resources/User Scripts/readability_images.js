@@ -18,11 +18,25 @@
     const inlineWrapperClass = 'mnb-vertical-inline-image-wrapper'
     const managedSizing = 'mnbManagedReaderImageSizing'
 
+    // Older cached articles may retain the inline declarations without their
+    // dataset markers. Only remove the specific formulas Reader used to write.
+    function isLegacyReaderSize(style, property) {
+        if (style.getPropertyPriority?.(property) !== 'important') return false
+        const value = style.getPropertyValue(property).replace(/\s+/g, '').toLowerCase()
+        return value === 'min(850px,100%)'
+            || (property === 'width' && (
+                /^min\(850px,45%,\d+(?:\.\d+)?px\)$/.test(value)
+                || /^min\(\d+(?:\.\d+)?px,850px,\d+(?:\.\d+)?px\)$/.test(value)
+            ))
+    }
+
     function clearReaderSizing(img) {
-        if (!img.dataset[managedSizing] && !img.dataset.manabiManagedReaderImageSizing
-            && !img.dataset.mnbLastCss && !img.dataset.manabiLastCss) return
-        img.style.removeProperty('width')
-        img.style.removeProperty('max-width')
+        const managed = img.dataset[managedSizing] === '1' || img.dataset.manabiManagedReaderImageSizing === '1'
+            || Object.prototype.hasOwnProperty.call(img.dataset, 'mnbLastCss')
+            || Object.prototype.hasOwnProperty.call(img.dataset, 'manabiLastCss')
+        for (const property of ['width', 'max-width']) {
+            if (managed || isLegacyReaderSize(img.style, property)) img.style.removeProperty(property)
+        }
         delete img.dataset[managedSizing]
         delete img.dataset.manabiManagedReaderImageSizing
         delete img.dataset.mnbLastCss

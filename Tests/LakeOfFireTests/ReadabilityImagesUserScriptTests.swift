@@ -28,6 +28,39 @@ private final class ReadabilityImageNavigationDelegate: NSObject, WKNavigationDe
 
 @MainActor
 final class ReadabilityImagesUserScriptTests: XCTestCase {
+    func test_verticalLayoutClearsLegacySizingWithoutDiscardingPublisherStyles() async throws {
+        let legacy = try await runLoad(after: """
+            image.style.setProperty('width', 'min(850px, 45%, 195px)', 'important');
+            image.style.setProperty('max-width', 'min(850px, 100%)', 'important');
+            document.body.dataset.mnbWritingDirection = 'vertical';
+            window.manabiUpdateReadabilityImageMargins();
+            """)
+        XCTAssertEqual(legacy["width"], "")
+        XCTAssertEqual(legacy["maxWidth"], "")
+        assertUnrelatedStyles(legacy)
+
+        let authored = try await runLoad(after: """
+            image.style.setProperty('width', 'min(850px, 70%)', 'important');
+            image.style.setProperty('max-width', 'min(850px, 100%)', 'important');
+            document.body.dataset.mnbWritingDirection = 'vertical';
+            window.manabiUpdateReadabilityImageMargins();
+            """)
+        XCTAssertFalse(try XCTUnwrap(authored["width"]).isEmpty)
+        XCTAssertEqual(authored["maxWidth"], "")
+        assertUnrelatedStyles(authored)
+    }
+
+    func test_emptyLegacySizingMarkerStillReleasesReaderWidth() async throws {
+        let styles = try await runLoad(after: """
+            image.dataset.manabiLastCss = '';
+            image.style.setProperty('width', '195px', 'important');
+            document.body.dataset.mnbWritingDirection = 'vertical';
+            window.manabiUpdateReadabilityImageMargins();
+            """)
+        XCTAssertEqual(styles["width"], "")
+        assertUnrelatedStyles(styles)
+    }
+
     func test_lateLoadAfterVerticalSwitch_preservesVerticalPresentation() async throws {
         let styles = try await runLoad(after: """
             document.body.dataset.mnbWritingDirection = 'vertical';
