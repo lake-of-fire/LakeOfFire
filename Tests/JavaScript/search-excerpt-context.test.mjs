@@ -2,15 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { search } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/search.js'
 
-// Preserve the previous excerpt implementation as an independent oracle.
+// Independently normalize whole contexts and add complete graphemes up to the limit.
+const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' })
+const clipped = (text, before) => {
+    const units = Array.from(graphemes.segment(text), part => part.segment)
+    if (before) units.reverse()
+    let result = ''
+    for (const unit of units) {
+        if (unit.length + result.length > 50) return before ? '…' + result : result + '…'
+        result = before ? unit + result : result + unit
+    }
+    return result
+}
 const expectedExcerpt = (parts, { startIndex, startOffset, endIndex, endOffset }) => {
     const start = parts[startIndex], end = parts[endIndex]
     const match = startIndex === endIndex ? start.slice(startOffset, endOffset)
         : start.slice(startOffset) + parts.slice(startIndex + 1, endIndex).join('') + end.slice(0, endOffset)
     const before = start.slice(0, startOffset).replace(/\s+/g, ' ').trimStart()
     const after = end.slice(endOffset).replace(/\s+/g, ' ').trimEnd()
-    return { pre: (before.length < 50 ? '' : '…') + before.slice(-50), match,
-        post: after.slice(0, 50) + (after.length < 50 ? '' : '…') }
+    return { pre: clipped(before, true), match, post: clipped(after, false) }
 }
 const verify = (parts, query) => {
     const matches = [...search(parts, query)]
@@ -26,7 +36,7 @@ for (const length of [0, 1, 48, 49, 50, 51, 100, 1000]) {
         }
     })
 }
-test('seeded mixed contexts match the original excerpt oracle', () => {
+test('seeded mixed contexts match the full-context excerpt oracle', () => {
     let seed = 314159
     const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0)
     const units = ['a','Z',' ','\t','\r','\n','\u00a0','\u2003','\ufeff','😀','e\u0301','\u200b']

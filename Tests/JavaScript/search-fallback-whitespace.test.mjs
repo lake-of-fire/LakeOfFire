@@ -9,8 +9,8 @@ const expectedExcerpt = (parts, { startIndex, startOffset, endIndex, endOffset }
         : start.slice(startOffset) + parts.slice(startIndex + 1, endIndex).join('') + end.slice(0, endOffset)
     const before = start.slice(0, startOffset).replace(/\s+/g, ' ').trimStart()
     const after = end.slice(endOffset).replace(/\s+/g, ' ').trimEnd()
-    return { pre: (before.length < 50 ? '' : '…') + before.slice(-50), match,
-        post: after.slice(0, 50) + (after.length < 50 ? '' : '…') }
+    return { pre: (before.length <= 50 ? '' : '…') + before.slice(-50), match,
+        post: after.slice(0, 50) + (after.length <= 50 ? '' : '…') }
 }
 const withoutSegmenter = callback => {
     const descriptor = Object.getOwnPropertyDescriptor(Intl, 'Segmenter')
