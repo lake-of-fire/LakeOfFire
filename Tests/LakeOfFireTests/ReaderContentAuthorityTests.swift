@@ -12,9 +12,10 @@ final class ReaderContentAuthorityTests: XCTestCase {
             let prefix = object is ContentFile || object is ContentPackageFile
                 ? "file:///articles/" : "https://example.com/articles/"
             object.url = try XCTUnwrap(URL(string: prefix + "14fvu6x"))
-            object.updateCompoundKey()
+            object.compoundKey = try XCTUnwrap(legacyReaderContentCompoundKey(url: object.url, html: nil))
             let otherURL = try XCTUnwrap(URL(string: prefix + "1ufqmqw"))
-            XCTAssertEqual(object.compoundKey, makeReaderContentCompoundKey(url: otherURL, html: nil))
+            XCTAssertEqual(object.compoundKey, legacyReaderContentCompoundKey(url: otherURL, html: nil))
+            XCTAssertNotEqual(ReaderPersistentIdentity.url(object.url), ReaderPersistentIdentity.url(otherURL))
             let model: Object.Type = type(of: object)
             let validator = try XCTUnwrap(model as? BigSyncInboundSemanticReplacementValidating.Type)
             let record = try inboundRecord(for: object, address: otherURL)
@@ -31,6 +32,30 @@ final class ReaderContentAuthorityTests: XCTestCase {
             XCTAssertEqual(try validator.inboundSemanticReplacementDisposition(record, existingObject: object),
                            .applyIncomingRecord)
         }
+    }
+
+    func testLegacyMediaCollisionCannotReplaceOrDeleteAnotherURL() throws {
+        let status = MediaStatus()
+        status.url = try XCTUnwrap(URL(string: "https://example.com/articles/14fvu6x"))
+        status.compoundKey = ReaderPersistentIdentity.legacy(status.url.absoluteString)
+        let other = "https://example.com/articles/1ufqmqw"
+        XCTAssertEqual(status.compoundKey, ReaderPersistentIdentity.legacy(other))
+        let name = try XCTUnwrap(BigSyncRecordIdentity.recordName(for: status))
+        let record = CKRecord(recordType: MediaStatus.className(), recordID: .init(recordName: name))
+        record["url"] = other as CKRecordValue
+        XCTAssertNoThrow(try MediaStatus.validateInboundSemanticRecord(record))
+        for deleted in [false, true] {
+            record["isDeleted"] = deleted as CKRecordValue
+            XCTAssertThrowsError(try MediaStatus.validateInboundSemanticReplacement(record, existingObject: status)) {
+                XCTAssertEqual(($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                               "reader-content-url-collision")
+            }
+        }
+        record["url"] = status.url.absoluteString as CKRecordValue
+        record["providerMediaID"] = "new-provider-id" as CKRecordValue
+        XCTAssertNoThrow(try MediaStatus.validateInboundSemanticReplacement(record, existingObject: status))
+        record["url"] = nil
+        XCTAssertThrowsError(try MediaStatus.validateInboundSemanticRecord(record))
     }
 
     func testInboundURLRequiresAValidWireAddressForNewRows() throws {
@@ -79,8 +104,9 @@ final class ReaderContentAuthorityTests: XCTestCase {
         let collision = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "1ufqmqw"))
         let history = HistoryRecord()
         history.url = original
-        history.updateCompoundKey()
-        XCTAssertEqual(history.compoundKey, HistoryRecord.makePrimaryKey(url: collision))
+        history.compoundKey = ReaderPersistentIdentity.legacy(original.absoluteString)
+        XCTAssertEqual(history.compoundKey, ReaderPersistentIdentity.legacy(collision.absoluteString))
+        XCTAssertNotEqual(HistoryRecord.makePrimaryKey(url: original), HistoryRecord.makePrimaryKey(url: collision))
         let rebound = try XCTUnwrap(ReaderContentLoader.snippetURL(key: history.compoundKey))
         history.html = "<p>Original clipboard content</p>"
 
@@ -130,8 +156,9 @@ final class ReaderContentAuthorityTests: XCTestCase {
 
     private func checkSnippetCollision(row bookmark: Bookmark, first: String, second: String) throws {
         let validator = type(of: bookmark)
-        let key = try XCTUnwrap(Bookmark.makePrimaryKey(html: first))
-        XCTAssertEqual(Bookmark.makePrimaryKey(html: second), key)
+        let key = ReaderPersistentIdentity.legacy(first)
+        XCTAssertEqual(ReaderPersistentIdentity.legacy(second), key)
+        XCTAssertNotEqual(Bookmark.makePrimaryKey(html: first), Bookmark.makePrimaryKey(html: second))
         let snippet = try XCTUnwrap(ReaderContentLoader.snippetURL(key: key))
         let alias = try XCTUnwrap(URL(string: "about:snippet?key=" + key))
         for (stored, incoming) in [(first, second), (second, first)] {
