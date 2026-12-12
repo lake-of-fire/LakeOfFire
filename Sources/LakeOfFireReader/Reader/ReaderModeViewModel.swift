@@ -1557,7 +1557,11 @@ public class ReaderModeViewModel: ObservableObject {
             if newValue?.boundaryID != readerAccountSessionAccess?.boundaryID {
                 // Replacing the host Session retires work even when both
                 // snapshots happen to have the same user and generation.
-                for render in activeRendersByURL.values { render.task.cancel() }
+                for render in activeRendersByURL.values {
+                    render.task.cancel()
+                    render.progressSource?.retire()
+                }
+                completedRenderOwner?.progressSource?.retire()
             }
         }
     }
@@ -1699,11 +1703,25 @@ public class ReaderModeViewModel: ObservableObject {
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
     @AppStorage("darkModeTheme") private var darkModeTheme: DarkModeTheme = .black
     private var lastFallbackLoaderURL: URL?
+
+    // The navigator receiving a committed loader can differ from the host's
+    // current navigator by the time a suspended preparation finishes.
+    @MainActor
+    private struct RenderProgressSource {
+        weak var navigator: WebViewNavigator?
+        let id: UUID
+
+        var canContinue: Bool { navigator?.canContinueReaderModeNavigation(from: id) == true }
+        func retire() { navigator?.retireReaderModeProgressSource(id) }
+        func complete() { navigator?.completeReaderModeProgressSource(id) }
+    }
+
     private struct CompletedRenderOwner {
         let key: String
         let generation: UUID
         let accountSession: AccountSessionSnapshot?
         let accountBoundaryID: AccountSessionBoundaryID?
+        let progressSource: RenderProgressSource?
         var contentIsCurrent: (@MainActor () -> Bool)? = nil
         var awaitsFontFirstPaint = false
     }
@@ -1715,6 +1733,7 @@ public class ReaderModeViewModel: ObservableObject {
         var hasDispatchedHTML = false
         let accountSession: AccountSessionSnapshot?
         let accountBoundaryID: AccountSessionBoundaryID?
+        let progressSource: RenderProgressSource?
     }
 
     private var activeRendersByURL: [String: ActiveRender] = [:]
@@ -1754,6 +1773,7 @@ public class ReaderModeViewModel: ObservableObject {
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
         let pendingMatches = pendingReaderModeURL.map { pendingKeysMatch($0, canonicalURL) } ?? false
         if !pendingMatches {
+            expectedSyntheticReaderNavigation = nil
             if let expectedSyntheticReaderLoaderURL = authoritativeSyntheticReaderLoaderURL,
                !urlsMatchWithoutHashForHotfix(expectedSyntheticReaderLoaderURL, canonicalURL) {
                 publishSyntheticReaderLoaderExpectation(for: nil)
@@ -1785,9 +1805,8 @@ public class ReaderModeViewModel: ObservableObject {
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
         expectedSyntheticReaderNavigation = nil
         lastRenderedURL = nil
-        if let completedURL,
-           completedRenderOwner?.key == canonicalRenderKey(completedURL) {
-            completedRenderOwner = nil
+        if let completedURL, completedRenderOwner?.key == canonicalRenderKey(completedURL) {
+            retireCompletedRender()
         }
         readerModeLoading(false)
     }
@@ -1818,6 +1837,13 @@ public class ReaderModeViewModel: ObservableObject {
         guard matchesPending || matchesLastRendered || matchesExpected else {
             return
         }
+        let renderKey = canonicalRenderKey(canonicalURL)
+        if completedRenderOwner?.key == renderKey, completedRenderOwner?.contentIsCurrent?() == false { return }
+        let source = activeRendersByURL[renderKey]?.progressSource
+            ?? (completedRenderOwner?.key == renderKey ? completedRenderOwner?.progressSource : nil)
+        defer {
+            if !isReaderModeLoadPending(for: canonicalURL) { source?.complete() }
+        }
         if let pendingReaderModeURL, (readabilityContent?.utf8.count ?? 0) == 0 {
             if handleEmptyReadabilityCompletion(url: canonicalURL, pendingReaderModeURL: pendingReaderModeURL) {
                 return
@@ -1825,9 +1851,7 @@ public class ReaderModeViewModel: ObservableObject {
         }
         updatePendingReaderModeURL(nil)
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
-        expectedSyntheticReaderNavigation = nil
         readerModeLoading(false)
-        let renderKey = canonicalRenderKey(canonicalURL)
         if let activeRender = activeRendersByURL[renderKey],
            completedRenderOwner?.generation != activeRender.generation {
             completedRenderOwner = CompletedRenderOwner(
@@ -1835,6 +1859,7 @@ public class ReaderModeViewModel: ObservableObject {
                 generation: activeRender.generation,
                 accountSession: activeRender.accountSession,
                 accountBoundaryID: activeRender.accountBoundaryID,
+                progressSource: activeRender.progressSource,
                 contentIsCurrent: activeRender.originatingContentIsCurrent
             )
         }
@@ -1861,11 +1886,9 @@ public class ReaderModeViewModel: ObservableObject {
         readabilityContainerFrameInfo = nil
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
         expectedSyntheticReaderNavigation = nil
-        if matchesLastRendered {
-            lastRenderedURL = nil
-            if completedRenderOwner?.key == canonicalRenderKey(canonicalURL) {
-                completedRenderOwner = nil
-            }
+        if matchesLastRendered { lastRenderedURL = nil }
+        if completedRenderOwner?.key == canonicalRenderKey(canonicalURL) {
+            retireCompletedRender()
         }
         if matchesPending {
             updatePendingReaderModeURL(nil)
@@ -2050,10 +2073,7 @@ public class ReaderModeViewModel: ObservableObject {
         pageURL: URL, scriptCaller: WebViewScriptCaller, navigator: WebViewNavigator
     ) {
         let binding: WebViewScriptCaller.JavaScriptBindingToken?
-        if let navigation = expectedSyntheticReaderNavigation,
-           navigation.navigator === navigator,
-           navigator.isCurrent(navigation.intent),
-           urlsMatchWithoutHashForHotfix(navigation.url, pageURL) {
+        if isIssuedPreparedReaderDocument(for: pageURL, navigator: navigator) {
             binding = scriptCaller.currentJavaScriptBindingToken
         } else {
             binding = nil
@@ -2662,6 +2682,13 @@ public class ReaderModeViewModel: ObservableObject {
     }
     private var expectedSyntheticReaderNavigation: PreparedReaderNavigation?
 
+    func isIssuedPreparedReaderDocument(for url: URL, navigator: WebViewNavigator) -> Bool {
+        guard let dispatched = expectedSyntheticReaderNavigation else { return false }
+        return dispatched.navigator === navigator
+            && navigator.isCurrent(dispatched.intent)
+            && urlsMatchWithoutHashForHotfix(dispatched.url, url)
+    }
+
     private func preparedReaderNavigationIsCurrent() -> Bool {
         guard let dispatched = expectedSyntheticReaderNavigation else { return false }
         guard dispatched.navigator?.isCurrent(dispatched.intent) == true else {
@@ -2702,7 +2729,7 @@ public class ReaderModeViewModel: ObservableObject {
     }
 
     func expectsSyntheticReaderLoaderCommit(for url: URL) -> Bool {
-        guard let expectedSyntheticReaderLoaderURL else { return false }
+        guard let expectedSyntheticReaderLoaderURL = authoritativeSyntheticReaderLoaderURL else { return false }
         // An explicit navigation, including a same-URL user reload, supersedes
         // this prepared document. Its URL callback must acquire normal ownership.
         if expectedSyntheticReaderNavigation != nil, !preparedReaderNavigationIsCurrent() {
@@ -2799,7 +2826,8 @@ public class ReaderModeViewModel: ObservableObject {
         guard renderAccountIsCurrent(for: url) else { return false }
         let active = activeRendersByURL[key]
         let activeGeneration = active.flatMap {
-            !$0.task.isCancelled && $0.originatingContentIsCurrent() ? $0.generation : nil
+            !$0.hasDispatchedHTML && !$0.task.isCancelled && $0.originatingContentIsCurrent()
+                && $0.progressSource?.canContinue != false ? $0.generation : nil
         }
         let hasCompletedOwner = completedRenderOwner?.key == key
         let completedGeneration = hasCompletedOwner && completedRenderOwner?.contentIsCurrent?() != false
@@ -2842,9 +2870,9 @@ public class ReaderModeViewModel: ObservableObject {
         guard let render = activeRendersByURL[key] else {
             return false
         }
-        guard !render.task.isCancelled, render.originatingContentIsCurrent() else {
-            activeRendersByURL.removeValue(forKey: key)
-            render.task.cancel()
+        guard !render.task.isCancelled, render.originatingContentIsCurrent(),
+              render.hasDispatchedHTML || render.progressSource?.canContinue != false else {
+            retireRender(forKey: key, ifOwnedBy: render.generation)
             return false
         }
         return true
@@ -2854,6 +2882,12 @@ public class ReaderModeViewModel: ObservableObject {
         activeRendersByURL[canonicalRenderKey(url)]?.generation == generation
     }
 
+    private func retireCompletedRender() {
+        let source = completedRenderOwner?.progressSource
+        completedRenderOwner = nil
+        source?.retire()
+    }
+
     private func retireRender(forKey key: String, ifOwnedBy generation: UUID? = nil) {
         if let generation, activeRendersByURL[key]?.generation != generation { return }
         let retired = activeRendersByURL.removeValue(forKey: key)
@@ -2861,27 +2895,57 @@ public class ReaderModeViewModel: ObservableObject {
             completedRenderOwner = nil
         }
         retired?.task.cancel()
+        retired?.progressSource?.retire()
     }
 
-    private func recordOwnedHTMLDispatch(
-        for url: URL, generation: UUID,
-        awaitsFontFirstPaint: Bool = false,
-        contentIsCurrent: @escaping @MainActor () -> Bool
-    ) {
-        guard isCurrentRender(for: url, generation: generation) else { return }
+    /// A prepared data load takes over from its loader only after the navigator
+    /// accepts it. Synchronous progress observers may issue another load.
+    private func dispatchPreparedHTML(
+        _ data: Data, baseURL: URL, for url: URL, generation: UUID,
+        navigator: WebViewNavigator, readerContent: ReaderContent, content: any ReaderContentProtocol,
+        awaitsFontFirstPaint: Bool = false
+    ) -> Bool {
         let key = canonicalRenderKey(url)
-        guard let render = activeRendersByURL[key] else { return }
+        guard let render = activeRendersByURL[key],
+              isCurrentRender(for: url, generation: generation) else { return false }
+        let accepted = navigator.load(
+            data, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: baseURL,
+            progressSourceID: render.progressSource?.id
+        )
+        guard accepted, let issued = navigator.issuedDataNavigationIdentity,
+              ownsRender(for: url, generation: generation),
+              !render.task.isCancelled, render.originatingContentIsCurrent() else {
+            if navigator.issuedNavigationIdentity != nil {
+                // A newer navigation won during publication. Its loading state is private to it.
+                retireRender(forKey: key, ifOwnedBy: generation)
+            }
+            return false
+        }
+
+        // The prepared document can replace the loader's JavaScript binding,
+        // but a new selection of the same row must not inherit readiness.
+        let selectionIsCurrent = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
         activeRendersByURL[key]?.hasDispatchedHTML = true
         completedRenderOwner = CompletedRenderOwner(
             key: key, generation: generation,
             accountSession: render.accountSession, accountBoundaryID: render.accountBoundaryID,
-            contentIsCurrent: contentIsCurrent, awaitsFontFirstPaint: awaitsFontFirstPaint
+            progressSource: render.progressSource,
+            contentIsCurrent: { [weak self, weak readerContent, weak navigator] in
+                guard let self, let readerContent, navigator?.isCurrent(issued) == true else { return false }
+                return selectionIsCurrent() && !content.isInvalidated
+                    && urlsMatchWithoutHashForHotfix(url, readerContent.pageURL)
+                    && self.readerModeContentIsCurrent(content, readerContent: readerContent)
+            },
+            awaitsFontFirstPaint: awaitsFontFirstPaint
         )
+        expectedSyntheticReaderNavigation = PreparedReaderNavigation(navigator: navigator, intent: issued, url: baseURL)
+        return true
     }
 
     private func isCurrentRender(for url: URL, generation: UUID) -> Bool {
         guard let render = activeRendersByURL[canonicalRenderKey(url)],
-              render.originatingContentIsCurrent() else { return false }
+              render.originatingContentIsCurrent(),
+              render.hasDispatchedHTML || render.progressSource?.canContinue != false else { return false }
         return readerModeRenderGenerationIsCurrent(
             activeGeneration: render.generation,
             expectedGeneration: generation,
@@ -2896,7 +2960,9 @@ public class ReaderModeViewModel: ObservableObject {
         originatingContentIsCurrent: @MainActor () -> Bool
     ) {
         guard ownsRender(for: url, generation: generation) else { return }
-        guard originatingContentIsCurrent() else {
+        guard originatingContentIsCurrent(),
+              let render = activeRendersByURL[canonicalRenderKey(url)],
+              render.hasDispatchedHTML || render.progressSource?.canContinue != false else {
             let key = canonicalRenderKey(url)
             if activeRendersByURL[key]?.hasDispatchedHTML != true {
                 retireRender(forKey: key, ifOwnedBy: generation)
@@ -2932,24 +2998,24 @@ public class ReaderModeViewModel: ObservableObject {
 
     private func finishRenderTask(for url: URL, generation: UUID) {
         let key = canonicalRenderKey(url)
-        guard activeRendersByURL[key]?.generation == generation else { return }
-        // Dispatch or explicit frame completion already published the completed
-        // owner. Merely returning from preparation cannot manufacture readiness.
+        guard let render = activeRendersByURL[key], render.generation == generation else { return }
+        // Dispatched HTML retains its source through the destination's readiness.
         activeRendersByURL.removeValue(forKey: key)
+        if !render.hasDispatchedHTML, completedRenderOwner?.generation != generation {
+            render.progressSource?.retire()
+        }
     }
 
     private func cancelActiveRender(for url: URL) {
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
         let key = canonicalRenderKey(canonicalURL)
-        let render = activeRendersByURL.removeValue(forKey: key)
-        render?.task.cancel()
+        retireRender(forKey: key)
     }
 
     private func cancelOtherActiveRenders(except keyToKeep: String?) {
         let staleKeys = activeRendersByURL.keys.filter { $0 != keyToKeep }
         for staleKey in staleKeys {
-            let render = activeRendersByURL.removeValue(forKey: staleKey)
-            render?.task.cancel()
+            retireRender(forKey: staleKey)
         }
     }
 
@@ -2959,9 +3025,10 @@ public class ReaderModeViewModel: ObservableObject {
         for url: URL,
         originatingContentIsCurrent: @escaping @MainActor () -> Bool,
         processingAccount: ReaderModeProcessingAccount?,
+        progressSource: RenderProgressSource?,
         operation: @escaping @ReaderViewModelActor (_ generation: UUID) async -> Void
     ) -> Bool {
-        guard originatingContentIsCurrent() else { return false }
+        guard originatingContentIsCurrent(), progressSource?.canContinue != false else { return false }
         let canonicalURL = url.canonicalReaderContentURLForHotfix()
         let key = canonicalRenderKey(canonicalURL)
         cancelOtherActiveRenders(except: key)
@@ -2975,9 +3042,10 @@ public class ReaderModeViewModel: ObservableObject {
 
         let generation = UUID()
         ReaderSnippetFinalDocumentDiagnostics.record("render-start", contentURL: canonicalURL, generation: generation)
-        completedRenderOwner = nil
+        retireCompletedRender()
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
         expectedSyntheticReaderNavigation = nil
+        guard originatingContentIsCurrent(), progressSource?.canContinue != false else { return false }
         let task = Task { @ReaderViewModelActor [weak self] in
             guard let self else { return }
             await ReaderModeProcessingAccountContext.$account.withValue(processingAccount) {
@@ -2990,7 +3058,8 @@ public class ReaderModeViewModel: ObservableObject {
             generation: generation,
             originatingContentIsCurrent: originatingContentIsCurrent,
             accountSession: processingAccount?.snapshot,
-            accountBoundaryID: processingAccount?.access.boundaryID
+            accountBoundaryID: processingAccount?.access.boundaryID,
+            progressSource: progressSource
         )
         return true
     }
@@ -3130,7 +3199,8 @@ public class ReaderModeViewModel: ObservableObject {
     private func showReaderView(
         readerContent: ReaderContent,
         scriptCaller: WebViewScriptCaller,
-        navigator: WebViewNavigator
+        navigator: WebViewNavigator,
+        sourceNavigationProgressID: UUID? = nil
     ) {
         let contentURL = readerContent.pageURL
         let cachedReadabilityContent = readabilityContent
@@ -3163,7 +3233,8 @@ public class ReaderModeViewModel: ObservableObject {
         startRenderTaskIfNeeded(
             for: contentURL,
             originatingContentIsCurrent: originatingContentIsCurrent,
-            processingAccount: processingAccount
+            processingAccount: processingAccount,
+            progressSource: sourceNavigationProgressID.map { RenderProgressSource(navigator: navigator, id: $0) }
         ) { [weak self] generation in
             guard let self else { return }
             guard await self.isCurrentRender(for: contentURL, generation: generation) else {
@@ -3443,21 +3514,15 @@ public class ReaderModeViewModel: ObservableObject {
             let directHTML = prepareHTMLForDirectLoad(html)
             guard ownsContent() else { return }
             let displayURL = readerContent.pageURL.canonicalReaderContentURLForHotfix()
-            recordOwnedHTMLDispatch(for: contentURL, generation: renderGeneration) { [weak self, weak readerContent] in
-                guard let self, let readerContent else { return false }
-                return selectionIsCurrent() && !content.isInvalidated
-                    && urlsMatchWithoutHashForHotfix(contentURL, readerContent.pageURL)
-                    && self.readerModeContentIsCurrent(content, readerContent: readerContent)
-            }
-            if let htmlData = directHTML.data(using: .utf8) {
-                navigator.load(
-                    htmlData,
-                    mimeType: "text/html",
-                    characterEncodingName: "UTF-8",
-                    baseURL: displayURL
+            guard dispatchPreparedHTML(
+                Data(directHTML.utf8), baseURL: displayURL, for: contentURL, generation: renderGeneration,
+                navigator: navigator, readerContent: readerContent, content: content
+            ) else {
+                cancelReaderModeLoad(
+                    for: contentURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
+                    originatingContentIsCurrent: originatingContentIsCurrent
                 )
-            } else {
-                navigator.loadHTML(directHTML, baseURL: displayURL)
+                return
             }
         } catch is CancellationError {
             // Retired work has no authority to clean up a newer selection.
@@ -4014,23 +4079,12 @@ public class ReaderModeViewModel: ObservableObject {
                         retireRender(forKey: canonicalRenderKey(requestedURL), ifOwnedBy: renderGeneration)
                         return
                     }
-                    recordOwnedHTMLDispatch(
-                        for: requestedURL, generation: renderGeneration,
+                    guard dispatchPreparedHTML(
+                        transformedHTMLData, baseURL: displayURL, for: requestedURL, generation: renderGeneration,
+                        navigator: navigator, readerContent: readerContent, content: content,
                         awaitsFontFirstPaint: awaitsFontFirstPaint
-                    ) { [weak self, weak readerContent] in
-                        guard let self, let readerContent else { return false }
-                        return selectionIsCurrent() && !content.isInvalidated
-                            && urlsMatchWithoutHashForHotfix(requestedURL, readerContent.pageURL)
-                            && self.readerModeContentIsCurrent(content, readerContent: readerContent)
-                    }
-                    ReaderSnippetFinalDocumentDiagnostics.record("html-dispatch", contentURL: requestedURL, generation: renderGeneration)
-                    navigator.load(
-                        transformedHTMLData,
-                        mimeType: "text/html",
-                        characterEncodingName: "UTF-8",
-                        baseURL: displayURL
-                    )
-                    guard let issued = navigator.issuedDataNavigationIdentity else {
+                    ) else {
+                        clearSyntheticReaderLoaderExpectation(ifOwnedBy: expectationReceipt)
                         cancelReaderModeLoad(
                             for: requestedURL, ifOwnedBy: renderGeneration,
                             readerContent: readerContent,
@@ -4038,8 +4092,8 @@ public class ReaderModeViewModel: ObservableObject {
                         )
                         return
                     }
-                    expectedSyntheticReaderNavigation = PreparedReaderNavigation(
-                        navigator: navigator, intent: issued, url: displayURL
+                    ReaderSnippetFinalDocumentDiagnostics.record(
+                        "html-dispatch", contentURL: requestedURL, generation: renderGeneration
                     )
 #if DEBUG
                     if let readerDocumentDispatchedForTesting {
@@ -4120,11 +4174,15 @@ public class ReaderModeViewModel: ObservableObject {
         readerContent: ReaderContent,
         newState: WebViewState,
         scriptCaller: WebViewScriptCaller,
-        navigator: WebViewNavigator
+        navigator: WebViewNavigator,
+        sourceNavigationProgressID: UUID? = nil,
+        onProgressSourceTransferred: @MainActor () -> Void = {}
     ) async throws {
         try await handleNavigationCommitted(readerContent: readerContent, newState: newState,
                                             scriptCaller: scriptCaller, navigator: navigator,
-                                            isSameDocumentNavigation: false)
+                                            isSameDocumentNavigation: false,
+                                            sourceNavigationProgressID: sourceNavigationProgressID,
+                                            onProgressSourceTransferred: onProgressSourceTransferred)
     }
 
     @MainActor
@@ -4136,7 +4194,9 @@ public class ReaderModeViewModel: ObservableObject {
     ) async throws {
         try await handleNavigationCommitted(readerContent: readerContent, newState: newState,
                                             scriptCaller: scriptCaller, navigator: navigator,
-                                            isSameDocumentNavigation: true)
+                                            isSameDocumentNavigation: true,
+                                            sourceNavigationProgressID: nil,
+                                            onProgressSourceTransferred: {})
     }
 
     @MainActor
@@ -4145,12 +4205,18 @@ public class ReaderModeViewModel: ObservableObject {
         newState: WebViewState,
         scriptCaller: WebViewScriptCaller,
         navigator: WebViewNavigator,
-        isSameDocumentNavigation: Bool
+        isSameDocumentNavigation: Bool,
+        sourceNavigationProgressID: UUID?,
+        onProgressSourceTransferred: @MainActor () -> Void
     ) async throws {
         ReaderSnippetFinalDocumentDiagnostics.record("commit-start", contentURL: newState.pageURL)
         // A cancelled or retired callback has no authority to clear the
         // successor's captured HTML, frame, or loading state.
         try Task.checkCancellation()
+        if let sourceNavigationProgressID,
+           !navigator.canContinueReaderModeNavigation(from: sourceNavigationProgressID) {
+            throw CancellationError()
+        }
         guard readerContent.pageURL.matchesReaderURL(newState.pageURL) else { throw CancellationError() }
         let content = readerContent.validCachedContent
         if let content, !content.url.matchesReaderURL(newState.pageURL) {
@@ -4180,6 +4246,10 @@ public class ReaderModeViewModel: ObservableObject {
         let accountBoundaryID = readerAccountSessionAccess?.boundaryID
         let requireCurrentDocument = { @MainActor in
             try Task.checkCancellation()
+            if let sourceNavigationProgressID,
+               !navigator.canContinueReaderModeNavigation(from: sourceNavigationProgressID) {
+                throw CancellationError()
+            }
             guard self.readerAccountSessionAccess?.snapshot == accountSession,
                   self.readerAccountSessionAccess?.boundaryID == accountBoundaryID,
                   !content.isInvalidated,
@@ -4193,7 +4263,7 @@ public class ReaderModeViewModel: ObservableObject {
                 throw CancellationError()
             }
         }
-        try Task.checkCancellation()
+        try requireCurrentDocument()
 
         // A hash-only change within an already rendered Reader document is
         // just a location update. Preserve its completed render and cached
@@ -4207,42 +4277,56 @@ public class ReaderModeViewModel: ObservableObject {
             return
         }
 
-        ReaderSnippetFinalDocumentDiagnostics.record("font-injection-start", contentURL: newState.pageURL)
-        await injectSharedFontIfNeeded(
-            scriptCaller: scriptCaller,
-            pageURL: committedURL,
-            requiring: navigationBindingToken
-        )
-        try requireCurrentDocument()
-        ReaderSnippetFinalDocumentDiagnostics.record("font-injection-returned", contentURL: newState.pageURL)
-        if !scriptCaller.hasAsyncCaller {
-        } else {
-            do {
-                _ = try await evaluateReaderDocumentJavaScript(
-                    "window.paginationTrackingBookKey = bookKey;",
-                    arguments: ["bookKey": newState.pageURL.absoluteString],
-                    duplicateInMultiTargetFrames: true,
-                    scriptCaller: scriptCaller,
-                    requiring: navigationBindingToken
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
+        // The loader is transient. Install fonts and document keys on its destination.
+        if !newState.pageURL.isReaderURLLoaderURL {
+            ReaderSnippetFinalDocumentDiagnostics.record("font-injection-start", contentURL: newState.pageURL)
+            await injectSharedFontIfNeeded(
+                scriptCaller: scriptCaller,
+                pageURL: committedURL,
+                requiring: navigationBindingToken
+            )
+            try requireCurrentDocument()
+            ReaderSnippetFinalDocumentDiagnostics.record("font-injection-returned", contentURL: newState.pageURL)
+            if scriptCaller.hasAsyncCaller {
+                do {
+                    _ = try await evaluateReaderDocumentJavaScript(
+                        "window.paginationTrackingBookKey = bookKey;",
+                        arguments: ["bookKey": newState.pageURL.absoluteString],
+                        duplicateInMultiTargetFrames: true,
+                        scriptCaller: scriptCaller,
+                        requiring: navigationBindingToken
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                }
             }
         }
         try requireCurrentDocument()
 
-        if consumeSyntheticReaderLoaderExpectationIfNeeded(for: newState.pageURL) {
+        if consumeSyntheticReaderLoaderExpectationIfNeeded(for: newState.pageURL)
+            || (!isSameDocumentNavigation && isIssuedPreparedReaderDocument(for: newState.pageURL, navigator: navigator)) {
             return
         }
 
         // Retire a replaced preparation without withdrawing a dispatched HTML
         // handoff, whose readiness belongs to the newly mounted document.
         let renderKey = canonicalRenderKey(newState.pageURL)
-        if let render = activeRendersByURL[renderKey],
-           !render.hasDispatchedHTML, !render.originatingContentIsCurrent() {
-            retireRender(forKey: renderKey, ifOwnedBy: render.generation)
+        if let render = activeRendersByURL[renderKey] {
+            if let sourceNavigationProgressID, render.progressSource?.id == sourceNavigationProgressID,
+               hasActiveRender(for: committedURL) {
+                // A duplicate commit joins the existing render without clearing its captured HTML.
+                onProgressSourceTransferred()
+                return
+            }
+            let replacesLoader = sourceNavigationProgressID != nil
+                && render.progressSource?.id != sourceNavigationProgressID
+            if replacesLoader || (!render.hasDispatchedHTML && !render.originatingContentIsCurrent()) {
+                retireRender(forKey: renderKey, ifOwnedBy: render.generation)
+            }
         }
+
+        try requireCurrentDocument()
 
         // The processed document commits as a second navigation. Its canonical
         // readability state still belongs to this load and must survive that
@@ -4264,10 +4348,9 @@ public class ReaderModeViewModel: ObservableObject {
         }
         
         if newState.pageURL.isReaderURLLoaderURL {
+            try requireCurrentDocument()
             let duplicateLoaderRender = shouldSkipDuplicateLoaderRender(for: committedURL)
-            if duplicateLoaderRender.skip {
-                return
-            }
+            if duplicateLoaderRender.skip { return }
             let activeReaderFileManager = readerFileManager ?? .shared
             let html: String?
             do {
@@ -4301,8 +4384,13 @@ public class ReaderModeViewModel: ObservableObject {
                 showReaderView(
                     readerContent: readerContent,
                     scriptCaller: scriptCaller,
-                    navigator: navigator
+                    navigator: navigator,
+                    sourceNavigationProgressID: sourceNavigationProgressID
                 )
+                if let sourceNavigationProgressID,
+                   activeRendersByURL[renderKey]?.progressSource?.id == sourceNavigationProgressID {
+                    onProgressSourceTransferred()
+                }
             } else {
                 navigator.load(URLRequest(url: committedURL))
             }
@@ -4324,11 +4412,13 @@ public class ReaderModeViewModel: ObservableObject {
                 && self.renderAccountIsCurrent(for: newState.pageURL)
         }
         guard accountIsCurrent() else { return }
-        await injectSharedFontIfNeeded(
-            scriptCaller: scriptCaller,
-            pageURL: newState.pageURL,
-            requiring: navigationBindingToken
-        )
+        if !newState.pageURL.isReaderURLLoaderURL {
+            await injectSharedFontIfNeeded(
+                scriptCaller: scriptCaller,
+                pageURL: newState.pageURL,
+                requiring: navigationBindingToken
+            )
+        }
         guard !Task.isCancelled, documentIsCurrent(), accountIsCurrent(),
               ownsReaderDocumentBinding(
                 navigationBindingToken,
@@ -4412,6 +4502,12 @@ public class ReaderModeViewModel: ObservableObject {
         }
 
         if newState.pageURL.isReaderURLLoaderURL {
+            let renderKey = canonicalRenderKey(pendingReaderModeURL)
+            if activeRendersByURL[renderKey]?.progressSource != nil
+                || (completedRenderOwner?.key == renderKey && completedRenderOwner?.progressSource != nil) {
+                // Finishing the loader does not finish its prepared destination.
+                return .loader
+            }
             let pageMatchesPending = pendingKeysMatch(pendingReaderModeURL, newState.pageURL)
             if !(hasRenderedReadabilityContent && pageMatchesPending) {
                 return .loader

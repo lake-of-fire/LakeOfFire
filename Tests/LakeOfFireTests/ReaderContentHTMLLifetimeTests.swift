@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftSoup
 import LakeKit
@@ -1181,5 +1182,95 @@ extension ReaderContentHTMLLifetimeTests {
         ))
         XCTAssertFalse(mode.isReaderModeLoading)
         XCTAssertFalse(mode.isReaderModeLoadPending(for: fileURL))
+    }
+}
+
+extension ReaderContentHTMLLifetimeTests {
+    func testStaleLoaderProgressCannotAdoptOrClearSameURLRetry() async throws {
+        let (realm, _, reader, mode, navigator) = try renderFixture()
+        defer { withExtendedLifetime(realm) {} }
+        var state = WebViewState.empty
+        state.pageURL = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: fileURL))
+        navigator.load(URLRequest(url: state.pageURL))
+        let staleID = try XCTUnwrap(navigator.issuedNavigationProgressID)
+        navigator.load(URLRequest(url: state.pageURL))
+        let retry = try XCTUnwrap(navigator.issuedNavigationIdentity)
+        mode.beginReaderModeLoad(for: fileURL)
+        mode.readabilityContent = "Owned by retry"
+        reader.isRenderingReaderHTML = true
+        var transferred = false
+
+        do {
+            try await mode.onNavigationCommitted(
+                readerContent: reader, newState: state, scriptCaller: WebViewScriptCaller(),
+                navigator: navigator, sourceNavigationProgressID: staleID,
+                onProgressSourceTransferred: { transferred = true }
+            )
+            XCTFail("A superseded loader cannot commit")
+        } catch is CancellationError {}
+
+        XCTAssertFalse(transferred)
+        XCTAssertTrue(navigator.isCurrent(retry))
+        XCTAssertEqual(mode.readabilityContent, "Owned by retry")
+        XCTAssertTrue(mode.isReaderModeLoadPending(for: fileURL))
+        XCTAssertTrue(reader.isRenderingReaderHTML)
+        XCTAssertNil(mode.readerModeRenderTaskForTesting(for: fileURL))
+    }
+
+    func testPreparedReaderHandoffSurvivesCommitButNotSameURLReload() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer { withExtendedLifetime(realm) {} }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Owned content.</div></body></html>"
+        await render(mode, reader: reader)
+        let generation = try XCTUnwrap(UUID(uuidString: mode.currentRenderGenerationDescription(for: fileURL)))
+        let html = try XCTUnwrap(mode.readabilityContent)
+        XCTAssertTrue(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
+        XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: WebViewNavigator()))
+        var state = WebViewState.empty
+        state.pageURL = fileURL
+        for _ in 0..<2 {
+            try await mode.onNavigationCommitted(
+                readerContent: reader, newState: state, scriptCaller: WebViewScriptCaller(), navigator: navigator
+            )
+            XCTAssertNil(mode.expectedSyntheticReaderLoaderURL)
+            XCTAssertTrue(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
+            XCTAssertEqual(mode.readabilityContent, html)
+        }
+
+        navigator.load(URLRequest(url: fileURL))
+
+        XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: fileURL, hasReaderContent: true, renderGeneration: generation
+        ))
+    }
+
+    func testSynchronousProgressReplacementRejectsDirectAndProcessedDispatch() async throws {
+        for processed in [false, true] {
+            let (realm, row, reader, mode, navigator) = try renderFixture()
+            defer { withExtendedLifetime(realm) {} }
+            try prepareFinalTransformMetadata(row, in: realm)
+            mode.swiftReadabilityProcessor = { _, _, _, _ in
+                processed ? "<html><body><div id='reader-content'>Readable body.</div></body></html>" : nil
+            }
+            var replacement: WebViewNavigator.IssuedNavigationIdentity?
+            let observer = navigator.$issuedNavigationProgressID.dropFirst().sink { _ in
+                guard navigator.issuedDataNavigationIdentity != nil else { return }
+                navigator.load(URLRequest(url: self.fileURL))
+                replacement = navigator.issuedNavigationIdentity
+            }
+            defer { observer.cancel() }
+
+            await render(mode, reader: reader)
+
+            let successor = try XCTUnwrap(replacement)
+            XCTAssertTrue(navigator.isCurrent(successor))
+            XCTAssertNil(navigator.issuedDataNavigationIdentity)
+            XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
+            XCTAssertNil(mode.expectedSyntheticReaderLoaderURL)
+            XCTAssertEqual(mode.currentRenderGenerationDescription(for: fileURL), "nil")
+            XCTAssertTrue(mode.isReaderModeLoading)
+        }
     }
 }
