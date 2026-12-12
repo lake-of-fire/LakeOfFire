@@ -20,7 +20,7 @@ from prepared_book_fixture import prepared_chapter
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / 'Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 
-def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False, fixed_layout=False):
+def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False, fixed_layout=False, nonlinear_cover=False, spread='none'):
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
@@ -32,7 +32,9 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rt
 <manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>'''
         if fixed_layout:
             opf = opf.replace('</metadata>', '<meta property="rendition:layout">pre-paginated</meta>'
-                              '<meta property="rendition:spread">none</meta></metadata>')
+                              f'<meta property="rendition:spread">{spread}</meta></metadata>')
+        if nonlinear_cover:
+            opf = opf.replace('<itemref idref="one"/>', '<itemref idref="one" linear="no"/>')
         if missing_spine_entry:
             opf = opf.replace('<spine>', '<spine><itemref idref="missing"/>')
         if rtl:
@@ -765,19 +767,21 @@ class BookEndcapShellTests(unittest.TestCase):
                 self.assertEqual(results['direction'], direction)
                 page.close()
 
-    def open_spine_fixture(self, initial_cfi=None, *, fixed_layout=False):
+    def open_spine_fixture(self, initial_cfi=None, *, fixed_layout=False, fraction=None, nonlinear_cover=False, spread='none'):
         self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
-        self.server.epub_fixtures['/missing-spine-entry.epub'] = make_epub(missing_spine_entry=True, fixed_layout=fixed_layout)
+        self.server.epub_fixtures['/missing-spine-entry.epub'] = make_epub(
+            missing_spine_entry=True, fixed_layout=fixed_layout, nonlinear_cover=nonlinear_cover, spread=spread)
         self.addCleanup(self.server.epub_fixtures.pop, '/missing-spine-entry.epub')
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)
         page.add_init_script(BRIDGE)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
-        page.evaluate('''cfi => loadEBook({
+        page.evaluate('''([cfi, fractionalCompletion]) => loadEBook({
             url:location.origin+"/missing-spine-entry.epub", layoutMode:"paginated",
-            initialRestore: cfi ? {cfi, requestID:"open-chapter"} : null
-        })''', initial_cfi)
+            initialRestore: cfi || fractionalCompletion != null
+                ? {cfi, fractionalCompletion, requestID:"open-chapter"} : null
+        })''', [initial_cfi, fraction])
         wait_for_reader(page, 'reader?.initialDisplaySettled === true')
         return page
 
@@ -788,13 +792,71 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'noTarget')
         self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
 
-    def test_fixed_layout_restore_confirms_an_already_visible_page(self):
-        page = self.open_spine_fixture(fixed_layout=True)
-        before = page.evaluate('reader.view.lastLocation.cfi')
-        self.assertEqual(before, 'epubcfi(/6/4)')
-        page.evaluate('cfi => loadLastPosition({cfi, stateSettleTimeoutMs:1500})', before)
+    def test_fixed_layout_percentage_restores_on_the_requested_page(self):
+        page = self.open_spine_fixture(fixed_layout=True, fraction=0)
+        self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 0)
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
-        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), before)
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        for fraction, index in [(0.25, 0), (0.75, 1), (0, 0)]:
+            page.evaluate('fractionalCompletion => loadLastPosition({cfi:"", fractionalCompletion, stateSettleTimeoutMs:500})', fraction)
+            self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), index)
+            self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+
+    def test_fixed_layout_missing_bookmark_can_fall_back_to_percentage(self):
+        page = self.open_spine_fixture("epubcfi(/6/2)", fixed_layout=True, fraction=0.75)
+        self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 1)
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.resolvedLocator'), 'fraction')
+
+    def test_fixed_layout_page_excluded_from_spreads_uses_percentage_fallback(self):
+        page = self.open_spine_fixture("epubcfi(/6/4)", fixed_layout=True, fraction=0.75, nonlinear_cover=True, spread='both')
+        for attempt in ['initial', 'later']:
+            if attempt == 'later':
+                page.evaluate('loadLastPosition({cfi:"epubcfi(/6/4)", fractionalCompletion:0.25, stateSettleTimeoutMs:500})')
+            self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 1, attempt)
+            result = page.evaluate('window.__manabiInitialRestoreResult')
+            self.assertEqual(result['terminalState'], 'satisfied', attempt)
+            self.assertEqual(result['requestedLocator'], 'spine-cfi', attempt)
+            self.assertEqual(result['resolvedLocator'], 'fraction', attempt)
+
+    def test_fixed_layout_saved_page_wins_over_its_end_percentage(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        page.evaluate('reader.closeSideBar()')
+        page.keyboard.press('ArrowRight')
+        wait_for_reader(page, 'reader.view.renderer.currentIndex === 1')
+        page.keyboard.press('ArrowLeft')
+        saved = page.wait_for_function('''() => {
+            const message = nativeMessages.find(({name, payload}) =>
+                name === 'updateReadingProgress' && !payload.ebookLocationObservationOnly
+                && payload.reason === 'page' && payload.sectionIndex === 0)
+            if (!message) return false
+            const {cfi, fractionalCompletion} = message.payload
+            return {cfi, fractionalCompletion, requestID: 'reopen-fixed'}
+        }''').json_value()
+        self.assertEqual(saved['cfi'], 'epubcfi(/6/4)')
+        self.assertEqual(saved['fractionalCompletion'], 0.5)
+        page.reload()
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('''initialRestore => loadEBook({
+            url:location.origin+"/missing-spine-entry.epub", layoutMode:"paginated", initialRestore
+        })''', saved)
+        wait_for_reader(page, 'reader?.initialDisplaySettled')
+        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), saved['cfi'])
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        page.evaluate('reader.view.renderer.next()')
+        self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 1)
+        page.evaluate('saved => loadLastPosition(saved)', saved)
+        self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 0)
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+
+    def test_fixed_layout_bookmark_can_confirm_the_current_page(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/4)')
+        for cfi in ['epubcfi(/6/4)', 'epubcfi(/6/4!/4/2/1:0)']:
+            page.evaluate('cfi => loadLastPosition({cfi, stateSettleTimeoutMs:500})', cfi)
+            self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 0)
+            self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
 
     def test_fixed_layout_missing_bookmark_displays_a_readable_fallback(self):
         page = self.open_spine_fixture("epubcfi(/6/2)", fixed_layout=True)
@@ -1034,6 +1096,36 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml")'))
         wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex === 0')
         self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+
+    def assert_fixed_layout_history(self, page):
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        for direction, index in [('back', 0), ('forward', 1)] * 2:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction), direction)
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), index, direction)
+            self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), f'epubcfi(/6/{4 + 2 * index})')
+
+    def test_fixed_layout_history_repeats_between_sides_of_a_spread(self):
+        page = self.open_spine_fixture(fixed_layout=True, spread='both')
+        page.evaluate('reader.closeSideBar()')
+        self.assertEqual(page.evaluate('reader.view.renderer.getContents().map(page => page.index)'), [0, 1])
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml")'))
+        self.assert_fixed_layout_history(page)
+
+    def test_fixed_layout_history_returns_to_the_page_before_scrubbing(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        self.assert_fixed_layout_history(page)
+
+    def test_fixed_layout_scrub_at_exact_page_end_records_a_back_jump(self):
+        page = self.open_spine_fixture(fixed_layout=True)
+        page.evaluate('reader.closeSideBar()')
+        boundary = page.evaluate('reader.navHUD.currentLocationDescriptor.fraction')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('f => manabiEndReaderProgressScrub(f, false, "owner")', boundary))
+        self.assert_fixed_layout_history(page)
 
     def test_history_round_trip_between_single_page_chapters(self):
         page = self.open_toc_fixture()
