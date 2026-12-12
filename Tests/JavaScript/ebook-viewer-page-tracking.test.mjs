@@ -1494,6 +1494,24 @@ test('grabbing native progress scrub without movement revokes old Mark movement 
     assert.equal(afterBegin(), true, 'A duplicate begin does not become a new navigation intent')
 })
 
+test('invalid scrub targets preserve a pending jump and a missing release cancels it', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    f.context.manabiBeginReaderProgressScrub('sheet')
+    const session = hud.scrubSession
+    const scheduler = f.fractionSchedulers[0]
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.75, 'sheet'), true)
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo('', 'sheet'), false)
+    assert.deepEqual(scheduler.pending, [0.75, session])
+
+    assert.equal(await f.context.manabiEndReaderProgressScrub(null, false, 'sheet'), true)
+    assert.equal(hud.scrubSession, null)
+    assert.equal(scheduler.pending, null)
+    assert.equal(hud.endings[0].options.cancel, true)
+    assert.equal(hud.endings[0].options.releaseFraction, null)
+    assert.deepEqual(f.moves, [])
+})
+
 test('a stale scrub owner cannot cancel or end its successor session', async () => {
     const f = fixture({ deferFractionNavigation: true })
     const hud = installProgressScrubHUD(f.reader)
