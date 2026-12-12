@@ -305,9 +305,6 @@ const METADATA = [{
     },
 ]
 
-// NOTE: this only gets properties defined with the `refines` attribute,
-// which is used in EPUB 3.0, deprecated in 3.1, then restored in 3.2;
-// no support for `opf:` attributes of 2.0 and 3.1
 const getMetadata = opf => {
     const {
         $,
@@ -324,7 +321,7 @@ const getMetadata = opf => {
         if (!props.length && !attrs.length) return value
         const id = el.getAttribute('id')
         const refines = id ? els.filter(filterAttribute('refines', '#' + id)) : []
-        return Object.fromEntries([
+        const result = Object.fromEntries([
                 ['value', value]
             ]
             .concat(props.map(prop => {
@@ -341,6 +338,14 @@ const getMetadata = opf => {
                 ]
             }))
             .concat(attrs.map(attr => [camel(attr), el.getAttribute(attr)])))
+        // EPUB 2 stored contributor details as namespaced attributes.
+        // Hybrid packages can provide newer refinements for either field.
+        if (obj.name === 'creator' || obj.name === 'contributor') {
+            const role = el.getAttributeNS?.(NS.OPF, 'role')?.trim()
+            if (!result.role.length && role) result.role = [{ value: role, scheme: null }]
+            result.fileAs ??= el.getAttributeNS?.(NS.OPF, 'file-as')?.trim() || null
+        }
+        return result
     }
     const arr = els.filter(filterAttribute('refines', null))
     const metadata = Object.fromEntries(METADATA.map(obj => {
@@ -358,6 +363,7 @@ const getMetadata = opf => {
     }))
 
     const getProperties = prefix => Object.fromEntries(($metadata ? $$($metadata, 'meta') : [])
+        .filter(filterAttribute('refines', null))
         .filter(filterAttribute('property', x => x?.startsWith(prefix)))
         .map(el => [el.getAttribute('property').replace(prefix, ''),
             getElementText(el)
@@ -1386,7 +1392,8 @@ ${doc.querySelector('parsererror').innerText}`)
         this.dir = this.resources.pageProgressionDirection
 
         this.rawMetadata = metadata // useful for debugging, i guess
-        const title = metadata?.title?.[0]
+        const title = metadata.title.find(item => item.titleType === 'main' && item.value)
+            ?? metadata.title.find(item => item.value)
         this.metadata = {
             title: title?.value,
             subtitle: metadata?.title?.find(x => x.titleType === 'subtitle')?.value,
@@ -1397,19 +1404,12 @@ ${doc.querySelector('parsererror').innerText}`)
             publisher: metadata?.publisher?.value,
             published: metadata?.date,
             modified: metadata?.dctermsModified,
-            subject: metadata?.subject
-                ?.filter(({
-                    value,
-                    code
-                }) => value || code)
-                ?.map(({
-                    value,
-                    code,
-                    scheme
-                }) => ({
+            subject: metadata.subject
+                .filter(({ value, term }) => value || term)
+                .map(({ value, term, authority }) => ({
                     name: value,
-                    code,
-                    scheme
+                    code: term,
+                    scheme: authority,
                 })),
             rights: metadata?.rights?.value,
         }
@@ -1439,6 +1439,15 @@ ${doc.querySelector('parsererror').innerText}`)
         metadata?.creator?.map(mapContributor('author'))
             ?.concat(metadata?.contributor?.map?.(mapContributor('contributor')))
             ?.forEach(([keys, value]) => keys.forEach(key => {
+                // A DC publisher is a string until role metadata also names a
+                // publisher. Preserve both values in the contributor form.
+                if (key === 'publisher' && typeof this.metadata.publisher === 'string'
+                    && this.metadata.publisher) {
+                    this.metadata.publisher = [{
+                        name: this.metadata.publisher,
+                        sortAs: metadata.publisher?.fileAs,
+                    }]
+                }
                 if (this.metadata[key]) this.metadata[key].push(value)
                 else this.metadata[key] = [value]
             }))
