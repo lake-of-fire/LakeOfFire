@@ -533,7 +533,9 @@ class LayeredPageTurnTests(unittest.TestCase):
 
                 page.evaluate('window.holdNeighborLoad = true')
                 self.prepare(page)
-                page.evaluate('window.pendingCommit = turn.commit({allowBookEndcap:false})')
+                # Do not return the promise to Playwright. This test releases
+                # the held chapter load only after checking the spinner.
+                page.evaluate('window.pendingCommit = turn.commit({allowBookEndcap:false}); void 0')
                 wait_for_reader(page, 'typeof window.releaseNeighborLoad === "function"')
                 in_flight = page.evaluate("""() => {
                     const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet.mnb-slide-chapter-loading');
