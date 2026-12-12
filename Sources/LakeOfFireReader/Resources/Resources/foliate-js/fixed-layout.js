@@ -1,11 +1,14 @@
-const parseViewport = str => str
-    ?.split(/[,;\s]/) // NOTE: technically, only the comma is valid
-    ?.filter(x => x)
-    ?.map(x => x.split('=').map(x => x.trim()))
+const viewportDimension = value => {
+    if (typeof value === 'number') return value
+    if (typeof value !== 'string') return NaN
+    const text = value.trim()
+    return /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(?:px)?$/i.test(text)
+        ? parseFloat(text) : NaN
+}
 
 const normalizedViewport = value => {
-    const width = parseFloat(value?.width)
-    const height = parseFloat(value?.height)
+    const width = viewportDimension(value?.width)
+    const height = viewportDimension(value?.height)
     return Number.isFinite(width) && width > 0
         && Number.isFinite(height) && height > 0
         ? { width, height }
@@ -13,18 +16,26 @@ const normalizedViewport = value => {
 }
 
 const parsedViewport = value => {
-    try {
-        return normalizedViewport(Object.fromEntries(parseViewport(value) ?? []))
-    } catch (_error) {
-        return null
+    if (typeof value !== 'string') return null
+    const dimensions = {}
+    for (const [, key, dimension] of value.matchAll(/(?:^|[,;\s])(width|height)\s*=\s*([^,;\s]+)/gi)) {
+        dimensions[key.toLowerCase()] = dimension
     }
+    return normalizedViewport(dimensions)
 }
 
 const getViewport = (doc, viewport) => {
-    // use `viewBox` for SVG
-    if (doc.documentElement?.namespaceURI === 'http://www.w3.org/2000/svg'
-        && doc.documentElement.localName === 'svg') {
-        const values = doc.documentElement.getAttribute('viewBox')
+    const root = doc.documentElement
+    if (root?.namespaceURI === 'http://www.w3.org/2000/svg' && root.localName === 'svg') {
+        // Read the CSS cascade while the iframe is still hidden. Absolute
+        // lengths resolve to pixels, while percentages remain relative or
+        // resolve to zero. The viewBox supplies the intrinsic ratio below.
+        const style = doc.defaultView?.getComputedStyle?.(root)
+        const width = viewportDimension(style?.width || root.getAttribute('width'))
+        const height = viewportDimension(style?.height || root.getAttribute('height'))
+        const dimensions = normalizedViewport({ width, height })
+        if (dimensions) return dimensions
+        const values = root.getAttribute('viewBox')
             ?.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '')
             .split(/[\t\n\r ]*,[\t\n\r ]*|[\t\n\r ]+/) ?? []
         const valid = values.length === 4 && values.every(value =>
@@ -33,12 +44,18 @@ const getViewport = (doc, viewport) => {
         const svgViewport = valid
             ? normalizedViewport({ width: values[2], height: values[3] })
             : null
-        if (svgViewport) return svgViewport
+        if (svgViewport) {
+            // One fixed dimension plus the intrinsic ratio sizes the other axis.
+            const ratio = svgViewport.width / svgViewport.height
+            if (width > 0) return normalizedViewport({ width, height: width / ratio }) ?? svgViewport
+            if (height > 0) return normalizedViewport({ width: height * ratio, height }) ?? svgViewport
+            return svgViewport
+        }
     }
 
     // get `viewport` `meta` element. Invalid web-style values such as
     // `width=device-width` must not outrank a valid rendition fallback.
-    const metadataViewport = parsedViewport(doc.querySelector('meta[name="viewport"]')
+    const metadataViewport = parsedViewport(doc.querySelector('meta[name="viewport" i]')
         ?.getAttribute('content'))
     if (metadataViewport) return metadataViewport
 
