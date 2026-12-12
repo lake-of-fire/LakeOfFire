@@ -53,18 +53,31 @@ private func resolveReaderReadAloudVoice(
 
 @MainActor
 public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
-    @Published public var isMediaPlayerPresented = false
+    /// Commands invalidate a pending document alignment even if Play and Pause
+    /// return to the same state before JavaScript replies. Progress does not.
+    public private(set) var playbackInteractionRevision: UInt64 = 0
+    @Published public var isMediaPlayerPresented = false {
+        didSet { if oldValue != isMediaPlayerPresented { playbackInteractionRevision &+= 1 } }
+    }
     @Published public var audioURLs = [URL]()
     @Published public var isPlaying = false
     @Published public private(set) var hasStartedPlaybackForCurrentContent = false
     @Published public var isTemporarilySuspendedForLoading = false
-    @Published public private(set) var isRecordedAudioSuspendedForLookup = false
+    @Published public private(set) var isRecordedAudioSuspendedForLookup = false {
+        didSet { if oldValue != isRecordedAudioSuspendedForLookup { playbackInteractionRevision &+= 1 } }
+    }
     @Published public private(set) var shouldResumeRecordedAudioAfterLookupDismissal = false
     public private(set) var recordedAudioLookupOwner: ReaderMediaPlaybackOwner?
-    @Published public private(set) var isAITTSSuspendedForLookup = false
+    @Published public private(set) var isAITTSSuspendedForLookup = false {
+        didSet { if oldValue != isAITTSSuspendedForLookup { playbackInteractionRevision &+= 1 } }
+    }
     @Published public private(set) var shouldResumeAITTSAfterLookupDismissal = false
-    @Published public var playbackSource: ReaderPlaybackSource = .recordedAudio
-    @Published public var autoplayRequestToken: UUID?
+    @Published public var playbackSource: ReaderPlaybackSource = .recordedAudio {
+        didSet { if oldValue != playbackSource { playbackInteractionRevision &+= 1 } }
+    }
+    @Published public var autoplayRequestToken: UUID? {
+        didSet { if oldValue != autoplayRequestToken { playbackInteractionRevision &+= 1 } }
+    }
     @Published private var ttsProgressPresentation = ReaderTTSProgressPresentation()
     public var ttsProgressValue: Double { ttsProgressPresentation.value }
     public var ttsProgressUpperBound: Double { ttsProgressPresentation.upperBound }
@@ -186,6 +199,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func beginReadAloudPreparation() -> UUID? {
         guard !isPreparingReadAloud else { return nil }
+        playbackInteractionRevision &+= 1
         let id = UUID()
         readAloudPreparationID = id
         readAloudPreparationState = .preparing
@@ -318,6 +332,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
         let incomingContentKey = content.compoundKey
+        playbackInteractionRevision &+= 1
         if currentContentKey != incomingContentKey {
             currentContentKey = incomingContentKey
             resetPlaybackStateForIncomingContent()
@@ -440,6 +455,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseReadAloudForBackgroundIfNeeded() {
+        playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
         guard playbackSource == .aiTextToSpeech else { return }
         if isPlaying || readAloudController.isSpeaking {
@@ -572,6 +588,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func playAITTS() {
+        playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
         guard hasPreparedAITTS else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
@@ -620,6 +637,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseAITTS() {
+        playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
         pauseAITTSPlayback()
     }
@@ -641,11 +659,13 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func stopAITTSIfNeeded() {
+        playbackInteractionRevision &+= 1
         stopAITTSPlayback(clearQueue: false)
     }
 
     @MainActor
     public func seekAITTS(toProgressValue value: Double, shouldPlay: Bool) {
+        playbackInteractionRevision &+= 1
         guard value.isFinite, !ttsUtterances.isEmpty else { return }
         let upperBound = max(ttsProgressUpperBound, 1)
         let clamped = min(max(value, 0), upperBound)
@@ -660,6 +680,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func seekAITTS(toSentenceIdentifier sentenceIdentifier: String, shouldPlay: Bool) {
+        playbackInteractionRevision &+= 1
         guard let index = ttsSentenceIdentifierToIndex[sentenceIdentifier] else { return }
         seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
     }
@@ -959,6 +980,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func beginReadAloudAudioInterruption() {
+        playbackInteractionRevision &+= 1
         // Retire pending preparation before it can install and autoplay a queue.
         if isPreparingReadAloud { cancelReadAloudPreparation() }
         guard playbackSource == .aiTextToSpeech else { return }
@@ -1009,6 +1031,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 #endif
 
     func pauseReadAloudForDisconnectedRoute() {
+        playbackInteractionRevision &+= 1
         // Initial speech preparation can still be collecting text while the
         // playback source is recorded audio. Retire only active preparation.
         if isPreparingReadAloud {
