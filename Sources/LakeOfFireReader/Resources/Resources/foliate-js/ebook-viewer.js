@@ -3870,6 +3870,19 @@ const collectViewportSampleSegmentNodes = (doc, visibleBounds, {
             for (let index = windowStart; index <= windowEnd; index += 1) {
                 appendNearbySegment(allSegments[index] ?? null);
             }
+            // On illustrated pages the sample grid can miss every line above
+            // or below the art. Extend only through visible neighbors, under
+            // the same per-page budget, using the existing segment order.
+            const extendVisibleEdge = (start, step) => {
+                for (let i = start; i >= 0 && i < allSegments.length
+                    && candidateSegments.length < candidateExpansionLimit; i += step) {
+                    const node = allSegments[i];
+                    if (!rectIntersectsBounds(positiveBoundingClientRectForNode(node), visibleBounds)) break;
+                    appendNearbySegment(node);
+                }
+            };
+            extendVisibleEdge(windowStart - 1, -1);
+            extendVisibleEdge(windowEnd + 1, 1);
         } else {
             for (const segment of [...candidateSegments]) {
                 const index = indexByNode.get(segment);
