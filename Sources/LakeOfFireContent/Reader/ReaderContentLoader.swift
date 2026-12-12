@@ -1100,7 +1100,9 @@ public struct ReaderContentLoader {
                         try Task.checkCancellation()
                         try storage.validate()
                         let timestamp = Date()
-                        if let existing = historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: historyRecord.compoundKey) {
+                        if let existing = try HistoryRecord.existingContent(
+                            forKey: historyRecord.compoundKey, url: url, in: historyRealm
+                        ) {
                             if countsAsHistoryVisit {
                                 existing.lastVisitedAt = timestamp
                                 existing.isDeleted = false
@@ -1262,7 +1264,9 @@ public struct ReaderContentLoader {
             
             try storage.validate()
             let normalizedHTML = normalizeSnippetSourceHTML(html)
-            let data = normalizedHTML.readerContentData
+            guard let data = normalizedHTML.readerContentData else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let generatedTitle = generatedSnippetTitle(fromSourceHTML: normalizedHTML) ?? ""
 
             if allowContentMatch {
@@ -1319,7 +1323,18 @@ public struct ReaderContentLoader {
                           existing.content == data else { throw CancellationError() }
                     return existing
                 }
-                historyRealm.add(historyRecord, update: .modified)
+                if let incumbent = try HistoryRecord.existingContent(
+                    forKey: historyRecord.compoundKey, url: historyRecord.url,
+                    html: allowContentMatch ? normalizedHTML : nil, in: historyRealm) {
+                    // A live legacy row may have plain HTML or different compressed
+                    // bytes. Reuse it without resetting edits or journaling a read.
+                    guard incumbent.isDeleted else { return incumbent }
+                    incumbent.isDeleted = false
+                    incumbent.isDemoted = false
+                    try incumbent.refreshChangeMetadataThrowing(explicitlyModified: true)
+                    return incumbent
+                }
+                historyRealm.add(historyRecord)
                 try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return historyRecord
             }
@@ -2352,8 +2367,10 @@ public extension ReaderContentLoader {
                 } else if let source {
                     let historyURL = HistoryRecord.canonicalHistoryURL(for: url)
                     let records = HistoryRecord.records(matching: historyURL, in: historyRealm)
-                    let canonical = HistoryRecord.makePrimaryKey(url: historyURL, html: source.html)
-                        .flatMap { historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: $0) }
+                    let sourceHTML = source.html
+                    let canonical = try HistoryRecord.existingContent(
+                        forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: sourceHTML),
+                        url: historyURL, html: sourceHTML, in: historyRealm)
                     let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                                 SortDescriptor(keyPath: "compoundKey", ascending: true)]
                     if let existing = records.where({ !$0.isDeleted }).sorted(by: sort).first
@@ -2368,6 +2385,9 @@ public extension ReaderContentLoader {
                     if record.realm == nil {
                         record.createdAt = timestamp
                         record.updateCompoundKey()
+                        guard historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: record.compoundKey) == nil else {
+                            throw ReaderContentIdentityError.conflictingURL
+                        }
                         historyRealm.add(record)
                     }
                     // Do not invoke configureBookmark: its legacy implementation
@@ -2388,7 +2408,9 @@ public extension ReaderContentLoader {
                     let candidate = HistoryRecord()
                     candidate.url = url
                     candidate.updateCompoundKey()
-                    if let existing = historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: candidate.compoundKey) {
+                    if let existing = try HistoryRecord.existingContent(
+                        forKey: candidate.compoundKey, url: url, in: historyRealm
+                    ) {
                         record = existing
                     } else {
                         record = candidate
@@ -2459,7 +2481,10 @@ private extension ReaderContentLoader {
         record.sourceIconURL = source.sourceIconURL
         record.isFromClipboard = source.isFromClipboard
         record.rssContainsFullContent = source.rssContainsFullContent
-        if source.rssContainsFullContent { record.content = source.content }
+        if source.rssContainsFullContent, let body = source.htmlContent?.readerContentData ?? source.content {
+            record.htmlContent = nil
+            record.content = body
+        }
         record.voiceFrameUrl = source.voiceFrameUrl
         let audio = source.resolvedVoiceAudioURLs
         record.voiceAudioURL = audio.first

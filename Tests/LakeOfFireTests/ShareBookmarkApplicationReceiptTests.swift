@@ -63,6 +63,41 @@ final class ShareBookmarkApplicationReceiptTests: XCTestCase {
         XCTAssertEqual(journalState(in: realm), journal)
     }
 
+    func testReceiptPreservesVerifiedLegacyKeyWhenAnotherURLHasTheSameShortHash() async throws {
+        let (configuration, realm) = try await makeRealm()
+        let context = BookmarkInboxImportContext(realmConfiguration: configuration)
+        let first = try XCTUnwrap(URL(string: "https://example.com/articles/14fvu6x"))
+        let second = try XCTUnwrap(URL(string: "https://example.com/articles/1ufqmqw"))
+        let legacy = ReaderPersistentIdentity.legacy(first.absoluteString)
+        XCTAssertEqual(legacy, ReaderPersistentIdentity.legacy(second.absoluteString))
+        let original = Bookmark()
+        original.compoundKey = legacy
+        original.url = first
+        original.title = "Original"
+        try realm.write { realm.add(original) }
+
+        let update = Request(inputURL: first, inputTitle: "Updated")
+        let other = Request(inputURL: second, inputTitle: "Other")
+        try await save(update, context: context)
+        XCTAssertEqual(original.title, "Updated")
+        let firstReceipt = try XCTUnwrap(realm.objects(ShareBookmarkApplicationReceipt.self).first)
+        XCTAssertEqual(firstReceipt.bookmarkID, legacy)
+        try await save(other, context: context)
+        let strong = ReaderPersistentIdentity.url(second)
+        let stored = try XCTUnwrap(realm.object(ofType: Bookmark.self, forPrimaryKey: strong))
+        XCTAssertEqual(stored.url, second)
+        XCTAssertEqual(stored.title, "Other")
+        XCTAssertEqual(original.url, first)
+        XCTAssertEqual(original.title, "Updated")
+        XCTAssertEqual(Set(realm.objects(ShareBookmarkApplicationReceipt.self).map(\.bookmarkID)), [legacy, strong])
+        let journal = journalState(in: realm)
+        try await save(other, context: context)
+        try await save(update, context: context)
+        XCTAssertEqual(realm.objects(Bookmark.self).count, 2)
+        XCTAssertEqual(realm.objects(ShareBookmarkApplicationReceipt.self).count, 2)
+        XCTAssertEqual(journalState(in: realm), journal)
+    }
+
     func testOlderAppliedRequestCannotOverwriteALaterRequest() async throws {
         let (configuration, realm) = try await makeRealm()
         let context = BookmarkInboxImportContext(realmConfiguration: configuration)

@@ -1,10 +1,9 @@
+import CloudKit
 import Foundation
-import LakeOfFireContent
 import LakeOfFireCore
 import RealmSwift
 import RealmSwiftGaps
 import BigSyncKit
-import SwiftUtilities
 
 public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordable {
     @Persisted(primaryKey: true) public var compoundKey = ""
@@ -31,7 +30,7 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
     }
     
     public static func makeCompoundKey(url: URL) -> String {
-        return String(format: "%02X", stableHash(url.absoluteString))
+        ReaderPersistentIdentity.url(url)
     }
     
     func updateCompoundKey() {
@@ -40,35 +39,74 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
     
     @RealmBackgroundActor
     public static func getOrCreate(url: URL) async throws -> MediaStatus {
-         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: LibraryDataManager.realmConfiguration) 
+        let configuration = LibraryDataManager.realmConfiguration
+        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration, storageAdmission: admission)
+        let key = makeCompoundKey(url: url)
+        let legacyKey = ReaderPersistentIdentity.legacy(url.absoluteString)
 
-        if let mediaStatus = realm.object(ofType: MediaStatus.self, forPrimaryKey: MediaStatus.makeCompoundKey(url: url)) {
-            if mediaStatus.isDeleted {
-//                await realm.asyncRefresh()
-                var didCommit = false
-                try await realm.asyncWritePreservingOwnership {
-                    guard !Task.isCancelled else { return }
-                    mediaStatus.isDeleted = false
-                    mediaStatus.refreshChangeMetadata(explicitlyModified: true)
-                    didCommit = true
+        func existingStatus() throws -> MediaStatus? {
+            try Task.checkCancellation()
+            guard admission.matchesCurrentStorageIdentity({
+                RealmBackgroundActor.shared.realmCacheKey(for: LibraryDataManager.realmConfiguration)
+            }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
+            let primary = realm.object(ofType: MediaStatus.self, forPrimaryKey: key)
+            if let primary {
+                guard primary.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) else {
+                    throw ReaderContentIdentityError.conflictingURL
                 }
-                guard didCommit else { throw CancellationError() }
+                if !primary.isDeleted { return primary }
             }
-            return mediaStatus
+            guard let legacy = realm.object(ofType: MediaStatus.self, forPrimaryKey: legacyKey),
+                  legacy.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) else { return primary }
+            return legacy.isDeleted ? (primary ?? legacy) : legacy
         }
-        
-        let mediaStatus = MediaStatus()
-        mediaStatus.url = url
-        mediaStatus.updateCompoundKey()
-//        await realm.asyncRefresh()
-        var didCommit = false
-        try await realm.asyncWritePreservingOwnership {
-            guard !Task.isCancelled else { return }
-            realm.add(mediaStatus, update: .modified)
-            mediaStatus.refreshChangeMetadata(explicitlyModified: true)
-            didCommit = true
+
+        if let existing = try existingStatus(), !existing.isDeleted { return existing }
+        return try await realm.asyncWritePreservingOwnership {
+            let status: MediaStatus
+            if let existing = try existingStatus() {
+                guard existing.isDeleted else { return existing }
+                status = existing
+                status.isDeleted = false
+            } else {
+                status = MediaStatus()
+                status.url = url
+                status.compoundKey = key
+                realm.add(status)
+            }
+            try status.refreshChangeMetadataThrowing(explicitlyModified: true)
+            return status
         }
-        guard didCommit else { throw CancellationError() }
-        return mediaStatus
+    }
+}
+
+extension MediaStatus: BigSyncInboundSemanticIdentityValidating {
+    private static func inboundURL(_ record: CKRecord) throws -> URL {
+        let prefix = className() + "."
+        let name = record.recordID.recordName
+        guard record.recordType == className(), name.hasPrefix(prefix),
+              let raw = record["url"] as? String, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              !["http", "https"].contains(scheme) || url.host?.isEmpty == false,
+              url.absoluteString.utf8.elementsEqual(raw.utf8),
+              ReaderPersistentIdentity.matchesURL(String(name.dropFirst(prefix.count)), url) else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        return url
+    }
+
+    public static func validateInboundSemanticRecord(_ record: CKRecord) throws {
+        _ = try inboundURL(record)
+    }
+
+    public static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
+        let incoming = try inboundURL(record)
+        guard let existingObject else { return }
+        guard let status = existingObject as? MediaStatus,
+              BigSyncRecordIdentity.recordName(for: status) == record.recordID.recordName,
+              status.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8) else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
     }
 }

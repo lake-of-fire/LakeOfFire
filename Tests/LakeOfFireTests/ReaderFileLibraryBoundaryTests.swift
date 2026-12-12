@@ -528,10 +528,11 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
 
 @MainActor
 extension ReaderFileLibraryBoundaryTests {
-    private func indexedDeletionRecord(_ f: Fixture, name: String = "delete.txt") throws -> ContentFile {
+    private func indexedDeletionRecord(_ f: Fixture, name: String = "delete.txt", legacy: Bool = false) throws -> ContentFile {
         let record = ContentFile()
         record.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/" + name))
-        record.updateCompoundKey()
+        if legacy { record.compoundKey = ReaderPersistentIdentity.legacy(record.url.absoluteString) }
+        else { record.updateCompoundKey() }
         try f.realm.write {
             f.realm.add(record)
             record.refreshChangeMetadata(explicitlyModified: true)
@@ -543,6 +544,34 @@ extension ReaderFileLibraryBoundaryTests {
     private func journalGeneration(_ f: Fixture, record: ContentFile) throws -> String {
         try XCTUnwrap(f.realm.object(ofType: BigSyncPendingMutation.self,
             forPrimaryKey: ContentFile.className() + "." + record.compoundKey)).generation
+    }
+
+    func testFileDiscoveryIsolatesShortKeyCollisionFromUnrelatedFiles() async throws {
+        try await withFixture { f in
+            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt", legacy: true)
+            let missing = try self.indexedDeletionRecord(f, name: "Books/missing.txt")
+            try self.write("original file", to: f.library.appendingPathComponent("Books/14fvu6x.txt"))
+            let other = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/1ufqmqw.txt"))
+            let newcomer = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/newcomer.txt"))
+            XCTAssertEqual(ReaderPersistentIdentity.legacy(other.absoluteString), original.compoundKey)
+            XCTAssertNotEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
+            try self.write("colliding file", to: f.library.appendingPathComponent("Books/1ufqmqw.txt"))
+            try self.write("unrelated new file", to: f.library.appendingPathComponent("Books/newcomer.txt"))
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            f.realm.refresh()
+            XCTAssertFalse(original.isDeleted)
+            XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
+            XCTAssertEqual(f.realm.objects(ContentFile.self).filter { $0.url == original.url }.count, 1)
+            XCTAssertTrue(missing.isDeleted)
+            let second = try XCTUnwrap(f.realm.object(ofType: ContentFile.self,
+                forPrimaryKey: ReaderPersistentIdentity.url(other)))
+            XCTAssertEqual(second.url, other)
+            XCTAssertFalse(second.isDeleted)
+            let indexed = try XCTUnwrap(f.realm.objects(ContentFile.self).first { $0.url == newcomer })
+            XCTAssertFalse(indexed.isDeleted)
+            XCTAssertTrue(f.manager.files?.contains { $0.url == newcomer } ?? false)
+            XCTAssertFalse(try self.journalGeneration(f, record: indexed).isEmpty)
+        }
     }
 
     func testDeleteCannotRetargetAReplacementDriveAfterAvailability() async throws {

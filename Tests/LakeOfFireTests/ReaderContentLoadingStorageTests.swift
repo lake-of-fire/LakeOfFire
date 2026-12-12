@@ -398,6 +398,51 @@ final class ReaderContentLoadingStorageTests: XCTestCase {
     }
 
     @MainActor
+    func testExplicitHTMLReimportReusesLegacySnippetAddressAndJournalIdentity() async throws {
+        let configuration = makeConfiguration()
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeed
+        }
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        addTeardownBlock { _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration) }
+
+        let html = ReaderContentLoader.snippetHTML(fromRawText: "Reimport a deleted snippet")
+        let normalized = ReaderContentLoader.normalizeSnippetSourceHTML(html)
+        let key = ReaderPersistentIdentity.legacy(normalized)
+        let url = try XCTUnwrap(URL(string: "about:snippet?key=" + key))
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let previous = HistoryRecord()
+        previous.compoundKey = key
+        previous.url = url
+        previous.title = "Edited title"
+        previous.htmlContent = normalized
+        previous.isDeleted = true
+        try await realm.asyncWrite { realm.add(previous) }
+
+        let result = try await ReaderContentLoader.load(html: html)
+        let revived = try XCTUnwrap(result as? HistoryRecord)
+        XCTAssertEqual(revived.compoundKey, key)
+        XCTAssertEqual(revived.url, url)
+        XCTAssertFalse(revived.isDeleted)
+        XCTAssertEqual(revived.html, normalized)
+        XCTAssertEqual(revived.title, "Edited title")
+        let current = try XCTUnwrap(revived.realm)
+        XCTAssertEqual(current.objects(HistoryRecord.self).count, 1)
+        let journal = try journalState(for: revived, in: current)
+        let repeated = try await ReaderContentLoader.load(html: html)
+        XCTAssertEqual(repeated?.compoundKey, key)
+        XCTAssertEqual(repeated?.title, "Edited title")
+        XCTAssertEqual(try journalState(for: revived, in: current), journal)
+    }
+
+    @MainActor
     func testExplicitHTMLReimportRevivesSameKey() async throws {
         let configuration = makeConfiguration()
         let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration

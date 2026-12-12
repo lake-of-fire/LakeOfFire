@@ -188,6 +188,7 @@ public class ReaderFileManager: ObservableObject {
 
     private struct MetadataScanResult: Sendable {
         var contentFileIDs: [String] = []
+        var collidingContentFileIDs: Set<String> = []
         var isComplete = true
     }
 
@@ -1045,7 +1046,9 @@ public class ReaderFileManager: ObservableObject {
         )
         try validateMetadataRefreshSelection(selection)
         guard drive.isConnected else { throw ReaderFileManagerError.driveMissing }
-        guard scan.isComplete else { throw ReaderFileManagerError.incompleteMetadataScan }
+        guard scan.isComplete, scan.collidingContentFileIDs.isEmpty else {
+            throw ReaderFileManagerError.incompleteMetadataScan
+        }
         guard let references = try await makeContentFileReferences(
             for: scan.contentFileIDs, realmConfiguration: selection.realmConfiguration,
             requireComplete: true
@@ -1162,6 +1165,8 @@ public class ReaderFileManager: ObservableObject {
                     )
                     try self.validateMetadataRefreshSelection(selection)
                     discoveredIDs.formUnion(scan.contentFileIDs)
+                    // A colliding path cannot retire the existing owner of this key.
+                    discoveredIDs.formUnion(scan.collidingContentFileIDs)
                     if scan.isComplete {
                         completeLocations.insert(location)
                     }
@@ -1206,7 +1211,7 @@ public class ReaderFileManager: ObservableObject {
                             continue
                         }
                         file.isDeleted = true
-                        file.refreshChangeMetadata(
+                        try file.refreshChangeMetadataThrowing(
                             explicitlyModified: true,
                             at: date
                         )
@@ -1417,6 +1422,7 @@ public class ReaderFileManager: ObservableObject {
                         )
                     }
                     scan.contentFileIDs.append(contentsOf: discoveredFiles.contentFileIDs)
+                    scan.collidingContentFileIDs.formUnion(discoveredFiles.collidingContentFileIDs)
                     scan.isComplete = scan.isComplete && discoveredFiles.isComplete
                 } else {
                     let absoluteFileURL = try tryRelativePath.fileURL(forRoot: drive.rootDirectory)
@@ -1503,7 +1509,7 @@ public class ReaderFileManager: ObservableObject {
                             if try setMetadata(
                                 fileURL: readerFileURL,
                                 contentFile: existing,
-                                drive: drive
+                                drive: drive, at: processingStartedAt
                             ) || (existing.url.isEBookURL && !existing.isPhysicalMedia) {
                                 updatedFiles.append(existing)
                             }
@@ -1515,7 +1521,7 @@ public class ReaderFileManager: ObservableObject {
                             if try setMetadata(
                                 fileURL: readerFileURL,
                                 contentFile: contentFile,
-                                drive: drive
+                                drive: drive, at: processingStartedAt
                             ) {
                                 contentFile.updateCompoundKey()
                                 contentFile.isReaderModeByDefault =
@@ -1523,8 +1529,13 @@ public class ReaderFileManager: ObservableObject {
                                         mimeType: contentFile.mimeType,
                                         pathExtension: readerFileURL.lakePathExtension
                                 )
-                                realm.add(contentFile, update: .modified)
-                                contentFile.refreshChangeMetadata(explicitlyModified: true)
+                                // The URL query missed. Never upsert over a different file.
+                                if realm.object(ofType: ContentFile.self, forPrimaryKey: contentFile.compoundKey) != nil {
+                                    metadataScan.collidingContentFileIDs.insert(contentFile.compoundKey)
+                                    continue
+                                }
+                                realm.add(contentFile)
+                                try contentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: processingStartedAt)
                                 updatedFiles.append(contentFile)
                                 metadataScan.contentFileIDs.append(contentFile.compoundKey)
                             }
@@ -1543,13 +1554,13 @@ public class ReaderFileManager: ObservableObject {
                             ? nil : processingStartedAt
                         guard file.fileMetadataRefreshedAt != refreshedAt else { continue }
                         file.fileMetadataRefreshedAt = refreshedAt
-                        file.refreshChangeMetadata(explicitlyModified: true)
                     }
                     try self.validateMetadataRefreshSelection(selection)
                 }
                 return metadataScan
             }()
             scan.contentFileIDs.append(contentsOf: metadataScan.contentFileIDs)
+            scan.collidingContentFileIDs.formUnion(metadataScan.collidingContentFileIDs)
             scan.isComplete = scan.isComplete && metadataScan.isComplete
         }
         return scan
@@ -1614,7 +1625,7 @@ public class ReaderFileManager: ObservableObject {
     
     /// Note that ReaderContentMetadataSynchronizer keeps associated records in sync
     @RealmBackgroundActor
-    private func setMetadata(fileURL: URL, contentFile: ContentFile, drive: CloudDrive) throws -> Bool {
+    private func setMetadata(fileURL: URL, contentFile: ContentFile, drive: CloudDrive, at timestamp: Date) throws -> Bool {
         try Task.checkCancellation()
         var metadataUpdated = false
         let fileModifiedAt = Self.fileModificationDate(url: fileURL, drive: drive)
@@ -1671,12 +1682,12 @@ public class ReaderFileManager: ObservableObject {
             }
             
             // Completion is published only after specialized processors return.
+            // Cache completion is local to this device. Journal only payload changes.
             if contentFile.fileMetadataRefreshedAt != nil {
                 contentFile.fileMetadataRefreshedAt = nil
-                metadataUpdated = true
             }
-            if metadataUpdated {
-                contentFile.refreshChangeMetadata(explicitlyModified: true)
+            if metadataUpdated, contentFile.realm != nil {
+                try contentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
             return true
         }
@@ -1747,12 +1758,12 @@ public class ReaderFileManager: ObservableObject {
             let timestamp = Date()
             for existing in contentFiles {
                 existing.isDeleted = true
-                existing.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try existing.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 let packageContentFiles = realm.objects(ContentPackageFile.self)
                     .where { $0.packageContentFileID == existing.compoundKey && !$0.isDeleted }
                 for packageContentFile in packageContentFiles {
                     packageContentFile.isDeleted = true
-                    packageContentFile.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try packageContentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }
             try validateDeletionSelection(pathContext, drive: drive, selection: selection)
