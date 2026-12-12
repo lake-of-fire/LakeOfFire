@@ -42,6 +42,7 @@ import { installBookContentStyles } from './book-content-style.js'
 import { hasSingleMediaWithoutText } from './renderer-content.js'
 import { rendererNavigationNotOwned } from './renderer-navigation.js'
 import {
+    chapterWritingDirection,
     applyObservedWritingDirectionToDocument as manabiApplyPreferredWritingDirectionToDocument,
     writingDirectionInputsForDocument as manabiWritingDirectionInputsForDocument,
 } from './paginator-writing-direction.js'
@@ -525,9 +526,9 @@ function getDirectionFromDocument(doc) {
         documentElement.getAttribute('style') ?? '',
         doc.getElementById?.('mnb-writing-direction-bootstrap')?.textContent ?? '',
     ].join(';');
-    const writingModeMatch = styleText.match(/writing-mode\s*:\s*([^;]+)/i);
+    const writingModeMatch = styleText.match(/writing-mode\s*:\s*([a-z-]+)/i);
     const directionMatch = styleText.match(/(?:^|;)\s*direction\s*:\s*([^;]+)/i);
-    let writingMode = foliateWritingMode || (writingModeMatch?.[1]?.trim?.().toLowerCase?.() ?? null);
+    let writingMode = foliateWritingMode || (writingModeMatch?.[1]?.toLowerCase() ?? null);
     let direction = directionMatch?.[1]?.trim?.().toLowerCase?.() ?? null;
     let source = foliateWritingMode ? 'attribute-mode' : (writingMode ? 'inline' : null);
     if (!writingMode && (
@@ -680,6 +681,32 @@ class View {
     #rtl = null
     #directionReadyResolve = null;
     #directionReady = new Promise(r => (this.#directionReadyResolve = r));
+    isSingleMediaElementWithoutText() {
+        const doc = this.document ?? null;
+        if (doc?.__manabiSingleMediaElementWithoutTextCache?.ready === true) {
+            return doc.__manabiSingleMediaElementWithoutTextCache.value === true;
+        }
+        const container = doc?.querySelector('[data-mnb-reader-content-root]')
+            || doc?.getElementById('reader-content');
+        if (!container) return false;
+        const result = hasSingleMediaWithoutText(container);
+        doc.__manabiSingleMediaElementWithoutTextCache = { ready: true, value: result };
+        return result;
+    }
+    #chapterDirection = null
+    applyWritingDirection(original) {
+        if (original) this.#chapterDirection = chapterWritingDirection(this.document, original)
+        if (!this.#chapterDirection) return null
+        // An illustration-only page uses the cover stylesheet and side insets.
+        const cover = MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION && this.isSingleMediaElementWithoutText()
+        const resolved = this.#chapterDirection(this.#isCacheWarmer || cover
+            ? 'original' : globalThis.__manabiEbookViewerWritingDirection)
+        this.#vertical = resolved.vertical
+        this.#verticalRTL = resolved.verticalRTL
+        this.#rtl = resolved.rtl
+        this.#lastRenderSignature = null
+        return resolved
+    }
     _column = true
     _size
     #lastRenderSignature = null
@@ -757,9 +784,7 @@ class View {
         let direction = getDirectionFromDocument(doc)
         if (!direction) direction = await getDirection(await getBodylessComputedStyle(doc, cancellation.signal))
         if (!current()) return false
-        this.#vertical = direction.vertical
-        this.#verticalRTL = direction.verticalRTL
-        this.#rtl = direction.rtl
+        direction = this.applyWritingDirection(direction)
         this.#directionReadyResolve?.()
         this.#contentRange.selectNodeContents(doc.body)
         const layout = await beforeRender?.({ view: this, document: doc, ...direction })
@@ -946,9 +971,7 @@ class View {
                                 source: directionSource,
                             });
                         }
-                        this.#vertical = direction.vertical;
-                        this.#verticalRTL = direction.verticalRTL;
-                        this.#rtl = direction.rtl;
+                        direction = this.applyWritingDirection(direction);
                         this.#directionReadyResolve?.();
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.lifecycle', {
@@ -1193,6 +1216,7 @@ class View {
         doc.body.dataset.mnbFoliateWritingDirection = this.#vertical ? 'vertical' : 'horizontal'
         doc.body.dataset.mnbFoliateWritingMode = foliateWritingMode
         doc.body.classList.toggle('reader-vertical-writing', this.#vertical)
+        if (!this.#isPreview && !this.#isCacheWarmer) doc.defaultView?.manabiApplyDirectionalInjectedFont?.()
 
         const logReaderLoad = manabiShouldLogPaginatorReaderLoad(this.#isCacheWarmer);
         const renderSignature = manabiPaginatorRenderSignature({
@@ -1383,6 +1407,7 @@ class View {
     async #awaitDirection() {
         if (this.#vertical === null) await this.#directionReady;
     }
+    #sourceMediaLimits = new WeakMap()
     setImageSize() {
         const {
             width,
@@ -1437,26 +1462,31 @@ class View {
         };
         const applyVerticalMediaWrapperSizing = element => {
             if (!vertical || !element || element === doc.body || element === doc.documentElement) return;
-            setStylesImportant(element, {
-                'block-size': 'fit-content',
-                'width': 'fit-content',
-                'max-block-size': '100%',
-                'break-inside': 'auto',
-                'page-break-inside': 'auto',
-                '-webkit-column-break-inside': 'auto',
-                'box-sizing': 'border-box',
-            });
+            // Keep the vertical-only sizing in book-content.css. An inline
+            // !important width would survive a return to horizontal writing.
+            element.setAttribute('data-mnb-vertical-media-wrapper', '')
         };
         for (const el of doc?.body?.querySelectorAll?.('img, svg, video') || []) {
             imageCount += 1;
-            const inlineMaxHeight = el.style.maxHeight;
-            const inlineMaxWidth = el.style.maxWidth;
+            // Never treat a limit from the previous axis as publisher CSS.
+            if (!this.#sourceMediaLimits.has(el)) {
+                this.#sourceMediaLimits.set(el, { inlineMaxHeight: el.style.maxHeight, inlineMaxWidth: el.style.maxWidth })
+            }
+            const { inlineMaxHeight, inlineMaxWidth } = this.#sourceMediaLimits.get(el)
+            // Leave space for adjacent text on small vertical pages. Covers
+            // and full-page artwork keep the entire page.
+            const inlineIllustration = vertical && doc.body.dataset.mnbForcedWritingDirection === 'vertical'
+                && el.closest('figure')
+                && !doc.body.classList.contains('reader-is-single-media-element-without-text')
+            const mediaWidth = inlineIllustration
+                ? Math.min(verticalMaxWidth, numericWidth / 2)
+                : verticalMaxWidth
             Object.assign(el.style, {
                 maxHeight: vertical
                     ? (inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px' ? inlineMaxHeight : '100%')
                     : `${horizontalMaxHeight}px`,
                 maxWidth: vertical
-                    ? `${verticalMaxWidth}px`
+                    ? `${mediaWidth}px`
                     : (inlineMaxWidth && inlineMaxWidth !== 'none' && inlineMaxWidth !== '0px' ? inlineMaxWidth : '100%'),
                 objectFit: 'contain',
                 pageBreakInside: vertical ? 'auto' : 'avoid',
@@ -1872,6 +1902,7 @@ class View {
     }
     prepareForReuse() {
         this.#expandGeneration += 1
+        this.#chapterDirection = null
         this.#scheduledExpandPromise = null
         this.#loadCleanup?.()
         this.#loadCleanup = null
@@ -3670,16 +3701,7 @@ export class Paginator extends HTMLElement {
         }
     }
     #isSingleMediaElementWithoutText(view = this.#view) {
-        const doc = view?.document ?? null;
-        if (doc?.__manabiSingleMediaElementWithoutTextCache?.ready === true) {
-            return doc.__manabiSingleMediaElementWithoutTextCache.value === true;
-        }
-        const container = doc?.querySelector('[data-mnb-reader-content-root]')
-            || doc?.getElementById('reader-content');
-        if (!container) return false;
-        const result = hasSingleMediaWithoutText(container);
-        doc.__manabiSingleMediaElementWithoutTextCache = { ready: true, value: result };
-        return result;
+        return view?.isSingleMediaElementWithoutText() ?? false
     }
     #typographyMetrics(view = this.#view) {
         const doc = view?.document;
@@ -3743,6 +3765,59 @@ export class Paginator extends HTMLElement {
             manabiRound(metrics.inlineCharacterAdvance, 2),
         ].join('|');
     }
+    // Preserve the text at the viewport's center, not the old page number.
+    // A chapter can have very different page counts along the two axes.
+    #writingDirectionAnchor(metrics) {
+        if (metrics.page <= 1) return 0
+        const doc = this.#view.document
+        if (this.#anchor?.startContainer?.nodeType === Node.TEXT_NODE
+            && this.#anchor.startContainer.ownerDocument === doc && this.#anchor.startContainer.isConnected) {
+            return this.#anchor
+        }
+        const frame = doc.defaultView.frameElement.getBoundingClientRect()
+        const bounds = this.#container.getBoundingClientRect()
+        const x = bounds.left + bounds.width / 2 - frame.left
+        const y = bounds.top + bounds.height / 2 - frame.top
+        const caret = doc.caretRangeFromPoint?.(x, y)
+        if (caret?.startContainer?.nodeType === Node.TEXT_NODE) return caret
+        return manabiPaginatorAnchorForLocalPage({
+            localPage: metrics.page - 1, textPageCount: metrics.pages - 2,
+        })
+    }
+
+    async refreshWritingDirection() {
+        if (this.#destroyed || this.#isCacheWarmer || !this.#view) return
+        const lifecycle = this.#lifecycleGeneration
+        const requested = globalThis.__manabiEbookViewerWritingDirection
+        // Don't replace an in-flight chapter or take ownership of its navigation.
+        while (this.navigationInFlight || this.#isLoading || this.#renderInFlightPromise) {
+            await (this.#directNavigationOwner?.settled ?? this.#renderInFlightPromise
+                ?? new Promise(requestAnimationFrame))
+            if (!this.#isLifecycleCurrent(lifecycle)
+                || requested !== globalThis.__manabiEbookViewerWritingDirection) return
+        }
+        if (!this.#view?.document?.body) return
+        this.#cancelSlideInteraction()
+        this.#locked = true
+        try {
+            const metrics = await this.pageMetrics()
+            if (!this.#isLifecycleCurrent(lifecycle)
+                || requested !== globalThis.__manabiEbookViewerWritingDirection) return
+            const anchor = this.bookEndcap?.visible ? 1 : this.#writingDirectionAnchor(metrics)
+            const direction = this.#view.applyWritingDirection()
+            if (!direction) return // A replacement chapter will pick up the latest preference on load.
+            this.#anchor = anchor
+            this.#cachedSizes = this.#cachedVerticalPaginatedSizes = this.#cachedStart = null
+            this.#view.cachedViewSize = this.#view.cachedSizes = null
+            this.#settledSlideMetrics = null
+            this.#invalidateVisibleRangeCache()
+            const layout = await this.#beforeRender(direction)
+            if (this.#isLifecycleCurrent(lifecycle)) await this.#view.render(layout)
+        } finally {
+            this.#locked = false
+        }
+    }
+
     async renderIfTypographyChanged(reason = 'unspecified') {
         if (MANABI_DISABLE_POST_LOAD_RERENDER) {
             return { rendered: false, reason: 'post-load-rerender-disabled' };

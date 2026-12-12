@@ -90,23 +90,20 @@ class LayeredPageTurnTests(unittest.TestCase):
         page.evaluate('async direction => { window.turn = await paginator.preparePageTurn(direction); return !!turn; }', direction)
         self.assertTrue(page.evaluate('!!turn'))
 
-    def make_multipage_current_section(self, page):
-        metrics = page.evaluate("""async () => {
-            const doc = paginator.getContents()[0].doc;
-            const second = doc.createElement('p');
-            second.style.breakBefore = 'page';
-            second.style.pageBreakBefore = 'always';
-            const token = doc.createElement('m-t');
-            token.textContent = 'Page 2';
-            second.append(token);
-            doc.body.append(second);
-            await paginator.render();
-            await paginator.goTo({index: 0, anchor: () => 0});
-            commits = [];
-            relocations = [];
-            return await paginator.pageMetrics();
-        }""")
+    def open_multipage_reader(self, *args, **kwargs):
+        # Paginate the complete fixture on initial load. Appending a paragraph
+        # after layout leaves the typography signature unchanged, and WebKit
+        # needs a column break for the second Foliate page.
+        def chapter(name):
+            return shell.prepared_chapter(name).replace(
+                '</body>', '<p style="break-before:column"><m-t>Page 2</m-t></p></body>')
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(*args, **kwargs)
+        metrics = page.evaluate('paginator.pageMetrics()')
         self.assertGreaterEqual(metrics['pages'], 4, f'Expected multipage section 0, got {metrics}')
+        return page
 
     def set_inset_reader_layout(self, page):
         # Model a stable inset text viewport without enabling the retired JS
@@ -121,8 +118,7 @@ class LayeredPageTurnTests(unittest.TestCase):
     def test_native_corner_radii_inherit_into_swipe_sheets(self):
         for rtl in [False, True]:
             with self.subTest(rtl=rtl):
-                page = self.open_reader(rtl)
-                self.make_multipage_current_section(page)
+                page = self.open_multipage_reader(rtl)
                 page.evaluate('setEbookViewerPageTurnStyle("slide")')
                 self.prepare(page)
                 page.evaluate('turn.update(.4)')
@@ -166,9 +162,13 @@ class LayeredPageTurnTests(unittest.TestCase):
     def test_slide_paper_fills_window_without_reflowing_safe_text(self):
         for rtl in [False, True]:
             with self.subTest(rtl=rtl):
-                page = self.open_reader(rtl, presentation={'colorScheme': 'dark'} if rtl else None, page_turn='instant')
+                page = self.open_multipage_reader(rtl, presentation={'colorScheme': 'dark'} if rtl else None, page_turn='instant')
                 self.set_inset_reader_layout(page)
-                self.make_multipage_current_section(page)
+                # Wait for the resize observer to expand both columns before
+                # comparing the inset layout with and without slide animation.
+                page.evaluate('paginator.render()')
+                wait_for_reader(page, '''paginator.getContents()[0].iframe.getBoundingClientRect().width
+                    >= 2 * paginatorRoots.get(paginator).querySelector('#container').clientWidth - 1''')
                 page.evaluate("""async () => {
                     window.sampleFrameLayout = iframe => {
                         const doc = iframe.contentDocument;
@@ -261,10 +261,9 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate("getComputedStyle(paginatorRoots.get(paginator).querySelector('.mnb-slide-paper')).backgroundColor"), 'rgb(247, 240, 216)')
 
     def test_theme_updates_reach_held_preview_text_and_next_preparation(self):
-        page = self.open_reader(presentation={
+        page = self.open_multipage_reader(presentation={
             'colorScheme': 'light', 'lightModeTheme': 'white', 'darkModeTheme': 'black',
         })
-        self.make_multipage_current_section(page)
         theme_css = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
         page.add_style_tag(path=str(theme_css))
         page.evaluate("""async css => {
@@ -406,8 +405,7 @@ class LayeredPageTurnTests(unittest.TestCase):
     def test_preview_geometry_and_cancel_keep_committed_state(self):
         for rtl in [False, True]:
             with self.subTest(rtl=rtl):
-                page = self.open_reader(rtl)
-                self.make_multipage_current_section(page)
+                page = self.open_multipage_reader(rtl)
                 self.prepare(page)
                 width = page.evaluate('paginator.getBoundingClientRect().width')
                 self.assertEqual(page.evaluate("""() => {
@@ -448,8 +446,7 @@ class LayeredPageTurnTests(unittest.TestCase):
                 self.assertTrue(page.evaluate('paginator.getContents()[0].doc === originalDocument'))
 
     def test_preview_reuses_one_inert_surface_and_retires_stale_visuals(self):
-        page = self.open_reader()
-        self.make_multipage_current_section(page)
+        page = self.open_multipage_reader()
         self.prepare(page)
         page.evaluate("""() => {
             window.firstPreview = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe').contentDocument;
@@ -580,7 +577,7 @@ class LayeredPageTurnTests(unittest.TestCase):
                     const src=await section.load();
                     const html=await (await fetch(src)).text();
                     section.unload();
-                    const multipage = html.replace('</body>', '<p style="break-before:page;page-break-before:always"><m-t>Second</m-t></p></body>');
+                    const multipage = html.replace('</body>', '<p style="break-before:column"><m-t>Second</m-t></p></body>');
                     window.geometryFixtureURL=URL.createObjectURL(new Blob([
                         doctype+multipage.replace(/<!doctype[^>]*>/i,'')
                     ],{type:mediaType}));
@@ -618,8 +615,7 @@ class LayeredPageTurnTests(unittest.TestCase):
                                            msg=f'Incoming text must not jump at commit ({key}): {result}')
 
     def test_preview_scripts_and_inline_handlers_never_execute(self):
-        page = self.open_reader()
-        self.make_multipage_current_section(page)
+        page = self.open_multipage_reader()
         page.evaluate("""() => {
             const doc = paginator.getContents()[0].doc;
             const parsed = new DOMParser().parseFromString(
@@ -1443,6 +1439,120 @@ class LayeredPageTurnTests(unittest.TestCase):
         wait_for_reader(page, 'commitResult !== "pending"')
         self.assertTrue(page.evaluate('commitResult'))
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
+
+    def test_book_writing_direction_reflows_pages_and_restores_each_chapter(self):
+        def chapter(name):
+            # Native processing can give a chapter both a direction hint and
+            # publisher CSS. An override must take precedence over both.
+            root_class = 'hltr' if name == 'one' else 'vrtl'
+            mode = 'horizontal-tb' if name == 'one' else 'vertical-rl'
+            direction = 'horizontal' if name == 'one' else 'vertical'
+            body = ''.join(f'<p>第{i}段　山の向こうから朝日が差し込み、湖面が明るく輝き始めた。'
+                           '遠くで小鳥の鳴く声が聞こえた。</p>' for i in range(80))
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja" class="{root_class}">
+                <head><title>{name}</title></head>
+                <body data-is-ebook="true" data-mnb-writing-direction="{direction}"
+                    data-mnb-foliate-writing-mode="{mode}" style="writing-mode:{mode} !important">
+                <h1>湖の朝</h1>
+                <figure style="margin:0"><img width="245" alt="湖" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='400'%20height='200'%3E%3C/svg%3E"/></figure>
+                {body}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+
+        def check(mode, index=0):
+            state = page.evaluate("""async () => {
+                const d = paginator.getContents()[0].doc
+                const m = await paginator.pageMetrics()
+                return [paginator.displayedIndex, getComputedStyle(d.body).writingMode,
+                    d.body.dataset.mnbFoliateWritingMode, paginator.scrolled, m.pages > 4,
+                    m.page, paginator.pageTurnDirection]
+            }""")
+            self.assertEqual(state[:5], [index, mode, mode, False, True])
+            return state[5:]
+
+        self.assertEqual(check('vertical-rl')[0], 1)
+        self.assertTrue(page.evaluate("""() => {
+            const d = originalDocument
+            const img = d.querySelector('img').getBoundingClientRect()
+            const f = d.defaultView.frameElement.getBoundingClientRect()
+            return img.width > 0 && img.left + f.left >= 0 && img.right + f.left <= innerWidth
+                && img.top + f.top >= 0 && img.bottom + f.top <= innerHeight
+        }"""))
+        page.evaluate('paginator.next()')
+        self.assertEqual(check('vertical-rl')[0], 2)
+        page.evaluate('paginator.next()')
+        before = check('vertical-rl')
+        self.assertEqual(before[0], 3)
+        page.evaluate("""() => {
+            const d = originalDocument, f = d.defaultView.frameElement.getBoundingClientRect()
+            window.readingPoint = d.caretRangeFromPoint(innerWidth / 2 - f.left, innerHeight / 2 - f.top)
+            readingPoint.setEnd(readingPoint.startContainer, readingPoint.startOffset + 1)
+        }""")
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        self.assertEqual(check('horizontal-tb')[1], before[1])
+        self.assertTrue(page.evaluate("""() => {
+            const f = originalDocument.defaultView.frameElement.getBoundingClientRect()
+            const point = readingPoint.getBoundingClientRect()
+            return point.left + f.left >= 0 && point.right + f.left <= innerWidth
+                && point.top + f.top >= 0 && point.bottom + f.top <= innerHeight
+        }"""))
+        self.prepare(page)
+        page.evaluate('turn.update(.4)')
+        self.assertTrue(page.evaluate('paginator.pageTurnPreviewActive'))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertFalse(page.evaluate('paginator.pageTurnPreviewActive'))
+        self.assertEqual(check('vertical-rl'), before)
+        page.evaluate('setEbookViewerWritingDirection("original")')
+        check('horizontal-tb')
+        self.assertTrue(page.evaluate("""() => originalDocument.body.style.writingMode === 'horizontal-tb'
+            && originalDocument.body.style.getPropertyPriority('writing-mode') === 'important'
+            && !originalDocument.body.hasAttribute('data-mnb-forced-writing-direction')"""))
+        page.evaluate('setEbookViewerWritingDirection("horizontal")')
+        page.evaluate('paginator.goTo({index:1,anchor:0})')
+        check('horizontal-tb', 1)
+        self.assertFalse(page.evaluate("paginator.getContents()[0].doc.documentElement.matches('.vrtl')"))
+        page.evaluate('setEbookViewerWritingDirection("original")')
+        check('vertical-rl', 1)
+        self.assertTrue(page.evaluate("paginator.getContents()[0].doc.documentElement.matches('.vrtl')"))
+        page.evaluate("""Promise.all(['horizontal','vertical','horizontal'].map(
+            direction => setEbookViewerWritingDirection(direction)))""")
+        check('horizontal-tb', 1)
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        self.assertTrue(page.evaluate('paginator.atEnd()'))
+        page.evaluate('paginator.next()')
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        page.evaluate('paginator.prev()')
+        self.assertFalse(page.evaluate('reader.bookEndcap.visible'))
+        check('vertical-rl', 1)
+        self.assertTrue(page.evaluate('paginator.atEnd()'))
+
+    def test_book_writing_direction_preserves_cover_insets(self):
+        def chapter(name):
+            return '''<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head>
+                <body data-is-ebook="true"><div data-mnb-reader-content-root="">
+                <img width="1200" alt="Cover" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='1200'%20height='700'%3E%3C/svg%3E"/>
+                </div></body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical'})
+        for direction in ('vertical', 'horizontal', 'original'):
+            page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
+            mode, left, right, top, bottom = page.evaluate("""() => {
+                const doc = originalDocument
+                const box = doc.body.getBoundingClientRect()
+                const img = doc.querySelector('img').getBoundingClientRect()
+                return [getComputedStyle(doc.body).writingMode, img.left - box.left,
+                    box.right - img.right, img.top - box.top, box.bottom - img.bottom]
+            }""")
+            self.assertEqual(mode, 'horizontal-tb')
+            self.assertGreater(left, 0)
+            self.assertAlmostEqual(left, right, delta=2)
+            self.assertAlmostEqual(top, bottom, delta=2)
 
     def test_mixed_writing_mode_slide_preview_paints_and_releases_after_commit(self):
         page = self.open_reader()

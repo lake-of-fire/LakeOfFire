@@ -57,5 +57,50 @@ export const applyObservedWritingDirectionToDocument = (doc, observed = globalTh
     body.dataset.mnbFoliateWritingMode = writingMode
     body.classList.add('reader-vertical-writing')
     if (writingMode === 'vertical-rl') documentElement.classList.add('vrtl')
+    // A chapter without its own CSS must use the same axis as the paginator.
+    documentElement.style?.setProperty('writing-mode', writingMode)
+    body.style?.setProperty('writing-mode', writingMode)
     return true
+}
+
+export const normalizeBookWritingDirection = value =>
+    value === 'horizontal' || value === 'vertical' ? value : 'original'
+
+// The processed chapter and the observed book default are shared across
+// preferences. Only override the live document, after resolving its source.
+export const chapterWritingDirection = (doc, original) => {
+    const { body, documentElement } = doc
+    const roots = [documentElement, body]
+    const styles = roots.map(({ style }) => [
+        style.getPropertyValue('writing-mode'), style.getPropertyPriority('writing-mode'),
+    ])
+    const sourceDirection = body.getAttribute('data-mnb-writing-direction')
+    // Lookup and highlight styling also consult the publisher's root classes.
+    const sourceClasses = ['vrtl', 'vltr', 'hltr', 'hrtl'].filter(name => documentElement.classList.contains(name))
+    let current = 'original'
+    let resolved = original
+    return preference => {
+        const next = normalizeBookWritingDirection(preference)
+        if (next === current) return resolved
+        current = next
+        for (const name of sourceClasses) {
+            const compatible = next === 'vertical' ? name === 'vrtl' : name.startsWith('h')
+            documentElement.classList.toggle(name, next === 'original' || compatible)
+        }
+        if (next === 'original') {
+            roots.forEach(({ style }, i) => style.setProperty('writing-mode', ...styles[i]))
+            if (sourceDirection === null) body.removeAttribute('data-mnb-writing-direction')
+            else body.dataset.mnbWritingDirection = sourceDirection
+            body.removeAttribute('data-mnb-forced-writing-direction')
+            resolved = original
+            return resolved
+        }
+        const vertical = next === 'vertical'
+        const writingMode = vertical ? 'vertical-rl' : 'horizontal-tb'
+        for (const root of roots) root.style.setProperty('writing-mode', writingMode, 'important')
+        body.dataset.mnbForcedWritingDirection = next
+        body.dataset.mnbWritingDirection = next
+        resolved = { ...original, vertical, verticalRTL: vertical, writingMode }
+        return resolved
+    }
 }
