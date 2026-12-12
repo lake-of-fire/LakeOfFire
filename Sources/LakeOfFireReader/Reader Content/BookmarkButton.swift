@@ -50,7 +50,7 @@ public final class BookmarkStatusCache: ObservableObject {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
                 await self.refresh(from: realm)
                 realm.objects(Bookmark.self)
-                    .collectionPublisher(keyPaths: ["isDeleted", "compoundKey", "url"])
+                    .collectionPublisher(keyPaths: ["isDeleted", "compoundKey", "url", "content", "htmlContent"])
                     .subscribe(on: bookmarksQueue)
                     .map { @Sendable _ in }
                     .debounceLeadingTrailing(for: .seconds(0.2), scheduler: bookmarksQueue)

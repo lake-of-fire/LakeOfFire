@@ -334,6 +334,37 @@ final class SyncMutationBoundaryTests: XCTestCase {
     }
 
     @MainActor
+    func testBookmarkStatusFollowsSnippetBodyEditsWithoutChangingTheKey() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
+        let previous = ReaderContentLoader.bookmarkRealmConfiguration
+        defer { ReaderContentLoader.bookmarkRealmConfiguration = previous }
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        addTeardownBlock { await RealmBackgroundActor.shared.removeCachedRealm(for: configuration) }
+        let realm = try await Realm.open(configuration: configuration)
+        let saved = Bookmark()
+        saved.html = "<p>Original</p>"
+        saved.updateCompoundKey()
+        saved.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: saved.compoundKey))
+        let source = makeHistory(url: saved.url.absoluteString)
+        source.compoundKey = saved.compoundKey
+        source.html = saved.html
+        try await realm.asyncWrite { realm.add(saved) }
+        let cache = BookmarkStatusCache()
+        cache.startIfNeeded()
+        await waitForBookmarkStatus(true, source: source, cache: cache)
+
+        try await realm.asyncWrite { saved.html = "<p>Edited</p>" }
+        await waitForBookmarkStatus(false, source: source, cache: cache)
+        source.html = saved.html
+        XCTAssertTrue(cache.isBookmarked(source))
+
+        try await realm.asyncWrite { saved.htmlContent = "<p>Legacy edit</p>" }
+        await waitForBookmarkStatus(false, source: source, cache: cache)
+        source.html = saved.html
+        XCTAssertTrue(cache.isBookmarked(source))
+    }
+
+    @MainActor
     func testCollidingSnippetBodiesCannotReplaceOrDeleteAnotherBookmark() async throws {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
         let realm = try await Realm.open(configuration: configuration)
