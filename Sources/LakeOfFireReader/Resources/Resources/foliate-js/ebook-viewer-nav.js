@@ -1416,6 +1416,13 @@ export class NavigationHUD {
         return { entry, index };
     }
     
+    // Keep page anchors in paginator order even when the displayed number is reversed.
+    get rendererTextPage() {
+        const snapshot = this.rendererPageSnapshot;
+        const page = snapshot?.rawTextCurrent ?? snapshot?.rawCurrent ?? snapshot?.current;
+        return Number.isFinite(page) ? Math.max(1, Math.round(page)) : null;
+    }
+
     _makeLocationDescriptor(detail) {
         if (!detail) return null;
         const rawLocCurrent = typeof detail?.location?.current === 'number' ? detail.location.current : null;
@@ -1437,13 +1444,7 @@ export class NavigationHUD {
                     : (typeof this.lastSectionIndexSeen === 'number'
                         ? Math.max(0, Math.round(this.lastSectionIndexSeen))
                         : null)));
-        // The paginator expects the original page even when the RTL label is reversed.
-        const rendererPage = this.rendererPageSnapshot?.rawTextCurrent
-            ?? this.rendererPageSnapshot?.rawCurrent
-            ?? this.rendererPageSnapshot?.current;
-        const rendererSnapshotCurrent = typeof rendererPage === 'number'
-            ? Math.max(1, Math.round(rendererPage))
-            : null;
+        const rendererSnapshotCurrent = this.rendererTextPage;
         const rendererSnapshotTotal = typeof this.rendererPageSnapshot?.total === 'number'
             ? Math.max(1, Math.round(this.rendererPageSnapshot.total))
             : null;
