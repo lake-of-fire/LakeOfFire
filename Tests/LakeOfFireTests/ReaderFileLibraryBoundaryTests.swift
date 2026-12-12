@@ -748,6 +748,33 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
+    func testCloudPlaceholderMaterializedDuringDeleteRetryKeepsIndex() async throws {
+        try await withFixture { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            let payload = root.appendingPathComponent("Books/offline.txt")
+            let placeholder = payload.deletingLastPathComponent().appendingPathComponent(".offline.txt.icloud")
+            try self.write("materialized bytes", to: placeholder)
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/Books/offline.txt"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await f.manager.delete(
+                    readerFileURL: row.url, statusLoader: { _ in .fileMissing },
+                    beforePlaceholderProbe: { try FileManager.default.moveItem(at: placeholder, to: payload) }
+                )
+                XCTFail("A file that materialized during the absence check must remain indexed")
+            } catch ReaderFileDeleteError.removeFailed {}
+            XCTAssertEqual(try Data(contentsOf: payload), Data("materialized bytes".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
     func testFreshInventoryCompletesInterruptedNativeDeleteExactlyOnce() async throws {
         enum Interrupted: Error { case beforeCommit }
         try await withFixture { f in

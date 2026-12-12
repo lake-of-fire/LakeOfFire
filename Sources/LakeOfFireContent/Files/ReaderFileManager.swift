@@ -655,10 +655,12 @@ public class ReaderFileManager: ObservableObject {
     /// The public command and native boundary tests share the same executor.
     /// Tests can supply availability and observe final synchronous admission.
     /// Fault injection after removal exercises recovery before Realm commit.
+    /// The placeholder probe hook exercises a concurrent cloud materialization.
     @RealmBackgroundActor
     func delete(readerFileURL contentURL: URL, statusLoader: DeleteStatusLoader,
                 beforeRemovalAdmission: (() throws -> Void)? = nil,
-                afterNativeRemoval: (() throws -> Void)? = nil
+                afterNativeRemoval: (() throws -> Void)? = nil,
+                beforePlaceholderProbe: (() throws -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
         // Capture the drive and Realm before the first availability handoff.
@@ -745,7 +747,8 @@ public class ReaderFileManager: ObservableObject {
             } else {
                 // An earlier missing status cannot authorize tombstoning a
                 // reimport that reached the path while the writer was queued.
-                guard try confirmsPayloadAbsence(readerBackingURL, selection: selection) else {
+                guard try confirmsPayloadAbsence(readerBackingURL, selection: selection,
+                                                 beforePlaceholderProbe: beforePlaceholderProbe) else {
                     throw ReaderFileDeleteError.removeFailed(
                         underlyingDescription: "File absence could not be confirmed. Refresh the library before retrying."
                     )
@@ -1905,13 +1908,17 @@ public class ReaderFileManager: ObservableObject {
     // A successful enumeration alone cannot distinguish an actual removal
     // from a replacement that arrived after enumeration or an evicted iCloud
     // package. An unavailable drive must retain its index for a later scan.
-    private func confirmsPayloadAbsence(_ canonical: URL, selection: MetadataRefreshSelection) throws -> Bool {
+    private func confirmsPayloadAbsence(
+        _ canonical: URL, selection: MetadataRefreshSelection,
+        beforePlaceholderProbe: (() throws -> Void)? = nil
+    ) throws -> Bool {
         let context = try readerBackingPathContext(for: canonical)
         let drive = context.storageLocation == .local ? selection.localDrive : selection.cloudDrive
         guard let drive, drive.isConnected, let payload = context.activeRootURL,
               try Self.fileSystemEntryExists(at: drive.rootDirectory),
               try !Self.fileSystemEntryExists(at: payload) else { return false }
         if context.storageLocation == .icloud {
+            try beforePlaceholderProbe?()
             let root = drive.rootDirectory.standardizedFileURL.pathComponents
             var current = payload.standardizedFileURL
             while current.pathComponents.count > root.count {
@@ -1920,6 +1927,8 @@ public class ReaderFileManager: ObservableObject {
                 if try Self.fileSystemEntryExists(at: placeholder) { return false }
                 current.deleteLastPathComponent()
             }
+            // A download can replace its placeholder after the first payload probe.
+            guard try !Self.fileSystemEntryExists(at: payload) else { return false }
         }
         return drive.isConnected && deletionSelectionIsCurrent(context, drive: drive, selection: selection)
     }

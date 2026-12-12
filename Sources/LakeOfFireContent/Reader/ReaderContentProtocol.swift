@@ -636,11 +636,7 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                if toggling, let bookmark = try Bookmark.existingContent(
-                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
-                ), !bookmark.isDeleted {
-                    bookmark.isDeleted = true
-                    try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
+                if toggling, try Bookmark.removeMatchingContent(url: url, html: html, in: realm) {
                     return false
                 }
                 _ = try Bookmark.add(
@@ -742,12 +738,7 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                guard let bookmark = try Bookmark.existingContent(
-                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
-                ), !bookmark.isDeleted else { return false }
-                bookmark.isDeleted = true
-                try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
-                return true
+                return try Bookmark.removeMatchingContent(url: url, html: html, in: realm)
             }
         }()
     }

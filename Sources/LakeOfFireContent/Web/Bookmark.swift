@@ -292,21 +292,49 @@ extension Bookmark: SyncSkippablePropertiesModel {
 
 public extension Bookmark {
     internal static func existingContent(forKey key: String?, url: URL?, html: String? = nil, in realm: Realm) throws -> Self? {
-        guard let key else { return nil }
-        if let row = realm.object(ofType: Self.self, forPrimaryKey: key) {
-            try validateIdentity(row, key: key, url: url, html: html)
-            return row
+        let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
+        if let primary, Self.self != Bookmark.self || !primary.isDeleted { return primary }
+
+        let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
+        if let legacy, !legacy.isDeleted { return legacy }
+        return primary ?? legacy
+    }
+
+    internal static func removeMatchingContent(url: URL, html: String?, in realm: Realm) throws -> Bool {
+        precondition(realm.isInWriteTransaction)
+        let key = makePrimaryKey(url: url, html: html)
+        let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
+        let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
+        let live = [primary, legacy].compactMap { $0 }.filter { !$0.isDeleted }
+        guard !live.isEmpty else { return false }
+
+        let timestamp = Date()
+        for bookmark in live {
+            bookmark.isDeleted = true
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
         }
-        guard key.hasPrefix("v2"), key == makeReaderContentCompoundKey(url: url, html: html),
+        return true
+    }
+
+    private static func primaryContent(forKey key: String?, url: URL?, html: String?, in realm: Realm) throws -> Self? {
+        guard let key, let row = realm.object(ofType: Self.self, forPrimaryKey: key) else { return nil }
+        try validateIdentity(row, key: key, url: url, html: html)
+        return row
+    }
+
+    private static func legacyContent(
+        forKey key: String?, url: URL?, html: String?, in realm: Realm, hasValidatedPrimary: Bool
+    ) throws -> Self? {
+        guard let key, key.hasPrefix("v2"), key == makeReaderContentCompoundKey(url: url, html: html),
               let old = legacyReaderContentCompoundKey(url: url, html: html),
               let row = realm.object(ofType: Self.self, forPrimaryKey: old) else { return nil }
         do {
             try validateIdentity(row, key: old, url: url, html: html)
             return row
         } catch ReaderContentIdentityError.conflictingURL {
-            // A different legacy owner does not occupy the new key. Never
-            // insert a second body at the same ambiguous internal route.
-            if let url, row.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) {
+            // A verified primary can be used independently of an unrelated
+            // legacy row. Otherwise, refuse to create at an ambiguous route.
+            if !hasValidatedPrimary, let url, row.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) {
                 throw ReaderContentIdentityError.conflictingURL
             }
             return nil
@@ -424,8 +452,9 @@ public extension Bookmark {
         configure: (Bookmark) -> Void = { _ in }
     ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
-        let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: html, in: realm) {
+        let identityHTML = html ?? ((url?.canUseHTMLForReaderContentKey ?? true) ? contentToHTML(content: content) : nil)
+        let pk = Bookmark.makePrimaryKey(url: url, html: identityHTML)
+        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: identityHTML, in: realm) {
             bookmark.title = title
             bookmark.imageUrl = imageUrl
             bookmark.sourceIconURL = sourceIconURL
