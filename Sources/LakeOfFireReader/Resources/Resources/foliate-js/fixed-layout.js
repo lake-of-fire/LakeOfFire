@@ -684,8 +684,8 @@ export class FixedLayout extends HTMLElement {
                 )
             }
             const moved = this.index !== previousSectionIndex
-            // An explicit BookAction owns a destination confirmation even when
-            // it is already selected. Page turns still report only movement.
+            // Restores and BookActions can confirm an already visible page.
+            // Ordinary page turns still report only movement.
             const completed = moved || confirmDestination
             this.#finishNavigation(transaction)
             if (completed) this.#reportLocation(reason, transaction.relocationID)
@@ -801,7 +801,7 @@ export class FixedLayout extends HTMLElement {
                 spreadTarget.side,
                 undefined,
                 transaction,
-                resolved.bookAction === true
+                resolved.bookAction === true || options.requireNavigationReceipt === true
             )
         }, options)
     }
