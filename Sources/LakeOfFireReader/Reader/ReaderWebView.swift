@@ -153,7 +153,10 @@ final class ReaderWebViewHandler {
             || (urlChangeContext == nil
                 && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
         let automaticRefresh = preservesPlaybackForRefresh(at: state.pageURL)
-        if automaticRefresh, state.pageURL.absoluteString == "about:blank" { return }
+        if state.pageURL.absoluteString == "about:blank",
+           automaticRefresh || readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            return
+        }
         if !isSyntheticCommit {
             // A different committed document no longer owns an older render
             // overlay. The expected processed-HTML commit keeps it until its
@@ -395,8 +398,9 @@ final class ReaderWebViewHandler {
             && (readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
                 || readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
         if reason == .navigationCommitted, !isExpectedReaderCommit,
-           !preservesPlaybackForRefresh(at: state.pageURL) {
-            readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
+           !preservesPlaybackForRefresh(at: state.pageURL),
+           !readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            readerMediaPlayerViewModel.beginCommittedPlaybackLoad(at: state.pageURL, navigator: navigator)
         }
         if !isExpectedReaderCommit {
             readerContent.isRenderingReaderHTML = false

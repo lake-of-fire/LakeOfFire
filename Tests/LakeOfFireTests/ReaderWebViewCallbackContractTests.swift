@@ -683,6 +683,39 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         return (realm, record)
     }
 
+    func testRecordedRestoreOpensOnlyForItsAcceptedRequestWithoutAutoplay() async throws {
+        for action in ["restore", "cancel", "replace"] {
+            let navigator = WebViewNavigator()
+            let media = ReaderMediaPlayerViewModel()
+            let url = URL(string: "https://example.invalid/recorded-restore")!
+            let record = HistoryRecord()
+            record.url = url
+            record.updateCompoundKey()
+            record.autoOpenMediaPlayer = false
+            record.voiceAudioURLs.append(URL(string: "https://example.invalid/media.mp3")!)
+            var state = WebViewState.empty
+            state.pageURL = url
+            let attempt = UUID()
+            navigator.load(URLRequest(url: url))
+            media.requestRecordedAudioRestore(
+                attempt: attempt, url: url, request: try XCTUnwrap(navigator.latestRequestReceipt)
+            )
+            if action == "cancel" { media.cancelRecordedAudioRestore(attempt: attempt) }
+            if action == "replace" { navigator.load(URLRequest(url: url)) }
+            media.beginCommittedPlaybackLoad(at: url, navigator: navigator)
+            try await media.onNavigationCommitted(content: record, newState: state)
+            XCTAssertEqual(media.isMediaPlayerPresented, action == "restore", action)
+            XCTAssertNil(media.autoplayRequestToken)
+            XCTAssertFalse(media.isPlaying)
+            media.closePlaybackPresentation()
+            try await media.onNavigationCommitted(content: record, newState: state, startsNewDocument: false)
+            XCTAssertFalse(media.isMediaPlayerPresented)
+            media.beginCommittedPlaybackLoad(at: url, navigator: navigator)
+            try await media.onNavigationCommitted(content: record, newState: state)
+            XCTAssertFalse(media.isMediaPlayerPresented)
+        }
+    }
+
     func testStaleCommittedLoaderReceiptPreservesSameURLRetry() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let source = try XCTUnwrap(URL(string: "reader-file://file/load/local/retry.html"))
