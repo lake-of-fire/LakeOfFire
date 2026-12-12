@@ -406,6 +406,55 @@ test('closing View fences an already queued external-link continuation', async (
     }
 })
 
+test('unresolved annotations and detached selections are harmless before and after close', async () => {
+    const view = new View()
+    const renderer = new FakeRenderer()
+    renderer.getContents = () => [{ index: 0, doc: { defaultView: null } }]
+    globalThis.__viewRendererFactory = () => renderer
+    await view.open(makeBook())
+    view.resolveNavigation = () => undefined
+    for (const value of ['missing', 'foliate-search:missing']) {
+        assert.equal(await view.addAnnotation({ value }), undefined)
+        assert.equal(await view.deleteAnnotation({ value }), undefined)
+    }
+    view.deselect()
+    view.close()
+    view.deselect()
+    assert.deepEqual(await collectAsync(view.search({ query: 'closed' })), [])
+})
+
+test('annotations use live documents without requiring an overlay or table of contents', async () => {
+    const view = new View()
+    const renderer = new FakeRenderer()
+    const doc = {}
+    const range = {}
+    const shown = [], drawn = []
+    let contents = [{ index: 0, doc }]
+    renderer.getContents = () => contents
+    globalThis.__viewRendererFactory = () => renderer
+    await view.open(makeBook())
+    const annotation = { value: 'chapter' }
+    view.resolveNavigation = () => ({ index: 0, anchor: range })
+    view.addEventListener('show-annotation', event => shown.push(event.detail.range))
+    view.addEventListener('draw-annotation', event => event.detail.draw())
+    try {
+        await view.showAnnotation(annotation)
+        contents = []
+        await view.showAnnotation(annotation)
+        assert.deepEqual(shown, [range])
+        contents = [{ index: 0, doc, overlayer: { remove() {}, add: (_, value) => drawn.push(value) } }]
+        assert.deepEqual(await view.addAnnotation(annotation), { index: 0, label: '' })
+        await view.addAnnotation({ value: 'foliate-search:chapter' })
+        view.resolveNavigation = () => ({ index: 0, anchor: () => null })
+        await view.addAnnotation({ value: 'foliate-search:missing-range' })
+        await view.showAnnotation(annotation)
+        assert.deepEqual(drawn, [range, range])
+        assert.deepEqual(shown, [range])
+    } finally {
+        view.close()
+    }
+})
+
 test('a suspended annotation operation cannot publish into a replacement renderer', async () => {
     const firstRenderer = new FakeRenderer()
     const secondRenderer = new FakeRenderer()

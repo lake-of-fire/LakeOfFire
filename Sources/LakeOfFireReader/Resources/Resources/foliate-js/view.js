@@ -506,6 +506,7 @@ export class View extends HTMLElement {
         const scope = this.#documentScope(doc)
         if (!scope) return
         const { book } = this
+        if (!book?.sections) return
         const section = book.sections[index]
         for (const a of doc.querySelectorAll('a[href]'))
             this.#listenInDocumentScope(scope, a, 'click', e => {
@@ -539,43 +540,37 @@ export class View extends HTMLElement {
             && (!operationIsCurrent || operationIsCurrent())
         if (!isCurrent()) return
         const { value } = annotation
-        if (value.startsWith(SEARCH_PREFIX)) {
-            const cfi = value.replace(SEARCH_PREFIX, '')
-            const { index, anchor } = await this.resolveNavigation(cfi)
-            if (!isCurrent()) return
-            const obj = this.#getOverlayer(index)
-            if (obj) {
-                const { overlayer, doc } = obj
-                if (remove) {
-                    overlayer.remove(value)
-                    return
+        const search = value.startsWith(SEARCH_PREFIX)
+        const resolved = await this.resolveNavigation(search ? value.slice(SEARCH_PREFIX.length) : value)
+        if (!isCurrent() || !resolved) return
+        const { index, anchor } = resolved
+        const entry = this.#getOverlayer(index)
+        if (entry) {
+            const { overlayer, doc } = entry
+            if (remove || !search) overlayer.remove(value)
+            if (!remove && doc) {
+                const range = typeof anchor === 'function' ? anchor(doc) : anchor
+                if (!isCurrent()) return
+                if (range && search) overlayer.add(value, range, Overlayer.outline)
+                else if (range) {
+                    const draw = (func, opts) => {
+                        if (isCurrent() && this.#getOverlayer(index)?.overlayer === overlayer)
+                            overlayer.add(value, range, func, opts)
+                    }
+                    this.#emit('draw-annotation', { draw, annotation, doc, range })
                 }
-                const range = doc ? anchor(doc) : anchor
-                overlayer.add(value, range, Overlayer.outline)
-            }
-            return
-        }
-        const { index, anchor } = await this.resolveNavigation(value)
-        if (!isCurrent()) return
-        const obj = this.#getOverlayer(index)
-        if (obj) {
-            const { overlayer, doc } = obj
-            overlayer.remove(value)
-            if (!remove) {
-                const range = doc ? anchor(doc) : anchor
-                const draw = (func, opts) => overlayer.add(value, range, func, opts)
-                this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
-        const label = this.#tocProgress.getProgress(index)?.label ?? ''
+        if (search) return
+        const label = this.#tocProgress?.getProgress(index)?.label ?? ''
         return { index, label }
     }
     deleteAnnotation(annotation) {
         return this.addAnnotation(annotation, true)
     }
     #getOverlayer(index) {
-        return this.renderer.getContents()
-        .find(x => x.index === index && x.overlayer)
+        return this.renderer?.getContents?.()
+            ?.find(x => x.index === index && x.overlayer)
     }
     #createOverlayer({ doc, index }) {
         const scope = this.#documentScope(doc)
@@ -598,16 +593,19 @@ export class View extends HTMLElement {
             }
     async showAnnotation(annotation) {
         const { value } = annotation
+        const generation = this.#openGeneration
         const resolved = await this.goTo(value)
-        if (resolved) {
-            const { index, anchor } = resolved
-            const { doc } =  this.#getOverlayer(index)
-            const range = anchor(doc)
+        if (!resolved || generation !== this.#openGeneration) return
+        const { index, anchor } = resolved
+        const entry = this.#getOverlayer(index)
+            ?? this.renderer?.getContents?.()?.find(item => item.index === index)
+        if (!entry?.doc) return
+        const range = typeof anchor === 'function' ? anchor(entry.doc) : anchor
+        if (range && generation === this.#openGeneration)
             this.#emit('show-annotation', { value, range })
-        }
     }
     getCFI(index, range) {
-        const baseCFI = this.book.sections[index].cfi ?? CFI.fake.fromIndex(index)
+        const baseCFI = this.book?.sections?.[index]?.cfi ?? CFI.fake.fromIndex(index)
         if (!range) return baseCFI
             return CFI.joinIndir(baseCFI, CFI.fromRange(range))
             }
@@ -677,9 +675,9 @@ export class View extends HTMLElement {
         }
     }
     deselect() {
-        for (const { doc } of this.renderer.getContents())
-            doc.defaultView.getSelection().removeAllRanges()
-            }
+        for (const { doc } of this.renderer?.getContents?.() ?? [])
+            doc?.defaultView?.getSelection?.()?.removeAllRanges()
+    }
     async getTOCItemOf(target) {
         try {
             const { index, anchor } = await this.resolveNavigation(target)
@@ -758,7 +756,7 @@ export class View extends HTMLElement {
             : await this.next(undefined, options)
     }
     #isSearchCurrent(owner) {
-        return owner.generation === this.#searchGeneration
+        return !!owner.book?.sections && owner.generation === this.#searchGeneration
             && owner.openGeneration === this.#openGeneration
             && owner.book === this.book
             && owner.renderer === this.renderer
@@ -830,7 +828,7 @@ export class View extends HTMLElement {
                     if (!isCurrent()) return
                 }
                 yield {
-                    label: this.#tocProgress.getProgress(result.index)?.label ?? '',
+                    label: this.#tocProgress?.getProgress(result.index)?.label ?? '',
                     subitems: result.subitems,
                 }
             } else {
