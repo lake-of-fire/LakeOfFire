@@ -20,7 +20,7 @@ from prepared_book_fixture import prepared_chapter
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / 'Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 
-def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False):
+def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rtl=False):
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
@@ -30,6 +30,8 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False):
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">book-actions-test</dc:identifier><dc:title>Book Actions Test</dc:title><dc:language>ja</dc:language><meta property="dcterms:modified">2026-09-19T00:00:00Z</meta></metadata>
 <manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>'''
+        if rtl:
+            opf = opf.replace('<spine>', '<spine page-progression-direction="rtl">')
         if missing_spine_entry:
             opf = opf.replace('<spine>', '<spine><itemref idref="missing"/>')
         archive.writestr('OPS/book.opf', opf)
@@ -946,11 +948,11 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
-    def open_toc_fixture(self, *, long_chapters=False):
+    def open_toc_fixture(self, *, long_chapters=False, rtl=False):
         if long_chapters:
             # Give each chapter multiple locations so the confirmed percent changes.
             self.server.epub_fixtures = {'/fixture.epub': make_epub(
-                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'))}
+                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'), rtl=rtl)}
             self.addCleanup(self.server.epub_fixtures.pop, '/fixture.epub')
         page = self.browser.new_page(viewport={'width': 390, 'height': 844})
         self.addCleanup(page.close)
@@ -961,6 +963,49 @@ class BookEndcapShellTests(unittest.TestCase):
         wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
         page.evaluate('reader.openSideBar()')
         return page
+
+    def test_history_round_trip_between_single_page_chapters(self):
+        page = self.open_toc_fixture()
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.rendererTotal === 1')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        for direction, index in [('back', 0), ('forward', 1), ('back', 0)]:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), index, direction)
+
+    def test_history_restores_the_same_page_in_a_right_to_left_book(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertEqual(page.evaluate('reader.view.renderer.bookDir'), 'rtl')
+        def position():
+            return page.evaluate('''async () => {
+                const metrics = await reader.view.renderer.pageMetrics()
+                return [metrics.index, metrics.page, metrics.pages]
+            }''')
+        self.assertTrue(page.evaluate('reader.view.goToFraction(0.12)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.fraction > 0.1')
+        origin = position()
+        self.assertGreater(origin[2], 6)
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(79)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        destination = position()
+        for direction, expected in [('back', origin), ('forward', destination)]:
+            self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
+            wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+            self.assertEqual(position(), expected, direction)
+
+    def test_unavailable_or_refused_history_jumps_report_failure(self):
+        page = self.open_toc_fixture()
+        self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml")'))
+        wait_for_reader(page, 'reader.navHUD.relocateStacks.back.length === 1')
+        page.evaluate('''() => { reader.navHUD.onJumpRequest = async () => false }''')
+        self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.length'), 1)
+        self.assertFalse(page.evaluate('!!reader.navHUD.pendingRelocateJump'))
 
     def test_sidebar_selects_the_current_chapter_on_open_and_relocation(self):
         page = self.open_toc_fixture()

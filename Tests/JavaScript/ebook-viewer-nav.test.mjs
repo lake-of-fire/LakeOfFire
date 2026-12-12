@@ -60,6 +60,31 @@ test('a relocation awaiting its snapshot cannot confirm a later failed history j
     assert.deepEqual(hud.relocateStacks.forward, [])
 })
 
+test('late refusal of an already confirmed jump cannot cancel its successor', async () => {
+    let finishFirst
+    const firstResult = new Promise(resolve => { finishFirst = resolve })
+    const hud = historyHUD(() => firstResult)
+    const origin = { sectionIndex: 0, fraction: 0.1 }
+    const destination = { sectionIndex: 1, fraction: 0.7 }
+    hud.relocateStacks.back.push(origin)
+    hud.currentLocationDescriptor = destination
+    const first = hud._handleRelocateJump('back')
+    await hud.handleRelocate({ ...origin, reason: 'navigation',
+        relocationID: hud.pendingRelocateJump.relocationID })
+    hud.onJumpRequest = async () => true
+    await hud._handleRelocateJump('forward')
+    const second = hud.pendingRelocateJump
+    assert.ok(second)
+    finishFirst(false)
+    await first
+    assert.equal(hud.pendingRelocateJump, second)
+    assert.equal(hud.isProcessingRelocateJump, true)
+    await hud.handleRelocate({ ...destination, reason: 'navigation', relocationID: second.relocationID })
+    assert.equal(hud.pendingRelocateJump, null)
+    assert.equal(hud.relocateStacks.forward.length, 0)
+    assert.equal(hud.relocateStacks.back.length, 1)
+})
+
 for (const direction of ['back', 'forward']) {
     test(`${direction} history commits only the matching relocation receipt`, async () => {
         let finishJump
@@ -129,7 +154,23 @@ test('RTL paginator progress uses logical reading-order page numbers', () => {
     assert.equal(normalized.current, 3)
     assert.equal(normalized.total, 11)
     assert.equal(normalized.rawCurrent, 9)
+    assert.equal(hud._makeLocationDescriptor({ sectionIndex: 0 }).localSectionIndex, 8)
     assert.equal(hud._fractionForPercent({ fraction: 0.8 }), 0.8)
+
+    // Two-page renderers have no leading and trailing sentinel pages.
+    hud.rendererPageSnapshot = hud._normalizeRendererPageInfo(1, 2, { scrolled: false, bookDir: 'rtl' })
+    assert.equal(hud.rendererPageSnapshot.current, 2)
+    assert.equal(hud._makeLocationDescriptor({ sectionIndex: 0 }).localSectionIndex, 0)
+})
+
+test('history distinguishes unknown page counts from one-page sections', () => {
+    const hud = new NavigationHUD()
+    for (const total of [null, 0, NaN]) {
+        hud.rendererPageSnapshot = hud._normalizeRendererPageInfo(4, total, { scrolled: false })
+        const descriptor = hud._makeLocationDescriptor({ sectionIndex: 1, fraction: 0.6 })
+        assert.equal(descriptor.rendererTotal, null)
+        assert.equal(descriptor.localSectionIndex, 3)
+    }
 })
 
 test('location descriptors use the shared conservative renderer index policy', () => {

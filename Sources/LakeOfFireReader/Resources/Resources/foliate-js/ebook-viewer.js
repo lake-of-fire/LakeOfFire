@@ -6902,14 +6902,18 @@ class Reader {
             typeof descriptor.sectionIndex === 'number'
             && typeof descriptor.localSectionIndex === 'number'
             && typeof descriptor.rendererTotal === 'number'
-            && descriptor.rendererTotal > 1
+            && (descriptor.rendererTotal > 1 || (descriptor.rendererTotal === 1 && !descriptor.cfi))
             && this.view?.renderer?.goTo
         ) {
             const clampedLocalSectionIndex = Math.max(
                 0,
                 Math.min(descriptor.rendererTotal - 1, Math.round(descriptor.localSectionIndex))
             );
-            const fractionInSection = clampedLocalSectionIndex / (descriptor.rendererTotal - 1);
+            // A single page's book fraction points at the next chapter.
+            // Restore the saved section directly when no CFI is available.
+            const fractionInSection = descriptor.rendererTotal === 1
+                ? 0
+                : clampedLocalSectionIndex / (descriptor.rendererTotal - 1);
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
@@ -16877,8 +16881,7 @@ window.manabiTriggerReaderRelocateJump = async (direction) => {
     if (direction !== 'back' && direction !== 'forward') {
         return false;
     }
-    await navHUD?._handleRelocateJump?.(direction);
-    return true;
+    return await navHUD?._handleRelocateJump?.(direction) ?? false;
 }
 
 window.manabiScheduleReaderPercentGoTo = (percent) => {
