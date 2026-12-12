@@ -177,8 +177,10 @@ export const compare = (a, b) => {
                                     if (x.index < y.index) return -1
                                         if (i === maxIndex) {
                                             // TODO: compare temporal & spatial offsets
-                                            if (x.offset > y.offset) return 1
-                                                if (x.offset < y.offset) return -1
+                                            const xOffset = x.offset ?? -1
+                                            const yOffset = y.offset ?? -1
+                                            if (xOffset > yOffset) return 1
+                                                if (xOffset < yOffset) return -1
                                                     }
                     }
                 }
@@ -193,8 +195,9 @@ const isElementNode = ({ nodeType }) => nodeType === 1
 // regardless of the actual structure in the document;
 // so multiple text nodes need to be combined, and nonexistent ones counted;
 // see "Step Reference to Child Element or Character Data (/)" in EPUB CFI spec
-const indexChildNodes = node => {
-    const nodes = Array.from(node.childNodes)
+const indexChildNodes = (node, childNodes = node?.childNodes) => {
+    if (!childNodes) return ['before', 'after']
+    const nodes = Array.from(childNodes)
     // "content other than element and character data is ignored"
     .filter(node =>
             (isTextNode(node) || (isElementNode(node) && node.localName?.toLowerCase() !== 'reader-sentinel')))
@@ -212,6 +215,7 @@ const indexChildNodes = node => {
                                         }
         return arr
     }, [])
+    if (!nodes.length) return ['before', 'after']
     // "the first chunk is located before the first child element"
     if (isElementNode(nodes[0])) nodes.unshift('first')
         // "the last chunk is located after the last child element"
@@ -222,42 +226,45 @@ const indexChildNodes = node => {
             return nodes
             }
 
-const getNodeByIndex = (node, index) => node ? indexChildNodes(node)[index] : null
-
 const partsToNode = (node, parts) => {
+    if (!Array.isArray(parts) || parts.length === 0) return null
     const { id } = parts[parts.length - 1]
     if (id) {
         const el = node.ownerDocument.getElementById(id)
         if (el) return { node: el, offset: 0 }
     }
     for (const { index } of parts) {
-        let newNode = getNodeByIndex(node, index)
-        // skip over 'reader-sentinel' elements
-        while (Array.isArray(newNode) ? false :
-               newNode?.nodeType === 1 && newNode.localName?.toLowerCase() === 'reader-sentinel') {
-            // increment index and get the next node
-            index++
-            newNode = getNodeByIndex(node, index)
-        }
+        // indexChildNodes excludes reader-sentinel elements for both directions.
+        const newNode = indexChildNodes(node)[index]
         // handle non-existent nodes
         if (newNode === 'first') return { node: node.firstChild ?? node }
         if (newNode === 'last') return { node: node.lastChild ?? node }
         if (newNode === 'before') return { node, before: true }
         if (newNode === 'after') return { node, after: true }
+        if (!newNode) return null
         node = newNode
     }
-    const { offset } = parts[parts.length - 1]
+    return pointInChunk(node, parts[parts.length - 1].offset)
+}
+
+const pointInChunk = (node, offset) => {
     if (!Array.isArray(node)) return { node, offset }
+    const targetOffset = Number.isFinite(offset) ? Math.max(0, offset) : 0
     // get underlying text node and offset from the chunk
     let sum = 0
     for (const n of node) {
         const { length } = n.nodeValue
-        if (sum + length >= offset) return { node: n, offset: offset - sum }
+        if (sum + length >= targetOffset) return { node: n, offset: targetOffset - sum }
         sum += length
     }
+    const last = node[node.length - 1]
+    return last ? { node: last, offset: last.nodeValue.length } : null
 }
 
 const nodeToParts = (node, offset) => {
+    if (!node || !node.parentNode || node === node.ownerDocument?.documentElement || node.parentNode === node.ownerDocument) {
+        return []
+    }
     if (node.nodeType === 1 && node.localName?.toLowerCase() === 'reader-sentinel') {
         return nodeToParts(node.parentNode, offset);
     }
@@ -302,19 +309,82 @@ export const fromRange = range => {
         return buildRange([start], [end])
         }
 
+const isTextPoint = point => point?.node && isTextNode(point.node)
+    && Number.isInteger(point.offset) && point.offset >= 0 && point.offset <= point.node.length
+
+const isLegacyChapterPath = parts => parts[1]?.index === 2 && parts[1]?.id === 'reader-content'
+const isTextPath = parts => {
+    const last = parts[parts.length - 1]
+    return Number.isInteger(last?.offset) && last.index % 2 === 1
+}
+
+const legacyPoint = (originalRoot, wrapper, unwrappedFragment, path) => {
+    const inChapter = isLegacyChapterPath(path)
+    if (!inChapter && originalRoot === wrapper) return
+    let node = inChapter ? originalRoot : wrapper
+    const suffix = path.slice(inChapter ? 2 : 1)
+    for (const { index, id } of suffix) {
+        if (!node?.childNodes?.length) return
+        // The old processor unwrapped the publisher's nested #reader-content.
+        const children = unwrappedFragment?.parentElement === node
+            ? Array.from(node.childNodes).flatMap(child => child === unwrappedFragment ? Array.from(child.childNodes) : [child])
+            : node.childNodes
+        node = indexChildNodes(node, children)[index]
+        if (!node || (id && id !== node.id)) return
+    }
+    const point = pointInChunk(node, path[path.length - 1].offset ?? 0)
+    if (isTextPath(path) ? isTextPoint(point) : point?.node?.nodeType === 1) return point
+}
+
+const readerLocationPoints = (root, paths) => {
+    if (!paths.every(path => isLegacyChapterPath(path) || (path.length === 2 && isTextPath(path)))) return
+    if (paths.some(path => path.some(part => part.text || part.side || part.temporal != null || part.spatial))) return
+    const doc = root.ownerDocument
+    const namedRoot = doc.getElementById('reader-content')
+    if (!namedRoot) return
+    const wrapper = namedRoot.parentElement === doc.body
+        ? namedRoot : namedRoot.closest('body > [data-mnb-reader-content-root]')
+    if (!wrapper) return
+    const hasPublisherFragment = wrapper !== namedRoot
+    if (!hasPublisherFragment || !paths.some(isLegacyChapterPath)) {
+        if (!paths.every(isTextPath)) return
+        try {
+            const current = paths.map(path => partsToNode(root, path))
+            // Old and new text paths can be identical. Keep a still-valid current range.
+            if (current.every(isTextPoint)) return current
+        } catch { /* The older path can be absent from this rendering. */ }
+    }
+    const displaced = wrapper.querySelector(':scope > [data-mnb-legacy-cfi-root]')
+    if (!displaced && !hasPublisherFragment) return
+    const originalRoot = displaced ?? wrapper
+    const unwrappedFragment = hasPublisherFragment && namedRoot !== originalRoot ? namedRoot : null
+    try {
+        const body = nodeToParts(doc.body)[0]
+        if (!paths.every(([part]) => part.index === body.index && (!part.id || part.id === body.id))) return
+        const points = paths.map(path => legacyPoint(originalRoot, wrapper, unwrappedFragment, path))
+        if (points.every(Boolean)) return points
+    } catch { /* Changed chapter content may no longer contain the original position. */ }
+}
+
 export const toRange = (doc, parts) => {
-    const startParts = collapse(parts)
-    const endParts = collapse(parts, true)
     const root = doc.documentElement
-    const start = partsToNode(root, startParts[0])
-    const end = partsToNode(root, endParts[0])
+    const parsed = typeof parts === 'string' ? parse(parts) : parts
+    const paths = [collapse(parsed)[0], collapse(parsed, true)[0]]
+    if (!paths.every(path => Array.isArray(path) && path.length)) return null
+    const [start, end] = readerLocationPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
+    if (!start?.node || !end?.node) return null
+    const clampOffset = (node, offset) => {
+        const raw = Number.isFinite(offset) ? offset : 0
+        const max = isTextNode(node) ? (node.nodeValue?.length ?? 0) : (node.childNodes?.length ?? 0)
+        return Math.max(0, Math.min(max, raw))
+    }
     const range = doc.createRange()
     if (start.before) range.setStartBefore(start.node)
         else if (start.after) range.setStartAfter(start.node)
-            else range.setStart(start.node, start.offset)
+            else range.setStart(start.node, clampOffset(start.node, start.offset))
                 if (end.before) range.setEndBefore(end.node)
                     else if (end.after) range.setEndAfter(end.node)
-                        else range.setEnd(end.node, end.offset)
+                        else range.setEnd(end.node, clampOffset(end.node, end.offset))
                             return range
                             }
 
@@ -331,8 +401,12 @@ export const fromElements = elements => {
     return results
 }
 
-export const toElement = (doc, parts) =>
-partsToNode(doc.documentElement, collapse(parts)).node
+export const toElement = (doc, parts) => {
+    const parsed = typeof parts === 'string' ? parse(parts) : parts
+    const collapsed = collapse(parsed)
+    const flat = Array.isArray(collapsed?.[0]) ? collapsed[0] : collapsed
+    return partsToNode(doc.documentElement, flat)?.node ?? null
+}
 
 // turn indices into standard CFIs when you don't have an actual package document
 export const fake = {
