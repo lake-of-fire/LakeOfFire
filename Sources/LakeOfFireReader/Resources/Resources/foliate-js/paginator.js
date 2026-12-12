@@ -1466,7 +1466,56 @@ class View {
             // !important width would survive a return to horizontal writing.
             element.setAttribute('data-mnb-vertical-media-wrapper', '')
         };
-        for (const el of doc?.body?.querySelectorAll?.('img, svg, video') || []) {
+        const media = doc?.body?.querySelectorAll?.('img, svg, video') || []
+        const forcedVertical = vertical && !this.#isCacheWarmer
+            && doc?.body?.dataset.mnbForcedWritingDirection === 'vertical'
+            && !doc.body.classList.contains('reader-is-single-media-element-without-text')
+        const columnLength = Math.trunc(this.layout?.columnWidth || 0)
+        const illustrationHeight = Math.min(horizontalMaxHeight, columnLength) * 0.32
+        const wrappedImages = new Set()
+        const illustrationWidths = new Map()
+        // Batch style reads before changing media sizes. Float only simple art
+        // followed by ordinary prose. WebKit can mispaginate cleared floats.
+        if (forcedVertical && this._column && numericHeight > numericWidth) {
+            // A previous wrap replaces the publisher’s margins and float.
+            // Restore them before measuring a resized page or larger type.
+            for (const figure of doc.body.querySelectorAll('figure[data-mnb-wrap-illustration]')) {
+                figure.removeAttribute('data-mnb-wrap-illustration')
+            }
+            for (const img of media) {
+                const figure = img.parentElement
+                if (img.localName !== 'img' || figure?.localName !== 'figure'
+                    || figure.childElementCount !== 1 || hasSubstantiveDirectText(figure)) continue
+                const prose = figure.nextElementSibling
+                if (prose?.localName !== 'p' || prose.querySelector(mediaSelector)
+                    || !hasSubstantiveTextExcludingMedia(prose)) continue
+                const text = getComputedStyle(prose)
+                const art = getComputedStyle(figure)
+                const image = getComputedStyle(img)
+                if (text.writingMode !== 'vertical-rl' || text.display !== 'block'
+                    || art.writingMode !== text.writingMode || image.clear !== 'none' || image.float !== 'none'
+                    || text.clear !== 'none' || text.float !== 'none' || art.clear !== 'none'
+                    || art.float !== 'none') continue
+                // JLReq-d recommends avoiding wraps of ten characters or fewer.
+                // Reserve the figure's 1em bottom margin and first-line indent.
+                const advance = parseFloat(text.fontSize) + Math.max(0, parseFloat(text.letterSpacing) || 0)
+                const indent = parseFloat(text.textIndent) * (text.textIndent.endsWith('%') ? columnLength / 100 : 1)
+                // The paragraph may be shorter than the page (e.g. max-inline-size).
+                const available = Math.min(columnLength, prose.clientHeight)
+                const remaining = available - illustrationHeight - parseFloat(art.fontSize)
+                    - Math.max(0, indent) - parseFloat(text.paddingTop) - parseFloat(text.paddingBottom)
+                if (remaining >= 11 * advance) {
+                    wrappedImages.add(img)
+                } else {
+                    // If a modest reduction leaves two full lines beside
+                    // the art, avoid stranding a single line on this page.
+                    const width = numericWidth - parseFloat(art.marginLeft) - parseFloat(art.marginRight)
+                        - 2 * parseFloat(text.lineHeight) - 1
+                    if (width >= numericWidth * 0.36 && width < numericWidth * 0.5) illustrationWidths.set(img, width)
+                }
+            }
+        }
+        for (const el of media) {
             imageCount += 1;
             // Never treat a limit from the previous axis as publisher CSS.
             if (!this.#sourceMediaLimits.has(el)) {
@@ -1476,21 +1525,16 @@ class View {
             // Leave space for adjacent text on small vertical pages. Covers
             // and full-page artwork keep the entire page.
             const figure = el.closest('figure')
-            const inlineIllustration = figure && vertical && doc.body.dataset.mnbForcedWritingDirection === 'vertical'
-                && !doc.body.classList.contains('reader-is-single-media-element-without-text')
-            // In vertical-rl, float:left places the illustration at inline-start
-            // (the top). Leave enough text below it for a useful line.
-            const wrapIllustration = inlineIllustration && this._column && numericHeight > numericWidth
-                && el.localName === 'img' && el.parentElement === figure
-                && figure.childElementCount === 1 && !hasSubstantiveDirectText(figure)
+            const inlineIllustration = figure && forcedVertical
+            const wrapIllustration = wrappedImages.has(el)
             if (figure) figure.toggleAttribute('data-mnb-wrap-illustration', !!wrapIllustration)
             const mediaWidth = inlineIllustration
-                ? Math.min(verticalMaxWidth, numericWidth * (wrapIllustration ? 0.45 : 0.5))
+                ? Math.min(verticalMaxWidth, illustrationWidths.get(el) ?? numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
             const sourceMaxHeight = inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px'
                 ? inlineMaxHeight : '100%'
             const verticalMaxHeight = wrapIllustration
-                ? `min(${sourceMaxHeight}, ${horizontalMaxHeight * 0.32}px)` : sourceMaxHeight
+                ? `min(${sourceMaxHeight}, ${illustrationHeight}px)` : sourceMaxHeight
             Object.assign(el.style, {
                 maxHeight: vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`,
                 maxWidth: vertical
