@@ -1384,6 +1384,53 @@ class BookEndcapShellTests(unittest.TestCase):
             wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
             self.assertEqual(position(), expected, direction)
 
+    def open_repaginated_history_fixture(self, *, forward):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.rendererTotal > 5')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(25)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        saved = page.evaluate('reader.navHUD.currentLocationDescriptor')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(75)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        if forward:
+            for _ in range(2):
+                self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+                wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        page.set_viewport_size({'width': 844, 'height': 390})
+        wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.rendererTotal > {saved["rendererTotal"]}')
+        return page, saved
+
+    def test_forward_skips_current_destination_after_repagination(self):
+        page, saved = self.open_repaginated_history_fixture(forward=True)
+        # Return to the saved position through a preview, preserving Forward.
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        fraction = 0.5 * saved['localSectionIndex'] / (saved['rendererTotal'] - 1)
+        self.assertTrue(page.evaluate('f => manabiScheduleReaderFractionGoTo(f, "owner")', fraction))
+        wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.localSectionIndex > {saved["localSectionIndex"]}')
+        self.assertTrue(page.evaluate('f => manabiEndReaderProgressScrub(f, true, "owner")', fraction))
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("forward")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 1)
+        self.assertFalse(page.evaluate('reader.navHUD._relocateButtonEnabled("forward")'))
+
+    def test_back_keeps_distinct_destination_at_old_page_number_after_repagination(self):
+        page, saved = self.open_repaginated_history_fixture(forward=False)
+        # The fixture has two equal chapters. The old page number is now
+        # much closer to the beginning than the saved position.
+        total = page.evaluate('reader.navHUD.currentLocationDescriptor.rendererTotal')
+        fraction = 0.5 * saved['localSectionIndex'] / (total - 1)
+        self.assertTrue(page.evaluate('f => reader.view.goToFraction(f)', fraction))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 0')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.localSectionIndex'),
+                         saved['localSectionIndex'])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        current = page.evaluate('reader.navHUD.currentLocationDescriptor')
+        self.assertEqual(current['sectionIndex'], 0)
+        anchor = saved['localSectionIndex'] / (saved['rendererTotal'] - 1)
+        self.assertEqual(current['localSectionIndex'], int(anchor * (current['rendererTotal'] - 1) + 0.5))
+
     def open_forward_history_fixture(self, *, fixed_layout):
         page = self.open_spine_fixture(fixed_layout=fixed_layout, repeat_items=('one', 'two'))
         page.evaluate('reader.closeSideBar()')

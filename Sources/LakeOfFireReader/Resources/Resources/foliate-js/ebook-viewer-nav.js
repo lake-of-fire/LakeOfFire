@@ -2,6 +2,21 @@ import {
     getPrimaryRendererContent,
     getPrimaryRendererContentIndex,
 } from './renderer-content.js'
+import { paginatorAnchorForLocalPage } from './paginator-decisions.js'
+
+// History navigation and button availability must use the same anchor.
+// A one-page chapter with a CFI restores by that locator instead.
+export const historyPageAnchor = descriptor => {
+    if (!Number.isInteger(descriptor?.sectionIndex)
+        || !Number.isInteger(descriptor.localSectionIndex)
+        || !Number.isInteger(descriptor.rendererTotal)
+        || descriptor.rendererTotal < 1
+        || (descriptor.rendererTotal === 1 && descriptor.cfi)) return null;
+    return paginatorAnchorForLocalPage({
+        localPage: descriptor.localSectionIndex,
+        textPageCount: descriptor.rendererTotal,
+    });
+};
 
 const MAX_RELOCATE_STACK = 50;
 const FRACTION_EPSILON = 0.000001;
@@ -896,10 +911,16 @@ export class NavigationHUD {
         if (this.rendererPageSnapshot?.scrolled === true
             || !Number.isInteger(current?.sectionIndex)
             || !Number.isInteger(current.localSectionIndex)
-            || !Number.isInteger(current.rendererTotal)) return index;
-        while (index >= 0 && stack[index].sectionIndex === current.sectionIndex
-            && stack[index].localSectionIndex === current.localSectionIndex
-            && stack[index].rendererTotal === current.rendererTotal) {
+            || !Number.isInteger(current.rendererTotal) || current.rendererTotal < 1) return index;
+        while (index >= 0 && stack[index].sectionIndex === current.sectionIndex) {
+            const entry = stack[index];
+            if (entry.rendererTotal === current.rendererTotal) {
+                if (entry.localSectionIndex !== current.localSectionIndex) break;
+            } else {
+                // Repagination changes which page a saved chapter anchor targets.
+                const anchor = historyPageAnchor(entry);
+                if (anchor == null || Math.round(anchor * (current.rendererTotal - 1)) !== current.localSectionIndex) break;
+            }
             index--;
         }
         return index;
@@ -1941,6 +1962,10 @@ export class NavigationHUD {
         if (!backStack?.length) return;
         const lastEntry = backStack[backStack.length - 1];
         if (!lastEntry) return;
+        // Equal page numbers can refer to different text after reflow. Keep
+        // the anchor so it remains available if the layout changes back.
+        if (lastEntry.rendererTotal != null && descriptor.rendererTotal != null
+            && lastEntry.rendererTotal !== descriptor.rendererTotal) return;
         if (!this._isSameDescriptor(lastEntry, descriptor)) {
             return;
         }
@@ -1990,21 +2015,23 @@ export class NavigationHUD {
         }
         const stack = this.relocateStacks?.[direction];
         // Consume the target and any skipped pages only on its own receipt.
-        if (stack?.[pending.targetIndex] === pending.targetEntry) {
-            stack.splice(pending.targetIndex, pending.entryCount);
-        }
+        const traversed = stack?.[pending.targetIndex] === pending.targetEntry
+            ? stack.splice(pending.targetIndex, pending.entryCount) : [];
         const opposite = direction === 'back' ? 'forward' : 'back';
-        if (pending.preJumpDescriptor) {
-            const entry = this._cloneDescriptor(pending.preJumpDescriptor);
-            if (entry) {
-                entry.cfi = null;
-                const oppStack = this.relocateStacks?.[opposite];
-                if (oppStack) {
-                    oppStack.push(entry);
-                    if (oppStack.length > MAX_RELOCATE_STACK) {
-                        oppStack.shift();
-                    }
+        const oppStack = this.relocateStacks[opposite];
+        const origin = this._cloneDescriptor(pending.preJumpDescriptor);
+        if (origin) {
+            origin.cfi = null;
+            oppStack.push(origin);
+            // Reflow can put distinct destinations on one page temporarily.
+            // Keep them in reverse traversal order for the return trip.
+            for (let i = traversed.length - 1; i > 0; i--) {
+                if (traversed[i].rendererTotal !== origin.rendererTotal) {
+                    oppStack.push(traversed[i]);
                 }
+            }
+            if (oppStack.length > MAX_RELOCATE_STACK) {
+                oppStack.splice(0, oppStack.length - MAX_RELOCATE_STACK);
             }
         }
         this.pendingRelocateJump = null;

@@ -8,7 +8,7 @@ createTOCView
 import { installBookReadingRuntime } from './book-reading-runtime.js'
 import { bookScopeKey } from './book-reading-state.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
-import { NavigationHUD } from './ebook-viewer-nav.js'
+import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
 import { processedSectionURLForHref } from './ebook-direct-section.js'
 import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
@@ -6253,22 +6253,8 @@ class Reader {
     async _goToDescriptor(descriptor, navigationOptions = {}) {
         if (!descriptor || !this.view) return false;
         this.#cancelScheduledJumps();
-        if (
-            typeof descriptor.sectionIndex === 'number'
-            && typeof descriptor.localSectionIndex === 'number'
-            && typeof descriptor.rendererTotal === 'number'
-            && (descriptor.rendererTotal > 1 || (descriptor.rendererTotal === 1 && !descriptor.cfi))
-            && this.view?.renderer?.goTo
-        ) {
-            const clampedLocalSectionIndex = Math.max(
-                0,
-                Math.min(descriptor.rendererTotal - 1, Math.round(descriptor.localSectionIndex))
-            );
-            // A single page's book fraction points at the next chapter.
-            // Restore the saved section directly when no CFI is available.
-            const fractionInSection = descriptor.rendererTotal === 1
-                ? 0
-                : clampedLocalSectionIndex / (descriptor.rendererTotal - 1);
+        const fractionInSection = historyPageAnchor(descriptor);
+        if (fractionInSection != null && this.view.renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
