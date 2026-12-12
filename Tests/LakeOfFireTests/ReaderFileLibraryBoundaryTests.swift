@@ -42,6 +42,27 @@ private actor LibraryBoundaryEnumeration {
     }
 }
 
+private let fileLibraryInstallationIdentifier = "file-library-test"
+
+private func installFileLibraryJournalIdentity(for configuration: Realm.Configuration) {
+    // An install without an identity keeps the previously registered provider.
+    BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+        installationIdentifier: fileLibraryInstallationIdentifier)
+}
+
+private final class FirstFileDeletionIdentity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didRead = false
+
+    func read() throws -> BigSyncMutationJournalIdentity {
+        try lock.withLock {
+            guard !didRead else { throw BigSyncMutationIdentityError.unavailable }
+            didRead = true
+            return .init(installationIdentifier: fileLibraryInstallationIdentifier, replicaBindingGenerationIdentifier: nil)
+        }
+    }
+}
+
 /// Exercises the production manager, local filesystem, Realm index and journal.
 /// Only clock/scheduling and a held enumeration are injected. No network or
 /// production account is used. These tests require the native package graph.
@@ -65,7 +86,9 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
         var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
         configuration.objectTypes = [ContentFile.self, ContentPackageFile.self, BigSyncPendingMutation.self]
-        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [])
+        installFileLibraryJournalIdentity(for: configuration)
+        // A failure fixture must not leave a throwing identity provider installed.
+        defer { installFileLibraryJournalIdentity(for: configuration) }
         let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
         manager.historyRealmConfigurationOverride = configuration
         manager.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
@@ -665,6 +688,210 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertFalse(record.isDeleted)
             XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
             XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+        }
+    }
+
+    func testFileIdentityFailurePreservesThePayloadBeforeRemoval() async throws {
+        try await withFixture { f in
+            let url = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: url)
+            let record = try self.indexedDeletionRecord(f)
+            let generation = try self.journalGeneration(f, record: record)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                try await f.manager.delete(readerFileURL: record.url)
+                XCTFail("Missing identity must prevent removal")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+            f.realm.refresh()
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
+        }
+    }
+
+    func testPackageTombstoneIdentityFailureInsideRemovalAccessorPreservesPayloadAndBothRows() async throws {
+        try await withFixture { f in
+            let url = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: url)
+            let record = try self.indexedDeletionRecord(f)
+            let package = ContentPackageFile()
+            package.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/delete.txt?entry=1"))
+            package.packageContentFileID = record.compoundKey
+            package.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(package)
+                try package.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            let packageModifiedAt = package.modifiedAt
+            let identity = FirstFileDeletionIdentity()
+            do {
+                try await f.manager.delete(
+                    readerFileURL: record.url,
+                    statusLoader: { try await f.manager.cloudDriveSyncStatus(forReaderBackingURL: $0) },
+                    beforeRemovalAdmission: {
+                        BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                            mutationJournalIdentityProvider: { try identity.read() })
+                    }
+                )
+                XCTFail("A late package journal failure must prevent removal")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            XCTAssertFalse(package.isDeleted)
+            XCTAssertEqual(package.modifiedAt, packageModifiedAt)
+            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [record.compoundKey])
+
+            installFileLibraryJournalIdentity(for: f.configuration)
+            try await f.manager.delete(readerFileURL: record.url)
+            f.realm.refresh()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertTrue(record.isDeleted)
+            XCTAssertTrue(package.isDeleted)
+        }
+    }
+
+    func testFileImportRollsBackMetadataAndCanIndexTheCopiedFileOnRetry() async throws {
+        try await withFixture { f in
+            let source = f.root.appendingPathComponent("fresh.txt")
+            try self.write("original bytes", to: source)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                _ = try await f.manager.importFile(fileURL: source, fromDownloadURL: nil)
+                XCTFail("Missing identity must abort creation of the index row")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            f.realm.refresh()
+            XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
+            XCTAssertTrue(f.realm.objects(BigSyncPendingMutation.self).isEmpty)
+            let copied = f.library.appendingPathComponent("fresh.txt")
+            XCTAssertEqual(try Data(contentsOf: copied), Data("original bytes".utf8))
+            installFileLibraryJournalIdentity(for: f.configuration)
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            f.realm.refresh()
+            let file = try XCTUnwrap(f.realm.objects(ContentFile.self).first)
+            XCTAssertEqual(file.url.lastPathComponent, "fresh.txt")
+            XCTAssertFalse(file.isDeleted)
+            XCTAssertFalse(try self.journalGeneration(f, record: file).isEmpty)
+        }
+    }
+
+    func testFailedFileTombstoneRetainsThePendingGenerationUntilRetry() async throws {
+        try await withFixture { f in
+            let record = try self.indexedDeletionRecord(f)
+            let backing = record.url
+            let generation = try self.journalGeneration(f, record: record)
+            BigSyncMutationTracking.install(configurations: [f.configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+            do {
+                try await f.manager.delete(readerFileURL: backing)
+                XCTFail("Missing identity must abort the index write")
+            } catch BigSyncMutationIdentityError.unavailable { }
+            await f.manager.inventoryRefreshQueue?.waitForIdle()
+            f.realm.refresh()
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
+
+            installFileLibraryJournalIdentity(for: f.configuration)
+            try await f.manager.delete(readerFileURL: backing)
+            await f.manager.inventoryRefreshQueue?.waitForIdle()
+            f.realm.refresh()
+            XCTAssertTrue(record.isDeleted)
+            XCTAssertNotEqual(try self.journalGeneration(f, record: record), generation)
+        }
+    }
+
+    func testCloudPlaceholderProtectsMissingChildOnRefreshAndExplicitRetry() async throws {
+        try await withFixture { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            try self.write("placeholder", to: root.appendingPathComponent(".Books.icloud"))
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/Books/offline.txt"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            do {
+                try await f.manager.delete(readerFileURL: row.url, statusLoader: { _ in .fileMissing })
+                XCTFail("An evicted parent is not proof of deletion")
+            } catch ReaderFileDeleteError.removeFailed {}
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testCloudPlaceholderMaterializedDuringDeleteRetryKeepsIndex() async throws {
+        try await withFixture { f in
+            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
+            let payload = root.appendingPathComponent("Books/offline.txt")
+            let placeholder = payload.deletingLastPathComponent().appendingPathComponent(".offline.txt.icloud")
+            try self.write("materialized bytes", to: placeholder)
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            let row = ContentFile()
+            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/Books/offline.txt"))
+            row.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(row)
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await f.manager.delete(
+                    readerFileURL: row.url, statusLoader: { _ in .fileMissing },
+                    beforePlaceholderProbe: { try FileManager.default.moveItem(at: placeholder, to: payload) }
+                )
+                XCTFail("A file that materialized during the absence check must remain indexed")
+            } catch ReaderFileDeleteError.removeFailed {}
+            XCTAssertEqual(try Data(contentsOf: payload), Data("materialized bytes".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testFreshInventoryCompletesInterruptedNativeDeleteExactlyOnce() async throws {
+        enum Interrupted: Swift.Error { case beforeCommit }
+        try await withFixture { f in
+            let payload = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: payload)
+            let parent = try self.indexedDeletionRecord(f)
+            let child = ContentPackageFile()
+            child.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/delete.txt?entry=1"))
+            child.packageContentFileID = parent.compoundKey
+            child.updateCompoundKey()
+            try f.realm.write {
+                f.realm.add(child)
+                try child.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let before = self.refreshStorageSnapshot(f.realm)
+            do {
+                try await f.manager.delete(readerFileURL: parent.url,
+                    statusLoader: { _ in .availableLocally },
+                    afterNativeRemoval: { throw Interrupted.beforeCommit })
+                XCTFail("The interruption must roll back the index transaction")
+            } catch Interrupted.beforeCommit {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: payload.path))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            XCTAssertFalse(child.isDeleted)
+
+            let restarted = ReaderFileManager()
+            restarted.localDrive = f.manager.localDrive
+            restarted.historyRealmConfigurationOverride = f.configuration
+            restarted.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
+            try await restarted.refreshAllFilesMetadata(force: true)
+            let recovered = self.refreshStorageSnapshot(f.realm)
+            XCTAssertTrue(parent.isDeleted)
+            XCTAssertTrue(child.isDeleted)
+            XCTAssertEqual(parent.modifiedAt, child.modifiedAt)
+            XCTAssertEqual(recovered.journals.count, 2)
+            for (name, generation) in before.journals {
+                XCTAssertNotEqual(recovered.journals[name], generation)
+            }
+            try await restarted.refreshAllFilesMetadata(force: true)
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), recovered)
         }
     }
 
@@ -1570,6 +1797,46 @@ extension ReaderFileLibraryBoundaryTests {
 
     func testDirectoryDeleteRejectsRealmReplacementInsideNativeRemovalAccessor() async throws {
         try await checkRealmReplacementAtRemovalAccessor(isDirectory: true)
+    }
+
+    private func checkPayloadReplacementAtRemovalAccessor(isDirectory: Bool) async throws {
+        try await withFixture { f in
+            let filename = isDirectory ? "delete.epub" : "delete.txt"
+            let target = f.library.appendingPathComponent(filename, isDirectory: isDirectory)
+            let replacement = f.root.appendingPathComponent("replacement", isDirectory: isDirectory)
+            let movedOriginal = f.root.appendingPathComponent("original", isDirectory: isDirectory)
+            let targetPayload = isDirectory ? target.appendingPathComponent("book.xhtml") : target
+            let replacementPayload = isDirectory ? replacement.appendingPathComponent("book.xhtml") : replacement
+            let originalPayload = isDirectory ? movedOriginal.appendingPathComponent("book.xhtml") : movedOriginal
+            try self.write("original bytes", to: targetPayload)
+            try self.write("replacement bytes", to: replacementPayload)
+            let record = try self.indexedDeletionRecord(f, name: filename)
+            let before = self.refreshStorageSnapshot(f.realm)
+
+            do {
+                try await f.manager.delete(
+                    readerFileURL: record.url,
+                    statusLoader: { try await f.manager.cloudDriveSyncStatus(forReaderBackingURL: $0) },
+                    beforeRemovalAdmission: {
+                        try FileManager.default.moveItem(at: target, to: movedOriginal)
+                        try FileManager.default.moveItem(at: replacement, to: target)
+                    }
+                )
+                XCTFail("Deletion must preserve a replacement at the selected path")
+            } catch ReaderFileDeleteError.removeFailed { }
+
+            XCTAssertEqual(try Data(contentsOf: originalPayload), Data("original bytes".utf8))
+            XCTAssertEqual(try Data(contentsOf: targetPayload), Data("replacement bytes".utf8))
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
+    func testFileDeleteRejectsPayloadReplacementInsideNativeRemovalAccessor() async throws {
+        try await checkPayloadReplacementAtRemovalAccessor(isDirectory: false)
+    }
+
+    func testEbookDirectoryDeleteRejectsPayloadReplacementInsideNativeRemovalAccessor() async throws {
+        try await checkPayloadReplacementAtRemovalAccessor(isDirectory: true)
     }
 
     func testDeleteCancellationInsideNativeRemovalAccessorPreservesPayloadAndJournal() async throws {
