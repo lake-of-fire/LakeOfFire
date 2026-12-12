@@ -28,7 +28,7 @@ const imageStatus = image => {
 }
 
 const ignored = 'head, script, style, template, noscript, title, desc, metadata, defs, symbol, '
-    + 'clipPath, mask, marker, pattern, reader-sentinel, m-m, [data-mnb-image-failure-recovery]'
+    + 'clipPath, mask, marker, pattern, reader-sentinel, [data-mnb-image-failure-recovery]'
 const media = 'img, image, video, canvas, object, embed, iframe, use, path, rect, circle, ellipse, line, polygon, polyline'
 
 const isVisible = (win, element) => {
@@ -45,14 +45,18 @@ export const probeUnsegmentedDisplay = (doc, bounds, rectIntersectsBounds) => {
     const root = doc?.querySelector?.('[data-mnb-reader-content-root]')
         || doc?.getElementById?.('reader-content') || doc?.body || doc?.documentElement
     if (!root || !win || !doc.createTreeWalker) return {}
-    if (!bounds && win.frameElement?.getRootNode()?.host?.localName === 'foliate-fxl') {
+    // The paginator measures tracked text separately. Fixed-layout frames
+    // have no paginator window, so their page probe must include that text.
+    const fixedPage = win.frameElement?.getRootNode?.()?.host?.localName === 'foliate-fxl'
+    if (!bounds && fixedPage) {
         bounds = { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight }
     }
     if (!bounds) return {}
+    const skip = fixedPage ? ignored : ignored + ', m-m'
     const nodeTypes = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION
     const walker = doc.createTreeWalker(root, nodeTypes, {
         acceptNode(node) {
-            return node.nodeType === Node.ELEMENT_NODE && node.matches(ignored)
+            return node.nodeType === Node.ELEMENT_NODE && node.matches(skip)
                 ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
         },
     })

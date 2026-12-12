@@ -817,6 +817,7 @@ class BookEndcapShellTests(unittest.TestCase):
                 ? {cfi, fractionalCompletion, requestID:"open-chapter"} : null
         })''', [initial_cfi, fraction])
         wait_for_reader(page, 'reader?.initialDisplaySettled === true')
+        page.locator('#loading-indicator').wait_for(state='hidden', timeout=5000)
         return page
 
     def test_fixed_layout_opens_the_first_page_without_a_saved_position(self):
