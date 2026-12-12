@@ -359,6 +359,14 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertTrue(cache.isBookmarked(source))
 
         try await realm.asyncWrite { saved.htmlContent = "<p>Legacy edit</p>" }
+        XCTAssertEqual(saved.html, "<p>Legacy edit</p>")
+        await waitForBookmarkStatus(false, source: source, cache: cache)
+        source.html = saved.html
+        XCTAssertTrue(cache.isBookmarked(source))
+
+        try await realm.asyncWrite { saved.html = "<p>Current edit</p>" }
+        XCTAssertNil(saved.htmlContent)
+        XCTAssertEqual(saved.html, "<p>Current edit</p>")
         await waitForBookmarkStatus(false, source: source, cache: cache)
         source.html = saved.html
         XCTAssertTrue(cache.isBookmarked(source))
