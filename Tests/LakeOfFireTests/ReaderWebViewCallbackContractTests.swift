@@ -1415,7 +1415,8 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         await mode.waitForReaderModeRender(for: url)
 
         XCTAssertNil(generatedHTML)
-        XCTAssertNil(navigator.debugLoadSnapshot.lastDataLoadBaseURL)
+        XCTAssertNil(navigator.issuedDataNavigationIdentity)
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil")
     }
 
     func testReplacementDuringStoredSnippetPreparationCannotDispatchPreviousHTML() async throws {
@@ -1467,7 +1468,8 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertTrue(reader.validCachedContent === replacement)
         XCTAssertEqual(reader.pageURL, loaderURL)
         XCTAssertNil(generatedHTML)
-        XCTAssertNil(navigator.debugLoadSnapshot.lastDataLoadBaseURL)
+        XCTAssertNil(navigator.issuedDataNavigationIdentity)
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil")
     }
 
     func testPreparedDocumentURLAnnouncementPreservesRenderSelectionUntilPhysicalCommit() async throws {
