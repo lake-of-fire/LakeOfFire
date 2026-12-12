@@ -701,6 +701,13 @@ class View {
         const cover = MANABI_ENABLE_SINGLE_MEDIA_PAGE_NORMALIZATION && this.isSingleMediaElementWithoutText()
         const resolved = this.#chapterDirection(this.#isCacheWarmer || cover
             ? 'original' : globalThis.__manabiEbookViewerWritingDirection)
+        // Match the foreground chapter and its turn preview before measuring
+        // pages. The spacing is independent of subsequent direction changes.
+        if (original && !this.#isCacheWarmer && !cover) {
+            const doc = this.document
+            const typography = globalThis.manabiTategakiText ?? doc.defaultView?.manabiTategakiText
+            typography?.kernJapanesePunctuation?.(doc.body)
+        }
         this.#vertical = resolved.vertical
         this.#verticalRTL = resolved.verticalRTL
         this.#rtl = resolved.rtl
