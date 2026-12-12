@@ -249,7 +249,15 @@ test('paginator retains navigation receipts for empty columns and reports progre
 
 test('paginator preserves a measured image-only section as one logical page', { timeout: 5000 }, async () => {
     const doc = makeLayoutDocument()
-    const imageOnlyContent = { textContent: '', querySelectorAll: () => [makeLayoutNode()] }
+    const image = makeLayoutNode()
+    const imageOnlyContent = {
+        textContent: '',
+        matches: () => false,
+        closest: () => null,
+        contains: node => node === image,
+        querySelectorAll: selector => selector.split(/, */).includes('img') ? [image] : [],
+    }
+    image.parentElement = imageOnlyContent
     doc.getElementById = id => id === 'reader-content' ? imageOnlyContent : null
     await withProgressPaginator({ doc }, async paginator => {
         let location

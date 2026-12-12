@@ -1,6 +1,7 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { committedNativeEbookSection, makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
 import './view.js'
+import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
 import {
 createTOCView
 } from './ui/tree.js'
@@ -1973,7 +1974,7 @@ const normalizeReaderPresentationState = (settings = null) => {
     const maxWidthOverride = typeof settings.maxWidthOverride === 'string' && settings.maxWidthOverride.length > 0
         ? settings.maxWidthOverride
         : null;
-    const writingDirection = 'original';
+    const writingDirection = normalizeBookWritingDirection(settings.writingDirection);
     return {
         colorScheme,
         lightModeTheme,
@@ -12848,35 +12849,21 @@ window.setEbookViewerLayout = (layoutMode) => {
     globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('layout-change');
 }
 
-window.setEbookViewerWritingDirection = (_writingDirection) => {
-    const normalizedWritingDirection = 'original';
-    if (globalThis.__manabiEbookViewerWritingDirection === normalizedWritingDirection) {
-        return;
+window.setEbookViewerWritingDirection = writingDirection => {
+    const next = normalizeBookWritingDirection(writingDirection);
+    if (globalThis.__manabiEbookViewerWritingDirection === next) return;
+    globalThis.__manabiEbookViewerWritingDirection = next;
+    if (globalThis.__manabiReaderPresentationState) {
+        globalThis.__manabiReaderPresentationState.writingDirection = next;
     }
-    globalThis.__manabiEbookViewerWritingDirection = normalizedWritingDirection;
-    const renderer = globalThis.reader?.view?.renderer ?? null;
-    const contents = renderer?.getContents?.() || [];
-    const clearForcedWritingDirection = (doc) => {
-        const body = doc?.body;
-        if (!body) return false;
-        if (body.dataset.mnbForcedWritingDirection) {
-            body.classList?.remove?.('reader-vertical-writing');
-            doc.documentElement?.classList?.remove?.('vrtl');
-            body.removeAttribute('data-mnb-writing-direction');
-            body.removeAttribute('data-mnb-foliate-writing-direction');
-            body.removeAttribute('data-mnb-foliate-writing-mode');
-        }
-        body.removeAttribute('data-mnb-forced-writing-direction');
-        try {
-            doc.defaultView?.manabiApplyVerticalWritingCheck?.();
-        } catch (_error) {}
-        return true;
-    };
-    for (const content of contents) {
-        clearForcedWritingDirection(content?.doc ?? content?.document ?? null);
-    }
-    globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
-}
+    const renderer = globalThis.reader?.view?.renderer;
+    if (!renderer?.refreshWritingDirection) return; // Fixed-layout books own their page artwork.
+    return renderer.refreshWritingDirection().then(() => {
+        if (renderer !== globalThis.reader?.view?.renderer
+            || next !== globalThis.__manabiEbookViewerWritingDirection) return;
+        globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
+    });
+};
 
 window.loadEBook = ({
     url,
@@ -12886,7 +12873,6 @@ window.loadEBook = ({
     readerPresentationState,
 }) => {
     packageSessionID = normalizeEbookPackageSessionID(packageSessionID);
-    const normalizedReaderPresentationState = installReaderPresentationState(readerPresentationState, 'loadEBook');
     const requestedURL = typeof url === 'string' ? url : '';
     globalThis.__manabiRestoreDebugLog?.('ebook.loadEBook.incoming', {
         hasInitialRestore: !!initialRestore,
@@ -13023,6 +13009,9 @@ window.loadEBook = ({
         });
         return appliesRestore ? applyInitialRestore(effectiveInitialRestore) : undefined;
     }
+    // A duplicate can submit a restore but must not overwrite the active
+    // renderer's direction behind the live settings setter's back.
+    const normalizedReaderPresentationState = installReaderPresentationState(readerPresentationState, 'loadEBook');
     const loadToken = (globalThis.manabiLoadEBookToken ?? 0) + 1;
     resetReaderTransientState(globalThis);
     lastPositionRestoreCoordinator.cancelCurrent(`loadEBook:${loadToken}`);
