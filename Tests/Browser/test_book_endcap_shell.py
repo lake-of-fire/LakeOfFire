@@ -1049,6 +1049,96 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(field.input_value(), '17')
         self.assertTrue(button.is_enabled())
 
+    def test_unsuccessful_scrubs_preserve_position_and_navigation_history(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        result = page.evaluate('''async () => {
+            const hud = reader.navHUD
+            hud.relocateStacks.forward.push({ fraction: 0.6 })
+            const state = () => ({
+                label: hud.lastPrimaryLabelDiagnostics.label,
+                back: hud.relocateStacks.back.map(x => x.fraction),
+                forward: hud.relocateStacks.forward.map(x => x.fraction),
+                pending: hud.pendingReleasedScrubDescriptor?.fraction ?? null,
+                active: !!hud.scrubSession,
+            })
+            const initial = state()
+            const outcomes = []
+            for (const mode of ['cancel', 'refuse', 'throw']) {
+                reader.view.goToFraction = async () => {
+                    if (mode === 'throw') throw new Error('failed release')
+                    return false
+                }
+                manabiBeginReaderProgressScrub(mode)
+                const ok = await manabiEndReaderProgressScrub(0.8, mode === 'cancel', mode)
+                outcomes.push({ ok, state: state() })
+            }
+            return { initial, outcomes }
+        }''')
+        for index, outcome in enumerate(result['outcomes']):
+            self.assertEqual(outcome['state'], result['initial'])
+            self.assertEqual(outcome['ok'], index == 0)
+
+    def test_successful_scrub_records_one_back_jump(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        origin = page.evaluate('reader.navHUD.currentLocationDescriptor.fraction')
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
+        wait_for_reader(page, 'reader.view.renderer.displayedIndex === 1 && reader.lastPercentValue > 0')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(x => x.fraction)'), [origin])
+        self.assertFalse(page.evaluate('!!reader.navHUD.scrubSession'))
+
+    def test_delayed_scrub_relocation_does_not_duplicate_back_history(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        result = page.evaluate('''async () => {
+            const hud = reader.navHUD
+            const origin = hud.currentLocationDescriptor.fraction
+            let finishSnapshot, relocation
+            const snapshot = new Promise(resolve => { finishSnapshot = resolve })
+            hud._updateRendererSnapshotFromDetail = () => null
+            hud._refreshRendererSnapshot = () => snapshot
+            reader.view.goToFraction = async (fraction, { relocationID }) => {
+                relocation = hud.handleRelocate({
+                    sectionIndex: 1, fraction, reason: 'navigation', relocationID
+                })
+                return true
+            }
+            manabiBeginReaderProgressScrub('owner')
+            await manabiEndReaderProgressScrub(0.8, false, 'owner')
+            finishSnapshot()
+            await relocation
+            return { origin, back: hud.relocateStacks.back.map(x => x.fraction) }
+        }''')
+        self.assertEqual(result['back'], [result['origin']])
+
+    def test_newer_jump_supersedes_queued_navigation(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
+        calls = page.evaluate('''async () => {
+            const calls = []
+            reader.view.goToFraction = async fraction => { calls.push(fraction); return true }
+            // Allow both the 120 ms location and 250 ms fraction timers to fire.
+            const settle = () => new Promise(resolve => setTimeout(resolve, 350))
+            const last = reader.navHUD.getLocationTotalHint()
+            manabiScheduleReaderLocationGoTo(last)
+            await manabiGoToReaderPercent(25)
+            await settle()
+            manabiScheduleReaderPercentGoTo(85)
+            manabiScheduleReaderPageGoTo(last)
+            await settle()
+            manabiScheduleReaderPageGoTo(last)
+            manabiScheduleReaderFractionGoTo(0.75)
+            await settle()
+            reader.view.goTo = async href => { calls.push(href); return true }
+            manabiScheduleReaderLocationGoTo(last)
+            document.querySelector('#toc-view [data-toc-href="OPS/two.xhtml"]').click()
+            await settle()
+            return calls
+        }''')
+        self.assertEqual(calls, [0.25, 1, 0.75, 'OPS/two.xhtml'])
+
     def test_jump_bridge_rejects_invalid_targets_without_moving(self):
         page = self.open_toc_fixture()
         result = page.evaluate('''async () => {

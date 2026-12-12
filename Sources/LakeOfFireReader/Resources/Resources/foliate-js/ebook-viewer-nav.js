@@ -580,7 +580,9 @@ export class NavigationHUD {
     endProgressScrubSession(finalDescriptor, { cancel, releaseFraction } = {}) {
         if (!this.scrubSession) return;
         const session = this.scrubSession;
-        const comparisonDescriptor = this._cloneDescriptor(finalDescriptor ?? this.currentLocationDescriptor);
+        const comparisonDescriptor = this._cloneDescriptor(cancel
+            ? this.currentLocationDescriptor ?? session.originDescriptor
+            : finalDescriptor ?? this.currentLocationDescriptor);
         const releaseValue = typeof releaseFraction === 'number' ? releaseFraction : (comparisonDescriptor?.fraction ?? null);
         const releaseMoved = typeof releaseValue === 'number'
             && typeof session.originFraction === 'number'
@@ -594,7 +596,7 @@ export class NavigationHUD {
         } else {
             this.pendingScrubCommit = null;
         }
-        const releaseDescriptor = this._descriptorFromFraction(releaseValue) || comparisonDescriptor;
+        const releaseDescriptor = cancel ? null : this._descriptorFromFraction(releaseValue) || comparisonDescriptor;
         if (this.pendingScrubCommit && releaseDescriptor) {
             const pushedNow = this._maybeCommitPendingScrub({
                 reason: 'scrub-finalize',
@@ -687,6 +689,9 @@ export class NavigationHUD {
                 : explicitRelocateSource;
             const shouldRevealForExplicitRelocate = !!(
                 EXPLICIT_RELOCATE_HISTORY_SOURCES.has(resolvedExplicitRelocateSource)
+                // A scrub session records its own origin at release. A late
+                // relocation may reveal the controls but must not push it again.
+                || resolvedExplicitRelocateSource === 'scrub-session-release'
                 || this.isProcessingRelocateJump
                 || this.pendingRelocateJump
             );
@@ -943,11 +948,11 @@ export class NavigationHUD {
         });
         const candidates = [
             derived,
-            this.lastScrubberFraction,
+            detail?.fraction,
             this.currentLocationDescriptor?.fraction,
             globalThis.reader?.view?.lastLocation?.fraction,
-            detail?.fraction,
             this.lastRelocateDetail?.fraction,
+            this.lastScrubberFraction,
             globalThis.__manabiRequestedRestoreFraction,
             snapshotFraction,
         ];
@@ -1035,27 +1040,17 @@ export class NavigationHUD {
 
     getScrubberFraction(detail = null) {
         if (detail) {
-            const descriptor = this._makeLocationDescriptor(detail);
-            const computed = this.lastScrubberFraction
-                ?? this._scrubberFractionFromMetrics({
-                    current: typeof descriptor?.location?.current === 'number'
-                        ? Math.max(1, Math.round(descriptor.location.current) + 1)
-                        : null,
-                    total: typeof descriptor?.location?.total === 'number'
-                        ? Math.max(1, Math.round(descriptor.location.total))
-                        : null,
-                    fallbackFraction: typeof detail.fraction === 'number' ? detail.fraction : null,
-                });
-            if (computed != null) {
-                this.lastScrubberFraction = computed;
-            }
-            return computed;
+            const computed = this._scrubberFractionFromMetrics({
+                ...this.getPageEstimate(detail),
+                fallbackFraction: detail.fraction,
+            });
+            if (computed != null) this.lastScrubberFraction = computed;
         }
         return this.lastScrubberFraction;
     }
 
     _scrubberFractionFromMetrics({ current, total, fallbackFraction }) {
-        if (typeof total === 'number' && total > 1 && typeof current === 'number') {
+        if (Number.isFinite(total) && total > 1 && Number.isFinite(current)) {
             const clampedCurrent = Math.max(1, Math.min(total, current));
             const numerator = clampedCurrent - 1;
             return Math.max(0, Math.min(1, numerator / (total - 1)));

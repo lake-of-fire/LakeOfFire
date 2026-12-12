@@ -101,6 +101,20 @@ for (const direction of ['back', 'forward']) {
     })
 }
 
+test('current progress takes precedence over cached scrubber and previous page values', () => {
+    const hud = new NavigationHUD()
+    assert.equal(hud.getScrubberFraction({ location: { current: 1, total: 5 } }), 0.25)
+    assert.equal(hud.getScrubberFraction({ location: { current: 3, total: 5 } }), 0.75)
+    assert.equal(hud.getScrubberFraction(), 0.75)
+    assert.equal(hud.getScrubberFraction({}), 0.75)
+    assert.equal(hud.getScrubberFraction({ location: { current: NaN, total: 5 } }), 0.75)
+    hud.currentLocationDescriptor = { fraction: 0.75 }
+    assert.equal(hud.getPrimaryDisplayLabel({ fraction: 0.4 }), '40%')
+    assert.equal(hud.getScrubberFraction({ fraction: 0.4 }), 0.4)
+    assert.equal(hud.getScrubberFraction({ fraction: 0 }), 0)
+    assert.equal(hud.getScrubberFraction(), 0)
+})
+
 test('RTL paginator progress uses logical reading-order page numbers', () => {
     const hud = new NavigationHUD({
         getRenderer: () => ({ scrolled: false, bookDir: 'rtl' }),
