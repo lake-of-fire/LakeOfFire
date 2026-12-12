@@ -13150,6 +13150,12 @@ class Reader {
         if (typeof originalGoTo !== 'function') return;
         const reader = this;
         renderer.goTo = function guardedVisibleRendererGoTo(target, ...args) {
+            // The mounted last chapter is hidden. Keep the endcap until the
+            // renderer confirms a destination, even if it is that same page.
+            if (reader.bookEndcap?.visible) {
+                args[0] = { ...args[0], requireNavigationReceipt: true };
+                return originalGoTo.call(this, target, ...args);
+            }
             const targetIndex = typeof target?.index === 'number' ? Math.max(0, Math.round(target.index)) : null;
             const currentIndex = getPrimaryRendererContentIndex(renderer);
             const currentPage = reader.navHUD?.rendererTextPage ?? null;
@@ -13167,9 +13173,7 @@ class Reader {
                 && targetIndex === currentIndex;
             // A synthetic restore carries localPage rather than anchor.
             // Let the renderer reposition it and return an owned receipt.
-            // The last chapter stays mounted behind the endcap. A TOC jump
-            // back to it must reach the renderer so it can leave the endcap.
-            const sameVisiblePage = sameIndex && !reader.bookEndcap?.visible
+            const sameVisiblePage = sameIndex
                 && !Number.isFinite(target?.localPage)
                 // A fragment or CFI resolver needs the mounted document before
                 // we can know which page it targets.

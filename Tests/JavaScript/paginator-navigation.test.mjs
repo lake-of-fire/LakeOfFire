@@ -970,6 +970,21 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
+test('paginator confirms an index-only jump from the endcap after a failed chapter load', async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => {
+        throw new Error('chapter unavailable')
+    })
+    const options = { requireNavigationReceipt: true, relocationID: 'return' }
+    await assert.rejects(paginator.goTo({ index: 0 }, options), /chapter unavailable/)
+    assert.equal(endcap.visible, true)
+    assert.deepEqual(events, [])
+
+    assert.equal(await paginator.goTo({ index: 2 }, options), true)
+    assert.deepEqual(events, [['leave', 2], ['relocate', 2, 'return', false]])
+    assert.equal(await paginator.goTo({ index: 2 }, options), false)
+    assert.equal(events.length, 2)
+})
+
 test('paginator keeps the endcap on failed Book Action navigation and leaves on committed retry', async t => {
     let attempts = 0
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => {

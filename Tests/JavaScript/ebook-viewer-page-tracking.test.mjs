@@ -254,7 +254,11 @@ test('a TOC jump to the chapter behind the endcap reaches the renderer', async (
     reader.testInstallGoToGuard()
     reader.bookEndcap = { visible: true }
     assert.equal(await renderer.goTo(target, options), true)
-    assert.deepEqual(calls, [[target, options]])
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0][0], target)
+    assert.equal(calls[0][1].relocationID, options.relocationID)
+    assert.equal(calls[0][1].requireNavigationReceipt, true)
+    assert.equal(options.requireNavigationReceipt, undefined, 'caller options stay reusable')
     reader.bookEndcap.visible = false
     await renderer.goTo({ index: target.index }, options)
     assert.equal(calls.length, 1, 'an already visible page still skips redundant navigation')

@@ -2781,7 +2781,7 @@ export class Paginator extends HTMLElement {
         const endcap = this.bookEndcap
         if (endcap?.visible) {
             // The hidden publication can reanchor behind the endcap. Only
-            // the Book Action's own scroll can supply its destination receipt.
+            // the owning navigation's scroll can supply its destination receipt.
             if (navigationOwner?.endcap === endcap) navigationOwner.endcapRelocation = detail
             return false
         }
@@ -6054,6 +6054,11 @@ export class Paginator extends HTMLElement {
                 elapsedMs: manabiRound(manabiPerfNow() - displayStartedAt, 1),
             }))
         }
+        // An anchor without layout geometry can finish scrolling without
+        // relocating. Roll back before revealing or unloading either view.
+        if (navigationOwner?.endcap && !navigationOwner.endcapRelocation) {
+            throw new PaginatorDirectNavigationCancelled('rendererDestinationUnavailable')
+        }
         this.#suspendOnExpandAnchor = false
         if (hasFocus) this.focusView()
         if (hiddenOldViewForSectionSwap && this.#view?.element) {
@@ -6096,10 +6101,8 @@ export class Paginator extends HTMLElement {
             endcap.leave({ restoreFocus: false })
             requireCurrent()
             if (this.bookEndcap?.visible) throw new PaginatorDirectNavigationCancelled()
-            if (navigationOwner.endcapRelocation) {
-                this.#publishRelocation(navigationOwner.endcapRelocation)
-                requireCurrent()
-            }
+            this.#publishRelocation(navigationOwner.endcapRelocation)
+            requireCurrent()
         }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.didDisplay.dispatch', {
             index,
@@ -6291,7 +6294,8 @@ export class Paginator extends HTMLElement {
         let dispatchedGoTo = false
         try {
             this.#requireNavigationCurrent(navigationOwner, lifecycleGeneration)
-            if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select) {
+            if (!willLoadNewIndex && anchor == null && !Number.isFinite(localPage) && !select
+                && !navigationOwner?.endcap) {
                 return false
             }
             dispatchedGoTo = true
@@ -6627,7 +6631,7 @@ export class Paginator extends HTMLElement {
             if (!Number.isInteger(resolved?.index) || !this.#canGoToIndex(resolved.index)) {
                 return false
             }
-            if (resolved.bookAction === true) {
+            if (resolved.bookAction === true || options?.requireNavigationReceipt === true) {
                 if (this.bookEndcap?.visible) owner.endcap = this.bookEndcap
             } else this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goTo(resolved, owner)
