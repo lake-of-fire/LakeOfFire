@@ -18,48 +18,51 @@ const flatten = items => items
 export class TOCProgress {
     constructor({ toc, ids, splitHref, getFragment }) {
         assignIDs(toc)
-        const items = flatten(toc)
         const grouped = new Map()
-        for (const [i, item] of items.entries()) {
-            const [id, fragment] = splitHref(item?.href) ?? []
-            const value = { fragment, item }
-            if (grouped.has(id)) grouped.get(id).items.push(value)
-            else grouped.set(id, { prev: items[i - 1], items: [value] })
+        for (const item of flatten(toc)) {
+            if (item.href == null) continue
+            const [id, fragment] = splitHref(item.href) ?? []
+            if (id == null) continue
+            if (!grouped.has(id)) grouped.set(id, [])
+            grouped.get(id).push({ fragment, item })
         }
-        const map = new Map()
-        for (const [i, id] of ids.entries()) {
-            if (grouped.has(id)) map.set(id, grouped.get(id))
-            else {
-                // Fragment IDs belong to their content document. Unlisted
-                // sections inherit only the final preceding navigation item.
-                const previous = map.get(ids[i - 1])
-                const previousItems = previous?.items
-                const item = previousItems?.[previousItems.length - 1]?.item ?? previous?.prev
-                map.set(id, item ? { prev: item } : undefined)
-            }
-        }
-        this.ids = ids
-        this.map = map
+
+        // Only spine entries can precede the current reading position.
+        // Group labels and external links have no location in the book.
+        let prev = null
+        this.sections = ids.map(id => {
+            const items = grouped.get(id)
+            const section = { prev, items }
+            if (items) prev = items[items.length - 1].item
+            return section
+        })
         this.getFragment = getFragment
     }
     getProgress(index, range) {
-        const id = this.ids[index]
-        const obj = this.map.get(id)
-        if (!obj) return null
-        const { prev, items } = obj
+        const section = this.sections[index]
+        if (!section) return null
+        const { prev, items } = section
         if (!items) return prev
-        if (!range || items.length === 1 && !items[0].fragment) return items[0].item
+        if (!range) return items[0].item
 
-        const doc = range.startContainer.getRootNode()
-        for (const [i, { fragment }] of items.entries()) {
-            const el = this.getFragment(doc, fragment)
-            if (!el) continue
-            if (range.comparePoint(el, 0) > 0)
-                return (items[i - 1]?.item ?? prev)
+        let current = prev
+        let doc
+        for (const { fragment, item } of items) {
+            if (fragment != null && fragment !== '') {
+                doc ??= range.startContainer.getRootNode()
+                const el = this.getFragment(doc, fragment)
+                if (!el) continue
+                if (range.comparePoint(el, 0) > 0) break
+            }
+            current = item
         }
-        return items[items.length - 1].item
+        return current
     }
 }
+
+const clampFraction = fraction => Number.isFinite(fraction)
+    ? Math.max(0, Math.min(1, fraction))
+    : (fraction === Number.POSITIVE_INFINITY ? 1 : 0)
 
 export class SectionProgress {
     constructor(sections, sizePerLoc, sizePerTimeUnit) {
@@ -84,10 +87,18 @@ export class SectionProgress {
         const { sizes, sizePerLoc, sizePerTimeUnit, sizeTotal } = this
         const sizeInSection = sizes[index] ?? 0
         const sizeBefore = this.sectionStarts[index] ?? 0
-        const size = sizeBefore + fractionInSection * sizeInSection
-        const nextSize = size + pageFraction * sizeInSection
+        const start = clampFraction(fractionInSection)
+        const end = Math.min(1, start + clampFraction(pageFraction))
+        const size = sizeBefore + start * sizeInSection
+        const nextSize = sizeBefore + end * sizeInSection
+        // Fractional page widths can put a location one rounding error
+        // below an exact boundary. Use the same tolerance as getSection.
+        const locationAt = offset => {
+            const location = offset / sizePerLoc
+            return Math.floor(location + Number.EPSILON * location * 4)
+        }
         const remainingTotal = sizeTotal - size
-        const remainingSection = (1 - fractionInSection) * sizeInSection
+        const remainingSection = (1 - start) * sizeInSection
         return {
             fraction: sizeTotal > 0 ? nextSize / sizeTotal : 0,
             section: {
@@ -95,8 +106,8 @@ export class SectionProgress {
                 total: sizes.length,
             },
             location: {
-                current: Math.floor(size / sizePerLoc),
-                next: Math.floor(nextSize / sizePerLoc),
+                current: locationAt(size),
+                next: locationAt(nextSize),
                 total: Math.ceil(sizeTotal / sizePerLoc),
             },
             time: {
@@ -111,9 +122,7 @@ export class SectionProgress {
         const { linearSections, sizeTotal } = this
         if (linearSections.length === 0 || sizeTotal <= 0) return [0, 0]
 
-        const normalizedFraction = Number.isFinite(fraction)
-            ? Math.max(0, Math.min(1, fraction))
-            : (fraction === Number.POSITIVE_INFINITY ? 1 : 0)
+        const normalizedFraction = clampFraction(fraction)
         if (normalizedFraction <= 0) return [linearSections[0].index, 0]
         if (normalizedFraction >= 1) {
             return [linearSections[linearSections.length - 1].index, 1]
