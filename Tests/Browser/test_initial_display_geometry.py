@@ -130,6 +130,14 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         )
         cases = {
             'picture': (f'<div id="reader-content"><picture>{image}</picture></div>', True),
+            'single-wrapper': (f'<div data-mnb-reader-content-root="true" class="mnb-media-wrapper">'
+                               f'{image}</div>', True),
+            'mixed-wrapper': (f'<div data-mnb-reader-content-root="true" class="mnb-media-wrapper">'
+                              f'{image}<p>Caption</p></div>', False),
+            'nested-wrapper': (f'<div data-mnb-reader-content-root="true">'
+                               f'<p class="mnb-media-wrapper">{image}</p><p>Text</p></div>', False),
+            'single-legacy-wrapper': (f'<div id="reader-content"><p class="mnb-media-wrapper">'
+                                      f'{image}</p></div>', True),
             'svg': (svg.replace('<svg ', '<svg data-mnb-reader-content-root="true" '), True),
             'caption': (f'<div id="reader-content">{svg}<p>Chapter text</p></div>', False),
             'svg-text': ('<div id="reader-content">'
@@ -146,12 +154,20 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                 wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
                 state = page.evaluate("""() => {
                     const doc = reader.view.renderer.getContents()[0].doc
+                    const wrapper = doc.querySelector('.mnb-media-wrapper')
+                    if (wrapper) {
+                        doc.body.classList.add('reader-vertical-writing')
+                        wrapper.style.breakInside = 'avoid'
+                    }
                     return {
+                        wrapperBreak: wrapper && doc.defaultView.getComputedStyle(wrapper).breakInside,
                         normalized: doc.body.classList.contains('reader-is-single-media-element-without-text'),
                         description: doc.querySelector('svg desc')?.textContent,
                     }
                 }""")
                 self.assertEqual(state['normalized'], expected, state)
+                if name.endswith('-wrapper'):
+                    self.assertEqual(state['wrapperBreak'], 'avoid' if expected else 'auto', state)
                 if name == 'svg':
                     self.assertEqual(state['description'], 'Illustration')
                 page.close()

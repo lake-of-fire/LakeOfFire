@@ -207,7 +207,8 @@ body.reader-vertical-writing m-t {
     */
     line-height: inherit !important;
 }
-body.reader-vertical-writing #reader-content .mnb-media-wrapper {
+body.reader-vertical-writing:not(.reader-is-single-media-element-without-text) :is(#reader-content, [data-mnb-reader-content-root]) .mnb-media-wrapper,
+body.reader-vertical-writing:not(.reader-is-single-media-element-without-text) :is(#reader-content, [data-mnb-reader-content-root]).mnb-media-wrapper {
     /*
        Let vertical ebook media wrappers size to their media. Forcing these
        wrappers to one full page can leave an empty page-sized wrapper before
