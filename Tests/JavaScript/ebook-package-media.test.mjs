@@ -114,6 +114,84 @@ test('page hide before a held media response cannot create or publish a leaked b
     assert.equal(audio.src, sessionURL('voice.m4a'));
 });
 
+test('page hide while response blob is pending prevents late object URL creation', async () => {
+    const audio = makeElement(packageURL('voice.m4a'));
+    let hide, releaseBlob, enteredBlob;
+    let created = 0, loaded = 0;
+    const revoked = [];
+    const blob = new Promise(resolve => { releaseBlob = resolve; });
+    const blobEntered = new Promise(resolve => { enteredBlob = resolve; });
+    audio.load = () => { loaded += 1; };
+    const result = hydratePackageMedia({
+        document: { querySelectorAll: () => [audio] },
+        fetch: async () => ({
+            ok: true,
+            blob: () => { enteredBlob(); return blob; },
+        }),
+        addPageHideListener: listener => { hide = listener; },
+        createObjectURL: () => { created += 1; return 'blob:unexpected'; },
+        revokeObjectURL: url => revoked.push(url),
+    });
+    await blobEntered;
+    hide();
+    hide();
+    releaseBlob({});
+    assert.deepEqual(await result, [false]);
+    assert.equal(audio.src, packageURL('voice.m4a'));
+    assert.equal(created, 0);
+    assert.equal(loaded, 0);
+    assert.deepEqual(revoked, []);
+});
+
+test('late response cannot publish to a detached media element', async () => {
+    const audio = makeElement(packageURL('voice.m4a'));
+    let release, hide, enteredFetch, loaded = 0;
+    const fetchEntered = new Promise(resolve => { enteredFetch = resolve; });
+    const created = [], revoked = [];
+    audio.isConnected = true;
+    audio.load = () => { loaded += 1; };
+    const result = hydratePackageMedia({
+        document: { querySelectorAll: () => [audio] },
+        fetch: () => new Promise(resolve => { release = resolve; enteredFetch(); }),
+        createObjectURL: () => { created.push('blob:detached'); return 'blob:detached'; },
+        revokeObjectURL: url => revoked.push(url),
+        addPageHideListener: listener => { hide = listener; },
+    });
+    await fetchEntered;
+    audio.isConnected = false;
+    release({ ok: true, blob: async () => ({}) });
+    assert.deepEqual(await result, [false]);
+    assert.equal(audio.src, packageURL('voice.m4a'));
+    assert.equal(loaded, 0);
+    assert.deepEqual(created, ['blob:detached']);
+    assert.deepEqual(revoked, []);
+    hide();
+    hide();
+    assert.deepEqual(revoked, ['blob:detached']);
+});
+
+test('page hide from the first load prevents a second owner publishing the same resource', async () => {
+    const first = makeElement(sessionURL('voice.m4a#t=1'));
+    const second = makeElement(sessionURL('voice.m4a#t=2'));
+    let hide;
+    const loads = [], revoked = [];
+    first.load = () => { loads.push('first'); hide(); };
+    second.load = () => { loads.push('second'); };
+    const results = await hydratePackageMedia({
+        document: { querySelectorAll: () => [first, second] },
+        fetch: async () => ({ ok: true, blob: async () => ({}) }),
+        createObjectURL: () => 'blob:shared',
+        revokeObjectURL: url => revoked.push(url),
+        addPageHideListener: listener => { hide = listener; },
+    });
+    assert.deepEqual(results, [true, false]);
+    assert.equal(first.src, 'blob:shared#t=1');
+    assert.equal(second.src, sessionURL('voice.m4a#t=2'));
+    assert.deepEqual(loads, ['first']);
+    hide();
+    assert.deepEqual(revoked, ['blob:shared']);
+});
+
 test('late media response cannot overwrite an explicitly replaced source', async () => {
     const audio = makeElement(sessionURL('voice.m4a'));
     let release, hide, loaded = 0;
