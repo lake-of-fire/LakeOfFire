@@ -246,6 +246,79 @@ final class SyncMutationBoundaryTests: XCTestCase {
     }
 
     @RealmBackgroundActor
+    func testBookmarkIdentityFailureRollsBackCreationUpdateAndRemovalThenRetries() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self])
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        let url = URL(string: "https://example.com/identity-unavailable")!
+        func setIdentityAvailable(_ available: Bool) {
+            BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: {
+                    guard available else { throw BigSyncMutationIdentityError.unavailable }
+                    return .init(installationIdentifier: "bookmark-test", replicaBindingGenerationIdentifier: "binding")
+                })
+        }
+        setIdentityAvailable(false)
+        do {
+            _ = try await addBookmark(url: url, title: "Failed", configuration: configuration)
+            XCTFail("Missing journal identity must abort creation")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        XCTAssertTrue(realm.objects(Bookmark.self).isEmpty)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        setIdentityAvailable(true)
+        let saved = try await addBookmark(url: url, title: "Original", configuration: configuration)
+        let generation = try XCTUnwrap(pendingMutation(for: saved, in: realm)?.generation)
+        setIdentityAvailable(false)
+        do {
+            _ = try await addBookmark(url: url, title: "Rejected", configuration: configuration)
+            XCTFail("Missing journal identity must abort replacement")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        do {
+            try await Bookmark.removeAll(realmConfiguration: configuration)
+            XCTFail("Missing journal identity must abort deletion")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        XCTAssertEqual(saved.title, "Original")
+        XCTAssertFalse(saved.isDeleted)
+        XCTAssertEqual(pendingMutation(for: saved, in: realm)?.generation, generation)
+        setIdentityAvailable(true)
+        try await Bookmark.removeAll(realmConfiguration: configuration)
+        XCTAssertTrue(saved.isDeleted)
+        XCTAssertNotEqual(pendingMutation(for: saved, in: realm)?.generation, generation)
+    }
+
+    func testHistoryDeletionRollsBackWithoutJournalIdentityAndCanRetry() throws {
+        let configuration = makeConfiguration(objectTypes: [HistoryRecord.self])
+        let realm = try Realm(configuration: configuration)
+        let visit = makeHistory(url: "https://example.com/history-delete")
+        let originalDate = visit.modifiedAt
+        try realm.write { realm.add(visit) }
+        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+            mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
+        XCTAssertThrowsError(try realm.write {
+            try HistoryRecord.markOpenedRecordsDeleted(matching: visit.url, in: realm)
+        }) { error in
+            guard case BigSyncMutationIdentityError.unavailable = error else {
+                return XCTFail("Unexpected history error: \(error)")
+            }
+        }
+        XCTAssertFalse(visit.isDeleted)
+        XCTAssertEqual(visit.modifiedAt, originalDate)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
+            mutationJournalIdentityProvider: {
+                .init(installationIdentifier: "history-test", replicaBindingGenerationIdentifier: "binding")
+            })
+        let timestamp = Date(timeIntervalSinceReferenceDate: 54_000)
+        let count = try realm.write {
+            try HistoryRecord.markOpenedRecordsDeleted(matching: visit.url, in: realm, at: timestamp)
+        }
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(visit.isDeleted)
+        XCTAssertEqual(pendingMutation(for: visit, in: realm)?.changedAt, timestamp)
+    }
+
+    @RealmBackgroundActor
     func testBookmarkAddCommitsCreationAndResurrectionWithJournalInExplicitStore() async throws {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self])
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)

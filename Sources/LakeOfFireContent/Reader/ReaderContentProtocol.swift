@@ -659,10 +659,10 @@ public extension ReaderContentProtocol {
                 }
                 if toggling, let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)), !bookmark.isDeleted {
                     bookmark.isDeleted = true
-                    bookmark.refreshChangeMetadata(explicitlyModified: true)
+                    try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
                     return false
                 }
-                _ = Bookmark.add(
+                _ = try Bookmark.add(
                     url: url,
                     title: title,
                     imageUrl: imageURL,
@@ -722,7 +722,7 @@ public extension ReaderContentProtocol {
                     guard let current = historyRealm.resolve(historyReference),
                           !current.isDeleted, current.isDemoted != false else { return }
                     current.isDemoted = false
-                    current.refreshChangeMetadata(explicitlyModified: true)
+                    try current.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }
             return true
@@ -763,7 +763,7 @@ public extension ReaderContentProtocol {
                     ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)
                 ), !bookmark.isDeleted else { return false }
                 bookmark.isDeleted = true
-                bookmark.refreshChangeMetadata(explicitlyModified: true)
+                try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return true
             }
         }()
@@ -848,7 +848,7 @@ public extension ReaderContentProtocol {
                 for linked in HistoryRecord.openedRecords(matching: snapshot.url, in: realm)
                     .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedIDs) }) {
                     linked.bookmarkID = bookmarkID
-                    if linked !== record { linked.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+                    if linked !== record { try linked.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
                 }
             }
             if isNew {
@@ -857,7 +857,7 @@ public extension ReaderContentProtocol {
                 record.isDemoted = !(record.isReaderModeByDefault || record.isReaderModeAvailable
                     || record.rssContainsFullContent || record.isFromClipboard || record.isPhysicalMedia || bookmarked)
             }
-            record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+            try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             return record.compoundKey
         }
         guard let record = realm.object(ofType: HistoryRecord.self, forPrimaryKey: recordKey), !record.isDeleted else {

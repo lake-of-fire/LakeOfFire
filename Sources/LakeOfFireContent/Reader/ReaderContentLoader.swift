@@ -479,7 +479,7 @@ public struct ReaderContentLoader {
                     }
                     record.rssContainsFullContent = true
                 }
-                record.refreshChangeMetadata(explicitlyModified: true)
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true)
                 try validateLifetime()
                 try validateStorage()
                 if let account {
@@ -967,7 +967,7 @@ public struct ReaderContentLoader {
                     }
                     let changed = mutate(object)
                     guard !object.isInvalidated else { throw CancellationError() }
-                    if changed { object.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+                    if changed { try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
                     try validateLifetime()
                     func validateStorageAndRow() throws {
                         try Task.checkCancellation()
@@ -1104,13 +1104,13 @@ public struct ReaderContentLoader {
                             if countsAsHistoryVisit {
                                 existing.lastVisitedAt = timestamp
                                 existing.isDeleted = false
-                                existing.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                                try existing.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                             }
                             return existing
                         }
                         if countsAsHistoryVisit { historyRecord.lastVisitedAt = timestamp }
                         historyRealm.add(historyRecord)
-                        historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                         return historyRecord
                     }
                     historyVisitPending = false
@@ -1204,7 +1204,7 @@ public struct ReaderContentLoader {
                 content.isReaderModeByDefault = true
                 changed = true
             }
-            if changed { content.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+            if changed { try content.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
             return reference
         }
     }
@@ -1320,7 +1320,7 @@ public struct ReaderContentLoader {
                     return existing
                 }
                 historyRealm.add(historyRecord, update: .modified)
-                historyRecord.refreshChangeMetadata(explicitlyModified: true)
+                try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return historyRecord
             }
 
@@ -1533,7 +1533,7 @@ public struct ReaderContentLoader {
                 content.rssContainsFullContent = true
                 content.isReaderModeByDefault = true
                 content.url = url
-                content.refreshChangeMetadata(explicitlyModified: true)
+                try content.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
             return reference
         }
@@ -2094,7 +2094,7 @@ This snippet loads when the pasteboard is empty in a debug build.
                 var changed = false
                 for object in objects {
                     if mutate(object) {
-                        object.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                         changed = true
                     }
                 }
@@ -2325,7 +2325,7 @@ public extension ReaderContentLoader {
                 record.rssContainsFullContent = true
                 record.isFromClipboard = fromClipboard
                 historyRealm.add(record)
-                record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 guard !Task.isCancelled, permitsCommit(), !Task.isCancelled else { throw CancellationError() }
                 return ContentReference(content: record)
             }
@@ -2379,7 +2379,7 @@ public extension ReaderContentLoader {
                             .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedIDs) }) {
                             linked.bookmarkID = source.compoundKey
                             if linked !== record {
-                                linked.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                                try linked.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                             }
                         }
                     }
@@ -2415,7 +2415,7 @@ public extension ReaderContentLoader {
                         || record.rssContainsFullContent || record.isFromClipboard
                         || record.isPhysicalMedia || bookmarked)
                 }
-                record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 guard !Task.isCancelled, permitsCommit(), !Task.isCancelled else { throw CancellationError() }
                 return ContentReference(content: record)
             }

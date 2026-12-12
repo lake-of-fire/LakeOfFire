@@ -91,7 +91,7 @@ public extension ReaderContentLoader {
             }
 
             let isFromClipboard = inputURL == nil
-            let bookmark = Bookmark.add(
+            let bookmark = try Bookmark.add(
                 url: inputURL,
                 title: inputTitle ?? "",
                 html: inputText.map { textToHTML($0) },
