@@ -3568,13 +3568,13 @@ public class ReaderModeViewModel: ObservableObject {
                                      originatingContentIsCurrent: originatingContentIsCurrent)
                 return
             }
-            navigator.load(
+            let issued = navigator.loadPreparedData(
                 Data(directHTML.utf8),
                 mimeType: "text/html",
                 characterEncodingName: "UTF-8",
                 baseURL: displayURL
             )
-            guard let issued = navigator.issuedDataNavigationIdentity, ownsContent() else {
+            guard let issued, navigator.isCurrent(issued), ownsContent() else {
                 cancelReaderModeLoad(for: contentURL, ifOwnedBy: renderGeneration, readerContent: readerContent,
                                      originatingContentIsCurrent: originatingContentIsCurrent)
                 return
@@ -4157,13 +4157,13 @@ public class ReaderModeViewModel: ObservableObject {
                         return
                     }
                     ReaderSnippetFinalDocumentDiagnostics.record("html-dispatch", contentURL: requestedURL, generation: renderGeneration)
-                    navigator.load(
+                    let issued = navigator.loadPreparedData(
                         transformedHTMLData,
                         mimeType: "text/html",
                         characterEncodingName: "UTF-8",
                         baseURL: displayURL
                     )
-                    guard let issued = navigator.issuedDataNavigationIdentity, ownsContent() else {
+                    guard let issued, navigator.isCurrent(issued), ownsContent() else {
                         cancelReaderModeLoad(
                             for: requestedURL, ifOwnedBy: renderGeneration,
                             readerContent: readerContent,
