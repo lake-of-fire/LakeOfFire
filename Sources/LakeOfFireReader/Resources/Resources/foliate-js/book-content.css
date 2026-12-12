@@ -239,7 +239,8 @@ body[data-mnb-forced-writing-direction] figure:has(> figcaption) {
 }
 /* Match the single-media exclusion in Reader's injected wrapper reset so
    that the more specific figure rule wins in either stylesheet order. */
-body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"]:not(.reader-is-single-media-element-without-text) :is(#reader-content, [data-mnb-reader-content-root]) figure.mnb-media-wrapper:is([data-mnb-wrap-illustration], :has(> figcaption)) {
+body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"]:not(.reader-is-single-media-element-without-text)
+figure.mnb-media-wrapper:is(#reader-content, [data-mnb-reader-content-root], #reader-content *, [data-mnb-reader-content-root] *):is([data-mnb-wrap-illustration], :has(> figcaption)) {
     -webkit-column-break-inside: avoid !important;
     break-inside: avoid !important;
 }

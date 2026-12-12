@@ -221,6 +221,15 @@ class WritingDirectionTests(unittest.TestCase):
                     || box.right + frame.left > innerWidth || box.bottom + frame.top > innerHeight)
                     throw Error(item.localName + ' separated from its figure')
             }
+            // A one-element chapter keeps its figure as the content root.
+            const figure = doc.querySelector('figure')
+            doc.getElementById('reader-content').replaceWith(figure)
+            for (const [key, value] of [['id', 'reader-content'], ['data-mnb-reader-content-root', 'true']]) {
+                figure.setAttribute(key, value)
+                if (getComputedStyle(figure).breakInside !== 'avoid')
+                    throw Error('Reader reset split a root figure with ' + key)
+                figure.removeAttribute(key)
+            }
         }""")
 
     def test_writing_direction_keeps_publisher_limits_on_inline_images(self):
