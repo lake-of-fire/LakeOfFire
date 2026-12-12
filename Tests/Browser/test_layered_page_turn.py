@@ -1574,6 +1574,15 @@ class LayeredPageTurnTests(unittest.TestCase):
                     || box.right + frame.left > innerWidth || box.bottom + frame.top > innerHeight)
                     throw Error(item.localName + ' separated from its figure')
             }
+            // A one-element chapter keeps its figure as the content root.
+            const figure = doc.querySelector('figure')
+            doc.getElementById('reader-content').replaceWith(figure)
+            for (const [key, value] of [['id', 'reader-content'], ['data-mnb-reader-content-root', 'true']]) {
+                figure.setAttribute(key, value)
+                if (getComputedStyle(figure).breakInside !== 'avoid')
+                    throw Error('Reader reset split a root figure with ' + key)
+                figure.removeAttribute(key)
+            }
         }""")
 
     def test_writing_direction_keeps_publisher_limits_on_inline_images(self):
@@ -1633,6 +1642,39 @@ class LayeredPageTurnTests(unittest.TestCase):
                     throw Error('Missing or overlapping text under illustration')
             }''')
 
+    def test_short_caption_leaves_reading_space_under_its_figure(self):
+        def chapter(name):
+            art = ('<figure class="mnb-media-wrapper"><img alt="湖" src="data:image/svg+xml,'
+                   '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27720%27%20height=%27360%27%3E%3C/svg%3E"/>'
+                   '<figcaption>朝の光に浮かぶ白い帆</figcaption></figure>')
+            prose = '<p>' + '遠くの山から湖の上へと霧が流れてきた。' * 12 + '</p>'
+            return (shell.prepared_chapter(name).replace('</p>', '</p></div>')
+                    .replace('<p>', '<div id="reader-content">' + art + prose + '<p>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+        for direction in ['vertical', 'horizontal', 'original', 'vertical']:
+            page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
+            if direction != 'vertical':
+                self.assertEqual(page.evaluate("getComputedStyle(originalDocument.querySelector('figure')).float"), 'none')
+                continue
+            page.evaluate("""() => {
+                const doc = originalDocument
+                const frame = doc.defaultView.frameElement.getBoundingClientRect()
+                const box = selector => doc.querySelector(selector).getBoundingClientRect()
+                const figure = box('figure'), caption = box('figcaption'), image = box('img')
+                if (!caption.width || !image.width || caption.right > image.left + 1 ||
+                    caption.left + frame.left < 0 || image.right + frame.left > innerWidth ||
+                    figure.bottom + frame.top > innerHeight / 2) throw Error('Caption or art out of place')
+                const range = doc.createRange()
+                range.selectNodeContents(doc.querySelector('figure + p'))
+                const below = [...range.getClientRects()].filter(r => r.left < figure.right && r.right > figure.left
+                    && r.top + frame.top < innerHeight)
+                if (!below.length || below.some(r => r.top < Math.max(image.bottom, caption.bottom) + 8))
+                    throw Error('Text missing or overlapping caption')
+            }""")
+
     def test_vertical_illustration_avoids_short_lines_and_publisher_layouts(self):
         def chapter(name):
             img = ('<img width="245" alt="湖" src="data:image/svg+xml,'
@@ -1646,7 +1688,7 @@ class LayeredPageTurnTests(unittest.TestCase):
                      + figure + '<p style="clear:both">' + prose + '</p>'
                      + figure + '<p style="max-inline-size:8em">' + prose + '</p>'
                      + figure + '<h2>第二章</h2>'
-                     + '<figure>' + img + '<figcaption>朝の湖</figcaption></figure><p>' + prose + '</p>')
+                     + '<figure>' + img + '<figcaption>山の上から眺めた朝の湖。右手に見えるのが、隣町へ通じる古い橋である。</figcaption></figure><p>' + prose + '</p>')
             return shell.prepared_chapter(name).replace('</p>', '</p>' + cases)
 
         self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}

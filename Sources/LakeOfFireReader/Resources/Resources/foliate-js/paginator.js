@@ -1496,7 +1496,22 @@ class View {
             for (const img of media) {
                 const figure = img.parentElement
                 if (img.localName !== 'img' || figure?.localName !== 'figure'
-                    || figure.childElementCount !== 1 || hasSubstantiveDirectText(figure)) continue
+                    || hasSubstantiveDirectText(figure)) continue
+                // A short caption beside the image can share its float. Keep
+                // multi-line or complex figures in the publisher's block flow.
+                const caption = img.nextElementSibling
+                let wrapHeight = illustrationHeight
+                if (figure.childElementCount !== 1) {
+                    if (figure.childElementCount !== 2 || caption?.localName !== 'figcaption'
+                        || caption.querySelector(mediaSelector + ', br')
+                        || getComputedStyle(caption).writingMode !== 'vertical-rl') continue
+                    const range = doc.createRange()
+                    range.selectNodeContents(caption)
+                    const bounds = range.getBoundingClientRect()
+                    if (!bounds.height || bounds.height > columnLength * 0.4
+                        || bounds.width > parseFloat(getComputedStyle(caption).fontSize) * 2) continue
+                    wrapHeight = Math.max(wrapHeight, bounds.height)
+                }
                 const prose = figure.nextElementSibling
                 if (prose?.localName !== 'p' || prose.querySelector(mediaSelector)
                     || !hasSubstantiveTextExcludingMedia(prose)) continue
@@ -1513,7 +1528,7 @@ class View {
                 const indent = parseFloat(text.textIndent) * (text.textIndent.endsWith('%') ? columnLength / 100 : 1)
                 // The paragraph may be shorter than the page (e.g. max-inline-size).
                 const available = Math.min(columnLength, prose.clientHeight)
-                const remaining = available - illustrationHeight - parseFloat(art.fontSize)
+                const remaining = available - wrapHeight - parseFloat(art.fontSize)
                     - Math.max(0, indent) - parseFloat(text.paddingTop) - parseFloat(text.paddingBottom)
                 if (remaining >= 11 * advance) {
                     wrappedImages.add(img)
