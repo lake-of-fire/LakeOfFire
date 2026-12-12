@@ -440,7 +440,11 @@ export class BookReadingStateController {
         // Caller data may run a getter that closes or publishes a successor.
         // Return only the projection that admitted this call, never that successor.
         const expectedID = expected ? expected.contextID : null
-        if (!isCurrent() || (expected && expectedID !== this.#context.contextID)) {
+        // Native menu contexts carry only an ID. A captured endcap visit also
+        // carries a revision, even when a move retains that same context ID.
+        const expectedRevision = expected?.locationRevision
+        if (!isCurrent() || (expected && expectedID !== this.#context.contextID)
+            || (expectedRevision !== undefined && expectedRevision !== this.#revision)) {
             throw new Error('The chapter changed. Reopen Book Actions.')
         }
         const context = clone(this.#context)

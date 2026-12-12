@@ -13061,7 +13061,9 @@ class Reader {
                 && targetIndex === currentIndex;
             // A synthetic restore carries localPage rather than anchor.
             // Let the renderer reposition it and return an owned receipt.
-            const sameVisiblePage = sameIndex
+            // The last chapter stays mounted behind the endcap. A TOC jump
+            // back to it must reach the renderer so it can leave the endcap.
+            const sameVisiblePage = sameIndex && !reader.bookEndcap?.visible
                 && !Number.isFinite(target?.localPage)
                 && (
                     targetAnchor === null
