@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import LakeOfFireContent
+import LakeOfFireCore
 import SwiftUIWebView
 
 /// Latest title projection owned by a mounted Reader; SwiftUI owns its task.
@@ -46,11 +47,21 @@ final class ReaderTitleSynchronization: ObservableObject {
                 (function() {
                   const el = document.getElementById('reader-title');
                   const body = document.body;
-                  if (el && el.textContent !== title) { el.textContent = title; }
+                  // A prepared article heading owns its full text and lookup IDs.
+                  // Snippets can be renamed, but a redundant delivery must keep the live markup.
+                  const preparedArticle = !isSnippet && body?.classList.contains('readability-mode')
+                    && el && el.dataset.mnbTitleGeneratedByObserver !== 'true'
+                    && el.querySelector('m-c, [data-mnb-display-token="1"]');
+                  if (el && !preparedArticle) {
+                    const surface = el.cloneNode(true);
+                    surface.querySelectorAll('rt, rp, rtc').forEach(node => node.remove());
+                    if (surface.textContent !== title) el.textContent = title;
+                  }
                   if (body) { body.classList.toggle(bodyClassName, !!hideReaderTitle); }
                 })();
                 """, [
                     "title": title,
+                    "isSnippet": snapshot.contentURL.isSnippetURL,
                     "bodyClassName": ReaderContentLoader.snippetReaderTitleSuppressionBodyClass,
                     "hideReaderTitle": snapshot.hidesReaderTitle
                 ], current)

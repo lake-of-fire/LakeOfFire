@@ -17,6 +17,59 @@ private actor ReaderSnippetRecoveryTestRecorder {
 }
 
 final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
+    func testSavedHeadingUsesRubySurfaceAndPreservesDistinctTitles() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/reader"))
+        let surface = "漢字" + String(repeating: "の長い見出し", count: 9)
+        let html = """
+        <html><body class="readability-mode">
+        <div id="reader-header"><h1 id="reader-title"><ruby>漢字<rt>かんじ</rt></ruby>\(surface.dropFirst(2))</h1></div>
+        <div id="reader-content"><p>本文</p></div>
+        </body></html>
+        """
+        let listTitle = try XCTUnwrap(titleFromReadabilityHTML(html))
+        XCTAssertNotEqual(listTitle, surface)
+        XCTAssertTrue(listTitle.hasPrefix("漢字の長い見出し"))
+        let legacyTitle = try XCTUnwrap(titleFromReadabilityHTML(html.replacingOccurrences(
+            of: "<ruby>漢字<rt>かんじ</rt></ruby>", with: "漢字かんじ"
+        )))
+        for (saved, expected) in [("", surface), (listTitle, surface), (legacyTitle, surface), ("自分の題", "自分の題")] {
+            let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+                html: html, contentURL: url, fallbackTitle: saved
+            ))
+            XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), expected)
+        }
+    }
+
+    func testMissingStoredHeadingUsesFirstNonemptySurfaceThenDocumentTitle() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/reader"))
+        for (heading, expected) in [("<h1><ruby>漢字<rt>かんじ</rt></ruby></h1>", "漢字"), ("", "Document")] {
+            let html = """
+            <html><head><title>Document</title></head><body class="readability-mode">
+            <div id="reader-header"><h1 id="reader-title"></h1></div>
+            <div id="reader-content"><h1> </h1>\(heading)<p>本文</p></div>
+            </body></html>
+            """
+            let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+                html: html, contentURL: url, fallbackTitle: ""
+            ))
+            XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), expected)
+        }
+    }
+
+    func testUnchangedSnippetTitlePreservesPreparedRubyAndLookupIdentity() throws {
+        let doc = try SwiftSoup.parse("""
+        <html><body><h1 id="reader-title"><m-c><m-s><m-m id="native-title-word"><ruby class="mnb-gen">
+        <m-t>学校</m-t><rt>がっこう</rt><rp>(</rp></ruby></m-m>へ行く</m-s></m-c></h1>
+        <script id="mnb-segment-metadata">{"version":1}</script></body></html>
+        """)
+        let before = try doc.outerHtml()
+        XCTAssertFalse(try updateSnippetReaderTitleIfNeeded(in: doc, title: "学校へ行く"))
+        XCTAssertEqual(try doc.outerHtml(), before)
+        XCTAssertEqual(try doc.getElementById("native-title-word")?.select("rt").text(), "がっこう")
+        XCTAssertTrue(try updateSnippetReaderTitleIfNeeded(in: doc, title: "新しい題"))
+        XCTAssertEqual(try doc.getElementById("reader-title")?.text(), "新しい題")
+    }
+
     func testZeroJapaneseSnippetSnapshotDistinguishesRenderMarkerAndFontGate() throws {
         let url = try XCTUnwrap(URL(string: "internal://local/snippet?key=zero-japanese"))
         let source = ReaderContentLoader.snippetHTML(fromRawText:

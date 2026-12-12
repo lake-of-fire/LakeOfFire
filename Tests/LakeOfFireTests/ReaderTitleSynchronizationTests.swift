@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import XCTest
+@preconcurrency import WebKit
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
 @testable import SwiftUIWebView
@@ -55,6 +56,51 @@ final class ReaderTitleSynchronizationTests: XCTestCase {
             released = true
             continuation?.resume()
             continuation = nil
+        }
+    }
+
+    func testPreparedHeadingKeepsLookupIdentityExceptWhenSnippetIsRenamed() async throws {
+        let webView = WKWebView(frame: .zero)
+        defer { webView.stopLoading() }
+        for (isSnippet, title, expected) in [
+            (false, "Short list title", "preserved"),
+            (true, "学校", "preserved"),
+            (true, "新しい題", "新しい題")
+        ] {
+            let fixture = Fixture(title: title)
+            if isSnippet {
+                fixture.row.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: UUID().uuidString))
+                fixture.row.updateCompoundKey()
+            }
+            try await fixture.load()
+            let synchronization = ReaderTitleSynchronization()
+            let snapshot = try fixture.snapshot(), binding = try fixture.binding()
+            var result: String?
+            let delivered = await synchronization.deliver(snapshot: snapshot, binding: binding, isCurrent: { true }) {
+                script, arguments, _ in
+                let probe = """
+                const document = window.document.implementation.createHTMLDocument('');
+                document.body.className = 'readability-mode';
+                document.body.innerHTML = '<h1 id="reader-title"><m-c><m-m id="word">'
+                    + '<ruby>学校<rt>がっこう</rt></ruby></m-m></m-c></h1>';
+                const word = document.getElementById('word');
+                \(script)
+                const current = document.getElementById('word');
+                return current === word && current.querySelector('rt')?.textContent === 'がっこう'
+                    ? 'preserved'
+                    : document.getElementById('reader-title').textContent;
+                """
+                result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String?, Error>) in
+                    webView.callAsyncJavaScript(probe, arguments: arguments, in: nil, in: .page) { response in
+                        switch response {
+                        case .success(let output): continuation.resume(returning: output as? String)
+                        case .failure(let error): continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(delivered)
+            XCTAssertEqual(result, expected)
         }
     }
 

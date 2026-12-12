@@ -1051,49 +1051,82 @@ internal func markReaderSubscriptionInactiveByDefault(in doc: SwiftSoup.Document
     try? body.attr("data-mnb-subscription-is-active", "false")
 }
 
+private func readerHeadingTextWithoutRuby(_ heading: SwiftSoup.Element?) -> String? {
+    guard let copy = heading?.copy() as? SwiftSoup.Element else { return nil }
+    // Read the surface text from a copy so the rendered heading keeps its annotations.
+    try? copy.select("rt, rp, rtc").remove()
+    return try? copy.text()
+}
+
+/// Keep prepared lookup identities and ruby when a snippet's saved title is
+/// unchanged. Replacing its children here would make JavaScript process the
+/// same title again after native preparation and sidecar publication.
+@discardableResult
+internal func updateSnippetReaderTitleIfNeeded(
+    in document: SwiftSoup.Document,
+    title: String
+) throws -> Bool {
+    guard let heading = try document.getElementById("reader-title"),
+          readerHeadingTextWithoutRuby(heading) != title else { return false }
+    try heading.text(title)
+    return true
+}
+
+private func normalisedReadabilityTitle(_ raw: String?) -> String? {
+    let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed.truncate(36)
+}
+
+private func legacyFlattenedReadabilityTitle(
+    in element: SwiftSoup.Element?, differingFrom heading: String
+) -> String? {
+    guard let element,
+          let flattened = normalisedReadabilityTitle(try? element.text()),
+          flattened != heading,
+          (try? element.select("ruby rt, ruby rtc").first()) != nil else { return nil }
+    return flattened
+}
+
+private func firstArticleHeading(in document: SwiftSoup.Document, excluding title: SwiftSoup.Element?) -> String? {
+    guard let headings = try? document.getElementsByTag("h1") else { return nil }
+    for heading in headings where heading !== title {
+        if let text = trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby(heading)) {
+            return text
+        }
+    }
+    return nil
+}
+
 internal func titleFromReadabilityHTML(_ html: String) -> String? {
     if let doc = try? SwiftSoup.parse(html),
        let title = titleFromReadabilityDocument(doc) {
         return title
     }
 
-    func normalisedTitle(_ raw: String?) -> String? {
-        let trimmed = (raw ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed.truncate(36)
-    }
-
     let stripped = html.strippingHTML().trimmingCharacters(in: .whitespacesAndNewlines)
     guard !stripped.isEmpty else { return nil }
     let candidate = stripped.components(separatedBy: "\n").first ?? stripped
-    return normalisedTitle(candidate)
+    return normalisedReadabilityTitle(candidate)
 }
 
 internal func titleFromReadabilityDocument(_ doc: SwiftSoup.Document) -> String? {
-    func normalisedTitle(_ raw: String?) -> String? {
-        let trimmed = (raw ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed.truncate(36)
-    }
-
-    if let readerTitleText = try? doc.getElementById("reader-title")?.text(),
-       let title = normalisedTitle(readerTitleText) {
+    let heading = try? doc.getElementById("reader-title")
+    if let title = normalisedReadabilityTitle(readerHeadingTextWithoutRuby(heading)) {
         return title
     }
 
-    if let headingText = try? doc.getElementsByTag("h1").first()?.text(),
-       let title = normalisedTitle(headingText) {
-        return title
+    if let alternative = firstArticleHeading(in: doc, excluding: heading) {
+        return normalisedReadabilityTitle(alternative)
     }
 
     if let headTitle = try? doc.title(),
-       let title = normalisedTitle(headTitle) {
+       let title = normalisedReadabilityTitle(headTitle) {
         return title
     }
 
     if let body = doc.body(),
        let bodyText = bodyTextExcludingReaderContent(from: body),
-       let title = normalisedTitle(bodyText) {
+       let title = normalisedReadabilityTitle(bodyText) {
         return title
     }
     return nil
@@ -1215,8 +1248,8 @@ private func rebuildCanonicalSnippetReadabilityHTML(
     guard let document = try? SwiftSoup.parse(html) else {
         return nil
     }
-    let extractedTitle = (try? document.getElementById("reader-title")?.text(trimAndNormaliseWhitespace: false))
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let titleElement = try? document.getElementById("reader-title")
+    let extractedTitle = trimmedNonEmptyReadabilityText(readerHeadingTextWithoutRuby(titleElement))
     let extractedByline = (try? document.getElementById("reader-byline")?.text(trimAndNormaliseWhitespace: false))
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     let extractedPublicationDate = (try? document.getElementById("reader-publication-date")?.text(trimAndNormaliseWhitespace: false))
@@ -1227,9 +1260,18 @@ private func rebuildCanonicalSnippetReadabilityHTML(
         return nil
     }
 
+    // A list title generated from this heading may be truncated or include
+    // legacy ruby readings. A distinct saved title is an explicit override.
+    var savedTitle = trimmedNonEmptyReadabilityText(fallbackTitle)
+    if let saved = savedTitle, let heading = normalisedReadabilityTitle(extractedTitle),
+       saved == heading || saved == legacyFlattenedReadabilityTitle(in: titleElement, differingFrom: heading) {
+        savedTitle = extractedTitle
+    }
     let resolvedTitle = trimmedNonEmptyReadabilityText(preferredTitle)
-        ?? trimmedNonEmptyReadabilityText(extractedTitle)
-        ?? trimmedNonEmptyReadabilityText(fallbackTitle)
+        ?? savedTitle
+        ?? extractedTitle
+        ?? firstArticleHeading(in: document, excluding: titleElement)
+        ?? trimmedNonEmptyReadabilityText(try? document.title())
         ?? ""
     let sanitizedTitle = sanitizeReadabilityFragment(resolvedTitle)
     let sanitizedByline = sanitizeReadabilityFragment(extractedByline ?? "")
@@ -3292,9 +3334,9 @@ public class ReaderModeViewModel: ObservableObject {
                     let resolvedReadabilityContent = rebuildCanonicalSnippetReadabilityHTML(
                         html: cachedReadabilityContent,
                         contentURL: contentSnapshot?.url ?? contentURL,
-                        fallbackTitle: titleFromReadabilityHTML(cachedReadabilityContent) ?? contentSnapshot?.title,
+                        fallbackTitle: contentSnapshot?.title,
                         publishedTime: publicationDateFallback,
-                        preferredTitle: contentSnapshot?.title,
+                        preferredTitle: contentSnapshot?.url.isSnippetURL == true ? contentSnapshot?.title : nil,
                         hideReaderTitleOverride: contentSnapshot?.isTitlePrefixOfContent
                     )
                     guard let resolvedReadabilityContent else {
@@ -3455,7 +3497,7 @@ public class ReaderModeViewModel: ObservableObject {
                 resolvedReadabilityHTML = rebuildCanonicalSnippetReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
-                    fallbackTitle: titleFromReadabilityHTML(html)
+                    fallbackTitle: content.title
                 )
             } else {
                 let publicationDateFallback: String?
@@ -3806,9 +3848,7 @@ public class ReaderModeViewModel: ObservableObject {
                     snippetRawTitle,
                     needsClipboardIndicator: snippetNeedsClipboardIndicator
                 )
-                if let titleElement = try? doc.getElementById("reader-title") {
-                    try? titleElement.text(cleanedSnippetTitle)
-                }
+                _ = try? updateSnippetReaderTitleIfNeeded(in: doc, title: cleanedSnippetTitle)
                 if let body = doc.body() {
                     let existingClassNames = ((try? body.className()) ?? "")
                         .split(separator: " ")
