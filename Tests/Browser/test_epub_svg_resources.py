@@ -30,11 +30,15 @@ FIXTURE = r'''async () => {
                 + '<item id="symbols" href="symbols.svg" media-type="image/svg+xml"/>'
                 + '<item id="base" href="base.css" media-type="text/css"/>'
                 + '<item id="more" href="more.css" media-type="text/css"/>'
+                + '<item id="amp" href="red%26blue.css" media-type="text/css"/>'
+                + '<item id="literal" href="red%26amp%3Bblue.css" media-type="text/css"/>'
                 + '<item id="script" href="script.js" media-type="text/javascript"/>'
                 + '</manifest><spine><itemref idref="svg"/><itemref idref="html"/></spine></package>',
             'OPS/page.svg': source,
             'OPS/base.css': 'text { fill: red }',
             'OPS/more.css': 'rect { fill: blue }',
+            'OPS/red&blue.css': 'text { fill: green }',
+            'OPS/red&amp;blue.css': 'text { fill: purple }',
             'OPS/symbols.svg': symbol,
         }
         const png = Uint8Array.from(atob(
@@ -199,6 +203,30 @@ class EPUBSVGResourceTests(unittest.TestCase):
                 checkSVG((await (await fetch(urls[1])).text()).includes('blue'), 'second stylesheet is readable')
                 fixture.book.sections[0].unload()
                 await checkRevokedSVG([url, ...urls])
+            } finally { fixture.book.destroy() }
+        }''')
+
+    def test_stylesheet_instructions_decode_xml_references_exactly_once(self):
+        page = self.new_fixture_page()
+        page.evaluate(r'''async () => {
+            const remote = 'href="https://example.invalid/style.css?a=1&amp;b=2"'
+            const fixture = await makeSVGBook(`<?xml-stylesheet href='red&amp;blue.css#day&apos;s&amp;night'?>
+                <?xml-stylesheet href="red&#x26;amp;blue.css"?>
+                <?xml-stylesheet ${remote}?>
+                <svg xmlns="http://www.w3.org/2000/svg"/>`)
+            try {
+                const url = await fixture.book.sections[0].load()
+                const doc = await svgDocument(url)
+                const [first, second, external] = [...doc.childNodes]
+                    .filter(node => node.nodeType === 7).map(node => node.data)
+                const green = first.match(/^href='(blob:[^'#]+)#day&apos;s&amp;night'$/)?.[1]
+                const purple = second.match(/^href="(blob:[^"]+)"$/)?.[1]
+                checkSVG(green && purple && green !== purple, 'distinct stylesheet names and escaped fragment')
+                checkSVG((await (await fetch(green)).text()).includes('green'), 'ampersand filename')
+                checkSVG((await (await fetch(purple)).text()).includes('purple'), 'literal entity filename')
+                checkSVG(external === remote, 'unmodified remote reference')
+                fixture.book.sections[0].unload()
+                await checkRevokedSVG([url, green, purple])
             } finally { fixture.book.destroy() }
         }''')
 

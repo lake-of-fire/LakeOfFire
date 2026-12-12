@@ -716,6 +716,20 @@ const splitInternalResourceReference = href => {
     }
 }
 
+// ProcessingInstruction.data keeps XML references verbatim. Decode the quoted
+// pseudo-attribute once, before interpreting URI fragments and percent escapes.
+const stylesheetHref = (value, quote) => {
+    if (!value.includes('&')) return value
+    const xml = new DOMParser().parseFromString(`<link href=${quote}${value}${quote}/>`, MIME.XML)
+    return xml.querySelector('parsererror') ? null : xml.documentElement.getAttribute('href')
+}
+
+// A replacement URL can still carry the publisher's fragment. PI data is
+// serialized verbatim, so protect its quote delimiter and the PI terminator.
+const escapeStylesheetHref = (value, quote) => value
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll(quote, quote === '"' ? '&quot;' : '&apos;')
+
 export class Loader {
     #cache = new Map()
     #children = new Map()
@@ -1019,8 +1033,11 @@ export class Loader {
                     const attributes = /((?:^|\s)([\w:.-]+)\s*=\s*)(["'])(.*?)\3/gs
                     node.data = await replaceSeries(node.data, attributes, async (match, prefix, name, quote, value) => {
                         if (name !== 'href') return match
-                        const loaded = await this.loadHref(value, href, parents)
-                        return loaded == null ? match : prefix + quote + loaded + quote
+                        const source = stylesheetHref(value, quote)
+                        if (source == null) return match
+                        const loaded = await this.loadHref(source, href, parents)
+                        if (loaded == null || loaded === source) return match
+                        return prefix + quote + escapeStylesheetHref(loaded, quote) + quote
                     })
                 }
             }
