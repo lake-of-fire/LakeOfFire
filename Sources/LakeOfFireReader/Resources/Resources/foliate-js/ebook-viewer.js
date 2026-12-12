@@ -12391,7 +12391,8 @@ class Reader {
                     };
                     operation = () => this.view.renderer.goTo?.({
                         index: spineOnlyInitialRestoreSectionIndex,
-                    });
+                        anchor: 0,
+                    }, { requireNavigationReceipt: true });
                 }
             } else if (hasInitialRestoreCFI) {
                 intent = {
@@ -13110,7 +13111,7 @@ class Reader {
         renderer.goTo = function guardedVisibleRendererGoTo(target, ...args) {
             const targetIndex = typeof target?.index === 'number' ? Math.max(0, Math.round(target.index)) : null;
             const currentIndex = getPrimaryRendererContentIndex(renderer);
-            const currentPage = reader.navHUD?.rendererPageSnapshot?.current ?? null;
+            const currentPage = reader.navHUD?.rendererTextPage ?? null;
             const totalPages = reader.navHUD?.rendererPageSnapshot?.total ?? null;
             const targetAnchor = typeof target?.anchor === 'number' && Number.isFinite(target.anchor)
                 ? Math.max(0, Math.min(1, target.anchor))
@@ -13129,14 +13130,9 @@ class Reader {
             // back to it must reach the renderer so it can leave the endcap.
             const sameVisiblePage = sameIndex && !reader.bookEndcap?.visible
                 && !Number.isFinite(target?.localPage)
-                && (
-                    targetAnchor === null
-                    || (
-                        typeof targetPage === 'number'
-                        && typeof currentPage === 'number'
-                        && targetPage === currentPage
-                    )
-                );
+                // A fragment or CFI resolver needs the mounted document before
+                // we can know which page it targets.
+                && (target?.anchor == null || (targetPage != null && targetPage === currentPage));
             if (sameVisiblePage && target?.bookAction !== true
                 && args[0]?.requireNavigationReceipt !== true) {
                 return Promise.resolve();
@@ -14251,9 +14247,8 @@ class Reader {
                 ? this.view.renderer.currentIndex
                 : null);
         const sectionBaseCFI = this.view?.book?.sections?.[sectionIndex]?.cfi ?? null;
-        const localSectionIndex = typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
-            ? Math.max(0, this.navHUD.rendererPageSnapshot.current - 1)
-            : null;
+        const rendererPage = this.navHUD?.rendererTextPage;
+        const localSectionIndex = rendererPage != null ? rendererPage - 1 : null;
         const rendererTotal = typeof this.navHUD?.rendererPageSnapshot?.total === 'number'
             ? this.navHUD.rendererPageSnapshot.total
             : null;
@@ -15003,9 +14998,8 @@ class Reader {
         const liveTextPageCurrent = typeof livePageMetrics?.page === 'number' && typeof liveTextPageTotal === 'number'
             ? Math.max(1, Math.min(liveTextPageTotal, Math.round(livePageMetrics.page)))
             : null;
-        const snapshotLocalSectionIndex = typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
-            ? Math.max(0, this.navHUD.rendererPageSnapshot.current - 1)
-            : null;
+        const snapshotPage = this.navHUD?.rendererTextPage;
+        const snapshotLocalSectionIndex = snapshotPage != null ? snapshotPage - 1 : null;
         const snapshotRendererTotal = typeof this.navHUD?.rendererPageSnapshot?.total === 'number'
             ? this.navHUD.rendererPageSnapshot.total
             : null;
@@ -16173,35 +16167,13 @@ window.loadLastPosition = async ({
         };
         const reconcileRestoreFractionIfNeeded = async (restoreState, reason, stageOnReconcile) => {
             assertCurrentRestore(`reconcile:${reason}`);
-            if (!restoreUsesFraction) {
-                return;
-            }
+            // Compare the section and its local page. Whole-book completion
+            // cannot be multiplied by a single chapter's page count.
+            if (restoreStateFractionSatisfied(restoreState)) return;
             const hasCurrentFraction = typeof restoreState?.currentFraction === 'number';
             const delta = hasCurrentFraction
                 ? Math.abs(restoreState.currentFraction - fractionalCompletion)
                 : Number.POSITIVE_INFINITY;
-            const requestedDisplayPercent = roundedDisplayPercent(fractionalCompletion);
-            const landedDisplayPercent = hasCurrentFraction
-                ? roundedDisplayPercent(restoreState.currentFraction)
-                : null;
-            const displayPercentChanged = requestedDisplayPercent != null
-                && landedDisplayPercent != null
-                && requestedDisplayPercent !== landedDisplayPercent;
-            if (hasCurrentFraction && delta <= 0.003 && !displayPercentChanged) {
-                return;
-            }
-            const rendererPageCurrent = restoreReader?.navHUD?.rendererPageSnapshot?.current ?? null;
-            const rendererPageTotal = restoreReader?.navHUD?.rendererPageSnapshot?.total ?? null;
-            const targetRendererPage = typeof rendererPageTotal === 'number' && rendererPageTotal > 1
-                ? Math.max(1, Math.min(rendererPageTotal, Math.round(fractionalCompletion * (rendererPageTotal - 1)) + 1))
-                : null;
-            if (
-                typeof rendererPageCurrent === 'number'
-                && typeof targetRendererPage === 'number'
-                && rendererPageCurrent === targetRendererPage
-            ) {
-                return;
-            }
             await runRestoreNavigation({
                 source: 'restore.reconcile',
                 reason,
@@ -16386,7 +16358,8 @@ window.loadLastPosition = async ({
                 }
                 return restoreReader.view.renderer.goTo?.({
                     index: spineOnlyRestoreSectionIndex,
-                });
+                    anchor: 0,
+                }, { requireNavigationReceipt: true });
             }, {
                 throwOnError: false,
             });
@@ -16398,7 +16371,6 @@ window.loadLastPosition = async ({
                 captureRestoreState('after-spine-cfi'),
                 'restore.spine-cfi.after-navigation',
                 'after-spine-cfi',
-                { requireFractionSatisfied: restoreUsesFraction },
             );
             const reconciledSpineState = await reconcileRestoreFractionIfNeeded(
                 spineState,
@@ -16462,7 +16434,6 @@ window.loadLastPosition = async ({
                 captureRestoreState('after-cfi'),
                 'restore.cfi.after-navigation',
                 'after-cfi',
-                { requireFractionSatisfied: restoreUsesFraction },
             );
             const reconciledCfiState = await reconcileRestoreFractionIfNeeded(
                 cfiState,

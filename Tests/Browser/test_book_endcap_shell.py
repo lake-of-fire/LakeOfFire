@@ -951,8 +951,10 @@ class BookEndcapShellTests(unittest.TestCase):
     def open_toc_fixture(self, *, long_chapters=False, rtl=False):
         if long_chapters:
             # Give each chapter multiple locations so the confirmed percent changes.
+            paragraphs = '<p>読みます。</p>' * 125
+            chapter = paragraphs + '<p id="middle">中間です。</p>' + paragraphs
             self.server.epub_fixtures = {'/fixture.epub': make_epub(
-                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'), rtl=rtl)}
+                lambda name: prepared_chapter(name).replace('</body>', chapter + '</body>'), rtl=rtl)}
             self.addCleanup(self.server.epub_fixtures.pop, '/fixture.epub')
         page = self.browser.new_page(viewport={'width': 390, 'height': 844})
         self.addCleanup(page.close)
@@ -963,6 +965,80 @@ class BookEndcapShellTests(unittest.TestCase):
         wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
         page.evaluate('reader.openSideBar()')
         return page
+
+    def test_chapter_only_restore_returns_to_the_start_of_the_open_chapter(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(30)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        page.evaluate('loadLastPosition({cfi:"epubcfi(/6/2)", stateSettleTimeoutMs:1500})')
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+        self.assertEqual(page.evaluate('reader.view.lastLocation.fractionInSection'), 0)
+
+    def test_fraction_restore_checks_the_page_within_the_target_chapter(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        result = page.evaluate('''async () => {
+            const view = reader.view
+            const navigate = view.goToFraction.bind(view)
+            let attempts = 0
+            view.goToFraction = async (fraction, options) => {
+                // Simulate a first landing at 25% of chapter one instead of 25% of the book.
+                if (++attempts === 1) return view.renderer.goTo({ index: 0, anchor: 0.25 }, options)
+                return navigate(fraction, options)
+            }
+            await loadLastPosition({cfi:'epubcfi(/6/2)', fractionalCompletion:0.25, stateSettleTimeoutMs:500})
+            return [window.__manabiInitialRestoreResult.terminalState, attempts]
+        }''')
+        self.assertEqual(result, ['satisfied', 2])
+
+    def test_saved_rtl_page_turn_reopens_on_the_page_that_was_read(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('loadLastPosition({cfi:"",fractionalCompletion:0,stateSettleTimeoutMs:1500})')
+        page.keyboard.press('ArrowLeft')
+        wait_for_reader(page, '''nativeMessages.some(({name, payload}) =>
+            name === "updateReadingProgress" && !payload.ebookLocationObservationOnly
+            && payload.reason === "page")''')
+        saved = page.evaluate('''() => {
+            const {cfi, fractionalCompletion} = nativeMessages.filter(({name, payload}) =>
+                name === 'updateReadingProgress' && !payload.ebookLocationObservationOnly).at(-1).payload
+            return {cfi, fractionalCompletion, requestID: 'reopen-rtl'}
+        }''')
+        def position():
+            return page.evaluate('''async () => {
+                const {index, page, pages} = await reader.view.renderer.pageMetrics()
+                return [index, page, pages]
+            }''')
+        original = position()
+        self.assertEqual(original[:2], [0, 2])
+        page.reload()
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('''initialRestore => loadEBook({
+            url:location.origin+"/fixture.epub", layoutMode:"paginated", initialRestore
+        })''', saved)
+        wait_for_reader(page, 'reader?.initialDisplaySettled && reader.hasLoadedLastPosition')
+        self.assertEqual(position(), original)
+
+    def test_rtl_percentage_jump_can_reach_the_opposite_page_in_the_same_chapter(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.rendererPageSnapshot?.total > 6')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(49)'))
+        self.assertTrue(page.evaluate('''async () => {
+            const {index, page, pages} = await reader.view.renderer.pageMetrics()
+            return index === 0 && page === pages - 2
+        }'''))
+
+    def test_same_chapter_navigation_resolves_fragments_and_chapter_start(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.rendererPageSnapshot?.total > 6')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex === 0')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
 
     def test_history_round_trip_between_single_page_chapters(self):
         page = self.open_toc_fixture()
