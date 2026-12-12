@@ -1,11 +1,61 @@
 import AVFoundation
 import Combine
 import XCTest
+import SwiftUIWebView
+import LakeOfFireContent
 @testable import JapaneseLanguageTools
 @testable import LakeOfFireReader
 
 @MainActor
 final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
+
+    func testInternalRefreshPreservesSpeechButSameKeyReloadRetiresIt() async throws {
+        let model = makeModel(synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
+                              lease: SpeechOwnershipTestAudioSessionLease())
+        let entry = FeedEntry()
+        entry.url = URL(string: "https://example.com/article")!
+        try await model.onNavigationCommitted(content: entry, newState: .empty)
+        let original = model.currentContentLoadID
+        XCTAssertTrue(model.presentAITTS(utterances: utterances, autoplay: false))
+        model.recordLookupAITTSSuspension(wasPlaying: true)
+        let revision = model.playbackInteractionRevision
+        try await model.onNavigationCommitted(content: entry, newState: .empty, startsNewDocument: false)
+        XCTAssertEqual(model.currentContentLoadID, original)
+        XCTAssertEqual(model.playbackInteractionRevision, revision)
+        XCTAssertTrue(model.hasPreparedAITTS)
+        XCTAssertTrue(model.isMediaPlayerPresented)
+
+        try await model.onNavigationCommitted(content: entry, newState: .empty)
+        XCTAssertNotEqual(model.currentContentLoadID, original)
+        XCTAssertFalse(model.hasPreparedAITTS)
+        XCTAssertFalse(model.consumeLookupAITTSResumeRequest())
+        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: original)
+        XCTAssertFalse(model.hasStartedPlaybackForCurrentContent)
+        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: model.currentContentLoadID)
+        XCTAssertTrue(model.hasStartedPlaybackForCurrentContent)
+    }
+
+    func testAutomaticRefreshBelongsToOneIssuedNavigationAndPlaybackLoad() throws {
+        let model = makeModel(synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
+                              lease: SpeechOwnershipTestAudioSessionLease())
+        model.registerPlaybackStart(contentKey: "article")
+        let navigator = WebViewNavigator()
+        let request = URLRequest(url: URL(string: "https://example.com/article")!)
+        navigator.load(request)
+        let intent = try XCTUnwrap(navigator.issuedNavigationIdentity)
+        model.retainPlaybackForAutomaticRefresh(
+            contentKey: "article", contentLoadID: model.currentContentLoadID,
+            intent: intent, contentIsCurrent: { true }
+        )
+        XCTAssertTrue(model.isAutomaticPlaybackRefresh(contentKey: "article", navigator: navigator))
+        navigator.load(request)
+        XCTAssertFalse(model.isAutomaticPlaybackRefresh(contentKey: "article", navigator: navigator))
+        model.recordLookupRecordedAudioSuspension(wasPlaying: true)
+        let preparation = try XCTUnwrap(model.beginReadAloudPreparation())
+        model.invalidatePlaybackForDocumentLoad()
+        XCTAssertFalse(model.isCurrentReadAloudPreparation(preparation))
+        XCTAssertFalse(model.consumeLookupRecordedAudioResumeRequest())
+    }
 
     func testAudioInterruptionRetiresPreparationBeforeReadAloudSourceSwitch() throws {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()

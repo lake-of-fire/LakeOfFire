@@ -99,6 +99,11 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     private let readAloudController: ReaderReadAloudController
     private let readAloudVoiceResolver: (String, String) -> AVSpeechSynthesisVoice?
+    @Published public private(set) var currentContentLoadID = UUID()
+    private var automaticRefreshPlayback: (
+        contentKey: String, loadID: UUID, intent: WebViewNavigator.IssuedNavigationIdentity,
+        contentIsCurrent: @Sendable () -> Bool
+    )?
     private var currentContentKey: String?
     private var currentContentURL: URL?
     private var ttsUtterances = [ReaderTTSUtterance]()
@@ -337,24 +342,26 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
+    public func onNavigationCommitted(
+        content: any ReaderContentProtocol, newState: WebViewState, startsNewDocument: Bool = true
+    ) async throws {
+        try Task.checkCancellation()
+        automaticRefreshPlayback = nil
         let incomingContentKey = content.compoundKey
-        playbackInteractionRevision &+= 1
-        if currentContentKey != incomingContentKey {
-            currentContentKey = incomingContentKey
-            resetPlaybackStateForIncomingContent()
-        }
-        currentContentURL = content.url
         let voiceAudioURLs = content.resolvedVoiceAudioURLs
+        if !startsNewDocument, currentContentKey == incomingContentKey {
+            // Internal rendering stages may temporarily omit media metadata.
+            if !voiceAudioURLs.isEmpty, voiceAudioURLs != audioURLs { audioURLs = voiceAudioURLs }
+            return
+        }
+        if currentContentKey != nil { invalidatePlaybackForDocumentLoad() }
+        currentContentKey = incomingContentKey
+        currentContentURL = content.url
         if !newState.pageURL.isNativeReaderView, newState.pageURL.host != nil, !newState.pageURL.isFileURL {
             if voiceAudioURLs != audioURLs {
                 audioURLs = voiceAudioURLs
             }
             if !voiceAudioURLs.isEmpty && content.autoOpenMediaPlayer {
-#if DEBUG
-                if !isMediaPlayerPresented {
-                }
-#endif
                 isMediaPlayerPresented = true
             } else if playbackSource == .recordedAudio, isMediaPlayerPresented {
                 cancelAutoplayRequest(reason: "navigation.noRecordedAudio")
@@ -723,7 +730,45 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    public func registerPlaybackStart(contentKey: String?) {
+    public func isCurrentPlaybackContent(contentKey: String?, contentLoadID: UUID) -> Bool {
+        contentKey != nil && contentKey == currentContentKey && contentLoadID == currentContentLoadID
+    }
+
+    public func registerPlaybackStart(contentKey: String?, contentLoadID: UUID) {
+        guard isCurrentPlaybackContent(contentKey: contentKey, contentLoadID: contentLoadID) else { return }
+        registerPlaybackStart(contentKey: contentKey)
+    }
+
+    public func retainPlaybackForAutomaticRefresh(
+        contentKey: String, contentLoadID: UUID, intent: WebViewNavigator.IssuedNavigationIdentity,
+        contentIsCurrent: @escaping @Sendable () -> Bool
+    ) {
+        guard isCurrentPlaybackContent(contentKey: contentKey, contentLoadID: contentLoadID),
+              contentIsCurrent() else { return }
+        automaticRefreshPlayback = (contentKey, contentLoadID, intent, contentIsCurrent)
+    }
+
+    func isAutomaticPlaybackRefresh(contentKey: String?, navigator: WebViewNavigator) -> Bool {
+        guard let refresh = automaticRefreshPlayback else { return false }
+        return refresh.contentKey == contentKey
+            && isCurrentPlaybackContent(contentKey: contentKey, contentLoadID: refresh.loadID)
+            && navigator.isCurrent(refresh.intent) && refresh.contentIsCurrent()
+    }
+
+    func invalidatePlaybackForDocumentLoad() {
+        automaticRefreshPlayback = nil
+        playbackInteractionRevision &+= 1
+        currentContentLoadID = UUID()
+        currentContentKey = nil
+        currentContentURL = nil
+        cancelLookupRecordedAudioSuspension()
+        audioURLs = []
+        isMediaPlayerPresented = false
+        isPlaying = false
+        resetPlaybackStateForIncomingContent()
+    }
+
+    func registerPlaybackStart(contentKey: String?) {
         guard let key = contentKey else { return }
         if currentContentKey != key {
             currentContentKey = key

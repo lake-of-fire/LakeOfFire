@@ -128,27 +128,44 @@ final class ReaderWebViewHandler {
     }
 
     func handleNavigationCommitted(state: WebViewState, selectionIntent: WebViewURLTransitionIntent? = nil,
-                                   urlChangeContext: URLChangeContext? = nil) async throws {
+                                   urlChangeContext: URLChangeContext? = nil,
+                                   sourceNavigationProgressID: UUID? = nil) async throws {
 //        debugPrint("Handle", state, self.readerViewModel.state, self.readerContent.pageURL)
 
-        try Task.checkCancellation()
+        var progressSourceTransferred = false
+        defer {
+            if let sourceNavigationProgressID, !progressSourceTransferred {
+                navigator.retireReaderModeProgressSource(sourceNavigationProgressID)
+            }
+        }
+        let requireCurrentCommit = { @MainActor in
+            try Task.checkCancellation()
+            if let sourceNavigationProgressID,
+               !self.navigator.canContinueReaderModeNavigation(from: sourceNavigationProgressID) {
+                throw CancellationError()
+            }
+        }
+        try requireCurrentCommit()
         if let urlChangeContext { try requireCurrentURLChange(urlChangeContext) }
         let navigationBinding = scriptCaller.currentJavaScriptBindingToken
         var loadedSelectionIsCurrent: (() -> Bool)?
-        if !readerModeViewModel.expectsSyntheticReaderLoaderCommit(
-            for: state.pageURL
-        ) {
+        let isSyntheticCommit = readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
+            || (urlChangeContext == nil
+                && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
+        let automaticRefresh = preservesPlaybackForRefresh(at: state.pageURL)
+        if automaticRefresh, state.pageURL.absoluteString == "about:blank" { return }
+        if !isSyntheticCommit {
             // A different committed document no longer owns an older render
             // overlay. The expected processed-HTML commit keeps it until its
             // render-ready message arrives.
             readerContent.isRenderingReaderHTML = false
         }
         do {
-            try Task.checkCancellation()
+            try requireCurrentCommit()
             ReaderSnippetFinalDocumentDiagnostics.record("content-load-start", contentURL: state.pageURL)
             try await readerContent.load(url: state.pageURL, consuming: selectionIntent)
             ReaderSnippetFinalDocumentDiagnostics.record("content-load-returned", contentURL: state.pageURL)
-            try Task.checkCancellation()
+            try requireCurrentCommit()
             guard readerContent.pageURL.matchesReaderURL(state.pageURL),
                   navigationBinding != nil || !scriptCaller.canEvaluateJavaScript,
                   scriptCaller.currentJavaScriptBindingToken == navigationBinding else {
@@ -177,11 +194,22 @@ final class ReaderWebViewHandler {
                     && (readerContent.content == nil || readerContent.content === content)
             }
             loadedSelectionIsCurrent = ownsLoadedSelection
+            // History writes can invalidate the selected wrapper. Read its media
+            // metadata while this commit still owns the live record.
+            guard ownsLoadedSelection(), readerContent.validCachedContent === content,
+                  !content.isInvalidated else { throw CancellationError() }
+            try await readerMediaPlayerViewModel.onNavigationCommitted(
+                content: content, newState: state,
+                startsNewDocument: urlChangeContext == nil && !isSyntheticCommit && !automaticRefresh
+            )
+            try requireCurrentCommit()
+            guard ownsLoadedSelection(), readerContent.validCachedContent === content,
+                  !content.isInvalidated else { throw CancellationError() }
             try await readerViewModel.onNavigationCommitted(
                 content: content,
                 newState: state
             )
-            try Task.checkCancellation()
+            try requireCurrentCommit()
             guard ownsLoadedSelection() else { throw CancellationError() }
             if let urlChangeContext {
                 try requireCurrentURLChange(urlChangeContext)
@@ -192,7 +220,9 @@ final class ReaderWebViewHandler {
             } else {
                 try await readerModeViewModel.onNavigationCommitted(
                     readerContent: readerContent, newState: state,
-                    scriptCaller: scriptCaller, navigator: navigator
+                    scriptCaller: scriptCaller, navigator: navigator,
+                    sourceNavigationProgressID: sourceNavigationProgressID,
+                    onProgressSourceTransferred: { progressSourceTransferred = true }
                 )
             }
             try Task.checkCancellation()
@@ -202,11 +232,6 @@ final class ReaderWebViewHandler {
                   currentContent.url.matchesReaderURL(state.pageURL) else {
                 throw CancellationError()
             }
-            try await readerMediaPlayerViewModel.onNavigationCommitted(
-                content: currentContent,
-                newState: state
-            )
-            try Task.checkCancellation()
         } catch is CancellationError {
             ReaderSnippetFinalDocumentDiagnostics.record("commit-cancelled", contentURL: state.pageURL)
             throw CancellationError()
@@ -275,13 +300,31 @@ final class ReaderWebViewHandler {
     }
 
     func onNavigationCommitted(state: WebViewState) {
+        // Snapshot the native loader owner before queuing any content lookup or
+        // reader-view-model callback. A same-URL retry receives a new ID.
+        let sourceNavigationProgressID = state.pageURL.isReaderURLLoaderURL
+            ? navigator.captureReaderModeProgressSource(
+                progressID: state.committedNavigationProgressID,
+                forCommittedURL: state.pageURL
+            )
+            : nil
+        if state.pageURL.isReaderURLLoaderURL,
+           state.committedNavigationProgressID != nil,
+           sourceNavigationProgressID == nil {
+            return
+        }
         readerModeViewModel.bindManagedFontsToPreparedReaderDocument(
             pageURL: state.pageURL, scriptCaller: scriptCaller, navigator: navigator
         )
         readerContent.withdrawSelectionIntent()
         navigationTaskManager.startOnNavigationCommitted {
             do {
-                try await self.handleNavigationCommitted(state: state)
+                try await self.handleNavigationCommitted(
+                    state: state,
+                    sourceNavigationProgressID: sourceNavigationProgressID
+                )
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 if !Task.isCancelled { self.readerContent.withdrawSelectionIntent() }
                 throw error
@@ -330,6 +373,14 @@ final class ReaderWebViewHandler {
         }
     }
 
+    private func preservesPlaybackForRefresh(at url: URL) -> Bool {
+        guard let content = readerContent.validCachedContent,
+              url.absoluteString == "about:blank" || content.url.matchesReaderURL(url) else { return false }
+        return readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
+            contentKey: content.compoundKey, navigator: navigator
+        )
+    }
+
     func onDocumentContextInvalidated(
         state: WebViewState,
         reason: WebViewDocumentContextInvalidationReason
@@ -341,7 +392,12 @@ final class ReaderWebViewHandler {
         // HTML preparation has its own task. Retire it with the physical
         // document, except for the final processed-HTML commit it just issued.
         let isExpectedReaderCommit = reason == .navigationCommitted
-            && readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
+            && (readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
+                || readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
+        if reason == .navigationCommitted, !isExpectedReaderCommit,
+           !preservesPlaybackForRefresh(at: state.pageURL) {
+            readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
+        }
         if !isExpectedReaderCommit {
             readerContent.isRenderingReaderHTML = false
             readerModeViewModel.cancelReaderModeLoad()

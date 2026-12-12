@@ -60,7 +60,9 @@ private final class ReaderCallbackViewModel: ReaderViewModel {
 private final class ReaderCallbackMediaViewModel: ReaderMediaPlayerViewModel {
     var committedContents: [ObjectIdentifier] = []
 
-    override func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
+    override func onNavigationCommitted(
+        content: any ReaderContentProtocol, newState: WebViewState, startsNewDocument: Bool = true
+    ) async throws {
         committedContents.append(ObjectIdentifier(content))
     }
 }
@@ -681,6 +683,37 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         return (realm, record)
     }
 
+    func testStaleCommittedLoaderReceiptPreservesSameURLRetry() async throws {
+        let fixture = makeReaderWebViewHandlerFixture()
+        let source = try XCTUnwrap(URL(string: "reader-file://file/load/local/retry.html"))
+        let record = HistoryRecord()
+        record.url = source
+        record.title = "Retry"
+        record.html = "<html><body>Retry</body></html>"
+        record.updateCompoundKey()
+        fixture.readerContent.preloadResolvedContent(record, for: source)
+        try await fixture.readerContent.load(url: source)
+        let selectionID = fixture.readerContent.currentSelectionID
+        fixture.handler.navigator.load(URLRequest(url: source))
+        let retryIdentity = try XCTUnwrap(fixture.handler.navigator.issuedNavigationIdentity)
+        let retryIntent = fixture.handler.navigator.navigationIntent
+        var stale = WebViewState.empty
+        var loaderComponents = URLComponents()
+        loaderComponents.scheme = "internal"
+        loaderComponents.host = "local"
+        loaderComponents.path = "/load/reader"
+        loaderComponents.queryItems = [URLQueryItem(name: "reader-url", value: source.absoluteString)]
+        stale.pageURL = try XCTUnwrap(loaderComponents.url)
+        stale.committedNavigationProgressID = UUID()
+
+        fixture.handler.onNavigationCommitted(state: stale)
+
+        XCTAssertEqual(fixture.handler.navigator.issuedNavigationIdentity, retryIdentity)
+        XCTAssertTrue(fixture.handler.navigator.isCurrent(retryIntent))
+        XCTAssertEqual(fixture.readerContent.currentSelectionID, selectionID)
+        XCTAssertNil(fixture.taskManager.onNavigationCommittedTask)
+    }
+
     func testCommitRejectsCachedRowInvalidatedDuringLoadPublication() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let reader = ReaderCallbackViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
@@ -768,7 +801,9 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 XCTAssertNotEqual(change, "live")
             }
 
-            XCTAssertEqual(media.committedContents, change == "live" ? [ObjectIdentifier(record)] : [], change)
+            // The selected row is still live when media reads its metadata,
+            // before the suspended history callback can replace or delete it.
+            XCTAssertEqual(media.committedContents, [ObjectIdentifier(record)], change)
             let missingCurrentContent = ["invalidated", "removed"].contains(change)
             XCTAssertEqual(fixture.readerContent.isRenderingReaderHTML, !missingCurrentContent, change)
             XCTAssertEqual(fixture.readerModeViewModel.isReaderModeLoading, !missingCurrentContent, change)
