@@ -94,6 +94,10 @@ export const createTOCView = (toc, onclick) => {
     })
 
     const setCurrentHref = href => {
+        if (currentVisibleParent) {
+            currentVisibleParent.tabIndex = -1
+            currentVisibleParent = null
+        }
         if (currentItem) {
             currentItem.removeAttribute('aria-current')
             currentItem.tabIndex = -1
@@ -112,12 +116,16 @@ export const createTOCView = (toc, onclick) => {
         currentItem = el
     }
 
+    // The sidebar may open before the first relocation arrives.
+    setCurrentHref(null)
+
     const acceptNode = node => isTreeItem(node) && node.offsetParent
         ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
     const iter = document.createTreeWalker($toc, 1, { acceptNode })
     const getIter = current => (iter.currentNode = current, iter)
 
     for (const el of list) el.addEventListener('keydown', event => {
+        if (event.defaultPrevented || event.isComposing) return
         let stop = false
         const { currentTarget, key } = event
         switch (key) {

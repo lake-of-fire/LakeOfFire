@@ -35,3 +35,22 @@ test('a nonempty TOC keeps current-item and missing-target focus behavior', () =
     assert.equal(item.getAttribute('aria-current'), null)
     assert.equal(item.tabIndex, 0)
 })
+
+test('the tree has a single keyboard entry before and after a chapter is selected', () => {
+    const toc = createTOCView([
+        { label: 'Opening', href: 'book.xhtml#opening' },
+        { label: 'Ending', href: 'book.xhtml#ending' },
+    ], () => {})
+    const [first, second] = toc.element.children.map(li => li.children[0])
+    assert.equal(first.tabIndex, 0)
+    assert.equal(first.getAttribute('aria-current'), null)
+    assert.equal(second.tabIndex, -1)
+    toc.setCurrentHref('book.xhtml#ending')
+    assert.equal(first.tabIndex, -1)
+    assert.equal(second.tabIndex, 0)
+    assert.equal(second.getAttribute('aria-current'), 'page')
+    toc.setCurrentHref(null)
+    assert.equal(first.tabIndex, 0)
+    assert.equal(second.tabIndex, -1)
+    assert.equal(second.getAttribute('aria-current'), null)
+})

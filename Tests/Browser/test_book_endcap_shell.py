@@ -812,6 +812,168 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
+    def open_toc_fixture(self, *, long_chapters=False):
+        if long_chapters:
+            # Give each chapter multiple locations so the confirmed percent changes.
+            self.server.epub_fixtures = {'/fixture.epub': make_epub(
+                lambda name: prepared_chapter(name).replace('</body>', '<p>読みます。</p>' * 250 + '</body>'))}
+            self.addCleanup(self.server.epub_fixtures.pop, '/fixture.epub')
+        page = self.browser.new_page(viewport={'width': 390, 'height': 844})
+        self.addCleanup(page.close)
+        page.add_init_script(BRIDGE)
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
+        wait_for_reader(page, 'typeof window.loadEBook === "function"')
+        page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
+        wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
+        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/one.xhtml"')
+        page.evaluate('reader.openSideBar()')
+        return page
+
+    def test_sidebar_selects_the_current_chapter_on_open_and_relocation(self):
+        page = self.open_toc_fixture()
+        def selected():
+            return page.locator('#toc-view [role=treeitem]').evaluate_all('''items => items.map(item =>
+                [item.getAttribute('href'), item.getAttribute('aria-current'), item.tabIndex])''')
+        self.assertEqual(selected(), [['OPS/one.xhtml', 'page', 0], ['OPS/two.xhtml', None, -1]])
+        page.evaluate('reader.view.goTo("OPS/two.xhtml")')
+        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/two.xhtml"')
+        self.assertEqual(selected(), [['OPS/one.xhtml', None, -1], ['OPS/two.xhtml', 'page', 0]])
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('reader.view.goTo("OPS/one.xhtml")')
+        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/one.xhtml"')
+        page.evaluate('reader.openSideBar()')
+        self.assertEqual(selected(), [['OPS/one.xhtml', 'page', 0], ['OPS/two.xhtml', None, -1]])
+
+    def test_sidebar_percent_jump_can_retry_after_refusal_or_error(self):
+        page = self.open_toc_fixture()
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
+        confirmed = page.evaluate('reader.lastPercentValue')
+        page.evaluate('''() => {
+            window.jumps = []
+            reader.view.goToFraction = async fraction => {
+                jumps.push(fraction)
+                if (jumps.length === 2) throw new Error('failed jump')
+                return false
+            }
+        }''')
+        field = page.locator('#percent-jump-input')
+        button = page.locator('#percent-jump-button')
+        field.fill('67')
+        for _ in range(2):
+            button.click(timeout=3000)
+            wait_for_reader(page, "!document.querySelector('#percent-jump-button').disabled")
+            self.assertEqual(page.evaluate('reader.lastPercentValue'), confirmed)
+            self.assertEqual(field.input_value(), '67')
+            self.assertTrue(button.is_enabled())
+        self.assertEqual(page.evaluate('jumps'), [0.67, 0.67])
+        self.assertEqual(errors, [])
+
+    def test_sidebar_percent_jump_preserves_new_edits_during_navigation(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
+        page.evaluate('''() => {
+            window.initialPercent = reader.lastPercentValue
+            const navigate = reader.view.goToFraction.bind(reader.view)
+            reader.view.goToFraction = async (...args) => {
+                await new Promise(resolve => { window.resumeJump = resolve })
+                return navigate(...args)
+            }
+        }''')
+        field = page.locator('#percent-jump-input')
+        button = page.locator('#percent-jump-button')
+        field.fill('90')
+        button.click(timeout=3000)
+        field.fill('23')
+        self.assertTrue(button.is_disabled())
+        page.evaluate('resumeJump()')
+        wait_for_reader(page, '''reader.view.renderer.displayedIndex === 1 &&
+            reader.lastPercentValue > initialPercent && !document.querySelector('#percent-jump-button').disabled''')
+        self.assertEqual(field.input_value(), '23')
+        page.evaluate('reader.closeSideBar(); reader.openSideBar()')
+        self.assertEqual(field.input_value(), str(page.evaluate('reader.lastPercentValue')))
+        self.assertTrue(button.is_disabled())
+
+    def test_refused_jump_survives_a_late_relocation(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
+        page.evaluate('''() => {
+            window.initialPercent = reader.lastPercentValue
+            const update = reader.updateNavButtons.bind(reader)
+            reader.updateNavButtons = async options => {
+                await update(options)
+                if (options?.relocateSequence != null) {
+                    await new Promise(resolve => { window.finishRelocation = resolve })
+                }
+            }
+            reader.view.goToFraction = async () => false
+            reader.view.goTo("OPS/two.xhtml")
+        }''')
+        wait_for_reader(page, 'typeof window.finishRelocation === "function"')
+        field = page.locator('#percent-jump-input')
+        button = page.locator('#percent-jump-button')
+        field.fill('17')
+        button.click(timeout=3000)
+        page.evaluate('finishRelocation()')
+        wait_for_reader(page, 'reader.lastPercentValue > initialPercent')
+        self.assertEqual(field.input_value(), '17')
+        self.assertTrue(button.is_enabled())
+
+    def test_jump_bridge_rejects_invalid_targets_without_moving(self):
+        page = self.open_toc_fixture()
+        result = page.evaluate('''async () => {
+            const calls = []
+            reader.view.goToFraction = async fraction => { calls.push(fraction); return true }
+            reader.scheduleGoToFraction = () => calls.push('scheduled fraction')
+            reader.scheduleGoToPageNumber = () => calls.push('scheduled location')
+            window.__manabiRequireUserInputBeforePositionSave = true
+            for (const value of [null, '', '  ', false, [], NaN, Infinity, -Infinity]) {
+                await manabiGoToReaderPercent(value)
+                await manabiGoToReaderLocation(value)
+                await manabiGoToReaderPage(value)
+                manabiScheduleReaderPercentGoTo(value)
+                manabiScheduleReaderLocationGoTo(value)
+                manabiScheduleReaderPageGoTo(value)
+                manabiScheduleReaderFractionGoTo(value)
+            }
+            const guarded = window.__manabiRequireUserInputBeforePositionSave
+            await manabiGoToReaderPercent('12.5')
+            reader.navHUD.lastKnownLocationTotal = 2
+            await manabiGoToReaderLocation(2)
+            reader.navHUD.lastKnownLocationTotal = null
+            reader.navHUD.lastPrimaryLabelDiagnostics = null
+            reader.navHUD.currentLocationDescriptor = null
+            const unknown = await manabiGoToReaderLocation(7)
+            return { calls, guarded, unknown }
+        }''')
+        self.assertEqual(result, {'calls': [0.125, 1], 'guarded': True, 'unknown': False})
+
+    def test_sidebar_keyboard_navigation_does_not_turn_the_book(self):
+        page = self.open_toc_fixture()
+        page.focus('#side-bar-close-button')
+        for key in ['ArrowRight', 'l', 'ArrowLeft', 'h']:
+            consumed = page.evaluate('''key => !document.activeElement.dispatchEvent(
+                new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))''', key)
+            self.assertTrue(consumed, key)
+        self.assertFalse(page.evaluate('window.manabiHandlePhysicalArrowKey("right")'))
+        page.keyboard.press('Tab')
+        self.assertEqual(page.evaluate('document.activeElement.id'), 'percent-jump-input')
+        self.assertTrue(page.evaluate('''document.activeElement.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))'''))
+        page.keyboard.press('Tab')
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('href')"), 'OPS/one.xhtml')
+        page.keyboard.press('ArrowDown')
+        self.assertEqual(page.evaluate("document.activeElement.getAttribute('href')"), 'OPS/two.xhtml')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertTrue(page.evaluate('''document.activeElement.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }))'''))
+        self.assertTrue(page.locator('#side-bar').is_visible())
+        page.keyboard.press('Escape')
+        page.locator('#side-bar').wait_for(state='hidden', timeout=3000)
+        page.keyboard.press('ArrowRight')
+        wait_for_reader(page, 'reader.view.renderer.displayedIndex === 1')
+
     def test_initial_zero_fraction_restore_is_satisfied_at_first_page(self):
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)

@@ -1,5 +1,35 @@
 import Foundation
+import CryptoKit
 import SwiftUtilities
+
+/// New keys identify the original bytes, with separate domains for URLs,
+/// snippets and sentence text. A legacy key is only a lookup candidate.
+/// Preserve the actual primary key of a verified legacy object so CloudKit
+/// names, pending mutations and graph references still point at that row.
+public enum ReaderPersistentIdentity {
+    public static func url(_ url: URL) -> String { "v2u-" + digest(url.absoluteString) }
+    public static func html(_ html: String) -> String { "v2h-" + digest(html) }
+    public static func sentence(_ normalizedText: String) -> String { "v2s-" + digest(normalizedText) }
+
+    private static func digest(_ value: String) -> String {
+        let alphabet = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in SHA256.hash(data: Data(value.utf8)) {
+            bytes.append(alphabet[Int(byte >> 4)])
+            bytes.append(alphabet[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public static func legacy(_ value: String) -> String {
+        String(format: "%02X", stableHash(value))
+    }
+
+    public static func matchesURL(_ key: String, _ url: URL) -> Bool {
+        key == self.url(url) || key == legacy(url.absoluteString)
+    }
+}
 
 public enum ReaderShareUtilities {
     public static func snippetURL(forKey key: String) -> URL? {
