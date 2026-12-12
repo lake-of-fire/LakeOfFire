@@ -232,6 +232,17 @@ body.reader-vertical-writing:not(.reader-is-single-media-element-without-text) :
     page-break-inside: auto !important;
     -webkit-column-break-inside: auto !important;
 }
+/* A figure and its caption should move together to the next page. */
+body[data-mnb-forced-writing-direction] figure:has(> figcaption) {
+    -webkit-column-break-inside: avoid;
+    break-inside: avoid;
+}
+/* Processed chapters also use Reader's generic media-wrapper reset.
+   Keep the image and caption (or wrapped illustration) on the same page. */
+body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] :is(#reader-content, [data-mnb-reader-content-root]) figure.mnb-media-wrapper:is([data-mnb-wrap-illustration], :has(> figcaption)) {
+    -webkit-column-break-inside: avoid !important;
+    break-inside: avoid !important;
+}
 /* In a tall vertical column, reserve the top of the column for a small
    illustration. The following lines can continue below it. Short columns,
    captions, covers and the publisher's original layout keep normal flow. */
