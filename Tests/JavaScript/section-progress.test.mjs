@@ -91,6 +91,17 @@ test('the last page reaches the exact end location even with fractional page siz
     }
 })
 
+test('a two-page spread measures through its last visible section and anchors the selected one', () => {
+    const progress = new SectionProgress([section(100), section(400, 'no'), section(200), section(100)], 10, 10)
+    const spread = progress.getProgress(0, 0, 1, 2)
+    assert.equal(spread.fraction, 0.75)
+    assert.equal(spread.section.current, 0)
+    assert.deepEqual(spread.location, { current: 0, next: 30, total: 40 })
+    assert.equal(progress.getProgress(2, 0, 1, 3).fraction, 1)
+    assert.equal(progress.getProgress(2, 0, 1, 0).fraction, 0.75)
+    assert.equal(progress.getProgress(0, 0, 1, 99).fraction, 0.25)
+})
+
 test('a page extending past its section never advances into the next chapter or past the book', () => {
     const progress = new SectionProgress([section(100), section(100)], 10, 10)
     const first = progress.getProgress(0, 0.9, 0.25)

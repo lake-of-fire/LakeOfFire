@@ -83,14 +83,18 @@ export class SectionProgress {
         }
     }
     // get progress given index of and fractions within a section
-    getProgress(index, fractionInSection, pageFraction = 0) {
+    getProgress(index, fractionInSection, pageFraction = 0, visibleEndIndex = index) {
         const { sizes, sizePerLoc, sizePerTimeUnit, sizeTotal } = this
         const sizeInSection = sizes[index] ?? 0
         const sizeBefore = this.sectionStarts[index] ?? 0
         const start = clampFraction(fractionInSection)
         const end = Math.min(1, start + clampFraction(pageFraction))
         const size = sizeBefore + start * sizeInSection
-        const nextSize = sizeBefore + end * sizeInSection
+        // A fixed-layout spread can show two sections. Keep the selected
+        // section as the bookmark, but measure completion through both pages.
+        const nextSize = Number.isInteger(visibleEndIndex) && visibleEndIndex > index && sizes[visibleEndIndex] > 0
+            ? this.sectionStarts[visibleEndIndex] + sizes[visibleEndIndex]
+            : sizeBefore + end * sizeInSection
         // Fractional page widths can put a location one rounding error
         // below an exact boundary. Use the same tolerance as getSection.
         const locationAt = offset => {
