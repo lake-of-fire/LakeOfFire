@@ -28,9 +28,13 @@ FIXTURE = r'''async () => {
                 + '<item id="other" href="other.png" media-type="image/png"/>'
                 + '<item id="decoy" href="decoy.png" media-type="image/png"/>'
                 + '<item id="symbols" href="symbols.svg" media-type="image/svg+xml"/>'
+                + '<item id="base" href="base.css" media-type="text/css"/>'
+                + '<item id="more" href="more.css" media-type="text/css"/>'
                 + '<item id="script" href="script.js" media-type="text/javascript"/>'
                 + '</manifest><spine><itemref idref="svg"/><itemref idref="html"/></spine></package>',
             'OPS/page.svg': source,
+            'OPS/base.css': 'text { fill: red }',
+            'OPS/more.css': 'rect { fill: blue }',
             'OPS/symbols.svg': symbol,
         }
         const png = Uint8Array.from(atob(
@@ -134,6 +138,69 @@ class EPUBSVGResourceTests(unittest.TestCase):
         }''')
         self.assertEqual((result['width'], result['height']), (23, 17))
         self.assertIn('OPS/pictures/pixel & one.png', result['reads'])
+
+    def test_legacy_svg_links_keep_their_authored_destinations(self):
+        page = self.new_fixture_page()
+        page.evaluate(r'''async () => {
+            const fixture = await makeSVGBook(`<svg xmlns="http://www.w3.org/2000/svg"
+                xmlns:old="http://www.w3.org/1999/xlink">
+                <a id="chapter" old:href="native.xhtml#next"><text>Next</text></a>
+                <a id="local" old:href="#next"><text>Here</text></a>
+                <image id="image" old:href="other.png"/>
+            </svg>`)
+            try {
+                const url = await fixture.book.sections[0].load()
+                const doc = await svgDocument(url)
+                const link = id => doc.getElementById(id).getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+                checkSVG(link('chapter') === 'native.xhtml#next', 'chapter link stays relative to the book')
+                checkSVG(link('local') === '#next', 'local link stays local')
+                checkSVG(fixture.directReads.length === 1, 'a link must not eagerly load a chapter')
+                checkSVG(link('image').startsWith('blob:'), 'legacy image still loads')
+                const { View } = await import('/load/viewer-assets/foliate-js/view.js')
+                const view = new View()
+                try {
+                    fixture.book.rendition.layout = 'pre-paginated'
+                    await view.open(fixture.book)
+                    view.renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: url } }))
+                    const links = []
+                    view.addEventListener('link', event => {
+                        event.preventDefault()
+                        links.push(event.detail.href)
+                    })
+                    doc.getElementById('chapter').dispatchEvent(new MouseEvent('click', { cancelable: true }))
+                    checkSVG(links.length === 1 && links[0] === 'OPS/native.xhtml#next',
+                        'the viewer resolves the legacy link from the SVG section')
+                    checkSVG(fixture.book.resolveHref(links[0]).index === 1, 'the link targets the next chapter')
+                    fixture.book.sections[0].unload()
+                    await checkRevokedSVG([url, link('image')])
+                } finally { view.close() }
+            } finally { fixture.book.destroy() }
+        }''')
+
+    def test_stylesheets_survive_comments_and_other_processing_instructions(self):
+        page = self.new_fixture_page()
+        page.evaluate(r'''async () => {
+            const fixture = await makeSVGBook(`<!-- book artwork -->
+                <?xml-stylesheet type="text/css" href="base.css"?>
+                <?editor href="decoy.png"?>
+                <?xml-stylesheet href='more.css' type="text/css"?>
+                <svg xmlns="http://www.w3.org/2000/svg"/>`)
+            try {
+                const url = await fixture.book.sections[0].load()
+                const doc = await svgDocument(url)
+                const instructions = [...doc.childNodes].filter(node => node.nodeType === 7)
+                const [first, editor, last] = instructions.map(node => node.data)
+                checkSVG(first.startsWith('type="text/css" href="blob:'), 'first stylesheet keeps its separator')
+                checkSVG(last.startsWith("href='blob:"), 'later stylesheet loads too')
+                checkSVG(editor === 'href="decoy.png"' && !fixture.reads.includes('OPS/decoy.png'),
+                    'unrelated processing instructions stay untouched')
+                const urls = [first, last].map(data => data.match(/href=["']([^"']+)/)[1])
+                checkSVG((await (await fetch(urls[0])).text()).includes('red'), 'first stylesheet is readable')
+                checkSVG((await (await fetch(urls[1])).text()).includes('blue'), 'second stylesheet is readable')
+                fixture.book.sections[0].unload()
+                await checkRevokedSVG([url, ...urls])
+            } finally { fixture.book.destroy() }
+        }''')
 
     def test_plain_href_precedence_and_nonresource_controls(self):
         page = self.new_fixture_page()

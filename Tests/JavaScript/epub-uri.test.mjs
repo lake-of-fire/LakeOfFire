@@ -303,7 +303,7 @@ test('internal content links omit query strings while preserving encoded fragmen
     } finally { f.close() }
 })
 
-const makeLinkViewFixture = async hrefs => {
+const makeLinkViewFixture = async (hrefs, svgAnchors = []) => {
     globalThis.HTMLElement = DOMElement
     globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
     globalThis.CSSStyleSheet = class { replaceSync() {} }
@@ -331,7 +331,10 @@ const makeLinkViewFixture = async hrefs => {
     const doc = new EventTarget()
     doc.documentElement = { lang: '', dir: '' }
     doc.location = { href: 'ebook://processed/chapter' }
-    doc.querySelectorAll = selector => selector === 'a[href]' ? anchors : []
+    doc.querySelectorAll = selector => selector === 'a[href]'
+        ? [...anchors, ...svgAnchors.filter(a => a.getAttribute('href') != null)] : []
+    doc.getElementsByTagNameNS = (ns, name) =>
+        ns === 'http://www.w3.org/2000/svg' && name === 'a' ? svgAnchors : []
     renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: doc.location.href } }))
     const originalOpen = globalThis.open
     const opened = []
@@ -416,5 +419,39 @@ test('external scheme classification follows ASCII URI grammar with an exact blo
             '1reader:target', 'reader_name:target', './A:B.xhtml', 'OPS/chapter.xhtml#part']) {
             assert.equal(f.book.isExternal(href), false, href)
         }
+    } finally { f.close() }
+})
+
+test('SVG XLink navigation uses the book resolver and honors a modern href once', async () => {
+    const svg = 'http://www.w3.org/2000/svg'
+    const xlink = 'http://www.w3.org/1999/xlink'
+    const makeAnchor = (legacy, modern) => {
+        const anchor = new DOMElement()
+        anchor.namespaceURI = svg
+        anchor.getAttributeNS = (namespace, name) =>
+            namespace === xlink && name === 'href' ? legacy : null
+        anchor.hasAttributeNS = (namespace, name) => anchor.getAttributeNS(namespace, name) != null
+        if (modern != null) anchor.setAttribute('href', modern)
+        return anchor
+    }
+    const legacy = makeAnchor('chapter.xhtml#next')
+    const both = makeAnchor('chapter.xhtml#ignored', 'chapter.xhtml#modern')
+    const remote = makeAnchor('https://example.org/book')
+    const f = await makeLinkViewFixture([], [legacy, both, remote])
+    try {
+        const links = []
+        f.view.addEventListener('link', event => {
+            links.push(event.detail.href)
+            event.preventDefault()
+        })
+        for (const anchor of [legacy, both, remote]) {
+            const click = new Event('click', { cancelable: true })
+            anchor.dispatchEvent(click)
+            assert.equal(click.defaultPrevented, true)
+        }
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(links, ['OPS/chapter.xhtml#next', 'OPS/chapter.xhtml#modern'])
+        assert.deepEqual(f.opened, [['https://example.org/book', '_blank']])
+        assert.equal(f.renderer.calls.length, 0)
     } finally { f.close() }
 })
