@@ -633,7 +633,7 @@ public extension ReaderContentProtocol {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
                 if toggling, let bookmark = try Bookmark.existingContent(
-                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
                 ), !bookmark.isDeleted {
                     bookmark.isDeleted = true
                     try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -696,7 +696,7 @@ public extension ReaderContentProtocol {
                     }
                     if realm != historyRealm { realm.refresh() }
                     guard let bookmark = try Bookmark.existingContent(
-                        forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                        forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
                     ), !bookmark.isDeleted else { return }
                     guard let current = historyRealm.resolve(historyReference),
                           !current.isDeleted, current.isDemoted != false else { return }
@@ -739,7 +739,7 @@ public extension ReaderContentProtocol {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
                 guard let bookmark = try Bookmark.existingContent(
-                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                    forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
                 ), !bookmark.isDeleted else { return false }
                 bookmark.isDeleted = true
                 try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
@@ -749,9 +749,10 @@ public extension ReaderContentProtocol {
     }
     
     func bookmarkExists(realmConfiguration: Realm.Configuration) -> Bool {
+        let html = html
         guard let realm = try? Realm(configuration: realmConfiguration),
               let bookmark = try? Bookmark.existingContent(
-                forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, in: realm
+                forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
               ) else { return false }
         return !bookmark.isDeleted
     }

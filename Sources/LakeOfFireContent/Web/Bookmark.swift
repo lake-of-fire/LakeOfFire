@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CloudKit
 import LakeOfFireCore
 import RealmSwift
@@ -12,25 +13,25 @@ enum BookmarkAssociationObservation {
     @TaskLocal static var completed: (@Sendable (Bool) -> Void)? = nil
 }
 
-/// The legacy CloudKit name contains a shortened hash. Include the full
-/// address in local comparisons, except for HTML-keyed snippets whose
-/// internal URL can change without changing the bookmarked content.
+/// The status cache must distinguish collisions without retaining entire
+/// snippet bodies. Mutations compare the original UTF-8 bytes in the write.
 public struct ReaderBookmarkIdentity: Hashable, Sendable {
     private let key: String
     private let address: String?
+    private let bodyDigest: Data?
 
     public init(_ content: any ReaderContentProtocol) {
-        self.init(key: content.compoundKey, url: content.url)
+        key = content.compoundKey
+        address = Self.address(forKey: key, url: content.url)
+        bodyDigest = address == nil ? content.html.map { Data(SHA256.hash(data: Data($0.utf8))) } : nil
     }
 
-    fileprivate init(key: String, url: URL?) {
-        self.key = key
-        if let url, url.canUseHTMLForReaderContentKey,
-           makeReaderContentCompoundKey(url: url, html: nil) != key {
-            address = nil
-        } else {
-            address = url?.absoluteString
+    fileprivate static func address(forKey key: String, url: URL?) -> String? {
+        guard let url else { return nil }
+        if url.canUseHTMLForReaderContentKey, makeReaderContentCompoundKey(url: url, html: nil) != key {
+            return nil
         }
+        return url.absoluteString
     }
 }
 
@@ -215,7 +216,8 @@ extension Bookmark: BigSyncInboundSemanticIdentityValidating {
         // that relationship. The legacy key is only a shortened hash.
         let htmlRebinding = (storedAddress.snippetKey != nil || storedAddress.absoluteString == "about:blank")
             && (incomingAddress.snippetKey != nil || incomingAddress.absoluteString == "about:blank")
-            && ReaderBookmarkIdentity(existing) == ReaderBookmarkIdentity(key: key, url: incoming)
+            && ReaderBookmarkIdentity.address(forKey: key, url: existing.url)
+                == ReaderBookmarkIdentity.address(forKey: key, url: incoming)
         guard clipboardRebinding || htmlRebinding,
               let storedHTML = existing.html, !storedHTML.isEmpty,
               let incomingHTML = try inboundHTML(record),
@@ -266,12 +268,21 @@ extension Bookmark: SyncSkippablePropertiesModel {
 }
 
 public extension Bookmark {
-    internal static func existingContent(forKey key: String?, url: URL?, in realm: Realm) throws -> Self? {
+    internal static func existingContent(forKey key: String?, url: URL?, html: String? = nil, in realm: Realm) throws -> Self? {
         guard let key, let existing = realm.object(ofType: Self.self, forPrimaryKey: key) else {
             return nil
         }
-        guard ReaderBookmarkIdentity(existing) == ReaderBookmarkIdentity(key: key, url: url) else {
+        let address = ReaderBookmarkIdentity.address(forKey: key, url: url)
+        guard ReaderBookmarkIdentity.address(forKey: key, url: existing.url) == address else {
             throw ReaderContentIdentityError.conflictingURL
+        }
+        if Self.self == Bookmark.self, address == nil {
+            // Internal snippet URLs can be aliases, or even identical for two
+            // different bodies sharing a legacy short key.
+            guard let html, let storedHTML = existing.html,
+                  storedHTML.utf8.elementsEqual(html.utf8) else {
+                throw ReaderContentIdentityError.conflictingURL
+            }
         }
         return existing
     }
@@ -372,7 +383,7 @@ public extension Bookmark {
     ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
         let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, in: realm) {
+        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: html, in: realm) {
             bookmark.title = title
             bookmark.imageUrl = imageUrl
             bookmark.sourceIconURL = sourceIconURL
@@ -429,7 +440,7 @@ public extension Bookmark {
             bookmark.isReaderModeOfferHidden = isReaderModeOfferHidden
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
             if bookmark.compoundKey != pk {
-                _ = try Bookmark.existingContent(forKey: bookmark.compoundKey, url: bookmark.url, in: realm)
+                _ = try Bookmark.existingContent(forKey: bookmark.compoundKey, url: bookmark.url, html: bookmark.html, in: realm)
             }
             realm.add(bookmark, update: .modified)
             configure(bookmark)

@@ -333,6 +333,45 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
     }
 
+    @MainActor
+    func testCollidingSnippetBodiesCannotReplaceOrDeleteAnotherBookmark() async throws {
+        let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
+        let realm = try await Realm.open(configuration: configuration)
+        let original = Bookmark()
+        original.html = "<p>14fvu6x</p>"
+        original.updateCompoundKey()
+        original.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: original.compoundKey))
+        let other = makeHistory(url: original.url.absoluteString)
+        other.html = "<p>1ufqmqw</p>"
+        other.updateCompoundKey()
+        XCTAssertEqual(original.compoundKey, other.compoundKey)
+        try await realm.asyncWrite {
+            realm.add(original)
+            try original.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let generation = try XCTUnwrap(pendingMutation(for: original, in: realm)?.generation)
+        let cache = BookmarkStatusCache()
+        cache.setIsBookmarked(true, for: original)
+        XCTAssertFalse(cache.isBookmarked(other))
+        XCTAssertFalse(other.bookmarkExists(realmConfiguration: configuration))
+        do {
+            try await other.addBookmark(realmConfiguration: configuration)
+            XCTFail("A colliding snippet cannot replace the original")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        do {
+            _ = try await other.toggleBookmark(realmConfiguration: configuration)
+            XCTFail("A colliding snippet cannot toggle the original")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        do {
+            _ = try await other.removeBookmark(realmConfiguration: configuration)
+            XCTFail("A colliding snippet cannot delete the original")
+        } catch ReaderContentIdentityError.conflictingURL {}
+        try await realm.asyncRefresh()
+        XCTAssertEqual(original.html, "<p>14fvu6x</p>")
+        XCTAssertFalse(original.isDeleted)
+        XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
+    }
+
     @RealmBackgroundActor
     func testHTMLKeyedBookmarkKeepsItsIdentityAcrossSnippetURLs() async throws {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self])
@@ -345,8 +384,8 @@ final class SyncMutationBoundaryTests: XCTestCase {
         bookmark.html = html
         try await realm.asyncWrite { realm.add(bookmark) }
         let legacy = URL(string: "about:snippet?key=" + key)!
-        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: nil, in: realm), bookmark)
-        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: legacy, in: realm), bookmark)
+        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: nil, html: html, in: realm), bookmark)
+        XCTAssertEqual(try Bookmark.existingContent(forKey: key, url: legacy, html: html, in: realm), bookmark)
     }
 
     @RealmBackgroundActor
