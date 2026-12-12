@@ -1,4 +1,5 @@
 import BigSyncKit
+import Foundation
 import RealmSwift
 import RealmSwiftGaps
 import XCTest
@@ -654,6 +655,43 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
                 XCTAssertNil(try model.previewEntries())
             }
         }
+    }
+
+    func testFeedFetchFailureLetsIconAndOpenGraphRefreshFinish() async {
+        let iconStarted = FeedEditorWriteGate()
+        let openGraphStarted = FeedEditorWriteGate()
+        let feedFailed = expectation(description: "Feed request reached its failure")
+        let iconFinished = expectation(description: "Icon refresh completed")
+        let openGraphFinished = expectation(description: "Open Graph refresh completed")
+        let allowIconToFinish = FeedEditorWriteGate()
+        let allowOpenGraphToFinish = FeedEditorWriteGate()
+        let refresh = Task {
+            await LibraryFeedFormSectionsViewModel.refreshMetadata(
+                fetchFeed: {
+                    await iconStarted.wait()
+                    await openGraphStarted.wait()
+                    feedFailed.fulfill()
+                    throw URLError(.cannotConnectToHost)
+                },
+                fetchIcon: {
+                    await iconStarted.release()
+                    await allowIconToFinish.wait()
+                    XCTAssertFalse(Task.isCancelled)
+                    iconFinished.fulfill()
+                },
+                fetchOpenGraph: {
+                    await openGraphStarted.release()
+                    await allowOpenGraphToFinish.wait()
+                    XCTAssertFalse(Task.isCancelled)
+                    openGraphFinished.fulfill()
+                }
+            )
+        }
+        await fulfillment(of: [feedFailed], timeout: 5)
+        await allowIconToFinish.release()
+        await allowOpenGraphToFinish.release()
+        await refresh.value
+        await fulfillment(of: [iconFinished, openGraphFinished], timeout: 5)
     }
 
     func testRSSPasteCompletionPreservesOtherPublishedFieldDrafts() async throws {

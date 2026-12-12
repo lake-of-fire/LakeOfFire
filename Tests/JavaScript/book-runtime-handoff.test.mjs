@@ -129,6 +129,56 @@ for (const outcome of ['timeout', 'pending publication']) {
     })
 }
 
+test('an unresolved toolbar action takes precedence over native Finish Book preflight', async t => {
+    const f = fixture(t)
+    const { bridge, endcap, state } = f.runtime
+    const checks = []
+    f.handlers.ebookFinishBookRequest = { postMessage: request => checks.push(request) }
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const { contextID, locationRevision } = state.captureContext()
+    const toolbar = bridge.perform('finishBook')
+    const [command] = f.commands
+    const receipt = { requestID: command.requestID, accountPresentation: '1:1' }
+    assert.equal(bridge.acknowledge(command.deliveryID, { ...receipt, pending: true }), true)
+    await toolbar
+
+    // Neither an earlier confirmation returning from native nor a new tap
+    // may start marking chapters until this command is resolved.
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), false)
+    assert.equal(await endcap.activate(), false)
+    assert.equal(checks.length, 0)
+    assert.equal(endcap.button.textContent, 'Check Status')
+    const checking = endcap.activate()
+    assert.deepEqual(f.commands.map(message => message.kind), ['command', 'status'])
+    assert.equal(f.commands[1].requestID, command.requestID)
+    assert.equal(bridge.acknowledge(f.commands[1].deliveryID, { ...receipt, ok: false }), true)
+    assert.equal(await checking, false)
+    assert.equal(bridge.recoveryInfo, null)
+    assert.equal(await endcap.activate(), true)
+    assert.equal(checks.length, 1)
+})
+
+test('confirmed Finish Book cannot borrow a later revision during busy rendering', async t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const context = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, context.contextID, context.locationRevision), true)
+    const paint = endcap.element.setAttribute
+    endcap.element.setAttribute = function (...args) {
+        this.setAttribute = paint
+        f.runtime.updateLocation(true)
+        return paint.apply(this, args)
+    }
+    assert.equal(await f.runtime.finishFromEndcap(context), false)
+    assert.equal(state.context.contextID, context.contextID)
+    assert.equal(state.locationRevision, context.locationRevision + 1)
+    assert.equal(f.commands.length, 0)
+    assert.equal(endcap.busy, false)
+})
+
 test('an old Finish Book confirmation cannot consume a later endcap visit', async t => {
     const f = fixture(t)
     const { endcap, state } = f.runtime

@@ -34,7 +34,7 @@ extension HistoryRecord: DeletableReaderContent {
             try await realm.asyncWritePreservingOwnership {
                 try Task.checkCancellation()
                 try contentReference.validateStorage()
-                HistoryRecord.markOpenedRecordsDeleted(
+                try HistoryRecord.markOpenedRecordsDeleted(
                     matching: historyURL,
                     in: realm
                 )
@@ -56,7 +56,7 @@ extension DeletableReaderContent {
                     forPrimaryKey: contentRef.contentKey) as? any ReaderContentProtocol else { return }
                 guard !content.isDeleted else { return }
                 content.isDeleted = true
-                content.refreshChangeMetadata(explicitlyModified: true)
+                try content.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
         }()
     }
@@ -110,11 +110,11 @@ public extension HistoryRecord {
         matching url: URL,
         in realm: Realm,
         at timestamp: Date = Date()
-    ) -> Int {
+    ) throws -> Int {
         let openedRecords = Array(openedRecords(matching: url, in: realm))
         for record in openedRecords {
             record.isDeleted = true
-            record.refreshChangeMetadata(
+            try record.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: timestamp
             )
@@ -271,7 +271,7 @@ public extension HistoryRecord {
                 || record.rssContainsFullContent || record.isFromClipboard || record.isPhysicalMedia || bookmarked)
             guard demoted != record.isDemoted else { return }
             record.isDemoted = demoted
-            record.refreshChangeMetadata(explicitlyModified: true)
+            try record.refreshChangeMetadataThrowing(explicitlyModified: true)
             // Metadata providers may withdraw storage admission too. A failed
             // final fence rolls back only this operation's fields and journal.
             try validateAdmission()

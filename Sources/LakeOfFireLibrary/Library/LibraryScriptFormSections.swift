@@ -78,7 +78,7 @@ private struct LibraryScriptFieldCommand: Sendable {
                   !script.isDeleted, script.isUserEditable,
                   writeOrdering.admits(recordID: scriptID, field: edit.fieldIdentifier, sequence: sequence),
                   edit.apply(to: script) else { return }
-            script.refreshChangeMetadata(explicitlyModified: true)
+            try script.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 }
@@ -254,7 +254,7 @@ class LibraryScriptFormSectionsViewModel: ObservableObject {
     func deleteAllowedDomains(_ domainIDs: [UUID], scriptID: UUID? = nil) -> Task<Void, Error> {
         let scriptID = scriptID ?? script?.id
         let selectedIDs = Set(domainIDs)
-        return Task { @MainActor [realmConfiguration] in
+        return libraryWriteTask("Failed to remove script domains") { [realmConfiguration] in
             try await Task { @RealmBackgroundActor in
                 guard let scriptID, !selectedIDs.isEmpty else { return }
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
@@ -268,14 +268,14 @@ class LibraryScriptFormSectionsViewModel: ObservableObject {
                         if let domain = realm.object(ofType: UserScriptAllowedDomain.self, forPrimaryKey: domainID),
                            !domain.isDeleted {
                             domain.isDeleted = true
-                            domain.refreshChangeMetadata(explicitlyModified: true, at: now)
+                            try domain.refreshChangeMetadataThrowing(explicitlyModified: true, at: now)
                         }
                     }
                     for index in script.allowedDomainIDs.indices.reversed()
                         where removedIDs.contains(script.allowedDomainIDs[index]) {
                         script.allowedDomainIDs.remove(at: index)
                     }
-                    script.refreshChangeMetadata(explicitlyModified: true, at: now)
+                    try script.refreshChangeMetadataThrowing(explicitlyModified: true, at: now)
                 }
             }.value
         }
@@ -293,9 +293,9 @@ class LibraryScriptFormSectionsViewModel: ObservableObject {
                 let allowedDomain = UserScriptAllowedDomain()
                 let now = Date()
                 realm.add(allowedDomain)
-                allowedDomain.refreshChangeMetadata(explicitlyModified: true, at: now)
+                try allowedDomain.refreshChangeMetadataThrowing(explicitlyModified: true, at: now)
                 script.allowedDomainIDs.append(allowedDomain.id)
-                script.refreshChangeMetadata(explicitlyModified: true, at: now)
+                try script.refreshChangeMetadataThrowing(explicitlyModified: true, at: now)
             }
         }
     }
@@ -447,7 +447,9 @@ struct LibraryScriptFormSections: View {
             }
             
             Button {
-                viewModel.addEmptyDomain(scriptID: scriptID)
+                libraryWriteTask("Failed to add script domain") {
+                    try await viewModel.addEmptyDomain(scriptID: scriptID).value
+                }
             } label: {
                 Label("Add Domain", systemImage: "plus.circle")
                     .fixedSize(horizontal: false, vertical: true)
@@ -473,7 +475,9 @@ struct LibraryScriptFormSections: View {
                 TextField("Preview URL", text: $viewModel.scriptPreviewURL, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                 PasteButton(payloadType: String.self) { strings in
-                    viewModel.pastePreviewURL(strings: strings)
+                    libraryWriteTask("Failed to set script preview URL") {
+                        try await viewModel.pastePreviewURL(strings: strings).value
+                    }
                 }
                 Button {
                     refresh(forceRefresh: true)

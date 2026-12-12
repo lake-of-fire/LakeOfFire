@@ -179,7 +179,7 @@ private struct LibraryFeedFieldCommand: Sendable {
                   !feed.isDeleted, feed.isUserEditable(),
                   writeOrdering.admits(recordID: feedID, field: field.rawValue, sequence: sequence),
                   apply(feed) else { return }
-            feed.refreshChangeMetadata(explicitlyModified: true)
+            try feed.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 }
@@ -482,14 +482,15 @@ class LibraryFeedFormSectionsViewModel: ObservableObject {
                 await performRefresh()
                 return
             }
-            async let feedRefresh: Void = refreshFeed(expectedRSSURL: expectedRSSURL)
-            async let iconRefresh: Void = refreshIcon(
-                expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration
+            await Self.refreshMetadata(
+                fetchFeed: { try await self.refreshFeed(expectedRSSURL: expectedRSSURL) },
+                fetchIcon: {
+                    await self.refreshIcon(expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration)
+                },
+                fetchOpenGraph: {
+                    await self.refreshFromOpenGraph(expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration)
+                }
             )
-            async let metadataRefresh: Void = refreshFromOpenGraph(
-                expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration
-            )
-            _ = await (feedRefresh, iconRefresh, metadataRefresh)
         } catch is CancellationError {
             return
         } catch {
@@ -497,9 +498,27 @@ class LibraryFeedFormSectionsViewModel: ObservableObject {
         }
     }
 
-    private func refreshFeed(expectedRSSURL: URL) async {
+    static func refreshMetadata(
+        fetchFeed: @escaping @MainActor @Sendable () async throws -> Void,
+        fetchIcon: @escaping @MainActor @Sendable () async -> Void,
+        fetchOpenGraph: @escaping @MainActor @Sendable () async -> Void
+    ) async {
+        async let feedRefresh: Void = fetchFeed()
+        async let iconRefresh: Void = fetchIcon()
+        async let openGraphRefresh: Void = fetchOpenGraph()
+        do {
+            try await feedRefresh
+        } catch {
+            if !(error is CancellationError) {
+                print("Failed to refresh feed entries:", error)
+            }
+        }
+        _ = await (iconRefresh, openGraphRefresh)
+    }
+
+    private func refreshFeed(expectedRSSURL: URL) async throws {
         guard currentRSSURL == expectedRSSURL else { return }
-        try? await feed.fetch()
+        try await feed.fetch()
     }
 
     func beginMetadataRefresh(rssURL: URL, identifier: UUID) {
@@ -682,7 +701,7 @@ class LibraryFeedFormSectionsViewModel: ObservableObject {
             feed.retireFetchMetadata()
             return true
         }
-        return Task { @MainActor [weak self] in
+        return libraryWriteTask("Failed to set feed URL") { [weak self] in
             try await write.value
             guard let self else { return }
             feed.realm?.refresh()

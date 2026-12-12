@@ -49,7 +49,9 @@ class LibraryCategoriesViewModel: ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryDataQueue)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.refreshData()
+                        libraryWriteTask("Failed to refresh library categories") { [weak self] in
+                            try await self?.refreshData().value
+                        }
                     }
                 })
                 .store(in: &cancellables)
@@ -61,7 +63,9 @@ class LibraryCategoriesViewModel: ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryCategoriesQueue)
                 .sink(receiveCompletion: { @Sendable _ in}, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.refreshData()
+                        libraryWriteTask("Failed to refresh library categories") { [weak self] in
+                            try await self?.refreshData().value
+                        }
                     }
                 })
                 .store(in: &cancellables)
@@ -170,7 +174,7 @@ class LibraryCategoriesViewModel: ObservableObject {
             guard categoryIDs.indices.contains(offset) else { return nil }
             return categoryIDs[offset]
         }
-        return Task { @MainActor in
+        return libraryWriteTask("Failed to remove library category") { [realmConfiguration] in
             for categoryID in categoryIDsToDelete {
                 try await Task { @RealmBackgroundActor [realmConfiguration] in
                     try await LibraryDataManager.shared.deleteCategory(
@@ -202,7 +206,7 @@ class LibraryCategoriesViewModel: ObservableObject {
         guard reorderedIDs != visibleIDs else { return nil }
         let configurationID = libraryConfiguration.id
         let configurationCreatedAt = libraryConfiguration.createdAt
-        return Task { @MainActor in
+        return libraryWriteTask("Failed to reorder library categories") { [realmConfiguration] in
             try await Task { @RealmBackgroundActor [realmConfiguration] in
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
                 try await realm.asyncWritePreservingOwnership {
@@ -235,7 +239,7 @@ class LibraryCategoriesViewModel: ObservableObject {
                           nextRawIDs != originalIDs else { return }
                     libraryConfiguration.categoryIDs.removeAll()
                     libraryConfiguration.categoryIDs.append(objectsIn: nextRawIDs)
-                    libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
+                    try libraryConfiguration.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }.value
         }
@@ -378,7 +382,7 @@ struct LibraryCategoriesView: View {
             .swipeActions(edge: .trailing) {
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
-                        Task {
+                        libraryWriteTask("Failed to remove library category") {
                             try await viewModel.deleteCategory(category)
                         }
                     } label: {
@@ -420,7 +424,7 @@ struct LibraryCategoriesView: View {
 #endif
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
-                        Task {
+                        libraryWriteTask("Failed to remove library category") {
                             try await viewModel.deleteCategory(category)
                         }
                     } label: {
@@ -472,7 +476,7 @@ struct LibraryCategoriesView: View {
             .swipeActions(edge: .leading) {
                 if viewModel.showRestoreButton(category: category) {
                     Button {
-                        Task {
+                        libraryWriteTask("Failed to restore library category") {
                             try await viewModel.restoreCategory(category)
                         }
                     } label: {
@@ -483,7 +487,7 @@ struct LibraryCategoriesView: View {
             .swipeActions(edge: .trailing) {
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
-                        Task {
+                        libraryWriteTask("Failed to remove library category") {
                             try await viewModel.deleteCategory(category)
                         }
                     } label: {
@@ -495,7 +499,7 @@ struct LibraryCategoriesView: View {
             .contextMenu {
                 if viewModel.showRestoreButton(category: category) {
                     Button {
-                        Task {
+                        libraryWriteTask("Failed to restore library category") {
                             try await viewModel.restoreCategory(category)
                         }
                     } label: {
@@ -505,7 +509,7 @@ struct LibraryCategoriesView: View {
                 }
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
-                        Task {
+                        libraryWriteTask("Failed to remove library category") {
                             try await viewModel.deleteCategory(category)
                         }
                     } label: {
@@ -642,7 +646,7 @@ struct LibraryCategoriesView: View {
     }
 
     private func createCategory(scrollProxy: ScrollViewProxy) {
-        Task { @MainActor in
+        libraryWriteTask("Failed to create library category") {
             let categoryID = try await viewModel.createCategory()
             let realm = try await Realm.open(configuration: viewModel.realmConfiguration)
             guard let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID) else { return }

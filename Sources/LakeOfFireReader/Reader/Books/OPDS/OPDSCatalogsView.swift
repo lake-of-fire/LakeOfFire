@@ -96,7 +96,7 @@ class OPDSCatalogsViewModel: ObservableObject {
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: .defaultConfiguration)
             await realm.asyncRefresh()
             try await realm.asyncWritePreservingOwnership {
-                OPDSCatalog.add(title: title, url: url, to: realm)
+                _ = try OPDSCatalog.add(title: title, url: url, to: realm)
             }
         } catch {
             Task { @MainActor [weak self] in
@@ -118,7 +118,7 @@ class OPDSCatalogsViewModel: ObservableObject {
                         realm.objects(OPDSCatalog.self)
                             .where { $0.id.in(catalogIDsToDelete) }
                     ) {
-                        catalog.softDelete()
+                        try catalog.softDelete()
                     }
                 }
             } catch {
@@ -283,7 +283,7 @@ struct AddCatalogView: View {
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: .defaultConfiguration) 
             await realm.asyncRefresh()
             try await realm.asyncWritePreservingOwnership {
-                OPDSCatalog.add(title: title, url: url, to: realm)
+                _ = try OPDSCatalog.add(title: title, url: url, to: realm)
             }
             await MainActor.run { dismiss() }
         } catch {

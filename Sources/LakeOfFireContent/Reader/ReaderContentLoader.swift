@@ -712,7 +712,7 @@ public struct ReaderContentLoader {
                 // propagation explicitly supplies its captured selection/account.
                 if account == nil, permitsCommit == nil {
                     if mutate(object) {
-                        object.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                     }
                     return
                 }
@@ -807,17 +807,19 @@ public struct ReaderContentLoader {
                         try Task.checkCancellation()
                         try storage.validate()
                         let timestamp = Date()
-                        if let existing = historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: historyRecord.compoundKey) {
+                        if let existing = try HistoryRecord.existingContent(
+                            forKey: historyRecord.compoundKey, url: url, in: historyRealm
+                        ) {
                             if countsAsHistoryVisit {
                                 existing.lastVisitedAt = timestamp
                                 existing.isDeleted = false
-                                existing.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                                try existing.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                             }
                             return existing
                         }
                         if countsAsHistoryVisit { historyRecord.lastVisitedAt = timestamp }
                         historyRealm.add(historyRecord)
-                        historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                         return historyRecord
                     }
                     historyVisitPending = false
@@ -909,7 +911,7 @@ public struct ReaderContentLoader {
                 content.isReaderModeByDefault = true
                 changed = true
             }
-            if changed { content.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+            if changed { try content.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
             return reference
         }
     }
@@ -1024,8 +1026,11 @@ public struct ReaderContentLoader {
                           existing.content == data else { throw CancellationError() }
                     return existing
                 }
+                _ = try HistoryRecord.existingContent(
+                    forKey: historyRecord.compoundKey, url: historyRecord.url,
+                    html: allowContentMatch ? normalizedHTML : nil, in: historyRealm)
                 historyRealm.add(historyRecord, update: .modified)
-                historyRecord.refreshChangeMetadata(explicitlyModified: true)
+                try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true)
                 return historyRecord
             }
 
@@ -1236,7 +1241,7 @@ public struct ReaderContentLoader {
                 content.rssContainsFullContent = true
                 content.isReaderModeByDefault = true
                 content.url = url
-                content.refreshChangeMetadata(explicitlyModified: true)
+                try content.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
             return reference
         }
@@ -1793,7 +1798,7 @@ This snippet loads when the pasteboard is empty in a debug build.
                 var changed = false
                 for object in objects {
                     if mutate(object) {
-                        object.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                        try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                         changed = true
                     }
                 }
@@ -2024,7 +2029,7 @@ public extension ReaderContentLoader {
                 record.rssContainsFullContent = true
                 record.isFromClipboard = fromClipboard
                 historyRealm.add(record)
-                record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 guard !Task.isCancelled, permitsCommit(), !Task.isCancelled else { throw CancellationError() }
                 return ContentReference(content: record)
             }
@@ -2051,8 +2056,10 @@ public extension ReaderContentLoader {
                 } else if let source {
                     let historyURL = HistoryRecord.canonicalHistoryURL(for: url)
                     let records = HistoryRecord.records(matching: historyURL, in: historyRealm)
-                    let canonical = HistoryRecord.makePrimaryKey(url: historyURL, html: source.html)
-                        .flatMap { historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: $0) }
+                    let sourceHTML = source.html
+                    let canonical = try HistoryRecord.existingContent(
+                        forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: sourceHTML),
+                        url: historyURL, html: sourceHTML, in: historyRealm)
                     let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                                 SortDescriptor(keyPath: "compoundKey", ascending: true)]
                     if let existing = records.where({ !$0.isDeleted }).sorted(by: sort).first
@@ -2078,7 +2085,7 @@ public extension ReaderContentLoader {
                             .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedIDs) }) {
                             linked.bookmarkID = source.compoundKey
                             if linked !== record {
-                                linked.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                                try linked.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                             }
                         }
                     }
@@ -2087,7 +2094,9 @@ public extension ReaderContentLoader {
                     let candidate = HistoryRecord()
                     candidate.url = url
                     candidate.updateCompoundKey()
-                    if let existing = historyRealm.object(ofType: HistoryRecord.self, forPrimaryKey: candidate.compoundKey) {
+                    if let existing = try HistoryRecord.existingContent(
+                        forKey: candidate.compoundKey, url: url, in: historyRealm
+                    ) {
                         record = existing
                     } else {
                         record = candidate
@@ -2114,7 +2123,7 @@ public extension ReaderContentLoader {
                         || record.rssContainsFullContent || record.isFromClipboard
                         || record.isPhysicalMedia || bookmarked)
                 }
-                record.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 guard !Task.isCancelled, permitsCommit(), !Task.isCancelled else { throw CancellationError() }
                 return ContentReference(content: record)
             }

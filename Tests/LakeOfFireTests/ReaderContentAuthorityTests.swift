@@ -1,10 +1,175 @@
 import XCTest
 import BigSyncKit
+import CloudKit
 import RealmSwift
 @testable import RealmSwiftGaps
 @testable import LakeOfFireContent
 
 final class ReaderContentAuthorityTests: XCTestCase {
+    func testInboundURLCollisionRejectsEditsAndSoftDeletionInEachContentTable() throws {
+        let objects = [Bookmark(), HistoryRecord(), ContentFile(), ContentPackageFile()]
+        for object in objects {
+            let prefix = object is ContentFile || object is ContentPackageFile
+                ? "file:///articles/" : "https://example.com/articles/"
+            object.url = try XCTUnwrap(URL(string: prefix + "14fvu6x"))
+            object.updateCompoundKey()
+            let otherURL = try XCTUnwrap(URL(string: prefix + "1ufqmqw"))
+            XCTAssertEqual(object.compoundKey, makeReaderContentCompoundKey(url: otherURL, html: nil))
+            let model: Object.Type = type(of: object)
+            let validator = try XCTUnwrap(model as? BigSyncInboundSemanticReplacementValidating.Type)
+            let record = try inboundRecord(for: object, address: otherURL)
+            for deleted in [false, true] {
+                record["isDeleted"] = deleted as CKRecordValue
+                XCTAssertThrowsError(try validator.inboundSemanticReplacementDisposition(record, existingObject: object)) {
+                    XCTAssertEqual(
+                        ($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                        "reader-content-url-collision"
+                    )
+                }
+            }
+            record["url"] = object.url.absoluteString as CKRecordValue
+            XCTAssertEqual(try validator.inboundSemanticReplacementDisposition(record, existingObject: object),
+                           .applyIncomingRecord)
+        }
+    }
+
+    func testInboundURLRequiresAValidWireAddressForNewRows() throws {
+        let bookmark = Bookmark()
+        bookmark.url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        bookmark.updateCompoundKey()
+        let record = try inboundRecord(for: bookmark, address: bookmark.url)
+        XCTAssertNoThrow(try Bookmark.validateInboundSemanticRecord(record))
+        record["url"] = nil
+        XCTAssertThrowsError(try Bookmark.validateInboundSemanticRecord(record))
+        record["url"] = NSNumber(value: 42)
+        XCTAssertThrowsError(try Bookmark.validateInboundSemanticReplacement(record, existingObject: nil))
+        for address in ["articles/example", "https:/articles/example", "internal://local/load/reader"] {
+            record["url"] = address as CKRecordValue
+            XCTAssertThrowsError(try Bookmark.validateInboundSemanticRecord(record), address)
+        }
+    }
+
+    func testInboundHistoryRecognizesLoaderAliasesAndClipboardSnippetRebinding() throws {
+        let history = HistoryRecord()
+        history.url = try XCTUnwrap(URL(string: "https://example.com/article#first"))
+        history.updateCompoundKey()
+        let loader = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: history.url))
+        let loaderRecord = try inboundRecord(for: history, address: loader)
+        XCTAssertNoThrow(try HistoryRecord.validateInboundSemanticReplacement(loaderRecord, existingObject: history))
+        loaderRecord["url"] = "https://example.com/article#second" as CKRecordValue
+        XCTAssertThrowsError(try HistoryRecord.validateInboundSemanticReplacement(loaderRecord, existingObject: history))
+
+        let original = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "original-snippet"))
+        history.url = original
+        history.updateCompoundKey()
+        let html = "<p>Original clipboard snippet</p>"
+        history.html = html
+        let rebound = try XCTUnwrap(ReaderContentLoader.snippetURL(key: history.compoundKey))
+        let originalRecord = try inboundRecord(for: history, address: original)
+        let reboundRecord = try inboundRecord(for: history, address: rebound)
+        originalRecord["htmlContent"] = html as CKRecordValue
+        reboundRecord["content"] = try XCTUnwrap(html.readerContentData) as CKRecordValue
+        XCTAssertNoThrow(try HistoryRecord.validateInboundSemanticReplacement(reboundRecord, existingObject: history))
+        history.url = rebound
+        XCTAssertNoThrow(try HistoryRecord.validateInboundSemanticReplacement(originalRecord, existingObject: history))
+    }
+
+    func testInboundClipboardRebindingRejectsCollidingEditsAndTombstonesWithoutMatchingBody() throws {
+        let original = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "14fvu6x"))
+        let collision = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "1ufqmqw"))
+        let history = HistoryRecord()
+        history.url = original
+        history.updateCompoundKey()
+        XCTAssertEqual(history.compoundKey, HistoryRecord.makePrimaryKey(url: collision))
+        let rebound = try XCTUnwrap(ReaderContentLoader.snippetURL(key: history.compoundKey))
+        history.html = "<p>Original clipboard content</p>"
+
+        for (storedURL, incomingURL) in [(rebound, collision), (collision, rebound)] {
+            history.url = storedURL
+            let incoming = try inboundRecord(for: history, address: incomingURL)
+            for deleted in [false, true] {
+                incoming["isDeleted"] = deleted as CKRecordValue
+                for body in [nil, "", "<p>Different clipboard content</p>"] as [String?] {
+                    incoming["htmlContent"] = body.map { $0 as CKRecordValue }
+                    XCTAssertThrowsError(try HistoryRecord.validateInboundSemanticReplacement(incoming, existingObject: history)) {
+                        XCTAssertEqual(
+                            ($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                            "reader-content-url-collision"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    func testInboundHTMLBookmarksAcceptSnippetAliasesAndVerifyRebindingBody() throws {
+        let html = "<p>猫</p>"
+        let bookmark = Bookmark()
+        bookmark.compoundKey = try XCTUnwrap(Bookmark.makePrimaryKey(html: html))
+        bookmark.url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "original-snippet"))
+        bookmark.html = html
+        let legacy = try XCTUnwrap(URL(string: "about:snippet?key=original-snippet"))
+        let alias = try inboundRecord(for: bookmark, address: legacy)
+        XCTAssertNoThrow(try Bookmark.validateInboundSemanticReplacement(alias, existingObject: bookmark))
+
+        let other = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "another-snippet"))
+        let record = try inboundRecord(for: bookmark, address: other)
+        record["content"] = try XCTUnwrap(html.readerContentData) as CKRecordValue
+        XCTAssertNoThrow(try Bookmark.validateInboundSemanticReplacement(record, existingObject: bookmark))
+        record["htmlContent"] = "<p>別の記事</p>" as CKRecordValue
+        XCTAssertThrowsError(try Bookmark.validateInboundSemanticReplacement(record, existingObject: bookmark))
+    }
+
+    func testInboundCollidingHTMLCannotReuseTheSameGeneratedSnippetURL() throws {
+        let first = "<p>14fvu6x</p>"
+        let second = "<p>1ufqmqw</p>"
+        for row in [Bookmark(), HistoryRecord()] {
+            try checkSnippetCollision(row: row, first: first, second: second)
+        }
+    }
+
+    private func checkSnippetCollision(row bookmark: Bookmark, first: String, second: String) throws {
+        let validator = type(of: bookmark)
+        let key = try XCTUnwrap(Bookmark.makePrimaryKey(html: first))
+        XCTAssertEqual(Bookmark.makePrimaryKey(html: second), key)
+        let snippet = try XCTUnwrap(ReaderContentLoader.snippetURL(key: key))
+        let alias = try XCTUnwrap(URL(string: "about:snippet?key=" + key))
+        for (stored, incoming) in [(first, second), (second, first)] {
+            bookmark.compoundKey = key
+            bookmark.url = snippet
+            bookmark.html = stored
+            for address in [snippet, alias] {
+                for deleted in [false, true] {
+                    let record = try inboundRecord(for: bookmark, address: address)
+                    record["isDeleted"] = deleted as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                    record["content"] = try XCTUnwrap(incoming.readerContentData) as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark)) {
+                        XCTAssertEqual(($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                                       "reader-content-url-collision")
+                    }
+                    record["content"] = nil
+                    record["htmlContent"] = incoming as CKRecordValue
+                    XCTAssertThrowsError(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                    record["htmlContent"] = stored as CKRecordValue
+                    XCTAssertNoThrow(try validator.validateInboundSemanticReplacement(record, existingObject: bookmark))
+                }
+                let edit = try inboundRecord(for: bookmark, address: address)
+                edit["htmlContent"] = "<p>An in-place edit</p>" as CKRecordValue
+                XCTAssertNoThrow(try validator.validateInboundSemanticReplacement(edit, existingObject: bookmark))
+            }
+        }
+    }
+
+    private func inboundRecord(for content: Bookmark, address: URL) throws -> CKRecord {
+        let record = CKRecord(
+            recordType: content.objectSchema.className,
+            recordID: CKRecord.ID(recordName: try XCTUnwrap(BigSyncRecordIdentity.recordName(for: content)))
+        )
+        record["url"] = address.absoluteString as CKRecordValue
+        return record
+    }
+
     func testSummaryAndMissingFeedBodiesPreserveCapturedBookmarkAndHistory() {
         let fullBody = Data("<article>Captured full article.</article>".utf8)
         let mirrors: [any ReaderContentProtocol] = [Bookmark(), HistoryRecord()]

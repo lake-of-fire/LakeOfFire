@@ -34,7 +34,7 @@ let bookmarksQueue = DispatchQueue(label: "BookmarksQueue")
 public final class BookmarkStatusCache: ObservableObject {
     public static let shared = BookmarkStatusCache()
 
-    @Published private var bookmarkedCompoundKeys: Set<String> = []
+    @Published private var bookmarks: Set<ReaderBookmarkIdentity> = []
 
     @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
     private var hasStartedObservation = false
@@ -50,7 +50,7 @@ public final class BookmarkStatusCache: ObservableObject {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
                 await self.refresh(from: realm)
                 realm.objects(Bookmark.self)
-                    .collectionPublisher(keyPaths: ["isDeleted", "compoundKey"])
+                    .collectionPublisher(keyPaths: ["isDeleted", "compoundKey", "url", "content", "htmlContent"])
                     .subscribe(on: bookmarksQueue)
                     .map { @Sendable _ in }
                     .debounceLeadingTrailing(for: .seconds(0.2), scheduler: bookmarksQueue)
@@ -74,27 +74,28 @@ public final class BookmarkStatusCache: ObservableObject {
 
     @RealmBackgroundActor
     private func refresh(from realm: Realm) async {
-        let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map(\.compoundKey))
+        let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map { ReaderBookmarkIdentity($0) })
         await MainActor.run { [weak self] in
-            guard let self, bookmarkedCompoundKeys != keys else { return }
-            bookmarkedCompoundKeys = keys
+            guard let self, bookmarks != keys else { return }
+            bookmarks = keys
         }
     }
 
     public func isBookmarked(_ readerContent: any ReaderContentProtocol) -> Bool {
         guard !readerContent.isInvalidated else { return false }
-        return bookmarkedCompoundKeys.contains(readerContent.compoundKey)
+        return bookmarks.contains(ReaderBookmarkIdentity(readerContent))
     }
 
     public func setIsBookmarked(_ isBookmarked: Bool, for readerContent: any ReaderContentProtocol) {
         guard !readerContent.isInvalidated else { return }
-        guard bookmarkedCompoundKeys.contains(readerContent.compoundKey) != isBookmarked else {
+        let identity = ReaderBookmarkIdentity(readerContent)
+        guard bookmarks.contains(identity) != isBookmarked else {
             return
         }
         if isBookmarked {
-            bookmarkedCompoundKeys.insert(readerContent.compoundKey)
+            bookmarks.insert(identity)
         } else {
-            bookmarkedCompoundKeys.remove(readerContent.compoundKey)
+            bookmarks.remove(identity)
         }
     }
 }
@@ -109,6 +110,7 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
     @Environment(\.isEnabled) private var isEnabled
     
     @ObservedObject private var bookmarkStatusCache = BookmarkStatusCache.shared
+    @State private var bookmarkError: String?
     
     private var showBookmarkExists: Bool {
         return isEnabled && bookmarkStatusCache.isBookmarked(readerContent)
@@ -121,7 +123,13 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
                 // The result describes this transaction; a later toggle may
                 // already have changed it while follow-up history work awaited.
                 // Realm observation publishes the current canonical status.
-                _ = try await readerContent.toggleBookmark(realmConfiguration: ReaderContentLoader.bookmarkRealmConfiguration)
+                do {
+                    _ = try await readerContent.toggleBookmark(realmConfiguration: ReaderContentLoader.bookmarkRealmConfiguration)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    bookmarkError = error.localizedDescription
+                }
             }
         } label: {
             BookmarkMenuLabel(isBookmarked: showBookmarkExists)
@@ -138,6 +146,14 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
             } else { $0 }
         }
         .accessibilityIdentifier("ReaderBookmark.Toggle")
+        .alert("Couldn’t Update Bookmark", isPresented: Binding(
+            get: { bookmarkError != nil },
+            set: { if !$0 { bookmarkError = nil } }
+        )) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(bookmarkError ?? "")
+        }
         .opacity(hiddenIfUnbookmarked ? (showBookmarkExists ? 1 : 0) : 1)
         .allowsHitTesting(hiddenIfUnbookmarked ? showBookmarkExists : true)
         .task { @MainActor in

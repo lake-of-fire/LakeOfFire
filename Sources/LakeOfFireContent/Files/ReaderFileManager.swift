@@ -9,6 +9,7 @@ import SwiftUtilities
 import SwiftUIDownloads
 import RealmSwift
 import RealmSwiftGaps
+import BigSyncKit
 import LakeKit
 import ZIPFoundation
 
@@ -188,6 +189,7 @@ public class ReaderFileManager: ObservableObject {
 
     private struct MetadataScanResult: Sendable {
         var contentFileIDs: [String] = []
+        var collidingContentFileIDs: Set<String> = []
         var isComplete = true
     }
 
@@ -636,6 +638,12 @@ public class ReaderFileManager: ObservableObject {
     
     typealias DeleteStatusLoader = @MainActor (URL) async throws -> CloudDriveSyncStatus
 
+    private struct DeletionPayloadIdentity: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let createdAt: Date?
+    }
+
     @RealmBackgroundActor
     public func delete(readerFileURL contentURL: URL) async throws {
         try await delete(readerFileURL: contentURL, statusLoader: { [self] url in
@@ -651,9 +659,8 @@ public class ReaderFileManager: ObservableObject {
                 beforeRemovalAdmission: (() throws -> Void)? = nil
     ) async throws {
         try Task.checkCancellation()
-        // Capture before the first availability/actor handoff. Keeping only
-        // the drive permits a replaced Realm or a newer failed initialization
-        // to authorize physical removal before the later index phase rejects.
+        // Capture the drive and Realm before the first availability handoff.
+        // A storage replacement can revoke both parts of the operation.
         let selection = MetadataRefreshSelection(
             localDrive: localDrive, cloudDrive: cloudDrive,
             initializationIdentifier: initializationID,
@@ -666,6 +673,7 @@ public class ReaderFileManager: ObservableObject {
         let drive = pathContext.storageLocation == .local
             ? selection.localDrive : selection.cloudDrive
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+        let selectedPayload = try pathContext.activeRootURL.flatMap { try Self.deletionPayloadIdentity(at: $0) }
         let status: CloudDriveSyncStatus
         do {
             status = try await statusLoader(readerBackingURL)
@@ -681,35 +689,68 @@ public class ReaderFileManager: ObservableObject {
         default: break
         }
 
-        if status != .fileMissing {
-            // Resolve once, before availability can suspend. A replacement
-            // drive may contain an unrelated file with the same logical URL.
+        let removal: (drive: CloudDrive, url: URL, identity: DeletionPayloadIdentity, isDirectory: Bool)?
+        if status == .fileMissing {
+            removal = nil
+        } else {
             guard let drive else { throw ReaderFileManagerError.driveMissing }
+            guard let url = pathContext.activeRootURL, let selectedPayload else {
+                throw ReaderFileDeleteError.removeFailed(
+                    underlyingDescription: "The file at the selected path changed. Refresh the library before retrying."
+                )
+            }
             do {
-                let isDirectory = try await drive.directoryExists(at: pathContext.relativePath)
-                try validateDeletionSelection(pathContext, drive: drive, selection: selection)
-                // Native coordination can wait after the earlier inspection.
-                // Keep the final check and removal synchronous on this caller,
-                // rather than sending live selection state to another actor.
-                try drive.removeItemSynchronously(
-                    at: pathContext.relativePath, isDirectory: isDirectory
-                ) {
-                    try beforeRemovalAdmission?()
-                    try validateDeletionSelection(pathContext, drive: drive, selection: selection)
-                }
+                removal = (drive, url, selectedPayload, try await drive.directoryExists(at: pathContext.relativePath))
             } catch is CancellationError {
                 throw CancellationError()
-            } catch let error as ReaderFileDeleteError {
-                throw error
             } catch {
                 throw ReaderFileDeleteError.removeFailed(underlyingDescription: error.localizedDescription)
             }
         }
 
-        // The physical removal, if any, is already committed. This next phase
-        // can fail independently; it must never mutate a replacement's index.
-        try await markDeleted(contentURL: contentURL, pathContext: pathContext,
-                              drive: drive, selection: selection)
+        try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: selection.realmConfiguration)
+        try await realm.asyncWritePreservingOwnership {
+            try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+            if let removal {
+                do {
+                    try removal.drive.removeItemSynchronously(
+                        at: pathContext.relativePath, isDirectory: removal.isDirectory
+                    ) {
+                        try beforeRemovalAdmission?()
+                        try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+                        guard try Self.deletionPayloadIdentity(at: removal.url) == removal.identity else {
+                            throw ReaderFileDeleteError.removeFailed(
+                                underlyingDescription: "The file at the selected path changed. Refresh the library before retrying."
+                            )
+                        }
+                        try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
+                        try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as ReaderFileDeleteError {
+                    throw error
+                } catch let error as BigSyncMutationIdentityError {
+                    throw error
+                } catch {
+                    throw ReaderFileDeleteError.removeFailed(underlyingDescription: error.localizedDescription)
+                }
+                // Native removal succeeded. Settle the index synchronously so
+                // cancellation after removal cannot roll back its tombstones.
+                try realm.commitWrite()
+            } else {
+                // An earlier missing status cannot authorize tombstoning a
+                // reimport that reached the path while the writer was queued.
+                if let path = pathContext.activeRootURL, try Self.fileSystemEntryExists(at: path) {
+                    throw ReaderFileDeleteError.removeFailed(
+                        underlyingDescription: "A file now exists at the selected path. Refresh the library before retrying."
+                    )
+                }
+                try markDeleted(contentURL: contentURL, pathContext: pathContext, in: realm)
+                try validateDeletionSelection(pathContext, drive: drive, selection: selection)
+            }
+        }
         await removeDeletedFileFromPublishedFiles(matching: readerBackingURL,
             pathContext: pathContext, drive: drive, selection: selection)
         Task { @MainActor [weak self] in
@@ -1126,7 +1167,9 @@ public class ReaderFileManager: ObservableObject {
         )
         try validateMetadataRefreshSelection(selection)
         guard drive.isConnected else { throw ReaderFileManagerError.driveMissing }
-        guard scan.isComplete else { throw ReaderFileManagerError.incompleteMetadataScan }
+        guard scan.isComplete, scan.collidingContentFileIDs.isEmpty else {
+            throw ReaderFileManagerError.incompleteMetadataScan
+        }
         guard let references = try await makeContentFileReferences(
             for: scan.contentFileIDs, realmConfiguration: selection.realmConfiguration,
             requireComplete: true
@@ -1242,6 +1285,8 @@ public class ReaderFileManager: ObservableObject {
                     )
                     try self.validateMetadataRefreshSelection(selection)
                     discoveredIDs.formUnion(scan.contentFileIDs)
+                    // Another path sharing a key cannot retire its incumbent.
+                    discoveredIDs.formUnion(scan.collidingContentFileIDs)
                     if scan.isComplete {
                         completeLocations.insert(location)
                     }
@@ -1286,7 +1331,7 @@ public class ReaderFileManager: ObservableObject {
                             continue
                         }
                         file.isDeleted = true
-                        file.refreshChangeMetadata(
+                        try file.refreshChangeMetadataThrowing(
                             explicitlyModified: true,
                             at: date
                         )
@@ -1503,6 +1548,7 @@ public class ReaderFileManager: ObservableObject {
                         )
                     }
                     scan.contentFileIDs.append(contentsOf: discoveredFiles.contentFileIDs)
+                    scan.collidingContentFileIDs.formUnion(discoveredFiles.collidingContentFileIDs)
                     scan.isComplete = scan.isComplete && discoveredFiles.isComplete
                 } else {
                     let absoluteFileURL = try tryRelativePath.fileURL(forRoot: drive.rootDirectory)
@@ -1589,7 +1635,7 @@ public class ReaderFileManager: ObservableObject {
                             if try setMetadata(
                                 fileURL: readerFileURL,
                                 contentFile: existing,
-                                drive: drive
+                                drive: drive, at: processingStartedAt
                             ) || (existing.url.isEBookURL && !existing.isPhysicalMedia) {
                                 updatedFiles.append(existing)
                             }
@@ -1601,7 +1647,7 @@ public class ReaderFileManager: ObservableObject {
                             if try setMetadata(
                                 fileURL: readerFileURL,
                                 contentFile: contentFile,
-                                drive: drive
+                                drive: drive, at: processingStartedAt
                             ) {
                                 contentFile.updateCompoundKey()
                                 contentFile.isReaderModeByDefault =
@@ -1609,8 +1655,17 @@ public class ReaderFileManager: ObservableObject {
                                         mimeType: contentFile.mimeType,
                                         pathExtension: readerFileURL.lakePathExtension
                                 )
+                                // The URL query above missed. A matching short
+                                // key may still belong to an unrelated file.
+                                do {
+                                    _ = try ContentFile.existingContent(
+                                        forKey: contentFile.compoundKey, url: readerFileURL, in: realm)
+                                } catch ReaderContentIdentityError.conflictingURL {
+                                    metadataScan.collidingContentFileIDs.insert(contentFile.compoundKey)
+                                    continue
+                                }
                                 realm.add(contentFile, update: .modified)
-                                contentFile.refreshChangeMetadata(explicitlyModified: true)
+                                try contentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: processingStartedAt)
                                 updatedFiles.append(contentFile)
                                 metadataScan.contentFileIDs.append(contentFile.compoundKey)
                             }
@@ -1635,6 +1690,7 @@ public class ReaderFileManager: ObservableObject {
                 return metadataScan
             }()
             scan.contentFileIDs.append(contentsOf: metadataScan.contentFileIDs)
+            scan.collidingContentFileIDs.formUnion(metadataScan.collidingContentFileIDs)
             scan.isComplete = scan.isComplete && metadataScan.isComplete
         }
         return scan
@@ -1699,7 +1755,7 @@ public class ReaderFileManager: ObservableObject {
     
     /// Note that ReaderContentMetadataSynchronizer keeps associated records in sync
     @RealmBackgroundActor
-    private func setMetadata(fileURL: URL, contentFile: ContentFile, drive: CloudDrive) throws -> Bool {
+    private func setMetadata(fileURL: URL, contentFile: ContentFile, drive: CloudDrive, at timestamp: Date) throws -> Bool {
         try Task.checkCancellation()
         var metadataUpdated = false
         let fileModifiedAt = Self.fileModificationDate(url: fileURL, drive: drive)
@@ -1733,8 +1789,8 @@ public class ReaderFileManager: ObservableObject {
             }
 
             if payloadAvailableLocally {
-                if !contentFile.isPhysicalMedia, contentFile.publicationDate != fileModifiedAt ?? Date() {
-                    contentFile.publicationDate = fileModifiedAt ?? Date()
+                if !contentFile.isPhysicalMedia, let fileModifiedAt, contentFile.publicationDate != fileModifiedAt {
+                    contentFile.publicationDate = fileModifiedAt
                     metadataUpdated = true
                 }
 
@@ -1761,8 +1817,8 @@ public class ReaderFileManager: ObservableObject {
             if contentFile.fileMetadataRefreshedAt != nil {
                 contentFile.fileMetadataRefreshedAt = nil
             }
-            if metadataUpdated {
-                contentFile.refreshChangeMetadata(explicitlyModified: true)
+            if metadataUpdated, contentFile.realm != nil {
+                try contentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
             return true
         }
@@ -1807,41 +1863,26 @@ public class ReaderFileManager: ObservableObject {
     @RealmBackgroundActor
     private func markDeleted(
         contentURL: URL, pathContext: ReaderBackingPathContext,
-        drive: CloudDrive?, selection: MetadataRefreshSelection
-    ) async throws {
-        try validateDeletionSelection(pathContext, drive: drive, selection: selection)
-        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: selection.realmConfiguration)
+        in realm: Realm
+    ) throws {
+        // Resolve the current rows only within the owned transaction.
         let canonicalContentURL = pathContext.canonicalURL
-        try await realm.asyncWritePreservingOwnership {
-            try validateDeletionSelection(pathContext, drive: drive, selection: selection)
-            // Missing at the earlier status read is not proof of continued
-            // absence. A reimport at the same path must keep its live metadata.
-            if let path = pathContext.activeRootURL, try Self.fileSystemEntryExists(at: path) {
-                throw ReaderFileDeleteError.removeFailed(
-                    underlyingDescription: "A file now exists at the selected path. Refresh the library before retrying."
-                )
+        let contentFiles = Array(realm.objects(ContentFile.self)
+            .where { !$0.isDeleted }
+            .filter { file in
+                file.url == contentURL
+                    || self.canonicalReaderBackingURL(for: file.url) == canonicalContentURL
+            })
+        let timestamp = Date()
+        for existing in contentFiles {
+            existing.isDeleted = true
+            try existing.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            let packageContentFiles = realm.objects(ContentPackageFile.self)
+                .where { $0.packageContentFileID == existing.compoundKey && !$0.isDeleted }
+            for packageContentFile in packageContentFiles {
+                packageContentFile.isDeleted = true
+                try packageContentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
-            // Query only after this independent write is admitted. Managed
-            // objects captured before an await can be deleted or replaced by
-            // the owner whose transaction this writer is waiting to acquire.
-            let contentFiles = Array(realm.objects(ContentFile.self)
-                .where { !$0.isDeleted }
-                .filter { file in
-                    file.url == contentURL
-                        || self.canonicalReaderBackingURL(for: file.url) == canonicalContentURL
-                })
-            let timestamp = Date()
-            for existing in contentFiles {
-                existing.isDeleted = true
-                existing.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
-                let packageContentFiles = realm.objects(ContentPackageFile.self)
-                    .where { $0.packageContentFileID == existing.compoundKey && !$0.isDeleted }
-                for packageContentFile in packageContentFiles {
-                    packageContentFile.isDeleted = true
-                    packageContentFile.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
-                }
-            }
-            try validateDeletionSelection(pathContext, drive: drive, selection: selection)
         }
     }
     
@@ -2308,14 +2349,31 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
+    private static func deletionPayloadIdentity(at url: URL) throws -> DeletionPayloadIdentity? {
+        guard let attributes = try fileSystemAttributes(at: url) else { return nil }
+        guard let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else {
+            throw ReaderFileDeleteError.removeFailed(
+                underlyingDescription: "The selected file’s identity could not be verified."
+            )
+        }
+        return DeletionPayloadIdentity(
+            device: device.uint64Value, inode: inode.uint64Value,
+            createdAt: attributes[.creationDate] as? Date
+        )
+    }
+
     private static func fileSystemEntryExists(at url: URL) throws -> Bool {
+        try fileSystemAttributes(at: url) != nil
+    }
+
+    private static func fileSystemAttributes(at url: URL) throws -> [FileAttributeKey: Any]? {
         // fileExists also returns false when inspection is denied. Only an
         // explicit missing-item error is absence evidence for a tombstone.
         do {
-            _ = try FileManager.default.attributesOfItem(atPath: url.path)
-            return true
+            return try FileManager.default.attributesOfItem(atPath: url.path)
         } catch {
-            if isMissingFileError(error) { return false }
+            if isMissingFileError(error) { return nil }
             throw error
         }
     }

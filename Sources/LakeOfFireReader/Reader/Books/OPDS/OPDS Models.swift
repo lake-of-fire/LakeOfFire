@@ -32,22 +32,22 @@ public class OPDSCatalog: Object, UnownedSyncableObject, ObjectKeyIdentifiable {
         url: String,
         to realm: Realm,
         at timestamp: Date = Date()
-    ) -> OPDSCatalog {
+    ) throws -> OPDSCatalog {
         let catalog = OPDSCatalog()
         catalog.title = title
         catalog.url = url
         realm.add(catalog, update: .modified)
-        catalog.refreshChangeMetadata(
+        try catalog.refreshChangeMetadataThrowing(
             explicitlyModified: true,
             at: timestamp
         )
         return catalog
     }
 
-    public func softDelete(at timestamp: Date = Date()) {
+    public func softDelete(at timestamp: Date = Date()) throws {
         guard !isDeleted else { return }
         isDeleted = true
-        refreshChangeMetadata(
+        try refreshChangeMetadataThrowing(
             explicitlyModified: true,
             at: timestamp
         )

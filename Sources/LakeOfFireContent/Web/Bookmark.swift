@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import CloudKit
 import LakeOfFireCore
 import RealmSwift
 import RealmSwiftGaps
@@ -9,6 +11,49 @@ import BigSyncKit
 // entry point. No observer is installed in normal use.
 enum BookmarkAssociationObservation {
     @TaskLocal static var completed: (@Sendable (Bool) -> Void)? = nil
+}
+
+/// The status cache must distinguish collisions without retaining entire
+/// snippet bodies. Mutations compare the original UTF-8 bytes in the write.
+public struct ReaderBookmarkIdentity: Hashable, Sendable {
+    private let key: String
+    private let address: String?
+    private let bodyDigest: Data?
+
+    public init(_ content: any ReaderContentProtocol) {
+        key = content.compoundKey
+        address = Self.address(forKey: key, url: content.url)
+        bodyDigest = address == nil ? content.html.map { Data(SHA256.hash(data: Data($0.utf8))) } : nil
+    }
+
+    fileprivate static func address(forKey key: String, url: URL?) -> String? {
+        guard let url else { return nil }
+        if url.canUseHTMLForReaderContentKey, makeReaderContentCompoundKey(url: url, html: nil) != key {
+            return nil
+        }
+        return url.absoluteString
+    }
+}
+
+enum ReaderContentIdentityError: LocalizedError, BigSyncInboundSemanticValidationFailure {
+    case conflictingURL
+    case malformedInboundIdentity
+
+    var errorDescription: String? {
+        switch self {
+        case .conflictingURL:
+            "This address shares a storage key with another item. The existing item was left unchanged."
+        case .malformedInboundIdentity:
+            "The synced item is missing a valid address or storage key."
+        }
+    }
+
+    var bigSyncValidationCode: String {
+        switch self {
+        case .conflictingURL: "reader-content-url-collision"
+        case .malformedInboundIdentity: "reader-content-malformed-identity"
+        }
+    }
 }
 
 public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtocol {
@@ -123,11 +168,111 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
                 for historyRecord in HistoryRecord.openedRecords(matching: url, in: realm)
                     .where({ $0.bookmarkID == nil || $0.bookmarkID.in(deletedBookmarkIDs) }) {
                     historyRecord.bookmarkID = targetBookmarkID
-                    historyRecord.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try historyRecord.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }
             completedSuccessfully = true
         }
+    }
+}
+
+extension Bookmark: BigSyncInboundSemanticIdentityValidating {
+    public static func validateInboundSemanticRecord(_ record: CKRecord) throws {
+        _ = try inboundURL(record)
+    }
+
+    public static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
+        let incoming = try inboundURL(record)
+        guard let existingObject else { return }
+        guard let existing = existingObject as? Bookmark,
+              BigSyncRecordIdentity.recordName(for: existing) == record.recordID.recordName else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        let sameURL = existing.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8)
+        if existing is ContentFile || existing is ContentPackageFile {
+            guard sameURL else { throw ReaderContentIdentityError.conflictingURL }
+            return
+        }
+        let key = existing.compoundKey
+        let storedAddress = HistoryRecord.canonicalHistoryURL(for: existing.url)
+        let incomingAddress = HistoryRecord.canonicalHistoryURL(for: incoming)
+        let sameSnippet: Bool
+        if let stored = storedAddress.snippetKey, let received = incomingAddress.snippetKey {
+            sameSnippet = stored.utf8.elementsEqual(received.utf8)
+        } else {
+            sameSnippet = false
+        }
+        if sameURL || storedAddress.absoluteString.utf8.elementsEqual(incomingAddress.absoluteString.utf8)
+            || sameSnippet {
+            // A generated snippet URL can repeat the very same short body
+            // hash as the primary key. Independent snippets can share both.
+            // Editing a snippet in place normally changes its hash while
+            // leaving the URL and primary key unchanged.
+            if storedAddress.canUseHTMLForReaderContentKey, let storedHTML = existing.html,
+               makeReaderContentCompoundKey(url: nil, html: storedHTML) == key {
+                if let body = try inboundHTML(record) {
+                    if !storedHTML.utf8.elementsEqual(body.utf8),
+                       makeReaderContentCompoundKey(url: nil, html: body) == key {
+                        throw ReaderContentIdentityError.conflictingURL
+                    }
+                } else if storedAddress.snippetKey == key || storedAddress.absoluteString == "about:blank" {
+                    throw ReaderContentIdentityError.conflictingURL
+                }
+            }
+            return
+        }
+
+        // Clipboard import can rebind a URL-keyed History row to the snippet
+        // route for its persisted key. The shortened key alone cannot identify
+        // which original route was rebound.
+        let clipboardRebinding = existing is HistoryRecord
+            && ReaderContentLoader.snippetURL(key: key).map { reboundURL in
+                [(storedAddress, incomingAddress), (incomingAddress, storedAddress)].contains { original, rebound in
+                    original.isSnippetURL && rebound.absoluteString.utf8.elementsEqual(reboundURL.absoluteString.utf8)
+                        && makeReaderContentCompoundKey(url: original, html: nil) == key
+                }
+            } == true
+
+        // HTML-keyed bookmarks can come from different snippets of the same
+        // body. Require the full body to match when neither address proves
+        // that relationship. The legacy key is only a shortened hash.
+        let htmlRebinding = (storedAddress.snippetKey != nil || storedAddress.absoluteString == "about:blank")
+            && (incomingAddress.snippetKey != nil || incomingAddress.absoluteString == "about:blank")
+            && ReaderBookmarkIdentity.address(forKey: key, url: existing.url)
+                == ReaderBookmarkIdentity.address(forKey: key, url: incoming)
+        guard clipboardRebinding || htmlRebinding,
+              let storedHTML = existing.html, !storedHTML.isEmpty,
+              let incomingHTML = try inboundHTML(record),
+              storedHTML.utf8.elementsEqual(incomingHTML.utf8) else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
+    }
+
+    private static func inboundURL(_ record: CKRecord) throws -> URL {
+        let prefix = className() + "."
+        let name = record.recordID.recordName
+        // The primary key travels in the record name. Its historical value
+        // may come from a URL, HTML, or an assigned snippet identifier.
+        guard record.recordType == className(), name.hasPrefix(prefix), name.count > prefix.count,
+              let address = record["url"] as? String, !address.isEmpty,
+              let url = URL(string: address), url.readerContentURL != nil,
+              url.absoluteString.utf8.elementsEqual(address.utf8) else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        return url
+    }
+
+    private static func inboundHTML(_ record: CKRecord) throws -> String? {
+        if let legacyHTML = record["htmlContent"] as? String { return legacyHTML }
+        if let data = record["content"] as? Data { return contentToHTML(content: data) }
+        guard let asset = record["content"] as? CKAsset, let fileURL = asset.fileURL else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        } catch {
+            throw BigSyncSemanticAdmissionUnavailable(entityType: record.recordType)
+        }
+        return contentToHTML(content: data)
     }
 }
 
@@ -145,6 +290,25 @@ extension Bookmark: SyncSkippablePropertiesModel {
 }
 
 public extension Bookmark {
+    internal static func existingContent(forKey key: String?, url: URL?, html: String? = nil, in realm: Realm) throws -> Self? {
+        guard let key, let existing = realm.object(ofType: Self.self, forPrimaryKey: key) else {
+            return nil
+        }
+        let address = ReaderBookmarkIdentity.address(forKey: key, url: url)
+        guard ReaderBookmarkIdentity.address(forKey: key, url: existing.url) == address else {
+            throw ReaderContentIdentityError.conflictingURL
+        }
+        if address == nil, Self.self == Bookmark.self || (Self.self == HistoryRecord.self && html != nil) {
+            // Internal snippet URLs can be aliases, or even identical for two
+            // different bodies sharing a legacy short key.
+            guard let html, let storedHTML = existing.html,
+                  storedHTML.utf8.elementsEqual(html.utf8) else {
+                throw ReaderContentIdentityError.conflictingURL
+            }
+        }
+        return existing
+    }
+
     @RealmBackgroundActor
     static func get(forURL url: URL) async throws -> Self? {
         let bookmarkRealm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
@@ -189,7 +353,7 @@ public extension Bookmark {
             guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                 throw RealmBackgroundActorError.realmFileChangedDuringOpen
             }
-            return add(
+            return try add(
                 url: url,
                 title: title,
                 imageUrl: imageUrl,
@@ -238,10 +402,10 @@ public extension Bookmark {
         autoOpenMediaPlayer: Bool = false,
         realm: Realm,
         configure: (Bookmark) -> Void = { _ in }
-    ) -> Bookmark {
+    ) throws -> Bookmark {
         precondition(realm.isInWriteTransaction)
         let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        if let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: pk) {
+        if let bookmark = try Bookmark.existingContent(forKey: pk, url: url, html: html, in: realm) {
             bookmark.title = title
             bookmark.imageUrl = imageUrl
             bookmark.sourceIconURL = sourceIconURL
@@ -265,7 +429,7 @@ public extension Bookmark {
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
             bookmark.isDeleted = false
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         } else {
             let bookmark = Bookmark()
@@ -297,9 +461,12 @@ public extension Bookmark {
             bookmark.isReaderModeAvailable = isReaderModeAvailable
             bookmark.isReaderModeOfferHidden = isReaderModeOfferHidden
             bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            if bookmark.compoundKey != pk {
+                _ = try Bookmark.existingContent(forKey: bookmark.compoundKey, url: bookmark.url, html: bookmark.html, in: realm)
+            }
             realm.add(bookmark, update: .modified)
             configure(bookmark)
-            bookmark.refreshChangeMetadata(explicitlyModified: true)
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
             return bookmark
         }
     }
@@ -325,7 +492,7 @@ public extension Bookmark {
             )
             for record in activeRecords {
                 record.isDeleted = true
-                record.refreshChangeMetadata(
+                try record.refreshChangeMetadataThrowing(
                     explicitlyModified: true,
                     at: date
                 )
