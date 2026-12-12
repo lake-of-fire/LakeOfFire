@@ -776,7 +776,7 @@ extension ReaderFileLibraryBoundaryTests {
     }
 
     func testFreshInventoryCompletesInterruptedNativeDeleteExactlyOnce() async throws {
-        enum Interrupted: Error { case beforeCommit }
+        enum Interrupted: Swift.Error { case beforeCommit }
         try await withFixture { f in
             let payload = f.library.appendingPathComponent("delete.txt")
             try self.write("original bytes", to: payload)
