@@ -1475,16 +1475,24 @@ class View {
             const { inlineMaxHeight, inlineMaxWidth } = this.#sourceMediaLimits.get(el)
             // Leave space for adjacent text on small vertical pages. Covers
             // and full-page artwork keep the entire page.
-            const inlineIllustration = vertical && doc.body.dataset.mnbForcedWritingDirection === 'vertical'
-                && el.closest('figure')
+            const figure = el.closest('figure')
+            const inlineIllustration = figure && vertical && doc.body.dataset.mnbForcedWritingDirection === 'vertical'
                 && !doc.body.classList.contains('reader-is-single-media-element-without-text')
+            // In vertical-rl, float:left places the illustration at inline-start
+            // (the top). Leave enough text below it for a useful line.
+            const wrapIllustration = inlineIllustration && this._column && numericHeight > numericWidth
+                && el.localName === 'img' && el.parentElement === figure
+                && figure.childElementCount === 1 && !hasSubstantiveDirectText(figure)
+            if (figure) figure.toggleAttribute('data-mnb-wrap-illustration', !!wrapIllustration)
             const mediaWidth = inlineIllustration
-                ? Math.min(verticalMaxWidth, numericWidth / 2)
+                ? Math.min(verticalMaxWidth, numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
+            const sourceMaxHeight = inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px'
+                ? inlineMaxHeight : '100%'
+            const verticalMaxHeight = wrapIllustration
+                ? `min(${sourceMaxHeight}, ${horizontalMaxHeight * 0.32}px)` : sourceMaxHeight
             Object.assign(el.style, {
-                maxHeight: vertical
-                    ? (inlineMaxHeight && inlineMaxHeight !== 'none' && inlineMaxHeight !== '0px' ? inlineMaxHeight : '100%')
-                    : `${horizontalMaxHeight}px`,
+                maxHeight: vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`,
                 maxWidth: vertical
                     ? `${mediaWidth}px`
                     : (inlineMaxWidth && inlineMaxWidth !== 'none' && inlineMaxWidth !== '0px' ? inlineMaxWidth : '100%'),
