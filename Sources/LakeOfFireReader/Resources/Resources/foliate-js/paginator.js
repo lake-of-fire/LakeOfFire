@@ -1483,7 +1483,7 @@ class View {
             && !doc.body.classList.contains('reader-is-single-media-element-without-text')
         const columnLength = Math.trunc(this.layout?.columnWidth || 0)
         const illustrationHeight = Math.min(horizontalMaxHeight, columnLength) * 0.32
-        const wrappedImages = new Set()
+        const wrappedImages = new Map()
         const illustrationWidths = new Map()
         // Batch style reads before changing media sizes. Float only simple art
         // followed by ordinary prose. WebKit can mispaginate cleared floats.
@@ -1501,15 +1501,22 @@ class View {
                 // multi-line or complex figures in the publisher's block flow.
                 const caption = img.nextElementSibling
                 let wrapHeight = illustrationHeight
+                let compactCaption = false
                 if (figure.childElementCount !== 1) {
                     if (figure.childElementCount !== 2 || caption?.localName !== 'figcaption'
-                        || caption.querySelector(mediaSelector + ', br')
-                        || getComputedStyle(caption).writingMode !== 'vertical-rl') continue
+                        || caption.querySelector(mediaSelector + ', br')) continue
+                    const style = getComputedStyle(caption)
+                    if (style.writingMode !== 'vertical-rl') continue
+                    const em = parseFloat(style.fontSize)
                     const range = doc.createRange()
                     range.selectNodeContents(caption)
                     const bounds = range.getBoundingClientRect()
                     if (!bounds.height || bounds.height > columnLength * 0.4
-                        || bounds.width > parseFloat(getComputedStyle(caption).fontSize) * 2) continue
+                        || bounds.width > em * 2) continue
+                    // Only tighten captions that fit in two short lines. Keep
+                    // the full measured height for the prose clearance check.
+                    compactCaption = bounds.height <= 11 * em && style.whiteSpace === 'normal'
+                        && img.naturalWidth > img.naturalHeight
                     wrapHeight = Math.max(wrapHeight, bounds.height)
                 }
                 const prose = figure.nextElementSibling
@@ -1531,7 +1538,7 @@ class View {
                 const remaining = available - wrapHeight - parseFloat(art.fontSize)
                     - Math.max(0, indent) - parseFloat(text.paddingTop) - parseFloat(text.paddingBottom)
                 if (remaining >= 11 * advance) {
-                    wrappedImages.add(img)
+                    wrappedImages.set(img, compactCaption ? 'compact-caption' : '')
                 } else {
                     // If a modest reduction leaves two full lines beside
                     // the art, avoid stranding a single line on this page.
@@ -1559,7 +1566,8 @@ class View {
             const figure = el.closest('figure')
             const inlineIllustration = figure && forcedVertical
             const wrapIllustration = wrappedImages.has(el)
-            if (figure) figure.toggleAttribute('data-mnb-wrap-illustration', !!wrapIllustration)
+            if (wrapIllustration) figure.setAttribute('data-mnb-wrap-illustration', wrappedImages.get(el))
+            else figure?.removeAttribute('data-mnb-wrap-illustration')
             const mediaWidth = inlineIllustration
                 ? Math.min(verticalMaxWidth, illustrationWidths.get(el) ?? numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
@@ -1604,7 +1612,20 @@ class View {
                 ancestor = ancestor.parentElement;
             }
         }
-        if (globalThis.manabiVerboseImageLayout === true) {
+        // In vertical multicol a float that is too wide can land on the
+        // next page *after* its following prose. Try a single caption line
+        // first, then let normal block flow preserve the reading order.
+        // Read all geometry together so each fallback costs one layout.
+        if (wrappedImages.size) {
+            const figures = Array.from(wrappedImages.keys(), img => img.parentElement)
+            const displaced = figure => {
+                const first = figure.nextElementSibling.getClientRects()[0]
+                return first && figure.getBoundingClientRect().top > first.top + columnLength / 2
+            }
+            const compact = figures.filter(figure =>
+                figure.getAttribute('data-mnb-wrap-illustration') === 'compact-caption' && displaced(figure))
+            for (const figure of compact) figure.setAttribute('data-mnb-wrap-illustration', 'caption')
+            for (const figure of figures.filter(displaced)) figure.removeAttribute('data-mnb-wrap-illustration')
         }
     }
     #makeExpandSignature() {
