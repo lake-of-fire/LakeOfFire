@@ -299,6 +299,9 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
         let realm = try await Realm.open(configuration: configuration)
         let original = Bookmark()
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        defer { ReaderContentLoader.historyRealmConfiguration = previousHistory }
+        ReaderContentLoader.historyRealmConfiguration = configuration
         original.url = URL(string: prefix + "14fvu6x")!
         original.title = "Original"
         original.compoundKey = ReaderPersistentIdentity.legacy(original.url.absoluteString)
