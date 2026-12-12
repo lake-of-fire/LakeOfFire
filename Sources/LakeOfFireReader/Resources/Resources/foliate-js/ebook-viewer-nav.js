@@ -571,9 +571,14 @@ export class NavigationHUD {
             ? this.currentLocationDescriptor ?? session.originDescriptor
             : finalDescriptor ?? this.currentLocationDescriptor);
         const releaseValue = typeof releaseFraction === 'number' ? releaseFraction : (comparisonDescriptor?.fraction ?? null);
-        const releaseMoved = typeof releaseValue === 'number'
-            && typeof session.originFraction === 'number'
-            && Math.abs(releaseValue - session.originFraction) > FRACTION_EPSILON;
+        // A fixed page's completion is also the start of the next page.
+        // A confirmed destination distinguishes that jump from a stationary scrub.
+        const hasPageAnchors = Number.isInteger(session.originDescriptor?.sectionIndex)
+            && Number.isInteger(finalDescriptor?.sectionIndex);
+        const releaseMoved = hasPageAnchors
+            ? !this._isSameDescriptor(session.originDescriptor, finalDescriptor)
+            : typeof releaseValue === 'number' && typeof session.originFraction === 'number'
+                && Math.abs(releaseValue - session.originFraction) > FRACTION_EPSILON;
         if (!cancel && session.originDescriptor && releaseMoved) {
             this.pendingScrubCommit = {
                 origin: this._cloneDescriptor(session.originDescriptor),
@@ -583,7 +588,7 @@ export class NavigationHUD {
         } else {
             this.pendingScrubCommit = null;
         }
-        const releaseDescriptor = cancel ? null : this._descriptorFromFraction(releaseValue) || comparisonDescriptor;
+        const releaseDescriptor = cancel ? null : comparisonDescriptor ?? this._descriptorFromFraction(releaseValue);
         if (this.pendingScrubCommit && releaseDescriptor) {
             const pushedNow = this._maybeCommitPendingScrub({
                 reason: 'scrub-finalize',
@@ -1444,6 +1449,9 @@ export class NavigationHUD {
                     : (typeof this.lastSectionIndexSeen === 'number'
                         ? Math.max(0, Math.round(this.lastSectionIndexSeen))
                         : null)));
+        // Fixed-layout sections are single pages. Keep that page anchor when
+        // scrub and jump history omit the CFI, since completion can name the next page.
+        const fixedPage = renderer?.localName === 'foliate-fxl' && sectionIndex != null;
         const rendererSnapshotCurrent = this.rendererTextPage;
         const rendererSnapshotTotal = typeof this.rendererPageSnapshot?.total === 'number'
             ? Math.max(1, Math.round(this.rendererPageSnapshot.total))
@@ -1466,8 +1474,8 @@ export class NavigationHUD {
             cfi: detail.cfi ?? null,
             fraction,
             sectionIndex,
-            localSectionIndex,
-            rendererTotal: rendererSnapshotTotal,
+            localSectionIndex: fixedPage ? 0 : localSectionIndex,
+            rendererTotal: fixedPage ? 1 : rendererSnapshotTotal,
             pageItemKey: detail.pageItem ? ensurePageKey(detail.pageItem) : null,
             pageLabel: typeof detail.pageItem?.label === 'string' ? detail.pageItem.label : null,
             location,
