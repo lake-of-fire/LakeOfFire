@@ -98,7 +98,8 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page.evaluate("loadLastPosition({})")
         return page
 
-    def open_fixed_layout_svg(self, name, markup, *, init_script=''):
+    def open_fixed_layout_svg(self, name, markup, *, init_script='',
+                              geometry='width="600" height="800" viewBox="0 0 600 800"'):
         output = BytesIO()
         with zipfile.ZipFile(BytesIO(shell.make_epub())) as source, zipfile.ZipFile(output, 'w') as archive:
             for entry in source.infolist():
@@ -109,8 +110,8 @@ class InitialDisplayGeometryTests(unittest.TestCase):
                         '<itemref idref="two"/>', '').replace('</metadata>',
                         '<meta property="rendition:layout">pre-paginated</meta></metadata>').encode()
                 archive.writestr(entry, data)
-            archive.writestr('OPS/opening.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="600" '
-                'height="800" viewBox="0 0 600 800"><title>Description</title>'
+            archive.writestr('OPS/opening.svg', f'<svg xmlns="http://www.w3.org/2000/svg" {geometry}>'
+                '<title>Description</title>'
                 + markup + '</svg>')
         path = f'/fixtures/fixed-opening-{name}.epub'
         self.server.epub_fixtures = getattr(self.server, 'epub_fixtures', {})
@@ -125,6 +126,42 @@ class InitialDisplayGeometryTests(unittest.TestCase):
         page.evaluate('loadLastPosition({cfi:reader.view.book.sections[0].cfi, stateSettleTimeoutMs:1500})')
         wait_for_reader(page, 'reader.initialDisplaySettled && !document.body.classList.contains("loading")')
         return page
+
+    def test_fixed_layout_svg_keeps_bottom_corner_visible_after_rotation(self):
+        for name, geometry, width, height in [
+            ('absolute', 'width="1200" height="800"', 1200, 800),
+            ('scaled', 'width="1200px" height="800px" viewBox="0 0 600 400"', 600, 400),
+            ('css', 'width="2400" height="1600" style="width:1200px;height:800px" viewBox="0 0 600 400"', 600, 400),
+            ('css-relative', 'width="2400" height="1600" style="width:100%;height:100%" viewBox="0 0 1200 800"', 1200, 800),
+            ('width-only', 'width="1200" viewBox="0 0 600 400"', 600, 400),
+            ('height-only', 'height="800" viewBox="0 0 600 400"', 600, 400),
+            ('relative', 'width="100%" height="100%" viewBox="0 0 1200 800"', 1200, 800),
+        ]:
+            with self.subTest(name=name):
+                page = self.open_fixed_layout_svg(name,
+                    f'<rect id="corner" x="{width - 50}" y="{height - 50}" width="45" height="45"/>',
+                    geometry=geometry)
+                for landscape in [False, True]:
+                    if landscape:
+                        page.set_viewport_size({'width': 844, 'height': 390})
+                        wait_for_reader(page, 'reader.view.renderer.clientWidth > reader.view.renderer.clientHeight')
+                    bounds = page.evaluate("""async () => {
+                        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+                        const renderer = reader.view.renderer
+                        const {doc, iframe} = renderer.getContents()[0]
+                        const corner = doc.getElementById('corner').getBoundingClientRect()
+                        const frame = iframe.getBoundingClientRect()
+                        const viewport = renderer.getBoundingClientRect()
+                        return [doc.defaultView.innerWidth, doc.defaultView.innerHeight,
+                            corner.right, corner.bottom, frame.width, frame.height, viewport.width, viewport.height]
+                    }""")
+                    w, h, right, bottom, frame_w, frame_h, available_w, available_h = bounds
+                    self.assertEqual((w, h), (1200, 800))
+                    self.assertTrue(w - 12 <= right <= w and h - 12 <= bottom <= h)
+                    self.assertGreater(frame_w, 0)
+                    self.assertAlmostEqual(frame_w / frame_h, 1.5, places=2)
+                    self.assertLessEqual(frame_w, available_w + 1)
+                    self.assertLessEqual(frame_h, available_h + 1)
 
     def test_fixed_layout_svg_spine_with_visible_cdata_releases_cover(self):
         page = self.open_fixed_layout_svg('cdata', '<text x="25" y="40"><![CDATA[Opening text.]]></text>')
