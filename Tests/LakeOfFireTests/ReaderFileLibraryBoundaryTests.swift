@@ -115,6 +115,104 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try Data(text.utf8).write(to: destination)
     }
 
+    func testCatalogKeepsVerifiedLocalBookWhenCloudConnects() async throws {
+        try await withFixture { fixture in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            let controller = DownloadController(session: session)
+            let source = fixture.root.appendingPathComponent("catalog.br")
+            try self.write("verbatim catalog payload", to: source)
+
+            @MainActor
+            func resolve() async throws -> Downloadable {
+                let result = try await fixture.manager.downloadable(
+                    url: source, name: "Book", mediaType: "application/epub+zip", downloadController: controller
+                )
+                let download = try XCTUnwrap(result)
+                XCTAssertEqual(download.url, source)
+                XCTAssertEqual(download.localDestination.lastPathComponent, "catalog.br.epub")
+                XCTAssertFalse(download.executionConfigurationSignature.decompressesBrotli)
+                return download
+            }
+
+            let local = try await resolve()
+            try self.write("unverified local bytes", to: local.localDestination)
+            let cloudRoot = fixture.root.appendingPathComponent("cloud", isDirectory: true)
+            fixture.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
+            let cloud = try await resolve()
+            XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
+            XCTAssertNotEqual(local.id, cloud.id)
+
+            controller.activeDownloads.insert(local)
+            let transferringLocally = try await resolve()
+            XCTAssertTrue(transferringLocally === local)
+            controller.activeDownloads.remove(local)
+
+            local.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: local)
+            let restored = try await resolve()
+            XCTAssertEqual(restored.id, local.id)
+            let ready = await ReaderFileManager.isDownloadReadyForImport(restored)
+            XCTAssertTrue(ready)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cloud.localDestination.path))
+
+            try self.write("partial cloud bytes", to: cloud.localDestination)
+            let partial = try await resolve()
+            XCTAssertEqual(partial.id, local.id)
+
+            controller.activeDownloads.insert(cloud)
+            let transferringToCloud = try await resolve()
+            XCTAssertTrue(transferringToCloud === cloud)
+            controller.activeDownloads.remove(cloud)
+
+            cloud.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: cloud)
+            let preferred = try await resolve()
+            XCTAssertEqual(preferred.id, cloud.id)
+
+            cloud.isFailed = true
+            let afterFailedUpdate = try await resolve()
+            XCTAssertEqual(afterFailedUpdate.id, local.id)
+        }
+    }
+
+    func testCatalogRejectsEscapingCloudSlotUnlessVerifiedLocalBookCanOpen() async throws {
+        try await withFixture { fixture in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            let controller = DownloadController(session: session)
+            let source = fixture.root.appendingPathComponent("catalog.epub")
+            try self.write("catalog payload", to: source)
+            @MainActor
+            func resolve() async throws -> Downloadable {
+                let result = try await fixture.manager.downloadable(
+                    url: source, name: "Book", downloadController: controller
+                )
+                return try XCTUnwrap(result)
+            }
+
+            let local = try await resolve()
+            let cloudRoot = fixture.root.appendingPathComponent("cloud", isDirectory: true)
+            fixture.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
+            let cloud = try await resolve()
+            XCTAssertNotEqual(local.id, cloud.id)
+            let cloudSlot = cloud.localDestination.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: cloudSlot.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try FileManager.default.createSymbolicLink(at: cloudSlot, withDestinationURL: fixture.root)
+            do {
+                _ = try await resolve()
+                XCTFail("An unsafe cloud slot must fail when there is no installed local book")
+            } catch ReaderFileManagerError.invalidFileURL {}
+
+            local.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: local)
+            let selected = try await resolve()
+            XCTAssertEqual(selected.id, local.id)
+        }
+    }
+
     func testDeclaredEPUBDownloadsRouteAsBooksAndKeepSignedResourceIdentity() async throws {
         try await withFixture { f in
             ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in

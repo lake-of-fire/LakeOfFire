@@ -2261,7 +2261,10 @@ public extension ReaderFileManager {
     // Downloadables
     
     @MainActor
-    func downloadable(url: URL, name: String, mediaType: String? = nil) async throws -> Downloadable? {
+    func downloadable(
+        url: URL, name: String, mediaType: String? = nil,
+        downloadController: DownloadController = .shared
+    ) async throws -> Downloadable? {
         let selection = try metadataRefreshSelection(realmConfiguration: resolvedHistoryRealmConfiguration)
         guard let drive = ((selection.cloudDrive?.isConnected ?? false)
             ? selection.cloudDrive : nil) ?? selection.localDrive else { return nil }
@@ -2283,15 +2286,56 @@ public extension ReaderFileManager {
             .appending(ReaderFileStoragePaths.downloadsDirectory)
             .appending(digest)
             .appending(filename)
-        try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
-        let targetURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
-        
-        return Downloadable(
-            url: url,
-            name: name,
-            localDestination: targetURL,
-            transferPolicy: ReaderFileStoragePaths.isDeclaredEPUB(mediaType) ? .verbatim : .inferFromSourceURL
-        )
+
+        func descriptor(on drive: CloudDrive) throws -> Downloadable {
+            try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
+            return Downloadable(
+                url: url,
+                name: name,
+                localDestination: try targetFilePath.fileURL(forRoot: drive.rootDirectory),
+                transferPolicy: ReaderFileStoragePaths.isDeclaredEPUB(mediaType) ? .verbatim : .inferFromSourceURL
+            )
+        }
+
+        guard let localDrive = selection.localDrive, localDrive !== drive, localDrive.isConnected,
+              let local = try? descriptor(on: localDrive) else { return try descriptor(on: drive) }
+
+        // An invalid cloud slot must neither hide a verified local book nor
+        // silently redirect a new download to a different drive.
+        let cloudResult = Result { try descriptor(on: drive) }
+        let cloud = try? cloudResult.get()
+
+        // Rows observe the transfer itself. Keep its progress and failure state
+        // only when it belongs to this request with the same decoding policy.
+        @MainActor
+        func current(_ candidate: Downloadable) -> Downloadable {
+            guard let registered = downloadController.downloadable(for: candidate.id),
+                  registered.url.absoluteString == candidate.url.absoluteString,
+                  registered.executionConfigurationSignature == candidate.executionConfigurationSignature
+            else { return candidate }
+            return registered
+        }
+
+        @MainActor
+        func activeTransfer() -> Downloadable? {
+            for candidate in [cloud, local].compactMap({ $0 }) {
+                let download = current(candidate)
+                if downloadController.isDownloading(download) || download.isActive { return download }
+            }
+            return nil
+        }
+
+        // Transfers can begin while the download actor verifies either copy.
+        if let active = activeTransfer() { return active }
+        let localReady = await Self.isDownloadReadyForImport(current(local))
+        try validateMetadataRefreshSelection(selection)
+        if let active = activeTransfer() { return active }
+        guard localReady else { return current(try cloudResult.get()) }
+        guard let cloud else { return current(local) }
+
+        let cloudReady = await Self.isDownloadReadyForImport(current(cloud))
+        try validateMetadataRefreshSelection(selection)
+        return activeTransfer() ?? current(cloudReady ? cloud : local)
     }
 }
 
