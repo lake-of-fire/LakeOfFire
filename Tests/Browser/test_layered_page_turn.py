@@ -1693,6 +1693,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             page.evaluate('d => setEbookViewerWritingDirection(d)', direction)
             if direction != 'vertical':
                 self.assertEqual(page.evaluate("getComputedStyle(originalDocument.querySelector('figure')).float"), 'none')
+                self.assertEqual(page.evaluate("getComputedStyle(originalDocument.querySelector('figcaption')).maxHeight"), 'none')
                 continue
             page.evaluate("""() => {
                 const doc = originalDocument
@@ -1702,6 +1703,11 @@ class LayeredPageTurnTests(unittest.TestCase):
                 if (!caption.width || !image.width || caption.right > image.left + 1 ||
                     caption.left + frame.left < 0 || image.right + frame.left > innerWidth ||
                     figure.bottom + frame.top > innerHeight / 2) throw Error('Caption or art out of place')
+                const textSize = parseFloat(getComputedStyle(doc.querySelector('figure + p')).fontSize)
+                const captionSize = parseFloat(getComputedStyle(doc.querySelector('figcaption')).fontSize)
+                if (captionSize >= textSize || caption.height > image.height + 2 * textSize
+                    || Math.abs(image.top + image.bottom - caption.top - caption.bottom) > 4)
+                    throw Error('Caption leaves an empty column below the illustration')
                 const range = doc.createRange()
                 range.selectNodeContents(doc.querySelector('figure + p'))
                 const below = [...range.getClientRects()].filter(r => r.left < figure.right && r.right > figure.left
@@ -1709,6 +1715,54 @@ class LayeredPageTurnTests(unittest.TestCase):
                 if (!below.length || below.some(r => r.top < Math.max(image.bottom, caption.bottom) + 8))
                     throw Error('Text missing or overlapping caption')
             }""")
+
+        page.set_viewport_size({'width': 834, 'height': 1112})
+        wait_for_reader(page, """(() => {
+            const doc = originalDocument
+            const image = doc.querySelector('figure img').getBoundingClientRect()
+            const caption = doc.querySelector('figcaption').getBoundingClientRect()
+            return image.height > caption.height &&
+                Math.abs(image.top + image.bottom - caption.top - caption.bottom) < 4
+        })()""")
+
+    def test_caption_ruby_does_not_push_art_past_the_following_paragraph(self):
+        def chapter(name):
+            art = ('<figure class="mnb-media-wrapper"><img alt="湖" src="data:image/svg+xml,'
+                   '%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%27720%27%20height=%27360%27%3E%3C/svg%3E"/>'
+                   '<figcaption><m-c><m-s><m-m><ruby>朝<rt>あさ</rt></ruby>の<ruby>光<rt>ひかり</rt></ruby></m-m>に'
+                   '<m-m><ruby>浮<rt>う</rt></ruby>かぶ</m-m><m-m><ruby>白<rt>しろ</rt></ruby>い</m-m>'
+                   '<m-m><ruby>帆<rt>ほ</rt></ruby></m-m></m-s></m-c></figcaption></figure>')
+            # Leave room for one caption column, but not a second ruby lane.
+            lead = '<p style="width:90px">桃を一つ、カバンに入れた。まだ空が白み始めたばかりのころ、私は宿を出て湖へ向かった。</p>'
+            prose = '<p>向こう岸から白い帆の舟が一隻、朝の光を受けながらゆっくりと近づいてくる。</p>'
+            return (shell.prepared_chapter(name).replace('</p>', '</p></div>')
+                    .replace('<p>', '<div id="reader-content">' + lead + art + prose * 8 + '<p>'))
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 20})
+        theme = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
+        page.set_viewport_size({'width': 375, 'height': 812})
+        page.evaluate("""async css => {
+            const doc = originalDocument
+            const style = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style')
+            style.textContent = css
+            doc.head.append(style)
+            doc.body.classList.add('readability-mode')
+            await doc.querySelector('img').decode()
+            await setEbookViewerWritingDirection('vertical')
+            const figure = doc.querySelector('figure')
+            const prose = figure.nextElementSibling
+            const first = doc.createRange()
+            first.setStart(prose.firstChild, 0)
+            first.setEnd(prose.firstChild, 1)
+            const image = figure.querySelector('img').getBoundingClientRect()
+            const caption = figure.querySelector('figcaption').getBoundingClientRect()
+            const frame = doc.defaultView.frameElement.getBoundingClientRect()
+            if (image.bottom + frame.top > innerHeight || caption.bottom + frame.top > innerHeight
+                || first.getBoundingClientRect().top < image.top - innerHeight / 2)
+                throw Error('Illustration paginated after the prose it precedes')
+        }""")
 
     def test_vertical_illustration_avoids_short_lines_and_publisher_layouts(self):
         def chapter(name):
