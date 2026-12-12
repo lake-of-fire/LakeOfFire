@@ -924,6 +924,109 @@ test('goTo emits goToFailed when section load rejects after dispatching goTo', a
     }
 })
 
+async function paginatorEndcapFixture(t, loadBeginning) {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    document.createRange = makeLayoutDocument().createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            node.contentDocument = makeLayoutDocument()
+            Object.defineProperty(node, 'src', {
+                set() { setImmediate(() => node.dispatchEvent(new Event('load'))) },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    t.after(() => {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    })
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.open({ dir: 'ltr', sections: [
+        { id: 'beginning.xhtml', linear: 'yes', load: loadBeginning, unload() {} },
+        { id: 'middle.xhtml', linear: 'yes', load: async () => 'middle-document', unload() {} },
+        { id: 'last.xhtml', linear: 'yes', load: async () => 'last-document', unload() {} },
+    ] })
+    assert.equal(await paginator.goTo({ index: 2, anchor: 0 }), true)
+    const events = []
+    const endcap = paginator.bookEndcap = {
+        visible: true,
+        leave() {
+            if (!this.visible) return false
+            this.visible = false
+            events.push(['leave', paginator.displayedIndex])
+            this.onLeave?.()
+            return true
+        },
+    }
+    paginator.addEventListener('relocate', ({ detail }) => {
+        events.push(['relocate', detail.index, detail.relocationID, endcap.visible])
+    })
+    return { paginator, endcap, events }
+}
+
+test('paginator keeps the endcap on failed Book Action navigation and leaves on committed retry', async t => {
+    let attempts = 0
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => {
+        if (++attempts === 1) throw new Error('beginning load failed')
+        return 'beginning-document'
+    })
+    const target = { index: 0, anchor: 0, bookAction: true }
+    await assert.rejects(paginator.goTo(target, { relocationID: 'failed' }), /beginning load failed/)
+    assert.equal(endcap.visible, true)
+    assert.equal(paginator.displayedIndex, 2)
+    await paginator.scrollToAnchor(0, false)
+    assert.deepEqual(events, [], 'A layout reanchor behind the endcap cannot retire the retry')
+
+    assert.equal(await paginator.goTo(target, { relocationID: 'retry' }), true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 0, 'retry', false]])
+
+    // A same-section retry also needs a receipt for its already-committed frame.
+    endcap.visible = true
+    events.length = 0
+    assert.equal(await paginator.goTo(target, { relocationID: 'same-section' }), true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 0, 'same-section', false]])
+})
+
+test('paginator lets ordinary navigation supersede a Book Action staging behind the endcap', async t => {
+    let beginLoad
+    let finishLoad
+    const loadStarted = new Promise(resolve => { beginLoad = resolve })
+    const source = new Promise(resolve => { finishLoad = resolve })
+    t.after(() => finishLoad('late-beginning-document'))
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, () => {
+        beginLoad()
+        return source
+    })
+    const pending = paginator.goTo({ index: 0, anchor: 0, bookAction: true }, { relocationID: 'old' })
+    await loadStarted
+    assert.equal(endcap.visible, true)
+    const successor = paginator.goTo({ index: 1, anchor: 0 }, { relocationID: 'user' })
+    assert.equal((await pending).reason, 'rendererNavigationSuperseded')
+    assert.equal(await successor, true)
+    finishLoad('late-beginning-document')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(events, [['leave', 2], ['relocate', 1, 'user', false]])
+    assert.equal(paginator.displayedIndex, 1)
+})
+
+test('paginator rechecks ownership when leaving the endcap reenters navigation', async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    let successor
+    endcap.onLeave = () => {
+        successor = paginator.goTo({ index: 1, anchor: 0 }, { relocationID: 'user' })
+    }
+    const result = await paginator.goTo({ index: 0, anchor: 0, bookAction: true }, { relocationID: 'old' })
+    assert.equal(result.reason, 'rendererNavigationSuperseded')
+    assert.equal(await successor, true)
+    assert.deepEqual(events, [['leave', 0], ['relocate', 1, 'user', false]])
+})
+
 test('beginSnapshotPeek and endSnapshotPeek silence scroll/relocate and restore exact offsets and chrome', async () => {
     const originalCreateElement = document.createElement
     const originalCreateRange = document.createRange

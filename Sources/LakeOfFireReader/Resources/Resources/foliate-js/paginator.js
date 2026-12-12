@@ -2469,7 +2469,8 @@ export class Paginator extends HTMLElement {
 
         // Continuously fire relocate during scroll
         this.#liveScrollListener = debounce(async () => {
-            if (this.#destroyed || this.#snapshotPeekActive || !this.#view || this.#view.isLoading) return;
+            if (this.#destroyed || this.#snapshotPeekActive || this.bookEndcap?.visible
+                || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
                 const index = this.#index;
                 let fraction = 0;
@@ -2480,6 +2481,7 @@ export class Paginator extends HTMLElement {
                     const { page, pages } = metrics;
                     fraction = (page - 1) / (pages - 2);
                 }
+                if (this.bookEndcap?.visible) return
                 // Don't include all details, just enough for the slider
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
@@ -2709,9 +2711,7 @@ export class Paginator extends HTMLElement {
                 this.#pendingProvisionalRelocation = null
                 return detail
             },
-            publishRelocation: detail => {
-                this.dispatchEvent(new CustomEvent('relocate', { detail }))
-            },
+            publishRelocation: detail => this.#publishRelocation(detail),
         })
     }
     #unloadViewDocument(view, reason = 'paginator.view.unload') {
@@ -2735,7 +2735,14 @@ export class Paginator extends HTMLElement {
         }))
         return true
     }
-    #publishRelocation(detail) {
+    #publishRelocation(detail, navigationOwner = null) {
+        const endcap = this.bookEndcap
+        if (endcap?.visible) {
+            // The hidden publication can reanchor behind the endcap. Only
+            // the Book Action's own scroll can supply its destination receipt.
+            if (navigationOwner?.endcap === endcap) navigationOwner.endcapRelocation = detail
+            return false
+        }
         const state = this.#view ? this.#viewDocumentDetails.get(this.#view) : null
         if (state && state.committed !== true) {
             this.#pendingProvisionalRelocation = {
@@ -5389,9 +5396,10 @@ export class Paginator extends HTMLElement {
         }
         // Layout-driven reanchoring can run while a section request is loading.
         // Only navigation-scoped scroll work may publish that request's receipt.
-        const relocationID = typeof requireCurrent === 'function'
-            ? (this.#directNavigationOwner?.relocationID ?? null)
+        const navigationOwner = typeof requireCurrent === 'function'
+            ? this.#directNavigationOwner
             : null
+        const relocationID = navigationOwner?.relocationID ?? null
         if (
             typeof relocationID === 'string'
             && relocationID.length > 0
@@ -5434,7 +5442,7 @@ export class Paginator extends HTMLElement {
                     ...visibleRangeDiagnostics,
                 }));
                 requireCurrent?.()
-                this.#publishRelocation(detail)
+                this.#publishRelocation(detail, navigationOwner)
                 requireCurrent?.()
                 return
             }
@@ -5484,7 +5492,7 @@ export class Paginator extends HTMLElement {
         }
         requireCurrent?.()
         this.#lastRelocateDispatchSignature = relocateSignature
-        this.#publishRelocation(detail)
+        this.#publishRelocation(detail, navigationOwner)
         requireCurrent?.()
     }
     #logicalDirectionForSwipeDelta(dx, input = 'touch') {
@@ -6040,6 +6048,17 @@ export class Paginator extends HTMLElement {
         visibleCommitCompleted = true
         this.#commitViewDocument(this.#view, requireCurrent)
         requireCurrent()
+        const endcap = navigationOwner?.endcap
+        if (endcap) {
+            if (this.bookEndcap !== endcap) throw new PaginatorDirectNavigationCancelled()
+            endcap.leave({ restoreFocus: false })
+            requireCurrent()
+            if (this.bookEndcap?.visible) throw new PaginatorDirectNavigationCancelled()
+            if (navigationOwner.endcapRelocation) {
+                this.#publishRelocation(navigationOwner.endcapRelocation)
+                requireCurrent()
+            }
+        }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.didDisplay.dispatch', {
             index,
             anchorKind: displayAnchorKind,
@@ -6450,6 +6469,8 @@ export class Paginator extends HTMLElement {
             id: ++this.#directNavigationSequence,
             lifecycleGeneration: this.#lifecycleGeneration,
             relocationID,
+            endcap: null,
+            endcapRelocation: null,
             predecessorSettled: previousOwner?.settled ?? Promise.resolve(),
             settled,
             resolveSettled,
@@ -6564,7 +6585,9 @@ export class Paginator extends HTMLElement {
             if (!Number.isInteger(resolved?.index) || !this.#canGoToIndex(resolved.index)) {
                 return false
             }
-            this.bookEndcap?.leave({ restoreFocus: false })
+            if (resolved.bookAction === true) {
+                if (this.bookEndcap?.visible) owner.endcap = this.bookEndcap
+            } else this.bookEndcap?.leave({ restoreFocus: false })
             return await this.#goTo(resolved, owner)
         } catch (error) {
             if (error instanceof PaginatorDirectNavigationCancelled) {
