@@ -1,4 +1,5 @@
 import Foundation
+@_exported import LakeOfFireShareSupport
 import struct LakeKit.AccountSessionAccess
 import struct LakeKit.AccountSessionSnapshot
 import LakeOfFireCore
