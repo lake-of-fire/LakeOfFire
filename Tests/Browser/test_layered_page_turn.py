@@ -1442,6 +1442,48 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertTrue(page.evaluate('commitResult'))
         self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
 
+    def test_japanese_spacing_and_publisher_tate_chu_yoko(self):
+        def chapter(name):
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title><style>
+                    .tcy {{ -webkit-text-combine: horizontal; text-combine-upright: all }}
+                    .tight {{ text-autospace: no-autospace }}
+                </style></head>
+                <body data-is-ebook="true" style="font-family:Hiragino Sans">
+                <p>第<span class="tcy">12</span>回</p>
+                <p id="normal">春AI春</p><p class="tight">春AI春</p>
+                <p style="break-before:column">次のページ</p></body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 20})
+        for direction in ['horizontal', 'vertical', 'horizontal']:
+            page.evaluate('mode => setEbookViewerWritingDirection(mode)', direction)
+            self.prepare(page)
+            page.evaluate("""async vertical => {
+                turn.update(.5)
+                await new Promise(requestAnimationFrame)
+                const sheet = paginatorRoots.get(paginator).querySelector('.mnb-slide-sheet iframe')
+                for (const doc of [originalDocument, sheet.contentDocument]) {
+                    const pair = doc.querySelector('.tcy')
+                    const em = parseFloat(getComputedStyle(pair).fontSize)
+                    if (pair.textContent !== '12' || pair.childElementCount !== 0 ||
+                        (vertical && Math.abs(pair.getBoundingClientRect().height - em) > 1))
+                        throw Error('Publisher tate-chu-yoko was altered')
+                    if (!CSS.supports('text-autospace: normal')) continue
+                    const advance = selector => {
+                        const r = doc.createRange()
+                        r.selectNodeContents(doc.querySelector(selector))
+                        return r.getBoundingClientRect()[vertical ? 'height' : 'width']
+                    }
+                    const extra = advance('#normal') - advance('.tight')
+                    if (Math.abs(extra - (vertical ? 0 : em / 4)) > .25)
+                        throw Error('Incorrect mixed-script spacing ' + extra)
+                }
+                await turn.cancel()
+            }""", direction == 'vertical')
+
+
     def test_book_writing_direction_reflows_pages_and_restores_each_chapter(self):
         def chapter(name):
             # Native processing can give a chapter both a direction hint and

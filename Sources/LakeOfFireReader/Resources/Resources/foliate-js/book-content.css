@@ -11,6 +11,19 @@ body:lang(ja),
     word-break: normal;
     overflow-wrap: normal;
 }
+/* Supply a horizontal Japanese default at the root so a publisher can
+   opt out anywhere, including on html or body. Follow the live direction. */
+:where(html:lang(ja):has(> body[data-mnb-foliate-writing-direction="horizontal"])) {
+    text-autospace: normal;
+}
+/* WebKit can carry horizontal spacing into 縦中横 after a direction
+   switch. Keep the publisher's spacing in passages using 電書連 styles. */
+:where(body:lang(ja)[data-mnb-foliate-writing-direction="horizontal"]) :where(
+    :is(p, li, dd, dt, h1, h2, h3, h4, h5, h6):has(.tcy, .upright, .upright-1),
+    pre, code, kbd, samp, rt, [lang]:not(:lang(ja))
+) {
+    text-autospace: no-autospace;
+}
 @supports not (text-spacing-trim: normal) {
     mnb-kern:empty {
         margin-inline-end: -.5em;
@@ -125,50 +138,20 @@ body.reader-vertical-writing [data-mnb-display-token="1"] {
 body.reader-vertical-writing .mnb-tate-upright {
     text-orientation: upright !important;
 }
-body.reader-vertical-writing .mnb-tate-upright-digit {
-    display: inline-block;
-    inline-size: 1em;
-    max-inline-size: 1em;
-    text-align: center;
-    line-height: 1;
-    font-feature-settings: "halt" 1, "vhal" 1;
-    font-variant-numeric: lining-nums proportional-nums;
-    direction: ltr;
-    unicode-bidi: isolate;
+/* JLREQ §3.2.3. Keep runs inline so vertical flow sets the advance and
+   reading order. Only a digit pair shares a single cell (縦中横). */
+body.reader-vertical-writing .mnb-tate-upright-digit-pair {
+    -webkit-text-combine: horizontal;
+    text-combine-upright: all;
 }
 body.reader-vertical-writing .mnb-tate-upright-latin,
 body.reader-vertical-writing .mnb-tate-upright-stacked-number {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    white-space: nowrap;
-    inline-size: 1em;
-    max-inline-size: 1em;
-    direction: ltr;
-    unicode-bidi: isolate;
-    overflow: clip;
-}
-body.reader-vertical-writing .mnb-tate-upright-stacked-number {
-    letter-spacing: -0.02em;
-    font-feature-settings: "halt" 1, "vhal" 1;
-    font-variant-numeric: lining-nums proportional-nums;
-}
-body.reader-vertical-writing .mnb-tate-upright-char {
-    display: inline-block;
-    inline-size: 1em;
-    max-inline-size: 1em;
-    text-align: center;
-    line-height: 0.94;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
 }
 body.reader-vertical-writing .mnb-tate-sideways-latin {
-    display: inline-block;
-    writing-mode: horizontal-tb !important;
-    text-orientation: mixed !important;
-    direction: ltr;
-    unicode-bidi: isolate;
-    transform-origin: center center;
-    white-space: nowrap;
+    text-orientation: mixed;
+    overflow-wrap: anywhere;
 }
 @property --word-tracking-unknown-highlight-nav-conditional {
     syntax: '<color>';
