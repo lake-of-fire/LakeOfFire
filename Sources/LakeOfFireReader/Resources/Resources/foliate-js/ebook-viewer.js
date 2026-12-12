@@ -6754,6 +6754,17 @@ class Reader {
     completionAction = null;
     completionActionBusy = false;
     lastPercentValue = null;
+    #percentJumpPending = false;
+    #percentJumpDraft = null;
+    #syncPercentJump() {
+        const input = $('#percent-jump-input');
+        const button = $('#percent-jump-button');
+        if (!input || !button) return;
+        if (!this.#percentJumpDraft) input.value = this.lastPercentValue ?? '';
+        const value = input.valueAsNumber;
+        button.disabled = this.#percentJumpPending || !Number.isFinite(value)
+            || value < 0 || value > 100 || value === this.lastPercentValue;
+    }
     articleReadingProgress = normalizeArticleReadingProgress();
     pageTrackingStates = [];
     pageTrackingBusyStateIDs = new Set();
@@ -6833,6 +6844,8 @@ class Reader {
     }
     closeSideBar() {
         if (this.#closed) return false
+        this.#percentJumpDraft = null;
+        this.#syncPercentJump();
         clearTimeout(this.#sidebarCloseHandle)
         const lifecycleGeneration = this.#lifecycleGeneration
         $('#dimming-overlay').classList.remove('show')
@@ -6953,11 +6966,9 @@ class Reader {
         if (!this.view) {
             return false;
         }
-        const numericPercent = Number(percent);
+        const numericPercent = readerJumpNumber(percent);
+        if (numericPercent == null) return false;
         const clampedPercent = Math.max(0, Math.min(100, numericPercent));
-        if (!Number.isFinite(clampedPercent)) {
-            return false;
-        }
         const fraction = clampedPercent / 100;
         return await this.#performExplicitRelocateNavigation(
             'goToPercent',
@@ -6975,17 +6986,16 @@ class Reader {
         if (!this.view) {
             return false;
         }
-        const numericLocationNumber = Number(locationNumber);
+        const numericLocationNumber = readerJumpNumber(locationNumber);
+        if (numericLocationNumber == null) return false;
         const locationTotalHint = this.navHUD?.getLocationTotalHint?.()
             ?? this.navHUD?.currentLocationDescriptor?.locationTotalHint
             ?? this.navHUD?.lastPrimaryLabelDiagnostics?.locationTotal
             ?? null;
-        if (!Number.isFinite(numericLocationNumber)) {
-            return false;
-        }
-        const maxLocationNumber = typeof locationTotalHint === 'number' && locationTotalHint > 0
-            ? Math.max(1, Math.round(locationTotalHint))
-            : Math.max(1, Math.round(numericLocationNumber));
+        const hasTotal = Number.isFinite(locationTotalHint) && locationTotalHint > 0;
+        // Using the requested location as the total would always jump to 100%.
+        if (!hasTotal && Math.round(numericLocationNumber) > 1) return false;
+        const maxLocationNumber = hasTotal ? Math.max(1, Math.round(locationTotalHint)) : 1;
         const clampedLocationNumber = Math.max(1, Math.min(maxLocationNumber, Math.round(numericLocationNumber)));
         const fraction = maxLocationNumber > 1
             ? (clampedLocationNumber - 1) / (maxLocationNumber - 1)
@@ -11774,21 +11784,28 @@ class Reader {
         }
 
         // Percent jump input/button wiring
-        const percentInput = document.getElementById('percent-jump-input');
-        const percentButton = document.getElementById('percent-jump-button');
-
+        const percentInput = $('#percent-jump-input');
+        const percentButton = $('#percent-jump-button');
+        this.#syncPercentJump();
         this.#listen(percentInput, 'input', () => {
-            const value = parseFloat(percentInput.value);
-            const valid = !isNaN(value) && value >= 0 && value <= 100 && value !== this.lastPercentValue;
-            percentButton.disabled = !valid;
+            this.#percentJumpDraft = { value: percentInput.valueAsNumber };
+            this.#syncPercentJump();
         });
 
-        this.#listen(percentButton, 'click', () => {
-            const value = parseFloat(percentInput.value);
-            if (!isNaN(value) && value >= 0 && value <= 100) {
-                this.lastPercentValue = value;
-                percentButton.disabled = true;
-                this.goToPercent(value, 'sidebar-percent-jump-button');
+        this.#listen(percentButton, 'click', async () => {
+            const draft = this.#percentJumpDraft;
+            if (this.#closed || !draft || percentButton.disabled || this.#percentJumpPending) return;
+            this.#percentJumpPending = true;
+            percentButton.disabled = true;
+            try {
+                const accepted = await this.goToPercent(draft.value, 'sidebar-percent-jump-button');
+                // Keep refused requests retryable and never discard a newer edit.
+                if (accepted && this.#percentJumpDraft === draft) this.#percentJumpDraft = null;
+            } catch (error) {
+                console.error(error);
+            } finally {
+                this.#percentJumpPending = false;
+                if (!this.#closed) this.#syncPercentJump();
             }
         });
 
@@ -15155,16 +15172,9 @@ class Reader {
         await this.updateNavButtons({ relocateSequence });
         if (!isCurrentRelocate()) return;
 
-        // Keep percent-jump input in sync with scroll
-        const percentInput = document.getElementById('percent-jump-input');
-        const percentButton = document.getElementById('percent-jump-button');
-        if (percentInput && percentButton) {
-            if (Number.isFinite(effectiveFraction)) {
-                const pct = Math.round(effectiveFraction * 100);
-                percentInput.value = pct;
-                this.lastPercentValue = pct;
-                percentButton.disabled = true;
-            }
+        if (Number.isFinite(effectiveFraction)) {
+            this.lastPercentValue = Math.round(effectiveFraction * 100);
+            this.#syncPercentJump();
         }
         this.#postNativeSlideStateReady(`relocate:${reason ?? 'unknown'}`);
     }
@@ -16693,26 +16703,31 @@ window.manabiGetReaderGoToSheetSnapshot = async () => {
 }
 
 window.manabiScheduleReaderPageGoTo = (pageNumber) => {
+    if (readerJumpNumber(pageNumber) == null) return;
     markRestorePositionSaveUserInput('bridge.scheduleReaderPageGoTo');
     globalThis.reader?.scheduleGoToPageNumber?.(pageNumber);
 }
 
 window.manabiGoToReaderPage = async (pageNumber) => {
+    if (readerJumpNumber(pageNumber) == null) return false;
     markRestorePositionSaveUserInput('bridge.goToReaderPage');
     return await globalThis.reader?.goToPageNumber?.(pageNumber, 'window.manabiGoToReaderPage');
 }
 
 window.manabiScheduleReaderLocationGoTo = (locationNumber) => {
+    if (readerJumpNumber(locationNumber) == null) return;
     markRestorePositionSaveUserInput('bridge.scheduleReaderLocationGoTo');
     globalThis.reader?.scheduleGoToPageNumber?.(locationNumber);
 }
 
 window.manabiGoToReaderLocation = async (locationNumber) => {
+    if (readerJumpNumber(locationNumber) == null) return false;
     markRestorePositionSaveUserInput('bridge.goToReaderLocation');
     return await globalThis.reader?.goToLocationNumber?.(locationNumber, 'window.manabiGoToReaderLocation');
 }
 
 window.manabiGoToReaderPercent = async (percent) => {
+    if (readerJumpNumber(percent) == null) return false;
     markRestorePositionSaveUserInput('bridge.goToReaderPercent');
     return await globalThis.reader?.goToPercent?.(percent, 'window.manabiGoToReaderPercent');
 }
@@ -16724,6 +16739,13 @@ window.manabiGoToReaderHref = async (href) => {
 
 const readerProgressScrubDocuments = new WeakMap();
 
+// Preserve numeric strings, but don't let Number(null) or Number('')
+// turn missing input into a jump to the start of the book.
+function readerJumpNumber(value) {
+    if (typeof value === 'string' && value.trim()) value = Number(value);
+    return Number.isFinite(value) ? value : null;
+}
+
 const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
     if ((session?.ownerID ?? null) !== ownerID) return false;
     if (!session) return true;
@@ -16732,6 +16754,7 @@ const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
 };
 
 window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null) => {
+    if (readerJumpNumber(fraction) == null) return false;
     const reader = globalThis.reader;
     const session = reader?.navHUD?.scrubSession ?? null;
     if (!reader || (session?.ownerID ?? null) !== ownerID) return false;
@@ -16788,10 +16811,11 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
     const view = scrubReader?.view;
     if ((session?.ownerID ?? null) !== ownerID) return false;
     if (session && !readerProgressScrubOwnerMatches(scrubReader, session, ownerID)) return false;
+    const numericFraction = readerJumpNumber(fraction);
+    if (numericFraction == null) cancel = true;
     markRestorePositionSaveUserInput(cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit');
     scrubReader?.scheduleGoToFraction?.cancel?.();
-    const numericFraction = Number(fraction);
-    const clampedFraction = Number.isFinite(numericFraction)
+    const clampedFraction = numericFraction != null
         ? Math.max(0, Math.min(1, numericFraction))
         : null;
     const finalDescriptor = clampedFraction != null
@@ -16848,8 +16872,8 @@ window.manabiTriggerReaderRelocateJump = async (direction) => {
 }
 
 window.manabiScheduleReaderPercentGoTo = (percent) => {
-    const numericPercent = Number(percent);
-    if (!Number.isFinite(numericPercent)) {
+    const numericPercent = readerJumpNumber(percent);
+    if (numericPercent == null) {
         return;
     }
     markRestorePositionSaveUserInput('bridge.scheduleReaderPercentGoTo');
