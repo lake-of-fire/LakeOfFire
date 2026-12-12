@@ -544,8 +544,14 @@ for (const {
         assert.equal(await layout.goTo({ index: 0 }), true)
         assert.equal(await layout.next(), true)
         assert.equal(layout.currentIndex, 1)
-        const destination = layout.getContents().find(content => content.index === 1)
-        assert.equal(destination?.element.style.display, 'block')
+        const [destination] = layout.getContents()
+        assert.deepEqual(layout.getContents().map(content => content.index), [1])
+        assert.equal(destination.element.style.display, 'block')
+        const slots = destination.element.parentElement.children
+        assert.equal(slots.length, 2)
+        const blank = slots[trailingSide === 'right' ? 0 : 1]
+        assert.equal(blank.children.length, 0)
+        assert.equal(blank.style.display, 'none')
         assert.equal(await layout.next(), false)
         assert.equal(await layout.prev(), true)
         assert.equal(layout.currentIndex, 0)
