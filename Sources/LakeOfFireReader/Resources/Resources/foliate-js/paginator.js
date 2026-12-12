@@ -5443,7 +5443,9 @@ export class Paginator extends HTMLElement {
                         verticalRTL: this.#verticalRTL,
                         rtl: this.#rtl,
                         dir: this.getAttribute('dir'),
+                        topVertical: this.#top.classList.contains('vertical'),
                         verticalPaginated: this.#top.classList.contains('mnb-vertical-paginated'),
+                        renderSize: this.#lastRenderContainerSize,
                         topMargin: this.#topMargin,
                         bottomMargin: this.#bottomMargin,
                         typography: this.#lastTypographyRenderSignature,
@@ -5794,14 +5796,16 @@ export class Paginator extends HTMLElement {
                     this.#topMargin = previousLayout.topMargin
                     this.#bottomMargin = previousLayout.bottomMargin
                     this.#lastTypographyRenderSignature = previousLayout.typography
-                    this.#top.classList.toggle('vertical', previousLayout.vertical)
+                    this.#lastRenderContainerSize = previousLayout.renderSize
+                    this.#top.classList.toggle('vertical', previousLayout.topVertical)
                     this.#top.classList.toggle('mnb-vertical-paginated', previousLayout.verticalPaginated)
                     if (previousLayout.dir == null) this.removeAttribute('dir')
                     else this.setAttribute('dir', previousLayout.dir)
+                    this.#cachedSizes = this.#cachedVerticalPaginatedSizes = null
+                    this.#sizesPromise = this.#viewSizePromise = null
                     this.#container.scrollLeft = previousLayout.left
                     this.#container.scrollTop = previousLayout.top
-                    this.#cachedSizes = this.#cachedVerticalPaginatedSizes = this.#cachedStart = null
-                    this.#sizesPromise = this.#viewSizePromise = null
+                    this.#cachedStart = null
                     this.#invalidateVisibleRangeCache()
                 }
                 if (
