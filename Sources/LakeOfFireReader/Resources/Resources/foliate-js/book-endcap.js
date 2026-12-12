@@ -101,6 +101,9 @@ export class BookEndcap {
         const visit = this.#visibility
         if (!visit.visible) return false
         const departure = this.#visibility = { visible: false, restoration: visit }
+        // Native finish checks belong to the departing location. A committed
+        // JavaScript action and its recovery still belong to the book.
+        this.#externalBusy = false
         const isCurrent = () => this.#visibility === departure
         // Retire visibility, retaining the baseline only during restoration.
         // Reentry inherits it in a distinct visit; old effects then stop.
@@ -131,7 +134,7 @@ export class BookEndcap {
     }
 
     setExternalBusy(busy, message = null) {
-        if (this.#destroyed) return
+        if (this.#destroyed || !this.#visibility.visible || (busy !== true && !this.#externalBusy)) return
         this.#externalBusy = busy === true
         if (message !== undefined) {
             this.#message = typeof message === 'string' && message ? message : null

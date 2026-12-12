@@ -12073,9 +12073,6 @@ class Reader {
                     documentStartedAtMs: readerDocumentStartedAtMs(),
                 });
                 this.closeSideBar();
-                if (isOnEndcap) {
-                    this.bookEndcap?.hide?.();
-                }
                 if (isOnEndcap || (resolvedLocation && resolvedLocation !== currentLocation)) {
                     runWithNavigationIntent({
                         source: 'toc-chapter-action',
