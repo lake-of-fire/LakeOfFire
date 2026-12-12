@@ -7181,6 +7181,9 @@ export class Paginator extends HTMLElement {
     get hasNativeSlideBridge() {
         return this.#nativeSlideBridge() !== null
     }
+    reportNativeSlideTouchTarget(target) {
+        this.#nativeSlideBridge()?.postMessage?.({ action: 'touchTarget', ...target })
+    }
     get currentSlideTopTranslateX() {
         return this.#currentSlideTopTranslateX
     }

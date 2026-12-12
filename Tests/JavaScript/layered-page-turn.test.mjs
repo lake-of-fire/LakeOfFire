@@ -78,10 +78,11 @@ function fixture({ reduced = false, deferred = false } = {}) {
     }
     function pointer(type, x, y = 0, extra = {}, surface = renderer) {
         const event = new Event(type, { cancelable: true })
-        const { timeStamp, ...rest } = extra
+        const { timeStamp, isTrusted, ...rest } = extra
         Object.assign(event, { pointerId: 1, pointerType: 'touch', button: 0, isPrimary: true,
             clientX: x, clientY: y, ...rest })
         if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', { value: timeStamp })
+        if (isTrusted !== undefined) Object.defineProperty(event, 'isTrusted', { value: isTrusted })
         env.document.dispatchEvent(event) // Model the document's capture phase.
         surface.dispatchEvent(event)
         return event
@@ -2280,18 +2281,18 @@ test('stale clearDeferredSwipe with earlier maxTouchStartEpochMs does not suppre
         return turn
     }
 
-    // Touch #1 starts at epoch 1_000_000, ends, and Touch #2 starts at epoch 1_000_300.
+    // Touch #1 starts at epoch 1_000_000, ends, and Touch #2 starts at epoch 1_000_060.
     const touch1Epoch = fakeEpochMs
     pointer('pointerdown', 700, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 0 })
     pointer('pointerup', 620, 200, { pointerId: 1, pointerType: 'touch', timeStamp: 10 })
 
-    fakeEpochMs = touch1Epoch + 300
-    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 300 })
+    fakeEpochMs = touch1Epoch + 60
+    pointer('pointerdown', 700, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 60 })
 
     // Late async IPC from Touch #1 carries Touch #1's start epoch; it MUST NOT suppress Touch #2.
     controller.clearDeferredSwipe({ suppressActivePointer: true, maxTouchStartEpochMs: touch1Epoch })
     assert.notEqual(controller.pointer?.suppressedByNativeChain, true)
-    pointer('pointermove', 600, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 320 })
+    pointer('pointermove', 600, 200, { pointerId: 2, pointerType: 'touch', timeStamp: 80 })
     assert.equal(controller.pointer?.claimed, true)
     assert.equal(preparedTurns.length, 1)
     controller.cancel()
@@ -2497,5 +2498,69 @@ test('stale suppressedByNativeChain pointer after dropped pointerup does not blo
     assert.equal(wheelEvent.defaultPrevented, true)
     assert.equal(controller.pointer, undefined)
     assert.equal(preparedTurns.length, 2)
+    controller.destroy()
+})
+
+
+test('native touch eligibility comes from the trusted iframe target and authored horizontal scroll range', () => {
+    const { controller, renderer, doc, env, pointer, commitDocument, makeDocument } = fixture()
+    const targets = []
+    renderer.hasNativeSlideBridge = true
+    renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+    env.performance.timeOrigin = 1_000
+    doc.defaultView = { getComputedStyle: computedStyle, performance: { timeOrigin: 2_000 } }
+    const scroller = {
+        nodeType: 1,
+        ownerDocument: doc,
+        scrollWidth: 800,
+        clientWidth: 400,
+        scrollLeft: 200,
+        style: { overflowX: 'auto', overscrollBehaviorX: 'auto' },
+    }
+    const input = (type, timeStamp, path = [scroller, doc], extra = {}) => pointer(type, 500, 100, {
+        timeStamp, isTrusted: true, composedPath: () => path, ...extra,
+    }, doc)
+
+    // A nested scroller well inside its range owns both swipe directions.
+    input('pointerdown', 50)
+    input('pointerup', 60)
+    assert.deepEqual(targets, [])
+
+    // An uncontained edge allows a swipe away from the available scroll range.
+    scroller.scrollLeft = 0
+    input('pointerdown', 70)
+    assert.deepEqual(targets, [{ startEpochMs: 2_070, x: 500, y: 100, allowLeft: false, allowRight: true }])
+    input('pointercancel', 90)
+    assert.deepEqual(targets.at(-1), { startEpochMs: 2_070, x: 500, y: 100, allowLeft: false, allowRight: false })
+
+    scroller.style.overscrollBehaviorX = 'contain'
+    input('pointerdown', 100)
+    input('pointerup', 110)
+    input('pointerdown', 120, [doc], { isTrusted: false })
+    input('pointerup', 130)
+    assert.equal(targets.length, 2)
+
+    // Plain chapter content permits both directions. Rebinding revokes the old target.
+    input('pointerdown', 140, [doc])
+    assert.deepEqual(targets.at(-1), { startEpochMs: 2_140, x: 500, y: 100, allowLeft: true, allowRight: true })
+    commitDocument(makeDocument())
+    assert.deepEqual(targets.at(-1), { startEpochMs: 2_140, x: 500, y: 100, allowLeft: false, allowRight: false })
+    controller.destroy()
+})
+
+test('a deferred flick reversed at release yields to the authored nested scroller', () => {
+    const { controller, renderer, doc, pointer } = fixture()
+    renderer.navigationInFlight = true
+    doc.defaultView = { getComputedStyle: computedStyle }
+    const scroller = {
+        nodeType: 1, ownerDocument: doc,
+        scrollWidth: 800, clientWidth: 400, scrollLeft: 0,
+        style: { overflowX: 'auto' },
+    }
+    pointer('pointerdown', 500, 100, { timeStamp: 0, composedPath: () => [scroller, doc] }, doc)
+    pointer('pointermove', 550, 100, { timeStamp: 16 }, doc)
+    assert.equal(controller.pointer?.deferredCommit, true)
+    pointer('pointerup', 440, 100, { timeStamp: 32 }, doc)
+    assert.equal(controller.queuedDeferredFlickDirection, null)
     controller.destroy()
 })

@@ -335,7 +335,7 @@ export class LayeredPageTurnController {
                 if (event.type === 'pointerup') {
                     this.#maybeQueueDeferredFlick(this.pointer, event)
                 }
-                this.releasePointer()
+                this.releasePointer(event.type === 'pointercancel')
             }
         }
         for (const type of ['pointerup', 'pointercancel']) {
@@ -364,10 +364,25 @@ export class LayeredPageTurnController {
         // A pointer can be cancelled between event delivery and capture.
         try { target.setPointerCapture?.(pointerId) } catch (_error) {}
     }
-    releasePointer() {
+    #reportNativeTouchTarget(pointer, event) {
+        if (pointer.type !== 'touch' || !event.isTrusted || !this.renderer.hasNativeSlideBridge) return
+        const { scrollPath, surface, startEpochMs, x, y } = pointer
+        const allowLeft = !scrollPath || !nestedScrollOwnsInput(scrollPath, surface, 1, 0)
+        const allowRight = !scrollPath || !nestedScrollOwnsInput(scrollPath, surface, -1, 0)
+        if (!allowLeft && !allowRight) return
+        pointer.nativeTouchTarget = { startEpochMs, x, y }
+        this.renderer.reportNativeSlideTouchTarget({ ...pointer.nativeTouchTarget, allowLeft, allowRight })
+    }
+    #revokeNativeTouchTarget(pointer) {
+        if (!pointer?.nativeTouchTarget || pointer.suppressedByNativeChain) return
+        this.renderer.reportNativeSlideTouchTarget({ ...pointer.nativeTouchTarget, allowLeft: false, allowRight: false })
+        pointer.nativeTouchTarget = undefined
+    }
+    releasePointer(cancelTouchTarget = false) {
         const pointer = this.pointer
         // Clear ownership first: releasing capture can deliver a loss event.
         this.pointer = undefined
+        if (cancelTouchTarget) this.#revokeNativeTouchTarget(pointer)
         pointer?.awaitDragRelease?.()
         try {
             if (pointer?.target?.hasPointerCapture?.(pointer.id)) {
@@ -441,7 +456,7 @@ export class LayeredPageTurnController {
         // Respect the chapter's pan even when a page turn is settling.
         if (pointer.scrollPath && nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy)) {
             pointer.deferredCommit = false
-            this.pointer = undefined
+            this.releasePointer(true)
             return false
         }
         const blockedByCommit = this.committing
@@ -453,7 +468,7 @@ export class LayeredPageTurnController {
         if (blockedByCommit || blockedByNativeCommitSettle) {
             if (Math.abs(dy) >= Math.abs(dx) || this.selected()) {
                 pointer.deferredCommit = false
-                this.pointer = undefined
+                this.releasePointer(true)
                 return false
             }
             if (blockedByNativeCommitSettle) {
@@ -473,7 +488,7 @@ export class LayeredPageTurnController {
         }
         if (timeStamp - pointer.time > MAX_TOUCH_CLAIM_DELAY_MS || Math.abs(dy) >= Math.abs(dx) || this.selected()) {
             pointer.deferredCommit = false
-            this.pointer = undefined
+            this.releasePointer(true)
             return false
         }
         // A fresh tap must still be able to activate its page control. Only
@@ -518,7 +533,7 @@ export class LayeredPageTurnController {
         this.documentEvents = new AbortController()
         if (previousDoc && previousDoc !== doc && this.pointer?.surface === previousDoc) {
             if (this.pointer.claimed) this.cancel()
-            else this.releasePointer()
+            else this.releasePointer(true)
         }
         this.boundDocument = doc
         if (doc) {
@@ -568,13 +583,16 @@ export class LayeredPageTurnController {
             this.queuedDeferredFlickDirection = null
             this.queuedDeferredFlickIsTouch = false
             this.queuedDeferredFlickStartEpochMs = null
-            const startEpochMs = typeof this.env.Date?.now === 'function' ? this.env.Date.now() : Date.now()
+            const eventWindow = event.view ?? event.target?.ownerDocument?.defaultView ?? target.defaultView ?? this.env
+            const eventEpochMs = eventWindow.performance?.timeOrigin + event.timeStamp
+            const startEpochMs = Number.isFinite(eventEpochMs) ? eventEpochMs : (this.env.Date ?? Date).now()
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp, startEpochMs,
                 claimed: false, deferredCommit: false, frameRectNeedsRefresh: startedDuringTransition,
                 lastPoint: null, lastTime: null,
                 target: event.target, type: event.pointerType, surface: target,
                 frame, frameLeft0, frameTop0,
                 scrollPath: event.pointerType === 'touch' && target.nodeType === 9 ? event.composedPath() : null }
+            this.#reportNativeTouchTarget(this.pointer, event)
         }, { signal })
         target.addEventListener('pointermove', event => {
             const pointer = this.pointer
@@ -622,14 +640,14 @@ export class LayeredPageTurnController {
                 return
             }
             if (!pointer.claimed && pointer.deferredCommit && (this.committing || this.settlingCommit)) {
-                this.releasePointer()
+                this.releasePointer(true)
                 return
             }
             // When the native iOS passive touch tracker owns an active touch slide,
             // it drives movement and cancellation directly from UIKit touchesCancelled.
             if (pointer.type === 'touch' && pointer.claimed && this.prepared?.nativeManaged === true) {
                 if (event.type === 'lostpointercapture') return
-                this.releasePointer()
+                this.releasePointer(true)
                 this.settle(false, 0, { __fromTouch: true, __forceNativeFinish: true })
                 return
             }
@@ -669,6 +687,8 @@ export class LayeredPageTurnController {
         }, { signal, passive: false })
         const clearTouch = event => {
             if (event.touches.length === 0) touchIdentifier = undefined
+            if (event.type === 'touchcancel' && this.pointer?.surface === target)
+                this.#revokeNativeTouchTarget(this.pointer)
         }
         target.addEventListener('touchend', clearTouch, { signal, passive: true })
         target.addEventListener('touchcancel', clearTouch, { signal, passive: true })
@@ -802,7 +822,8 @@ export class LayeredPageTurnController {
         const endPoint = this.point(event, pointer)
         const dx = endPoint.x - pointer.x
         const dy = endPoint.y - pointer.y
-        if (Math.abs(dx) >= 20 && Math.abs(dx) > Math.abs(dy)) {
+        if (Math.abs(dx) >= 20 && Math.abs(dx) > Math.abs(dy)
+            && (!pointer.scrollPath || !nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy))) {
             const reading = this.renderer.pageTurnDirection
             const signed = (reading === 'rtl' ? 1 : -1) * dx
             this.queuedDeferredFlickDirection = signed < 0 ? -1 : 1
@@ -1014,7 +1035,7 @@ export class LayeredPageTurnController {
             || !Number.isFinite(maxTouchStartEpochMs)
             || this.queuedDeferredFlickStartEpochMs == null
             || !Number.isFinite(this.queuedDeferredFlickStartEpochMs)
-            || this.queuedDeferredFlickStartEpochMs <= maxTouchStartEpochMs + 120
+            || this.queuedDeferredFlickStartEpochMs <= maxTouchStartEpochMs
         if (shouldClearQueuedFlick) {
             this.queuedDeferredFlickDirection = null
             this.queuedDeferredFlickIsTouch = false
@@ -1025,7 +1046,7 @@ export class LayeredPageTurnController {
         if (typeof maxTouchStartEpochMs === 'number'
             && Number.isFinite(maxTouchStartEpochMs)
             && Number.isFinite(pointer.startEpochMs)
-            && pointer.startEpochMs > maxTouchStartEpochMs + 120) {
+            && pointer.startEpochMs > maxTouchStartEpochMs) {
             return
         }
         const canSuppressTouchPointer = suppressActivePointer && pointer.type === 'touch'
@@ -1065,7 +1086,7 @@ export class LayeredPageTurnController {
         this.pending = null
         this.progress = 0
     }
-    cancel() { this.releasePointer(); this.resetTurn() }
+    cancel() { this.releasePointer(true); this.resetTurn() }
     destroy() {
         this.cancel()
         this.lifetime.abort()
