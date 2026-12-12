@@ -1549,7 +1549,20 @@ class LayeredPageTurnTests(unittest.TestCase):
 
         self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
         self.addCleanup(self.server.epub_fixtures.clear)
-        page = self.open_reader(presentation={'writingDirection': 'vertical', 'readerFontSize': 20})
+        page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 20})
+        # Reader injects a second media-wrapper reset into processed chapters.
+        theme = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
+        if theme.is_file():
+            page.evaluate("""css => {
+                const doc = originalDocument
+                const style = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style')
+                style.textContent = css
+                doc.head.append(style)
+                doc.body.classList.add('readability-mode')
+                doc.body.dataset.isEbook = 'true'
+            }""", theme.read_text())
+        page.evaluate('setEbookViewerWritingDirection("vertical")')
+        self.assertEqual(page.evaluate("getComputedStyle(originalDocument.querySelector('figure')).breakInside"), 'avoid')
         page.evaluate('paginator.next()')
         page.evaluate("""async () => {
             const doc = originalDocument
