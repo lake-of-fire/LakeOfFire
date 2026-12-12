@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import LakeOfFireContent
 import LakeOfFireCore
@@ -62,6 +63,36 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
             }
             try status.refreshChangeMetadataThrowing(explicitlyModified: true)
             return status
+        }
+    }
+}
+
+extension MediaStatus: BigSyncInboundSemanticIdentityValidating {
+    private static func inboundURL(_ record: CKRecord) throws -> URL {
+        let prefix = className() + "."
+        let name = record.recordID.recordName
+        guard record.recordType == className(), name.hasPrefix(prefix),
+              let raw = record["url"] as? String, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              !["http", "https"].contains(scheme) || url.host?.isEmpty == false,
+              url.absoluteString.utf8.elementsEqual(raw.utf8),
+              ReaderPersistentIdentity.matchesURL(String(name.dropFirst(prefix.count)), url) else {
+            throw ReaderContentIdentityError.malformedInboundIdentity
+        }
+        return url
+    }
+
+    public static func validateInboundSemanticRecord(_ record: CKRecord) throws {
+        _ = try inboundURL(record)
+    }
+
+    public static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
+        let incoming = try inboundURL(record)
+        guard let existingObject else { return }
+        guard let status = existingObject as? MediaStatus,
+              BigSyncRecordIdentity.recordName(for: status) == record.recordID.recordName,
+              status.url.absoluteString.utf8.elementsEqual(incoming.absoluteString.utf8) else {
+            throw ReaderContentIdentityError.conflictingURL
         }
     }
 }

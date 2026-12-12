@@ -34,6 +34,30 @@ final class ReaderContentAuthorityTests: XCTestCase {
         }
     }
 
+    func testLegacyMediaCollisionCannotReplaceOrDeleteAnotherURL() throws {
+        let status = MediaStatus()
+        status.url = try XCTUnwrap(URL(string: "https://example.com/articles/14fvu6x"))
+        status.compoundKey = ReaderPersistentIdentity.legacy(status.url.absoluteString)
+        let other = "https://example.com/articles/1ufqmqw"
+        XCTAssertEqual(status.compoundKey, ReaderPersistentIdentity.legacy(other))
+        let name = try XCTUnwrap(BigSyncRecordIdentity.recordName(for: status))
+        let record = CKRecord(recordType: MediaStatus.className(), recordID: .init(recordName: name))
+        record["url"] = other as CKRecordValue
+        XCTAssertNoThrow(try MediaStatus.validateInboundSemanticRecord(record))
+        for deleted in [false, true] {
+            record["isDeleted"] = deleted as CKRecordValue
+            XCTAssertThrowsError(try MediaStatus.validateInboundSemanticReplacement(record, existingObject: status)) {
+                XCTAssertEqual(($0 as? BigSyncInboundSemanticValidationFailure)?.bigSyncValidationCode,
+                               "reader-content-url-collision")
+            }
+        }
+        record["url"] = status.url.absoluteString as CKRecordValue
+        record["providerMediaID"] = "new-provider-id" as CKRecordValue
+        XCTAssertNoThrow(try MediaStatus.validateInboundSemanticReplacement(record, existingObject: status))
+        record["url"] = nil
+        XCTAssertThrowsError(try MediaStatus.validateInboundSemanticRecord(record))
+    }
+
     func testInboundURLRequiresAValidWireAddressForNewRows() throws {
         let bookmark = Bookmark()
         bookmark.url = try XCTUnwrap(URL(string: "https://example.com/article"))
