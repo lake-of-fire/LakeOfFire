@@ -429,3 +429,55 @@ for (const [text, query, locales, sensitivity] of [
         assert.deepEqual(matches([text], query, { locales, sensitivity }), [])
     })
 }
+
+for (const [text, query] of [['スーパー', 'すーぱー'], ['すーぱー', 'スーパー']]) {
+    test('Japanese whole words can have different kana segment counts: ' + text, () => {
+        const options = { locales: 'ja', granularity: 'word', sensitivity: 'base' }
+        assert.deepEqual(matches(['😀' + text.slice(0, 2), text.slice(2) + '。'], query, options), [{
+            range: { startIndex: 0, startOffset: 2, endIndex: 1, endOffset: 2 },
+            excerpt: { pre: '😀', match: text, post: '。' },
+        }])
+    })
+}
+
+test('whole-word kana matches stay ordered and unique and exclude longer words', () => {
+    const options = { locales: 'ja', granularity: 'word', sensitivity: 'base' }
+    const results = matches(['スーパー すーぱー スーパーマーケット'], 'すーぱー', options)
+    assert.deepEqual(results.map(x => x.excerpt.match), ['スーパー', 'すーぱー'])
+})
+
+test('search excerpts trim at grapheme boundaries on both sides of a match', () => {
+    const padding = 'あ'.repeat(49)
+    for (const grapheme of ['🐈', 'か\u3099', '👩‍💻']) {
+        const text = grapheme + padding + '猫' + padding + grapheme
+        assert.deepEqual(matches([text], '猫')[0].excerpt,
+            { pre: '…' + padding, match: '猫', post: padding + '…' })
+    }
+})
+
+test('search excerpts only add ellipses when context was omitted', () => {
+    const padding = 'あ'.repeat(50)
+    assert.deepEqual(matches([padding + '猫' + padding], '猫')[0].excerpt,
+        { pre: padding, match: '猫', post: padding })
+})
+
+test('search without Intl.Segmenter retains source spans through locale casing', () => {
+    const Segmenter = Intl.Segmenter
+    try {
+        Intl.Segmenter = undefined
+        const options = { locales: 'en', sensitivity: 'accent' }
+        assert.deepEqual(matches(['İ猫犬'], '猫', options)[0].excerpt,
+            { pre: 'İ', match: '猫', post: '犬' })
+        assert.deepEqual(matches(['İ', '猫'], '猫', options)[0].range,
+            { startIndex: 1, startOffset: 0, endIndex: 1, endOffset: 1 })
+        assert.deepEqual(matches(['I', '\u0307猫'], 'i', { ...options, locales: 'tr' })[0].range,
+            { startIndex: 0, startOffset: 0, endIndex: 1, endOffset: 1 })
+        const padding = 'あ'.repeat(49)
+        const text = '長い前文🐈' + padding + '猫' + padding + 'か\u3099後文'
+        assert.deepEqual(matches([text], '猫', options)[0].excerpt,
+            { pre: '…' + padding, match: '猫', post: padding + '…' })
+        assert.deepEqual(matches(['Cat'], 'cat', { sensitivity: 'case' }), [])
+    } finally {
+        Intl.Segmenter = Segmenter
+    }
+})

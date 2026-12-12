@@ -5,7 +5,34 @@ const CONTEXT_LENGTH = 50
 
 const normalizeWhitespace = str => str.replace(/\s+/g, ' ')
 
-const makeExcerpt = (strs, { startIndex, startOffset, endIndex, endOffset }) => {
+// Older engines lack word segmentation. Keep the original UTF-16 span of
+// each code point and its combining marks even there: lowercasing a whole
+// chapter can change its length and invalidate every subsequent DOM offset.
+const fallbackGraphemes = {
+    *segment(text) {
+        for (const { 0: segment, index } of text.matchAll(/\P{Mark}\p{Mark}*|\p{Mark}+/gu))
+            yield { segment, index }
+    },
+}
+
+const segmentAt = (segments, offset) => {
+    if (segments.containing) return segments.containing(offset)
+    for (const part of segments)
+        if (part.index + part.segment.length > offset) return part
+}
+
+const clipContext = (text, suffix, graphemes) => {
+    if (text.length <= CONTEXT_LENGTH) return text
+    // The fallback walks forward. One extra code unit exposes any split
+    // surrogate pair or combining sequence at the start of the suffix.
+    if (suffix && graphemes === fallbackGraphemes) text = text.slice(-CONTEXT_LENGTH - 1)
+    let cut = suffix ? text.length - CONTEXT_LENGTH : CONTEXT_LENGTH
+    const { index, segment } = segmentAt(graphemes.segment(text), cut)
+    if (index < cut) cut = suffix ? index + segment.length : index
+    return suffix ? '…' + text.slice(cut) : text.slice(0, cut) + '…'
+}
+
+const makeExcerpt = (strs, { startIndex, startOffset, endIndex, endOffset }, graphemes) => {
     const start = strs[startIndex]
     const end = strs[endIndex]
     const match = startIndex === endIndex
@@ -15,46 +42,9 @@ const makeExcerpt = (strs, { startIndex, startOffset, endIndex, endOffset }) => 
             + end.slice(0, endOffset)
     const trimmedStart = normalizeWhitespace(start.slice(0, startOffset)).trimStart()
     const trimmedEnd = normalizeWhitespace(end.slice(endOffset)).trimEnd()
-    const ellipsisPre = trimmedStart.length < CONTEXT_LENGTH ? '' : '…'
-    const ellipsisPost = trimmedEnd.length < CONTEXT_LENGTH ? '' : '…'
-    const pre = `${ellipsisPre}${trimmedStart.slice(-CONTEXT_LENGTH)}`
-    const post = `${trimmedEnd.slice(0, CONTEXT_LENGTH)}${ellipsisPost}`
+    const pre = clipContext(trimmedStart, true, graphemes)
+    const post = clipContext(trimmedEnd, false, graphemes)
     return { pre, match, post }
-}
-
-const simpleSearch = function* (strs, query, options = {}) {
-    if (!query.length) return
-    const { locales = 'en', sensitivity } = options
-    const matchCase = sensitivity === 'variant'
-    const haystack = strs.join('')
-    const lowerHaystack = matchCase ? haystack : haystack.toLocaleLowerCase(locales)
-    const needle = matchCase ? query : query.toLocaleLowerCase(locales)
-    const needleLength = needle.length
-    let index = -1
-    let strIndex = 0
-    let sum = 0
-    do {
-        index = lowerHaystack.indexOf(needle, index + 1)
-        if (index > -1) {
-            while (sum + strs[strIndex].length <= index) {
-                sum += strs[strIndex++].length
-            }
-            const startIndex = strIndex
-            const startOffset = index - sum
-            const end = index + needleLength
-            // End offsets are exclusive. Keep their cursor separate so a hit
-            // at a node boundary stays in that node and overlapping matches
-            // can still start before this match's final node.
-            let endIndex = startIndex
-            let endSum = sum
-            while (endSum + strs[endIndex].length < end) {
-                endSum += strs[endIndex++].length
-            }
-            const endOffset = end - endSum
-            const range = { startIndex, startOffset, endIndex, endOffset }
-            yield { range, excerpt: makeExcerpt(strs, range) }
-        }
-    } while (index > -1)
 }
 
 // Every comparison unit keeps the complete original grapheme span. This
@@ -84,11 +74,12 @@ const mapSearchText = (text, segmenter, transform, collapseWhitespace = false) =
 const normalizeSearchSegment = segment => !/[^\p{Format}]/u.test(segment)
     ? '' : /^\s+$/u.test(segment) ? ' ' : segment
 
-const segmentedCandidates = function* (text, query, segments, queryLength, collator) {
+const segmentedCandidates = function* (text, query, segments, queryLength, collator, boundaries) {
     for (let i = 0; i + queryLength <= segments.length; i++) {
         const start = segments[i].index
         const last = segments[i + queryLength - 1]
         const end = last.index + last.segment.length
+        if (boundaries && (!boundaries.has(start) || !boundaries.has(end))) continue
         if (collator.compare(query, text.slice(start, end)) === 0) yield { start, end }
     }
 }
@@ -144,36 +135,27 @@ const mergeCandidates = function* (first, second) {
     }
 }
 
-const collatedRanges = function* (text, query, options = {}) {
+const collatedRanges = function* (text, query, { segmenter, graphemes, collator, granularity }) {
     if (!text.length || !query.length) return
-    const { locales = 'en', granularity = 'grapheme', sensitivity = 'base' } = options
-    let segmenter, graphemes, collator
-    try {
-        segmenter = new Intl.Segmenter(locales, { granularity })
-        graphemes = new Intl.Segmenter(locales, { granularity: 'grapheme' })
-        collator = new Intl.Collator(locales, { sensitivity })
-    } catch (error) {
-        console.warn(error)
-        segmenter = new Intl.Segmenter('en', { granularity })
-        graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' })
-        collator = new Intl.Collator('en', { sensitivity })
-    }
     const normalized = mapSearchText(text, graphemes, normalizeSearchSegment, true)
     const needle = mapSearchText(query, graphemes, normalizeSearchSegment, true).text
     if (!normalized.text || !needle) return
+    // Equivalent spellings can have different word counts (スーパー /
+    // すーぱー) or different grapheme counts (œ / oe). Check both windows,
+    // enforcing document word boundaries on every substring candidate.
     const segments = Array.from(segmenter.segment(normalized.text))
-    const queryLength = Array.from(segmenter.segment(needle)).length
     const boundaries = granularity === 'grapheme' ? null
         : new Set([...segments.map(({ index }) => index), normalized.text.length])
-    let candidates = mergeCandidates(
-        segmentedCandidates(normalized.text, needle, segments, queryLength, collator),
+    const windows = (units, parts, limits) => segmentedCandidates(normalized.text, needle,
+        parts, Array.from(units.segment(needle)).length, collator, limits)
+    let candidates = mergeCandidates(windows(segmenter, segments),
         foldedCandidates(normalized.text, needle, graphemes, collator, boundaries))
-    if (granularity === 'grapheme') {
-        // Substring mode must include every whole-word collation match, even
-        // when a language expansion (such as œ/oe) has no Unicode fold key.
-        const words = new Intl.Segmenter(segmenter.resolvedOptions().locale, {granularity:'word'})
-        candidates = mergeCandidates(candidates, segmentedCandidates(normalized.text, needle,
-            Array.from(words.segment(normalized.text)), Array.from(words.segment(needle)).length, collator))
+    if (granularity === 'word')
+        candidates = mergeCandidates(candidates, windows(graphemes,
+            Array.from(graphemes.segment(normalized.text)), boundaries))
+    else if (granularity === 'grapheme' && Intl.Segmenter) {
+        const words = new Intl.Segmenter(segmenter.resolvedOptions().locale, { granularity: 'word' })
+        candidates = mergeCandidates(candidates, windows(words, Array.from(words.segment(normalized.text))))
     }
     for (const { start, end } of candidates) {
         yield { startOffset: normalized.starts[start], endOffset: normalized.ends[end - 1] }
@@ -183,9 +165,28 @@ const collatedRanges = function* (text, query, options = {}) {
 // Collation keeps case-folding expansions out of DOM offsets. Segment the
 // joined text so graphemes and words split across inline nodes stay intact,
 // then map the original UTF-16 offsets back to those nodes.
-const collatedSearch = function* (strs, query, options) {
+const searchUnits = (locales, granularity, sensitivity) => {
+    const collator = new Intl.Collator(locales, { sensitivity })
+    if (!Intl.Segmenter) return {
+        segmenter: fallbackGraphemes, graphemes: fallbackGraphemes, collator, granularity: 'grapheme',
+    }
+    const segmenter = new Intl.Segmenter(locales, { granularity })
+    const graphemes = granularity === 'grapheme' ? segmenter
+        : new Intl.Segmenter(locales, { granularity: 'grapheme' })
+    return { segmenter, graphemes, collator, granularity }
+}
+
+export const search = function* (strs, query, options = {}) {
+    const { locales = 'en', granularity = 'grapheme', sensitivity = 'base' } = options
+    let units
+    try {
+        units = searchUnits(locales, granularity, sensitivity)
+    } catch (error) {
+        console.warn(error)
+        units = searchUnits('en', granularity, sensitivity)
+    }
     let startIndex = 0, startSum = 0
-    for (const { startOffset: start, endOffset: end } of collatedRanges(strs.join(''), query, options)) {
+    for (const { startOffset: start, endOffset: end } of collatedRanges(strs.join(''), query, units)) {
         while (startSum + strs[startIndex].length <= start) {
             startSum += strs[startIndex++].length
         }
@@ -195,16 +196,8 @@ const collatedSearch = function* (strs, query, options) {
         }
         const range = { startIndex, startOffset: start - startSum,
             endIndex, endOffset: end - endSum }
-        yield { range, excerpt: makeExcerpt(strs, range) }
+        yield { range, excerpt: makeExcerpt(strs, range, units.graphemes) }
     }
-}
-
-export const search = (strs, query, options) => {
-    // Case and diacritic controls must not bypass whitespace/format-token
-    // normalization or original grapheme spans. Variant collation still
-    // distinguishes case and accents while accepting canonical equivalents.
-    if (!Intl?.Segmenter) return simpleSearch(strs, query, options)
-    return collatedSearch(strs, query, options)
 }
 
 export const searchMatcher = (textWalker, opts) => {
