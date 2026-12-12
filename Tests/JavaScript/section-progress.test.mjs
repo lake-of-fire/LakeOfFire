@@ -81,3 +81,41 @@ test('round trips monotonic progress across positive sections', () => {
         assert.ok(Math.abs(resolvedFraction - fractionInSection) < 1e-12)
     }
 })
+
+test('the last page reaches the exact end location even with fractional page sizes', () => {
+    const progress = new SectionProgress([section(15000)], 1500, 1600)
+    for (const pages of [9, 13, 21]) {
+        const result = progress.getProgress(0, (pages - 1) / pages, 1 / pages)
+        assert.equal(result.fraction, 1)
+        assert.equal(result.location.next, result.location.total)
+    }
+})
+
+test('a page extending past its section never advances into the next chapter or past the book', () => {
+    const progress = new SectionProgress([section(100), section(100)], 10, 10)
+    const first = progress.getProgress(0, 0.9, 0.25)
+    assert.equal(first.fraction, 0.5)
+    assert.deepEqual(first.location, { current: 9, next: 10, total: 20 })
+    const last = progress.getProgress(1, 1, 0.25)
+    assert.equal(last.fraction, 1)
+    assert.deepEqual(last.location, { current: 20, next: 20, total: 20 })
+})
+
+test('invalid relocation metrics keep locations and remaining time within the section', () => {
+    const progress = new SectionProgress([section(100), section(100)], 10, 10)
+    for (const fraction of [undefined, NaN, -Infinity, -0.1])
+        assert.deepEqual(progress.getProgress(1, fraction, NaN), progress.getProgress(1, 0))
+    for (const fraction of [1.2, Infinity])
+        assert.deepEqual(progress.getProgress(1, fraction), progress.getProgress(1, 1))
+    assert.deepEqual(progress.getProgress(0, 0.5, -0.1), progress.getProgress(0, 0.5))
+})
+
+test('progress at exact intermediate locations does not round down a full location', () => {
+    for (const pages of [7, 9, 10, 17, 29]) {
+        const progress = new SectionProgress([section(pages * 1500)], 1500, 1600)
+        for (let page = 0; page < pages; page++) {
+            const { location } = progress.getProgress(0, page / pages, 1 / pages)
+            assert.deepEqual(location, { current: page, next: page + 1, total: pages })
+        }
+    }
+})
