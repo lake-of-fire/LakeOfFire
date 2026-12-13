@@ -1,5 +1,5 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
-import { makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
+import { committedNativeEbookSection, makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
 import {
@@ -9,7 +9,7 @@ import { installBookReadingRuntime } from './book-reading-runtime.js'
 import { bookScopeKey } from './book-reading-state.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
 import { NavigationHUD } from './ebook-viewer-nav.js'
-import { processedSectionURLForHref } from './ebook-direct-section.js'
+import { prepareWritingDirectionStylesheets, processedSectionURLForHref } from './ebook-direct-section.js'
 import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
@@ -48,6 +48,7 @@ import {
     shouldRequestConfirmedPageTurnProgress,
 } from './confirmed-page-turn-progress.js'
 import { beginNavigationIntent } from './navigation-intent.js'
+import { createReaderProgressScrubController } from './reader-progress-scrub.js'
 import { beginOwnedElementOperation, finishOwnedElementOperation } from './owned-element-operation.js'
 import { createOwnedAsyncCache } from './owned-async-cache.js'
 import {
@@ -1030,22 +1031,10 @@ const makeReplaceText = ({
     return replaceText;
 };
 
-const resolveEpubRelativePath = (url, relativeTo) => {
-    try {
-        if (String(relativeTo || '').includes(':')) return new URL(url, relativeTo).href;
-        const root = 'https://invalid.invalid/';
-        const obj = new URL(url, root + relativeTo);
-        obj.search = '';
-        return decodeURI(obj.href.replace(root, ''));
-    } catch (_error) {
-        return url;
-    }
-};
-
 const computeRawSectionWritingDirectionFromText = async (
-    href,
     text,
     loadText,
+    resolveArchivePath,
     signal = null
 ) => {
     if (signal?.aborted || !text || typeof DOMParser !== 'function') return null;
@@ -1065,21 +1054,9 @@ const computeRawSectionWritingDirectionFromText = async (
     const blobURLs = [];
     let iframe = null;
     try {
-        const stylesheetLinks = Array.from(clonedHead.querySelectorAll?.('link[rel="stylesheet"][href]') ?? []);
-        for (const link of stylesheetLinks) {
-            if (signal?.aborted) return null;
-            const stylesheetHref = link.getAttribute('href');
-            if (!stylesheetHref || /^(?:https?:|data:|blob:)/i.test(stylesheetHref)) continue;
-            const resolvedHref = resolveEpubRelativePath(stylesheetHref, href);
-            try {
-                const css = await loadText?.(resolvedHref, { signal });
-                if (signal?.aborted) return null;
-                if (!css) continue;
-                const stylesheetBlobURL = URL.createObjectURL(new Blob([css], { type: 'text/css' }));
-                blobURLs.push(stylesheetBlobURL);
-                link.href = stylesheetBlobURL;
-            } catch (_error) {}
-        }
+        await prepareWritingDirectionStylesheets({
+            head: clonedHead, loadText, resolveArchivePath, signal, blobURLs,
+        })
 
         if (signal?.aborted) return null;
         const bodyClone = doc.body?.cloneNode?.(false) ?? cloneDoc.createElement('body');
@@ -1163,9 +1140,7 @@ const computeRawSectionWritingDirectionFromText = async (
 const computeRawSectionWritingDirection = async (
     sourceURL,
     href,
-    loadText = null,
-    cache = createOwnedAsyncCache(),
-    isCurrent = () => true
+    { loadText, resolveArchivePath, cache, isCurrent }
 ) => {
     const cacheKey = `${sourceURL || ''}|${href || ''}`;
     return cache.getOrCreate(cacheKey, signal => new Promise((resolve) => {
@@ -1204,9 +1179,9 @@ const computeRawSectionWritingDirection = async (
                     return true;
                 }
                 const rawDirection = await computeRawSectionWritingDirectionFromText(
-                    href,
                     rawText,
                     loadText,
+                    resolveArchivePath,
                     rawProbeController?.signal ?? signal
                 );
                 if (!isCurrent() || signal?.aborted) {
@@ -1271,7 +1246,7 @@ function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, pa
     const rawSectionWritingDirectionCache = createOwnedAsyncCache();
     let destroyed = false;
     const isActive = () => !destroyed && isCurrent();
-    const replaceURL = async (href, mediaType) => {
+    const replaceURL = async (href, mediaType, resolveArchivePath) => {
         if (!isActive()) return null;
         if (mediaType !== 'application/xhtml+xml' && mediaType !== 'text/html') {
             return null;
@@ -1283,9 +1258,7 @@ function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, pa
             await computeRawSectionWritingDirection(
                 sourceURL,
                 href,
-                loadText,
-                rawSectionWritingDirectionCache,
-                isActive
+                { loadText, resolveArchivePath, cache: rawSectionWritingDirectionCache, isCurrent: isActive }
             )
             ?? null;
         if (!isActive()) return null;
@@ -1540,7 +1513,11 @@ const classifySingleMediaDocumentForInitialLayout = (doc, _reason = 'unknown') =
         };
     }
     const mediaSelector = 'img, svg, image, picture, video, object';
-    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? []);
+    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? [])
+        // An SVG <image> is a resource inside its owning SVG, not a second
+        // page-level media item. Count the SVG as one surface so an error on
+        // its only image resource can release the broken-media fallback.
+        .filter((element) => !(element.localName === 'image' && element.closest('svg')));
     const textLength = body.textContent?.trim?.().length ?? 0;
     if (textLength > 0 || mediaElements.length !== 1) {
         return {
@@ -1667,6 +1644,8 @@ const runWithNavigationIntent = async (intent, operation, { timeoutMs = null } =
         navigationIntent.release();
     }
 };
+
+
 
 const getLoadedEbookDocuments = (explicitDoc = null) => {
     const docs = [];
@@ -5613,6 +5592,7 @@ class Reader {
     #documentScopes = new Map();
     #documentScopeSequence = 0;
     #lastPublishedCurrentContentPageKey = null;
+    #nativePackageSource = null
     #postInitialOpenWorkHandle = null;
     #sidebarCloseHandle = null;
     #navButtonOperations = new Set();
@@ -5742,17 +5722,22 @@ class Reader {
     }
     #publishCurrentContentPage(reason = 'unspecified', explicitDoc = null) {
         if (this.#closed) return false;
-        const doc = explicitDoc ?? getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        const primaryContent = getPrimaryRendererContent(this.view?.renderer)
+        const doc = explicitDoc ?? primaryContent?.doc ?? null
         if (!isDocumentLike(doc)) return false;
         const currentPageURL = doc.location?.href ?? null;
         if (!currentPageURL) return false;
         const key = `${window.top.location.href}\n${currentPageURL}`;
         if (this.#lastPublishedCurrentContentPageKey === key) return false;
         this.#lastPublishedCurrentContentPageKey = key;
+        const nativeEbookSection = committedNativeEbookSection(
+            this.#nativePackageSource, this.view?.book?.sections, primaryContent, doc
+        )
         window.webkit?.messageHandlers?.updateCurrentContentPage?.postMessage?.({
             topWindowURL: window.top.location.href,
             currentPageURL,
             reason,
+            ...(nativeEbookSection ? { nativeEbookSection } : {}),
         });
         return true;
     }
@@ -5848,6 +5833,7 @@ class Reader {
         if (this.#closed) return false;
         this.#closed = true;
         this.#retireDisplayImages();
+        this.#nativePackageSource = null;
         this.#retireMarkReadAdvance();
         // Dispose transport while the original generation still identifies
         // the current chapter. The coordinator compares exact ownership and
@@ -6423,10 +6409,14 @@ class Reader {
             entry.percent = percent;
             entry.percentSource = percentSource;
         }
-        const resolvedSectionIndex = this.navHUD?._resolveSectionIndex?.(this.navHUD?.lastRelocateDetail ?? {}) ?? {
-            index: null,
-            source: 'nav-hud-unavailable',
-        };
+        // The renderer can commit a scrub before the HUD receives its relocation event.
+        const displayedSectionIndex = getPrimaryRendererContentIndex(this.view?.renderer);
+        const resolvedSectionIndex = Number.isInteger(displayedSectionIndex) && displayedSectionIndex >= 0
+            ? { index: displayedSectionIndex, source: 'renderer.displayed-section' }
+            : (this.navHUD?._resolveSectionIndex?.(this.navHUD?.lastRelocateDetail ?? {}) ?? {
+                index: null,
+                source: 'nav-hud-unavailable',
+            });
         const currentSectionIndex = typeof resolvedSectionIndex?.index === 'number'
             ? resolvedSectionIndex.index
             : null;
@@ -6609,7 +6599,9 @@ class Reader {
             const scrubDocument = scrubSession
                 ? readerProgressScrubDocuments.get(scrubSession)
                 : null;
-            const scrubSessionIsCurrent = () => !scrubSession || (
+            const scrubSessionIsCurrent = () => typeof scrubSession === 'string'
+                ? nativeProgressScrub.ownsPreview(scrubSession, this)
+                : !scrubSession || (
                 globalThis.reader === this
                 && scrubDocument?.reader === this
                 && scrubDocument.view === this.view
@@ -9630,6 +9622,7 @@ class Reader {
     }
     async open(file, options = {}) {
         if (this.#closed) throw readerOpenSupersededError()
+        this.#nativePackageSource = null
         this.#retireMarkReadAdvance();
         const lifecycleGeneration = ++this.#lifecycleGeneration
         this.#confirmedTurnAwaitingChapter = null;
@@ -9666,6 +9659,7 @@ class Reader {
             view.remove?.()
             throw readerOpenSupersededError()
         }
+        if (file?.kind === 'native') this.#nativePackageSource = file
         this.bookReadingRuntime = installBookReadingRuntime({
             reader: this, view, document, window, documentStartedAtMs: readerDocumentStartedAtMs(),
             invalidateProjection: () => {
@@ -12642,13 +12636,15 @@ class Reader {
             fallbackFraction: fraction,
         });
         const effectiveFraction = effectiveFractionDiagnostics.fraction;
+        const progressUnavailable = detail.progressUnavailable === true
         const progressFraction = ebookProgressFractionForRelocate({
             relocateFraction: fraction,
             authoritativeFraction: effectiveFraction,
-        });
-        const progressFractionSource = typeof fraction === 'number' && Number.isFinite(fraction)
-            ? 'relocate-detail'
-            : effectiveFractionDiagnostics.source;
+            progressUnavailable,
+        })
+        const progressFractionSource = progressUnavailable
+            ? 'unavailable'
+            : (Number.isFinite(fraction) ? 'relocate-detail' : effectiveFractionDiagnostics.source)
         const currentPercent = typeof primaryLabelDiagnostics?.currentPercent === 'number'
             ? primaryLabelDiagnostics.currentPercent
             : null;
@@ -12698,7 +12694,7 @@ class Reader {
             && !!cfi
             && typeof sectionBaseCFI === 'string'
             && cfi === sectionBaseCFI;
-        const hasPageScopedObservation = typeof sectionIndex === 'number'
+        const hasPageScopedObservation = !progressUnavailable && typeof sectionIndex === 'number'
             && typeof localSectionIndex === 'number';
         const priorCFIObservation = this.lastCFIPersistenceObservation;
         let cfiIsUnstableAcrossPages = typeof cfi === 'string'
@@ -12714,15 +12710,17 @@ class Reader {
             this.unstableCFIs.add(cfi);
             cfiIsUnstableAcrossPages = true;
         }
-        this.lastCFIPersistenceObservation = typeof cfi === 'string' && !!cfi && hasPageScopedObservation
-            ? {
-                cfi,
-                sectionIndex,
-                localSectionIndex,
-                rendererTotal: typeof rendererTotal === 'number' ? rendererTotal : null,
-            }
-            : null;
-        const syntheticRestoreLocator = makeSyntheticRestoreLocator({
+        if (!progressUnavailable) {
+            this.lastCFIPersistenceObservation = typeof cfi === 'string' && !!cfi && hasPageScopedObservation
+                ? {
+                    cfi,
+                    sectionIndex,
+                    localSectionIndex,
+                    rendererTotal: typeof rendererTotal === 'number' ? rendererTotal : null,
+                }
+                : null
+        }
+        const syntheticRestoreLocator = progressUnavailable ? null : makeSyntheticRestoreLocator({
             sectionIndex,
             localSectionIndex,
             rendererTotal,
@@ -12819,7 +12817,9 @@ class Reader {
         };
         manabiTimelineMark('viewer.progress.inputs', progressBridgePayload);
 
-        if (this.hasLoadedLastPosition && !globalThis.__manabiRestoreInProgress) {
+        // Only a finite observation can consume restore suppression or enter the durable debounce.
+        if (Number.isFinite(progressFraction)
+            && this.hasLoadedLastPosition && !globalThis.__manabiRestoreInProgress) {
             const normalizedRelocateReason = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
             const shouldSuppressRestoreSettleSave =
                 globalThis.__manabiSuppressNextRestoreRelocateSave === true
@@ -12840,7 +12840,7 @@ class Reader {
                 this.#postUpdateReadingProgressMessage({
                     bookEvent,
                     producerOwner,
-                    fraction: Number.isFinite(progressFraction) ? progressFraction : fraction,
+                    fraction: progressFraction,
                     cfi: persistedLocator,
                     reason,
                     currentPageNumber: typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
@@ -14362,6 +14362,16 @@ window.manabiGoToReaderHref = async (href) => {
 }
 
 const readerProgressScrubDocuments = new WeakMap();
+const nativeProgressScrub = createReaderProgressScrubController({
+    getReader: () => globalThis.reader,
+    navigate: (view, fraction, relocationID, isCurrent, signal) => runWithNavigationIntent({
+        source: 'scrub-release', target: 'view.goToFraction', fraction,
+    }, () => isCurrent() && view.goToFraction(fraction, { relocationID, signal, requireNavigationReceipt: true })),
+    onRelease: cancel => markRestorePositionSaveUserInput(
+        cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit'
+    ),
+});
+window.manabiRetireReaderProgressScrub = ownerIDs => nativeProgressScrub.retire(ownerIDs);
 
 // Preserve numeric strings without treating missing input as a jump to zero.
 function readerJumpNumber(value) {
@@ -14376,8 +14386,13 @@ const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
     return document?.reader === reader && document.view === reader?.view;
 };
 
-window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null) => {
+window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null, nativeOwnerID = null) => {
     if (readerJumpNumber(fraction) == null) return false;
+    if (nativeOwnerID != null) {
+        if (!nativeProgressScrub.schedule(ownerID, nativeOwnerID, fraction)) return false;
+        markRestorePositionSaveUserInput('bridge.scheduleReaderFractionGoTo');
+        return true;
+    }
     const reader = globalThis.reader;
     const session = reader?.navHUD?.scrubSession ?? null;
     if (!reader || (session?.ownerID ?? null) !== ownerID) return false;
@@ -14400,7 +14415,12 @@ window.manabiCancelScheduledReaderFractionGoTo = (ownerID = null) => {
     return true;
 }
 
-window.manabiBeginReaderProgressScrub = (ownerID = null) => {
+window.manabiBeginReaderProgressScrub = (ownerID = null, nativeOwnerID = null) => {
+    if (nativeOwnerID != null) {
+        if (!nativeProgressScrub.begin(ownerID, nativeOwnerID)) return false;
+        markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
+        return true;
+    }
     const reader = globalThis.reader;
     const navHUD = reader?.navHUD;
     const currentSession = navHUD?.scrubSession ?? null;
@@ -14429,7 +14449,16 @@ window.manabiBeginReaderProgressScrub = (ownerID = null) => {
     return true;
 }
 
-window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null) => {
+window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null, nativeOwnerID = null) => {
+    if (nativeOwnerID != null) {
+        try {
+            const value = readerJumpNumber(fraction);
+            return await nativeProgressScrub.end(ownerID, nativeOwnerID, value, cancel || value == null);
+        } catch (error) {
+            console.error(error);
+            return false;
+        }
+    }
     const scrubReader = globalThis.reader;
     const navHUD = scrubReader?.navHUD;
     const session = navHUD?.scrubSession ?? null;

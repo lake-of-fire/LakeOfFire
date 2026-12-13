@@ -1,3 +1,5 @@
+import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
+import { createReaderProgressScrubController } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/reader-progress-scrub.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -135,7 +137,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     const producerOwner = { required: false }
     class Element {}
     const context = vm.createContext({
-        console, Map, Set, Promise, HTMLElement: Element, Element,
+        committedNativeEbookSection, createReaderProgressScrubController, console, Map, Set, Promise, HTMLElement: Element, Element,
         performance: { now: () => 0 },
         performanceNowMs: () => 0,
         document: {
@@ -1736,3 +1738,19 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         assert.deepEqual(f.moves, [])
     })
 }
+
+test('the native sheet binding retires only the matching progress owner', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet', 'first'), true)
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.4, 'sheet', 'first'), true)
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet', 'second'), true)
+    const current = hud.scrubSession
+    assert.equal(f.context.manabiRetireReaderProgressScrub(['first']), false)
+    assert.equal(await f.context.manabiEndReaderProgressScrub(0.5, false, 'sheet', 'first'), false)
+    assert.equal(hud.scrubSession, current)
+    assert.equal(f.context.manabiRetireReaderProgressScrub(['second']), true)
+    assert.equal(hud.scrubSession, null)
+    assert.equal(f.context.manabiBeginReaderProgressScrub('sheet', 'second'), false)
+    assert.deepEqual(f.moves, [])
+})

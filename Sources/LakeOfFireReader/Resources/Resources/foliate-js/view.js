@@ -200,9 +200,10 @@ export class View extends HTMLElement {
                 this.renderer === renderer && this.#openGeneration === openGeneration,
         })
     }
-    async #navigateAndPush(operation, state) {
+    async #navigateAndPush(operation, state, signal) {
+        if (signal?.aborted) return false
         const result = await this.#runRendererNavigation(operation)
-        if (!rendererNavigationAccepted(result)) return false
+        if (signal?.aborted || !rendererNavigationAccepted(result)) return false
         this.history.pushState(state)
         return true
     }
@@ -474,18 +475,21 @@ export class View extends HTMLElement {
         index,
         fraction,
         size,
+        progressUnavailable,
         pageTurnDirection,
         relocationID,
     }) {
-        const progress = this.#sectionProgress?.getProgress(
-            index, fraction, size, this.renderer.visibleEndIndex) ?? {}
+        if (!Number.isInteger(index) || index < 0 || index >= (this.book?.sections?.length ?? 0)) return
+        const progress = progressUnavailable === true
+            ? null
+            : this.#sectionProgress?.getProgress(index, fraction, size, this.renderer.visibleEndIndex)
         const tocItem = this.#tocProgress?.getProgress(index, range)
         const pageItem = this.#pageProgress?.getProgress(index, range)
         const cfi = this.getCFI(index, range)
         this.lastLocation = {
-            ...progress,
-            fractionInSection: fraction,
-            pageFraction: size,
+            ...(progress === null
+                ? { progressUnavailable: true }
+                : { ...progress, fractionInSection: fraction, pageFraction: size }),
             index,
             sectionIndex: index,
             tocItem,
@@ -674,7 +678,8 @@ export class View extends HTMLElement {
         const [index, anchor] = this.#sectionProgress.getSection(frac)
         return await this.#navigateAndPush(
             renderer => renderer.goTo({ index, anchor }, options),
-            { fraction: frac }
+            { fraction: frac },
+            options.signal
         )
     }
     async select(target, options = {}) {

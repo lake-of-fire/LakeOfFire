@@ -82,6 +82,50 @@ const MANABI_ENABLE_SIMPLIFIED_SECTION_LOADING = true;
 const MANABI_ENABLE_PAGE_METRICS_CACHE = false;
 const MANABI_NEIGHBOR_PREFETCH_END_PAGE_THRESHOLD = 5;
 const MANABI_MIN_INLINE_CHARS_FOR_MULTICOLUMN = 17;
+function scrollRangeIsNegative(style, horizontal) {
+    const vertical = style.writingMode !== 'horizontal-tb'
+    const inline = horizontal !== vertical
+    const rtl = style.direction === 'rtl'
+    let negative = inline
+        ? rtl !== (style.writingMode === 'sideways-lr')
+        : vertical && style.writingMode.endsWith('-rl')
+
+    if (style.display === 'flex' || style.display === 'inline-flex') {
+        const mainAxis = inline === style.flexDirection.startsWith('row')
+        const reversed = mainAxis
+            ? style.flexDirection.endsWith('-reverse')
+            : style.flexWrap === 'wrap-reverse'
+        if (reversed) negative = !negative
+    }
+    return negative
+}
+
+function wheelTargetOwnsScroll(event, doc) {
+    const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+    const delta = horizontal ? event.deltaX : event.deltaY
+    for (const element of event.composedPath()) {
+        if (element.nodeType !== 1 || element.ownerDocument !== doc
+            || element === doc.body || element === doc.documentElement) continue
+        const style = doc.defaultView.getComputedStyle(element)
+        const overflow = horizontal ? style.overflowX : style.overflowY
+        const scrollable = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
+        if (!scrollable && overflow !== 'hidden') continue
+        const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
+        if (boundary === 'contain' || boundary === 'none') return true
+        if (!scrollable) continue
+        const extent = horizontal
+            ? element.scrollWidth - element.clientWidth
+            : element.scrollHeight - element.clientHeight
+        if (!(extent > 0)) continue
+        const offset = horizontal ? element.scrollLeft : element.scrollTop
+        const negative = scrollRangeIsNegative(style, horizontal)
+        const minimum = negative ? -extent : 0
+        const maximum = negative ? 0 : extent
+        if (delta < 0 ? offset > minimum : offset < maximum) return true
+    }
+    return false
+}
+
 const manabiDocumentIsProcessedEbook = doc => {
     const body = doc?.body;
     const documentElement = doc?.documentElement;
@@ -1664,7 +1708,8 @@ class View {
                     } else {
                         const side = defaultSide
                         const otherSide = defaultOtherSide
-                        const contentSize = documentElement.getBoundingClientRect()[side]
+                        const contentRect = documentElement.getBoundingClientRect()
+                        const contentSize = contentRect[side]
                         const expandedSize = contentSize
                         expandedMetrics = {
                             column: false,
@@ -1673,6 +1718,7 @@ class View {
                             contentRectWidth: null,
                             contentRectHeight: null,
                             contentSize,
+                            scrollContentSize: contentRect[otherSide],
                             expandedSize,
                             pageCount: this._size > 0 ? Math.max(1, Math.ceil(expandedSize / this._size)) : 0,
                             size: this._size,
@@ -1978,8 +2024,6 @@ export class Paginator extends HTMLElement {
     #scrollBounds
     #touchState
     #isCacheWarmer = false
-    #skipTouchEndOpacity = false
-    #isAdjustingSelectionHandle = false
     #wheelArmed = true // Hysteresis-based horizontal wheel paging
     #wheelCooldown = false
     #wheelCooldownTimer = null
@@ -2221,23 +2265,17 @@ export class Paginator extends HTMLElement {
         this.#liveScrollListener = debounce(async () => {
             if (this.#destroyed || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
-                const index = this.#index;
-                let fraction = 0;
-                const metrics = await this.pageMetrics();
-                if (this.scrolled) {
-                    fraction = metrics.viewSize > 0 ? metrics.start / metrics.viewSize : 0;
-                } else if (metrics.pages > 0) {
-                    const { page, pages } = metrics;
-                    fraction = (page - 1) / (pages - 2);
-                }
-                // Don't include all details, just enough for the slider
+                const index = this.#index
+                const metrics = await this.pageMetrics()
+                if (!this.scrolled) return
+                // Just enough detail for the slider.
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
                         reason: 'live-scroll',
                         index,
-                        fraction
+                        ...this.#scrolledRelocationProgress(metrics),
                     }
-                }));
+                }))
             }
         }, 450)
 
@@ -2282,6 +2320,7 @@ export class Paginator extends HTMLElement {
             ['touchstart', own(this.#onTouchStart), opts],
             ['touchmove', own(this.#onTouchMove), opts],
             ['touchend', own(this.#onTouchEnd), undefined],
+            ['touchcancel', own(this.#onTouchEnd), undefined],
             ['load', own(event => this.#installDocumentInputHandlers(event?.detail?.doc, opts)), undefined],
             ['wheel', own(this.#onWheel), opts],
         ]
@@ -2301,8 +2340,6 @@ export class Paginator extends HTMLElement {
         this.#wheelArmed = true
         this.#lastWheelDeltaX = 0
         this.#touchState = null
-        this.#skipTouchEndOpacity = false
-        this.#isAdjustingSelectionHandle = false
     }
 
     // NOTE: In this foliate-js fork, currently paginator can only open a book once
@@ -2313,6 +2350,7 @@ export class Paginator extends HTMLElement {
             'rendererReopened'
         )
         this.#releaseHostInputHandlers()
+        this.#releaseAllDocumentInputHandlers()
         this.#destroyed = false
         this.#lifecycleGeneration += 1
         // Keep layout measurable; hide visually until first anchor is settled.
@@ -2340,6 +2378,8 @@ export class Paginator extends HTMLElement {
             ['touchstart', this.#onTouchStart.bind(this), opts],
             ['touchmove', this.#onTouchMove.bind(this), opts],
             ['touchend', this.#onTouchEnd.bind(this), undefined],
+            ['touchcancel', this.#onTouchEnd.bind(this), undefined],
+            ['wheel', this.#onWheel.bind(this), opts],
         ]
         for (const [type, listener, options] of registrations) {
             doc.addEventListener(type, listener, options)
@@ -2356,6 +2396,7 @@ export class Paginator extends HTMLElement {
         if (!cleanup) return false
         this.#documentInputCleanups.delete(doc)
         try { cleanup() } catch (_error) {}
+        if (this.#touchState?.surface === doc) this.#finishTouch()
         return true
     }
     #releaseAllDocumentInputHandlers() {
@@ -2728,7 +2769,8 @@ export class Paginator extends HTMLElement {
         this.#pageMetricsCache = metrics
     }
     async #rememberExpandedPageMetrics(expandedMetrics) {
-        if (!expandedMetrics || !Number.isFinite(expandedMetrics.size) || expandedMetrics.size <= 0) {
+        // Scrolled expansion sizes the inline axis, rather than the scroll axis.
+        if (!expandedMetrics?.column || !Number.isFinite(expandedMetrics.size) || expandedMetrics.size <= 0) {
             return
         }
         await this.#awaitDirection()
@@ -2760,6 +2802,7 @@ export class Paginator extends HTMLElement {
             page,
             pages,
             rawPages,
+            expandedContentSize: expandedMetrics.contentSize,
             source: 'expand',
             inlineProgression: expandedMetrics.inlineProgression === true,
         })
@@ -4212,6 +4255,10 @@ export class Paginator extends HTMLElement {
                     this.#startForScrollProp(scrollProp),
                 ])
             }
+            const expanded = this.#view?.expandedMetrics
+            const expandedContentSize = this.scrolled
+                ? (expanded?.column === false ? expanded.scrollContentSize : undefined)
+                : (expanded?.column === true ? expanded.contentSize : undefined)
             const end = start + size
             const rawPages = size > 0 ? Math.round(viewSize / size) : 0
             const pages = this.#normalizePages(rawPages)
@@ -4231,6 +4278,7 @@ export class Paginator extends HTMLElement {
                 page,
                 pages,
                 rawPages,
+                expandedContentSize,
                 metricsSource,
                 inlineProgression: this.#view?.expandedMetrics?.inlineProgression === true,
             }
@@ -4312,24 +4360,32 @@ export class Paginator extends HTMLElement {
         })
     }
     #onTouchStart(e) {
-        const touch = e.changedTouches[0];
-        // Determine if touch began in host container or inside the iframe’s document
-        const target = touch.target;
-        const inHost = this.#container.contains(target);
-        const inIframe = this.#view?.document && target.ownerDocument === this.#view.document;
-        if (!inHost && !inIframe) {
-            this.#touchState = null;
+        const touch = e.changedTouches?.[0];
+        if (!touch) return;
+        const surface = e.currentTarget;
+        const inHost = surface === this && this.#container.contains(touch.target);
+        const inIframe = surface === this.#view?.document && touch.target.ownerDocument === surface;
+        if (!inHost && !inIframe) return;
+
+        const state = this.#touchState;
+        if (state) {
+            // Touch lists can be local to a document. A new contact on the
+            // other reader surface still cancels the current single-touch swipe.
+            if (e.touches.length !== 1 || state.surface !== surface || state.identifier !== touch.identifier) {
+                this.#finishTouch();
+            }
             return;
         }
+        if (e.touches.length !== 1) return;
+
         this.#touchState = {
-            startX: touch?.screenX,
-            startY: touch?.screenY,
-            x: touch?.screenX,
-            y: touch?.screenY,
-            t: e.timeStamp,
-            vx: 0,
-            vy: 0,
-            pinched: false,
+            surface,
+            identifier: touch.identifier,
+            startX: touch.screenX,
+            startY: touch.screenY,
+            adjustingSelection: false,
+            showedChevron: false,
+            skipEndOpacity: false,
             triggered: false,
         };
         // Only block in paginated mode (not 'scrolled')
@@ -4350,27 +4406,28 @@ export class Paginator extends HTMLElement {
                     y >= rect.top - hitTolerance && y <= rect.bottom + hitTolerance
                 );
                 if (nearStart || nearEnd) {
-                    this.#isAdjustingSelectionHandle = true;
+                    this.#touchState.adjustingSelection = true;
                     return;
                 }
             }
         }
-        this.#isAdjustingSelectionHandle = false;
     }
     async #onTouchMove(e) {
-        // If touchStart was ignored or missing, do nothing
-        if (!this.#touchState) return;
-        if (this.#isAdjustingSelectionHandle) return;
-        e.preventDefault();
-        const touch = e.changedTouches[0];
         const state = this.#touchState;
+        if (!state || state.surface !== e.currentTarget) return;
+        if (e.touches.length !== 1) {
+            this.#finishTouch();
+            return;
+        }
+        const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier);
+        if (!touch || state.adjustingSelection) return;
+        e.preventDefault();
         if (state.triggered) return;
-        state.x = touch.screenX;
-        state.y = touch.screenY;
-        const dx = state.x - state.startX;
-        const dy = state.y - state.startY;
+        const dx = touch.screenX - state.startX;
+        const dy = touch.screenY - state.startY;
         const minSwipe = 36; // px threshold
 
+        state.showedChevron = true;
         this.#updateSwipeChevron(dx, minSwipe, { input: 'touch' });
 
         if (!state.triggered && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > minSwipe) {
@@ -4388,14 +4445,15 @@ export class Paginator extends HTMLElement {
         }
     }
     #onTouchEnd(e) {
-        const touch = e.changedTouches?.[0] ?? null;
-        const touchState = this.#touchState;
+        const state = this.#touchState;
+        if (!state || state.surface !== e.currentTarget
+            || !Array.from(e.changedTouches).some(touch => touch.identifier === state.identifier)) return;
+        this.#finishTouch();
+    }
+    #finishTouch() {
+        const state = this.#touchState;
         this.#touchState = null;
-        // If we just loaded a new section, skip the opacity reset
-        if (this.#skipTouchEndOpacity) {
-            this.#skipTouchEndOpacity = false
-            return
-        }
+        if (!state?.showedChevron || state.skipEndOpacity) return;
         this.dispatchEvent(new CustomEvent('sideNavChevronOpacity', {
             bubbles: true,
             composed: true,
@@ -4458,7 +4516,14 @@ export class Paginator extends HTMLElement {
     async #onWheel(e) {
         const lifecycleGeneration = this.#lifecycleGeneration
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
-        if (this.scrolled) return;
+        if (this.scrolled || e.defaultPrevented || e.ctrlKey) return
+        const surface = e.currentTarget
+        if (surface !== this) {
+            // Iframe events do not bubble to the paginator host. Only the
+            // live chapter may hand a wheel gesture off to pagination.
+            if (surface !== this.#view?.document || !surface.defaultView) return
+            if (wheelTargetOwnsScroll(e, surface)) return
+        }
         e.preventDefault();
         if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) return;
 
@@ -4972,6 +5037,19 @@ export class Paginator extends HTMLElement {
             }
         }
     }
+    #hasRelocationGeometry({ size, viewSize, start, expandedContentSize }) {
+        // The view can have its initial viewport or padding dimensions before it measures content.
+        return Number.isFinite(size) && size > 0
+            && Number.isFinite(viewSize) && viewSize > 0
+            && Number.isFinite(start)
+            && Number.isFinite(expandedContentSize) && expandedContentSize > 0
+    }
+    #scrolledRelocationProgress(metrics) {
+        const fraction = metrics.start / metrics.viewSize
+        return this.#hasRelocationGeometry(metrics) && Number.isFinite(fraction)
+            ? { fraction }
+            : { progressUnavailable: true }
+    }
     async #afterScroll(reason, knownMetrics = null, requireCurrent = null) {
         requireCurrent?.()
         if (this.#isCacheWarmer) {
@@ -5069,34 +5147,37 @@ export class Paginator extends HTMLElement {
             detail.visibleSentinelIDs = pageTurnVisibleSentinelIDs
             detail.visibleRangeSource = 'page-sentinel-geometry-range'
         }
-        let relocationMetrics = null
         if ((reason === 'page' || reason === 'navigation') && this.#pendingPageTurnDirection) {
             detail.pageTurnDirection = this.#pendingPageTurnDirection;
         }
+        const metrics = knownMetrics || await this.pageMetrics()
+        requireCurrent?.()
         if (this.scrolled) {
-            const metrics = knownMetrics || await this.pageMetrics()
-            requireCurrent?.()
-            relocationMetrics = metrics
-            detail.fraction = metrics.viewSize > 0 ? metrics.start / metrics.viewSize : 0
+            Object.assign(detail, this.#scrolledRelocationProgress(metrics))
             logProgressInputs(this.#layoutMetricDiagnostics(metrics, {
                 reason,
                 mode: 'scrolled',
                 fraction: detail.fraction,
+                progressUnavailable: detail.progressUnavailable,
                 ...visibleRangeDiagnostics,
             }));
         } else {
-            const metrics = knownMetrics || await this.pageMetrics()
-            requireCurrent?.()
-            relocationMetrics = metrics
             const { page, pages } = metrics
+            const hasProgress = this.#hasRelocationGeometry(metrics)
+                && Number.isFinite(page) && Number.isFinite(pages) && pages > 0
             if (pages <= 2) {
-                detail.fraction = 0;
-                detail.size = 1;
+                if (hasProgress) {
+                    detail.fraction = 0
+                    detail.size = 1
+                } else {
+                    detail.progressUnavailable = true
+                }
                 logProgressInputs(this.#layoutMetricDiagnostics(metrics, {
                     reason,
                     mode: 'paginated-degenerate',
                     fraction: detail.fraction,
                     size: detail.size,
+                    progressUnavailable: detail.progressUnavailable,
                     ...visibleRangeDiagnostics,
                 }));
                 requireCurrent?.()
@@ -5104,19 +5185,24 @@ export class Paginator extends HTMLElement {
                 requireCurrent?.()
                 return
             }
-            const headerVisibility = page > 1 ? 'visible' : 'hidden'
-            requireCurrent?.()
-            if (this.#header.style.visibility !== headerVisibility) {
-                this.#header.style.visibility = headerVisibility
+            if (!hasProgress) {
+                detail.progressUnavailable = true
+            } else {
+                const headerVisibility = page > 1 ? 'visible' : 'hidden'
+                requireCurrent?.()
+                if (this.#header.style.visibility !== headerVisibility) {
+                    this.#header.style.visibility = headerVisibility
+                }
+                const contentPageCount = pages - 2
+                detail.fraction = manabiClamp01((page - 1) / contentPageCount)
+                detail.size = 1 / contentPageCount
             }
-            const contentPageCount = Math.max(1, pages - 2)
-            detail.fraction = manabiClamp01((page - 1) / contentPageCount)
-            detail.size = 1 / contentPageCount
             logProgressInputs(this.#layoutMetricDiagnostics(metrics, {
                 reason,
                 mode: 'paginated',
                 fraction: detail.fraction,
                 size: detail.size,
+                progressUnavailable: detail.progressUnavailable,
                 ...visibleRangeDiagnostics,
             }));
         }
@@ -5126,6 +5212,7 @@ export class Paginator extends HTMLElement {
             reason,
             fraction: Number.isFinite(detail.fraction) ? Math.round(detail.fraction * 1_000_000) : null,
             size: Number.isFinite(detail.size) ? Math.round(detail.size * 1_000_000) : null,
+            relocationID: detail.progressUnavailable === true ? detail.relocationID : undefined,
             page: knownMetrics?.page ?? null,
             pages: knownMetrics?.pages ?? null,
         })
@@ -5396,7 +5483,7 @@ export class Paginator extends HTMLElement {
                 )
                 requireCurrent()
             } else {
-                this.#skipTouchEndOpacity = true
+                if (this.#touchState?.triggered) this.#touchState.skipEndOpacity = true
                 this.#suspendOnExpandAnchor = true
 
                 this.#cachedSizes = null
@@ -6121,11 +6208,16 @@ export class Paginator extends HTMLElement {
         return this.#locked || this.#directNavigationOwner !== null
     }
     async goTo(target, options = {}) {
+        const { signal } = options
+        if (signal?.aborted) return rendererNavigationNotOwned('rendererNavigationSuperseded')
         if (this.#destroyed || this.#locked) {
             return rendererNavigationNotOwned('rendererNavigationInFlight')
         }
         const owner = this.#beginDirectNavigation(options)
         if (!owner) return rendererNavigationNotOwned('rendererNavigationInFlight')
+        const cancel = () => this.#cancelDirectNavigation(owner, 'rendererNavigationSuperseded')
+        signal?.addEventListener('abort', cancel, { once: true })
+        if (signal?.aborted) cancel()
         try {
             await this.#waitForNavigationBoundary(owner, owner.predecessorSettled)
             const resolved = await this.#waitForNavigationBoundary(owner, target)
@@ -6140,6 +6232,7 @@ export class Paginator extends HTMLElement {
             }
             throw error
         } finally {
+            signal?.removeEventListener('abort', cancel)
             this.#finishDirectNavigation(owner)
         }
     }

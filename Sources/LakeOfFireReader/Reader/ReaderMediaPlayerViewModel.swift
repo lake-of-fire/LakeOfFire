@@ -56,6 +56,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     /// Commands invalidate a pending document alignment even if Play and Pause
     /// return to the same state before JavaScript replies. Progress does not.
     public private(set) var playbackInteractionRevision: UInt64 = 0
+    /// Alignment requests must also retire when the same player closes and reopens.
+    public var ttsPlaybackInteractionRevision: UInt64 { playbackInteractionRevision }
     @Published public var isMediaPlayerPresented = false {
         didSet { if oldValue != isMediaPlayerPresented { playbackInteractionRevision &+= 1 } }
     }
@@ -1165,7 +1167,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func beginReadAloudAudioInterruption() {
-        playbackInteractionRevision &+= 1
+        if !isReadAloudAudioInterruptionActive { playbackInteractionRevision &+= 1 }
         // Retire pre-interruption work before it can install and autoplay a new queue.
         if isPreparingReadAloud { cancelReadAloudPreparation() }
         guard !isReadAloudAudioInterruptionActive else { return }

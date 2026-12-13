@@ -85,6 +85,8 @@ export class SectionProgress {
     // get progress given index of and fractions within a section
     getProgress(index, fractionInSection, pageFraction = 0, visibleEndIndex = index) {
         const { sizes, sizePerLoc, sizePerTimeUnit, sizeTotal } = this
+        if (!Number.isInteger(index) || index < 0 || index >= Math.max(1, sizes.length)
+            || !Number.isFinite(fractionInSection) || !Number.isFinite(pageFraction)) return null
         const sizeInSection = sizes[index] ?? 0
         const sizeBefore = this.sectionStarts[index] ?? 0
         const start = clampFraction(fractionInSection)

@@ -57,6 +57,59 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertFalse(model.consumeLookupRecordedAudioResumeRequest())
     }
 
+    func testAIAudioInterruptionAdvancesInteractionRevisionOncePerBoundary() {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let lease = SpeechOwnershipTestAudioSessionLease()
+        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+        let initialRevision = viewModel.ttsPlaybackInteractionRevision
+
+        viewModel.beginReadAloudAudioInterruption()
+        let beganRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.beginReadAloudAudioInterruption()
+
+        XCTAssertEqual(beganRevision, initialRevision + 1)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, beganRevision)
+
+        viewModel.endReadAloudAudioInterruption(permitsResume: false)
+        let endedRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.endReadAloudAudioInterruption(permitsResume: true)
+
+        XCTAssertEqual(endedRevision, beganRevision + 1)
+        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, endedRevision)
+        XCTAssertFalse(viewModel.isPlaying)
+    }
+
+    func testPausedSeekAndPlayPauseAdvanceInteractionRevisionWithinQueue() {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let lease = SpeechOwnershipTestAudioSessionLease()
+        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+        let queueGeneration = viewModel.ttsQueueGeneration
+        let initialRevision = viewModel.ttsPlaybackInteractionRevision
+
+        viewModel.seekAITTS(toSentenceIdentifier: "admission-2", shouldPlay: false)
+        let firstSeekRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.seekAITTS(toSentenceIdentifier: "admission-1", shouldPlay: false)
+        let returnedSeekRevision = viewModel.ttsPlaybackInteractionRevision
+        XCTAssertGreaterThan(firstSeekRevision, initialRevision)
+        XCTAssertGreaterThan(returnedSeekRevision, firstSeekRevision)
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
+
+        viewModel.playAITTS()
+        let playRevision = viewModel.ttsPlaybackInteractionRevision
+        viewModel.pauseAITTS()
+        let pauseRevision = viewModel.ttsPlaybackInteractionRevision
+
+        XCTAssertGreaterThan(playRevision, returnedSeekRevision)
+        XCTAssertGreaterThan(pauseRevision, playRevision)
+        XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
+        XCTAssertFalse(viewModel.isPlaying)
+    }
+
     func testAudioInterruptionRetiresPreparationBeforeReadAloudSourceSwitch() throws {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let lease = SpeechOwnershipTestAudioSessionLease()

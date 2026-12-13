@@ -147,7 +147,7 @@ const makeLayoutNode = () => {
     return node
 }
 
-const makeLayoutDocument = () => {
+const makeLayoutDocument = ({ contentRect = () => ({ width: 3200, height: 1000, left: 0, top: 0 }) } = {}) => {
     const doc = new EventTarget()
     doc.body = makeLayoutNode()
     doc.documentElement = makeLayoutNode()
@@ -160,7 +160,7 @@ const makeLayoutDocument = () => {
     doc.defaultView = { getComputedStyle: globalThis.getComputedStyle }
     doc.createRange = () => ({
         selectNodeContents() {},
-        getBoundingClientRect: () => ({ width: 3200, height: 1000, left: 0, top: 0 }),
+        getBoundingClientRect: contentRect,
     })
     return doc
 }
@@ -180,6 +180,139 @@ test('animation-frame operations reject instead of stranding their caller', asyn
         manabiRunAnimationFrameOperation(() => { throw failure }),
         failure
     )
+})
+
+const withProgressPaginator = async ({ doc, flow, nextDoc }, run) => {
+    const documents = [doc, nextDoc ?? doc]
+    let iframeIndex = 0
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            node.contentDocument = documents[Math.min(iframeIndex++, documents.length - 1)]
+            Object.defineProperty(node, 'src', {
+                set() { setImmediate(() => node.dispatchEvent(new Event('load'))) },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    if (flow) paginator.setAttribute('flow', flow)
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    const resizeObserver = resizeObservers.at(-1)
+    paginator.open({ dir: 'ltr', sections: [
+        { id: 'current.xhtml', linear: 'yes', load: async () => 'current-document', unload() {} },
+        ...(nextDoc ? [{ id: 'next.xhtml', linear: 'yes', load: async () => 'next-document', unload() {} }] : []),
+    ] })
+    try {
+        await run(paginator, container, resizeObserver)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+}
+
+test('paginator retains navigation receipts for empty columns and reports progress after measurement', { timeout: 5000 }, async () => {
+    let width = 0
+    const doc = makeLayoutDocument({ contentRect: () => ({ width, height: 1000, left: 0, top: 0 }) })
+    await withProgressPaginator({ doc }, async (paginator, container, resizeObserver) => {
+        const relocations = []
+        paginator.addEventListener('relocate', event => relocations.push(event.detail))
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'empty-column' }), true)
+        const initial = relocations.find(detail => detail.relocationID === 'empty-column')
+        assert.equal(initial?.index, 0)
+        assert.equal(initial.reason, 'navigation')
+        assert.equal(initial.progressUnavailable, true)
+        assert.equal('fraction' in initial, false)
+        assert.equal('size' in initial, false)
+
+        width = 500
+        const reanchored = new Promise(resolve => {
+            paginator.addEventListener('relocate', event => resolve(event.detail), { once: true })
+        })
+        container.clientWidth = 600
+        resizeObserver.callback([{ contentRect: { width: 600, height: 1000, top: 0, left: 0 } }])
+        const measured = await reanchored
+        assert.equal(measured.reason, 'anchor')
+        assert.equal(measured.index, 0)
+        assert.equal(measured.relocationID, undefined)
+        assert.equal(measured.progressUnavailable, undefined)
+        assert.equal(measured.fraction, 0)
+        assert.equal(measured.size, 1)
+    })
+})
+
+test('paginator preserves a measured image-only section as one logical page', { timeout: 5000 }, async () => {
+    const doc = makeLayoutDocument()
+    const image = makeLayoutNode()
+    const imageOnlyContent = {
+        textContent: '',
+        matches: () => false,
+        closest: () => null,
+        contains: node => node === image,
+        querySelectorAll: selector => selector.split(/, */).includes('img') ? [image] : [],
+    }
+    image.parentElement = imageOnlyContent
+    doc.getElementById = id => id === 'reader-content' ? imageOnlyContent : null
+    await withProgressPaginator({ doc }, async paginator => {
+        let location
+        paginator.addEventListener('relocate', ({ detail }) => {
+            if (detail.relocationID === 'image-only') location = detail
+        })
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'image-only' }), true)
+        assert.equal((await paginator.pageMetrics()).pages, 1)
+        assert.equal(location?.index, 0)
+        assert.equal(location.progressUnavailable, undefined)
+        assert.equal(location.fraction, 0)
+        assert.equal(location.size, 1)
+    })
+})
+
+test('scrolled paginator keeps invalid measurements out of navigation and live progress', { timeout: 5000 }, async () => {
+    let height = NaN
+    const doc = makeLayoutDocument()
+    doc.documentElement.getBoundingClientRect = () => ({ width: 800, height, left: 0, top: 0 })
+    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container, resizeObserver) => {
+        const relocations = []
+        paginator.addEventListener('relocate', event => relocations.push(event.detail))
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'unmeasured-scroll' }), true)
+        const expectUnavailable = detail => {
+            assert.equal(detail?.index, 0)
+            assert.equal(detail.progressUnavailable, true)
+            assert.equal('fraction' in detail, false)
+            assert.equal('size' in detail, false)
+        }
+        expectUnavailable(relocations.find(detail => detail.relocationID === 'unmeasured-scroll'))
+
+        const nextLiveScroll = () => new Promise(resolve => {
+            const handle = ({ detail }) => {
+                if (detail.reason !== 'live-scroll') return
+                paginator.removeEventListener('relocate', handle)
+                resolve(detail)
+            }
+            paginator.addEventListener('relocate', handle)
+            container.dispatchEvent(new Event('scroll'))
+        })
+        expectUnavailable(await nextLiveScroll())
+
+        height = 1000
+        const reanchored = new Promise(resolve => {
+            paginator.addEventListener('relocate', event => resolve(event.detail), { once: true })
+        })
+        container.clientHeight = 700
+        resizeObserver.callback([{ contentRect: { width: 800, height: 700, top: 0, left: 0 } }])
+        await reanchored
+        container.scrollTop = 250
+        const measured = await nextLiveScroll()
+        assert.equal(measured.index, 0)
+        assert.equal(measured.progressUnavailable, undefined)
+        assert.equal(measured.fraction, 0.25)
+    })
 })
 
 test('layout reanchoring during a suspended section load cannot borrow its relocation receipt', { timeout: 5000 }, async () => {
@@ -327,7 +460,7 @@ test('destroy releases the exact container scroll and resize lifecycle', () => {
 test('destroy and reopen own one exact host input lifecycle', () => {
     const paginator = new Paginator()
     const book = { dir: 'ltr', sections: [] }
-    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'load', 'wheel']
+    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'load', 'wheel']
 
     paginator.open(book)
     for (const type of inputTypes) assert.equal(paginator.listenerCount(type), 1, type)
@@ -338,6 +471,177 @@ test('destroy and reopen own one exact host input lifecycle', () => {
     paginator.open(book)
     for (const type of inputTypes) assert.equal(paginator.listenerCount(type), 1, type)
     paginator.destroy()
+})
+
+const touchAt = (target, identifier, x) => ({
+    target, identifier, screenX: x, screenY: 10, clientX: x, clientY: 10,
+})
+
+const sendTouch = (surface, type, changedTouches, touches = changedTouches) => {
+    const event = new Event(type, { cancelable: true })
+    Object.defineProperties(event, {
+        changedTouches: { value: changedTouches },
+        touches: { value: touches },
+    })
+    surface.dispatchEvent(event)
+    return event.defaultPrevented
+}
+
+test('paginator swipe ignores another touch release and clears the owning chevron', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const start = touchAt(target, 1, 100)
+        const foreign = touchAt(target, 2, 40)
+
+        sendTouch(doc, 'touchstart', [start])
+        assert.equal(sendTouch(doc, 'touchmove', [foreign], [start]), false)
+        sendTouch(doc, 'touchend', [foreign], [start])
+        assert.equal(chevrons.length, 0)
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), true)
+        assert.equal(turns, 1)
+        sendTouch(doc, 'touchend', [start], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+    })
+})
+
+test('paginator cancels a swipe when another surface gains a contact', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async (paginator, container) => {
+        const hostTarget = {}
+        container.contains = node => node === hostTarget
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const start = touchAt(target, 1, 100)
+        sendTouch(doc, 'touchstart', [start])
+        sendTouch(doc, 'touchmove', [touchAt(target, 1, 80)])
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 2, 100)])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 2, 30)]), false)
+        assert.equal(turns, 0)
+        sendTouch(doc, 'touchend', [start], [])
+        sendTouch(paginator, 'touchend', [touchAt(hostTarget, 2, 30)], [])
+
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 3, 100)])
+        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 80)])
+        sendTouch(paginator, 'touchcancel', [touchAt(hostTarget, 3, 80)], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 30)]), false)
+        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 4, 100)])
+        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 4, 30)]), true)
+        assert.equal(turns, 1)
+    })
+})
+
+test('paginator leaves selection handle drags to the document', async () => {
+    const doc = makeLayoutDocument()
+    const target = { ownerDocument: doc }
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        doc.getSelection = () => ({
+            isCollapsed: false,
+            rangeCount: 1,
+            getRangeAt: () => ({
+                getBoundingClientRect: () => ({ left: 100, right: 180, top: 0, bottom: 20 }),
+            }),
+        })
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        const touch = touchAt(target, 1, 100)
+        sendTouch(doc, 'touchstart', [touch])
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
+        sendTouch(doc, 'touchcancel', [touch], [])
+        assert.equal(turns, 0)
+    })
+})
+
+test('paginator consumes a section chevron handoff only for the outgoing swipe', async () => {
+    const doc = makeLayoutDocument()
+    const nextDoc = makeLayoutDocument()
+    await withProgressPaginator({ doc, nextDoc }, async (paginator, container) => {
+        const hostTarget = {}
+        container.contains = node => node === hostTarget
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const chevrons = []
+        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
+        paginator.next = async () => {}
+        const outgoing = touchAt(hostTarget, 1, 100)
+        sendTouch(paginator, 'touchstart', [outgoing])
+        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 1, 30)])
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        const beforeRelease = chevrons.length
+        sendTouch(paginator, 'touchend', [outgoing], [])
+        assert.equal(chevrons.length, beforeRelease)
+
+        const incoming = touchAt({ ownerDocument: nextDoc }, 2, 100)
+        sendTouch(nextDoc, 'touchstart', [incoming])
+        sendTouch(nextDoc, 'touchmove', [touchAt(incoming.target, 2, 80)])
+        assert.equal(chevrons.at(-1)?.rightOpacity > 0, true)
+        const beforeLateRelease = chevrons.length
+        sendTouch(doc, 'touchend', [touchAt({ ownerDocument: doc }, 2, 80)], [])
+        assert.equal(chevrons.length, beforeLateRelease)
+        sendTouch(nextDoc, 'touchcancel', [incoming], [])
+        assert.equal(chevrons.at(-1)?.rightOpacity, '')
+    })
+})
+
+test('live chapter wheel input respects authored scroll ranges and containment', async () => {
+    const doc = makeLayoutDocument()
+    const nextDoc = makeLayoutDocument()
+    const style = {
+        writingMode: 'vertical-rl', direction: 'ltr', display: 'block',
+        overflowX: 'auto', overflowY: 'auto',
+    }
+    const scrollBox = {
+        ownerDocument: doc, nodeType: 1,
+        scrollLeft: 0, scrollWidth: 400, clientWidth: 200,
+        scrollTop: 50, scrollHeight: 300, clientHeight: 200,
+    }
+    doc.defaultView.getComputedStyle = element =>
+        element === scrollBox ? style : globalThis.getComputedStyle(element)
+    const wheel = (deltaX, deltaY = 0) => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.defineProperties(event, {
+            deltaX: { value: deltaX },
+            deltaY: { value: deltaY },
+            composedPath: { value: () => [scrollBox, doc.body, doc.documentElement, doc] },
+        })
+        doc.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+
+    await withProgressPaginator({ doc, nextDoc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        assert.equal(wheel(-30), false, 'vertical-rl block scroll has negative travel')
+        assert.equal(wheel(0, 30), false, 'vertical wheel travels on the authored inline axis')
+        style.writingMode = 'horizontal-tb'
+        style.display = 'flex'
+        style.flexDirection = 'row-reverse'
+        assert.equal(wheel(-30), false, 'reversed flex scroll also has negative travel')
+        scrollBox.scrollLeft = -200
+        style.overscrollBehaviorX = 'contain'
+        assert.equal(wheel(-30), false, 'containment holds at the physical edge')
+        assert.equal(turns, 0)
+        style.overscrollBehaviorX = 'auto'
+        assert.equal(wheel(-30), true, 'an uncontained edge hands off to the paginator')
+        assert.equal(turns, 1)
+
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        assert.equal(wheel(-30), false, 'a retired chapter cannot own wheel paging')
+        assert.equal(turns, 1)
+    })
 })
 
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {

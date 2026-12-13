@@ -1,4 +1,5 @@
 import Foundation
+import LakeOfFireContent
 import LakeOfFireCore
 
 /// Admission rules for JavaScript messages which can durably mutate reader data.
@@ -31,19 +32,38 @@ enum ReaderDocumentMutationAdmission {
     static func acceptsTopLevelDocument(
         claimedURL: URL?,
         frameMainDocumentURL: URL?,
+        frameRequestURL: URL? = nil,
         currentPageURL: URL,
         requiresMainFrame: Bool,
         isMainFrame: Bool
     ) -> Bool {
+        // WebKit can omit mainDocumentURL on a main-frame navigation. Only
+        // that frame's native request can supply the missing provenance.
+        let topLevelDocumentURL = frameMainDocumentURL ?? (isMainFrame ? frameRequestURL : nil)
         guard !requiresMainFrame || isMainFrame,
               let claimedURL,
-              let frameMainDocumentURL,
+              let topLevelDocumentURL,
               !claimedURL.isNativeReaderView,
-              urlsMatchWithoutHash(claimedURL, frameMainDocumentURL),
-              urlsMatchWithoutHash(frameMainDocumentURL, currentPageURL) else {
+              urlsMatchWithoutHash(claimedURL, topLevelDocumentURL),
+              urlsMatchWithoutHash(topLevelDocumentURL, currentPageURL) else {
             return false
         }
         return true
+    }
+
+    static func acceptsReaderModeReadiness(
+        claimedURL: URL,
+        frameRequestURL: URL?,
+        frameMainDocumentURL: URL?,
+        selectedContentURL: URL,
+        isMainFrame: Bool
+    ) -> Bool {
+        guard isMainFrame,
+              !claimedURL.isNativeReaderView,
+              let frameRequestURL,
+              frameRequestURL.matchesReaderURL(claimedURL),
+              (frameMainDocumentURL ?? frameRequestURL).matchesReaderURL(claimedURL) else { return false }
+        return selectedContentURL.matchesReaderURL(claimedURL)
     }
 
     static func acceptsFrameTarget(

@@ -33,11 +33,137 @@ private func sortFeedEntryCollections(_ collections: [FeedEntryCollection]) -> [
     }
 }
 
+fileprivate struct FeedGroupSeenProjection: Equatable {
+    let canonicalFeedURLKey: String
+    let storageIdentity: String
+    let viewedCutoff: Date?
+    let explicitCutoff: Date?
+}
+
+struct FeedGroupSeenRequest {
+    struct Scope: Hashable {
+        let target: FeedGroupSeenTarget
+        let storageIdentity: String
+    }
+
+    let scope: Scope
+    let configuration: Realm.Configuration
+    let admission: RealmStorageAdmission
+
+    @MainActor
+    static func capture(feed: Feed) -> Self? {
+        guard !feed.isInvalidated, !feed.isDeleted, !feed.isArchived, let realm = feed.realm else { return nil }
+        let actor = RealmBackgroundActor.shared
+        let configuration = ReaderContentLoader.feedEntryRealmConfiguration
+        guard actor.realmCacheKey(for: configuration) == actor.realmCacheKey(for: realm.configuration) else {
+            return nil
+        }
+        let admission = actor.captureStorageAdmission(for: configuration)
+        let target = FeedGroupSeenTarget(sourceFeedID: feed.id, sourceCreatedAt: feed.createdAt,
+                                         canonicalFeedURLKey: feed.canonicalFollowingFeedURLKey)
+        return Self(scope: Scope(target: target, storageIdentity: admission.scopeIdentity),
+                    configuration: configuration, admission: admission)
+    }
+
+    var isCurrentStore: Bool {
+        admission.matchesCurrentStorageIdentity {
+            RealmBackgroundActor.shared.realmCacheKey(for: ReaderContentLoader.feedEntryRealmConfiguration)
+        }
+    }
+}
+
+@MainActor
+final class FeedGroupSeenCoordinator: ObservableObject {
+    @Published private(set) var receipts: [FeedGroupSeenIntent: FeedGroupSeenReceipt] = [:]
+    @Published private(set) var errorMessage: String?
+
+    private struct Command {
+        let request: FeedGroupSeenRequest
+        let intent: FeedGroupSeenIntent
+        let markedAt: Date
+    }
+
+    private var scope: FeedGroupSeenRequest.Scope?
+    private var activeCommands: [FeedGroupSeenIntent: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var failedCommand: Command?
+
+    func updateScope(_ scope: FeedGroupSeenRequest.Scope?) {
+        guard self.scope != scope else { return }
+        self.scope = scope
+        retireCommands()
+        receipts = [:]
+    }
+
+    func retire(scope expectedScope: FeedGroupSeenRequest.Scope?) {
+        guard scope == expectedScope else { return }
+        scope = nil
+        retireCommands()
+    }
+
+    private func retireCommands() {
+        let viewedTask = activeCommands[.viewed]?.task
+        activeCommands.removeAll()
+        viewedTask?.cancel()
+        dismissFailure()
+    }
+
+    @discardableResult
+    func submit(_ request: FeedGroupSeenRequest, intent: FeedGroupSeenIntent) -> Task<Void, Never>? {
+        execute(Command(request: request, intent: intent, markedAt: Date()))
+    }
+
+    func retry() {
+        guard let failedCommand else { return }
+        execute(failedCommand)
+    }
+
+    func dismissFailure() {
+        failedCommand = nil
+        errorMessage = nil
+    }
+
+    @discardableResult
+    private func execute(_ command: Command) -> Task<Void, Never>? {
+        let request = command.request
+        let intent = command.intent
+        guard scope == request.scope, request.isCurrentStore, activeCommands[intent] == nil else { return nil }
+        dismissFailure()
+        guard scope == request.scope, activeCommands[intent] == nil else { return nil }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.activeCommands[intent]?.id == id {
+                    self?.activeCommands[intent] = nil
+                }
+            }
+            do {
+                let receipt = try await FeedGroupSeenCommand.perform(
+                    target: request.scope.target, intent: intent, configuration: request.configuration,
+                    storageAdmission: request.admission, markedAt: command.markedAt
+                )
+                guard let self, activeCommands[intent]?.id == id, scope == request.scope,
+                      request.isCurrentStore, !Task.isCancelled else { return }
+                if receipts[intent].map({ $0.markedAt < receipt.markedAt }) ?? true {
+                    receipts[intent] = receipt
+                }
+            } catch {
+                guard let self, activeCommands[intent]?.id == id, scope == request.scope,
+                      request.isCurrentStore, !Task.isCancelled else { return }
+                failedCommand = command
+                errorMessage = error.localizedDescription
+            }
+        }
+        activeCommands[intent] = (id, task)
+        return task
+    }
+}
+
 @MainActor
 public class FeedViewModel: ObservableObject {
     @Published var entries: [FeedEntry]? = nil
     @Published var collections: [FeedEntryCollection]? = nil
     @Published var isFeedGroupFollowed = false
+    @Published fileprivate var groupSeenProjection: FeedGroupSeenProjection?
 
     private static var recentAutomaticFetchAttempts: [UUID: Date] = [:]
     private static let automaticFetchAttemptSuppressionInterval: TimeInterval = 60
@@ -84,11 +210,24 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadFollowedStatus(reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
-            isFeedGroupFollowed = realm.objects(Feed.self)
+            let configuration = ReaderContentLoader.feedEntryRealmConfiguration
+            let realmActor = RealmBackgroundActor.shared
+            let admission = realmActor.captureStorageAdmission(for: configuration)
+            let realm = try await Realm.open(configuration: configuration)
+            guard !Task.isCancelled, admission.matchesCurrentStorageIdentity({
+                realmActor.realmCacheKey(for: ReaderContentLoader.feedEntryRealmConfiguration)
+            }) else { return }
+            let groupFeeds = realm.objects(Feed.self)
                 .where { !$0.isDeleted }
                 .filter { $0.canonicalFollowingFeedURLKey == self.canonicalFeedURLKey }
-                .contains(where: \.isFollowed)
+            isFeedGroupFollowed = groupFeeds.contains(where: \.isFollowed)
+            let activeFeeds = groupFeeds.lazy.filter { !$0.isArchived }
+            let seen = FeedGroupSeenProjection(
+                canonicalFeedURLKey: canonicalFeedURLKey, storageIdentity: admission.scopeIdentity,
+                viewedCutoff: activeFeeds.compactMap(\.lastViewedAt).max(),
+                explicitCutoff: activeFeeds.compactMap(\.lastSeenFeedEntriesAt).max()
+            )
+            if groupSeenProjection != seen { groupSeenProjection = seen }
         } catch {
         }
     }
@@ -183,6 +322,36 @@ public class FeedViewModel: ObservableObject {
     }
 }
 
+@MainActor
+private func feedGroupSeenCutoff(
+    feed: Feed, request: FeedGroupSeenRequest?, viewModel: FeedViewModel,
+    receipts: [FeedGroupSeenIntent: FeedGroupSeenReceipt], includingViewed: Bool = false
+) -> Date? {
+    guard let request, request.isCurrentStore else { return nil }
+    let scope = request.scope
+    let projection: FeedGroupSeenProjection? = viewModel.groupSeenProjection.flatMap { candidate in
+        guard candidate.canonicalFeedURLKey == scope.target.canonicalFeedURLKey,
+              candidate.storageIdentity == scope.storageIdentity else { return nil }
+        return candidate
+    }
+    func committedDate(for intent: FeedGroupSeenIntent) -> Date? {
+        guard let receipt = receipts[intent], receipt.target == scope.target,
+              receipt.storageIdentity == scope.storageIdentity else { return nil }
+        return receipt.markedAt
+    }
+    var dates = [feed.lastSeenFeedEntriesAt, projection?.explicitCutoff, committedDate(for: .allEntries)]
+    if includingViewed {
+        dates += [feed.lastViewedAt, projection?.viewedCutoff, committedDate(for: .viewed)]
+    }
+    return dates.compactMap { $0 }.max()
+}
+
+@MainActor
+private func feedGroupNewBadgeIDs(entries: [FeedEntry], through cutoff: Date?) -> Set<String> {
+    Set(entries.lazy.filter { entry in cutoff.map { entry.createdAt > $0 } ?? true }.map(\.compoundKey))
+}
+
+@MainActor
 public struct FeedView: View {
     @ObservedRealmObject var feed: Feed
     @ObservedObject var viewModel: FeedViewModel
@@ -191,6 +360,7 @@ public struct FeedView: View {
     var initialScrollEntryID: String?
     @State private var showsReaderContentNewBadges = true
     @State private var hasAppliedInitialScrollEntryID = false
+    @StateObject private var seenCoordinator = FeedGroupSeenCoordinator()
     @Environment(\.contentSelection) private var contentSelection
 #if os(iOS)
     @Environment(\.editMode) private var editMode
@@ -200,8 +370,16 @@ public struct FeedView: View {
         viewModel.entries ?? []
     }
 
-    private var showsMarkAllAsSeenAction: Bool {
-        feed.showsUnseenBadge && !entries.isEmpty
+    private func groupSeenCutoff(for request: FeedGroupSeenRequest?, includingViewed: Bool = false) -> Date? {
+        feedGroupSeenCutoff(feed: feed, request: request, viewModel: viewModel,
+                            receipts: seenCoordinator.receipts, includingViewed: includingViewed)
+    }
+
+    private func showsMarkAllAsSeenAction(request: FeedGroupSeenRequest?) -> Bool {
+        guard request != nil, feed.showsUnseenBadge, let latest = entries.map(\.createdAt).max() else {
+            return false
+        }
+        return groupSeenCutoff(for: request).map { latest > $0 } ?? true
     }
 
     private var allowsVideoMakerSelection: Bool {
@@ -246,8 +424,10 @@ public struct FeedView: View {
     }
 
     @ViewBuilder
-    private func feedContent(entries: [FeedEntry]) -> some View {
+    private func feedContent(entries: [FeedEntry], request: FeedGroupSeenRequest?) -> some View {
         let entryIDs = entries.map(\.compoundKey)
+        let eligibleIDs = showsReaderContentNewBadges && feed.showsUnseenBadge
+            ? feedGroupNewBadgeIDs(entries: entries, through: groupSeenCutoff(for: request)) : []
         let collections = viewModel.collections ?? []
         let activeScrollTargetID = hasAppliedInitialScrollEntryID ? nil : initialScrollEntryID
         Group {
@@ -282,8 +462,8 @@ public struct FeedView: View {
                                 ForEach(collections) { collection in
                                     NavigationLink {
                                         FeedEntryCollectionView(
-                                            collection: collection,
-                                            viewModel: viewModel
+                                            collection: collection, feed: feed, viewModel: viewModel,
+                                            seenCoordinator: seenCoordinator
                                         )
                                     } label: {
                                         FeedEntryCollectionCell(collection: collection)
@@ -318,6 +498,7 @@ public struct FeedView: View {
 #endif
             }
         }
+        .readerContentNewBadgeEligibleIDs(eligibleIDs)
     }
 
     @MainActor
@@ -336,18 +517,36 @@ public struct FeedView: View {
         let isFeedGroupFollowed = viewModel.isFeedGroupFollowed
         let allowsFollowing = feed.entryContentKind != .contentListing
         let showInitialContent = !(currentEntries?.isEmpty ?? true)
+        let seenRequest = FeedGroupSeenRequest.capture(feed: feed)
         AsyncView(operation: { forceRefreshRequested in
             try await viewModel.fetchIfNeeded(feed: feed, force: forceRefreshRequested)
         }, showInitialContent: showInitialContent) { _ in
             let contentEntries = viewModel.entries
             if let contentEntries {
-                feedContent(entries: contentEntries)
+                feedContent(entries: contentEntries, request: seenRequest)
             } else {
                 Color.clear
             }
         }
-        .task(id: feed.id) {
-            try? await markFeedAsViewed()
+        .task(id: seenRequest?.scope) {
+            guard !Task.isCancelled else { return }
+            seenCoordinator.updateScope(seenRequest?.scope)
+            guard let seenRequest, !Task.isCancelled else { return }
+            let cutoff = groupSeenCutoff(for: seenRequest, includingViewed: true)
+            let hasNewEntries = entries.contains { entry in cutoff.map { entry.createdAt > $0 } ?? true }
+            if hasNewEntries || feed.shouldMarkAsViewedOnAppear {
+                seenCoordinator.submit(seenRequest, intent: .viewed)
+            }
+        }
+        .onDisappear { seenCoordinator.retire(scope: seenRequest?.scope) }
+        .alert("Couldn’t Update Feed", isPresented: Binding(
+            get: { seenCoordinator.errorMessage != nil },
+            set: { if !$0 { seenCoordinator.dismissFailure() } }
+        )) {
+            Button("Retry") { seenCoordinator.retry() }
+            Button("Cancel", role: .cancel) { seenCoordinator.dismissFailure() }
+        } message: {
+            Text(seenCoordinator.errorMessage ?? "")
         }
         .toolbar {
             ToolbarItem(placement: toolbarTrailingPlacement) {
@@ -391,11 +590,9 @@ public struct FeedView: View {
 #endif
                         }
 #endif
-                        if showsMarkAllAsSeenAction {
+                        if let seenRequest, showsMarkAllAsSeenAction(request: seenRequest) {
                             Button("Mark All as Seen") {
-                                Task { @MainActor in
-                                    try? await markAllEntriesAsSeen()
-                                }
+                                seenCoordinator.submit(seenRequest, intent: .allEntries)
                             }
                         }
                         Toggle(isOn: $showsReaderContentNewBadges) {
@@ -434,28 +631,6 @@ public struct FeedView: View {
 #else
         .navigationBarTrailing
 #endif
-    }
-
-    @MainActor
-    private func markFeedAsViewed() async throws {
-        guard feed.shouldMarkAsViewedOnAppear else { return }
-        try await Realm.asyncWrite(
-            ThreadSafeReference(to: feed),
-            configuration: ReaderContentLoader.feedEntryRealmConfiguration
-        ) { _, feed in
-            feed.lastViewedAt = Date()
-        }
-    }
-
-    @MainActor
-    private func markAllEntriesAsSeen() async throws {
-        guard feed.showsUnseenBadge, !entries.isEmpty else { return }
-        try await Realm.asyncWrite(
-            ThreadSafeReference(to: feed),
-            configuration: ReaderContentLoader.feedEntryRealmConfiguration
-        ) { _, feed in
-            feed.lastSeenFeedEntriesAt = Date()
-        }
     }
 
     @MainActor
@@ -574,9 +749,12 @@ private struct FeedEntryCollectionTitleVisibilityPreferenceKey: PreferenceKey {
     }
 }
 
+@MainActor
 private struct FeedEntryCollectionView: View {
     @ObservedRealmObject var collection: FeedEntryCollection
+    @ObservedRealmObject var feed: Feed
     @ObservedObject var viewModel: FeedViewModel
+    @ObservedObject var seenCoordinator: FeedGroupSeenCoordinator
     @Environment(\.contentSelection) private var contentSelection
     @State private var showsReaderContentNewBadges = true
     @State private var showsInlineNavigationTitle = false
@@ -588,6 +766,11 @@ private struct FeedEntryCollectionView: View {
     }
 
     var body: some View {
+        let request = FeedGroupSeenRequest.capture(feed: feed)
+        let cutoff = feedGroupSeenCutoff(feed: feed, request: request, viewModel: viewModel,
+                                         receipts: seenCoordinator.receipts)
+        let eligibleIDs = showsReaderContentNewBadges && feed.showsUnseenBadge
+            ? feedGroupNewBadgeIDs(entries: entries, through: cutoff) : []
         ReaderContentList(
             contents: entries,
             sortOrder: .publicationDate,
@@ -614,6 +797,7 @@ private struct FeedEntryCollectionView: View {
                 )
             }
         )
+        .readerContentNewBadgeEligibleIDs(eligibleIDs)
         .coordinateSpace(name: titleVisibilityCoordinateSpaceName)
         .onPreferenceChange(FeedEntryCollectionTitleVisibilityPreferenceKey.self) { titleMaxY in
             showsInlineNavigationTitle = titleMaxY <= 0

@@ -5,6 +5,88 @@ import LakeOfFireContentUI
 import LakeOfFireContent
 import LakeOfFireCore
 import RealmSwift
+import RealmSwiftGaps
+
+public struct FeedGroupSeenTarget: Hashable, Sendable {
+    public let sourceFeedID: UUID
+    public let sourceCreatedAt: Date
+    public let canonicalFeedURLKey: String
+
+    public init(sourceFeedID: UUID, sourceCreatedAt: Date, canonicalFeedURLKey: String) {
+        self.sourceFeedID = sourceFeedID
+        self.sourceCreatedAt = sourceCreatedAt
+        self.canonicalFeedURLKey = canonicalFeedURLKey
+    }
+}
+
+public enum FeedGroupSeenIntent: Hashable, Sendable {
+    case viewed
+    case allEntries
+
+    fileprivate var timestamp: ReferenceWritableKeyPath<Feed, Date?> {
+        switch self {
+        case .viewed: return \.lastViewedAt
+        case .allEntries: return \.lastSeenFeedEntriesAt
+        }
+    }
+}
+
+public struct FeedGroupSeenReceipt: Sendable {
+    public let target: FeedGroupSeenTarget
+    public let storageIdentity: String
+    public let feedIDs: Set<UUID>
+    public let intent: FeedGroupSeenIntent
+    public let markedAt: Date
+}
+
+public enum FeedGroupSeenCommandError: LocalizedError {
+    case sourceFeedUnavailable
+
+    public var errorDescription: String? {
+        "This feed changed before its seen status could be saved."
+    }
+}
+
+public enum FeedGroupSeenCommand {
+    @RealmBackgroundActor
+    public static func perform(
+        target: FeedGroupSeenTarget,
+        intent: FeedGroupSeenIntent,
+        configuration: Realm.Configuration,
+        storageAdmission: RealmStorageAdmission,
+        markedAt: Date
+    ) async throws -> FeedGroupSeenReceipt {
+        let actor = RealmBackgroundActor.shared
+        let realm = try await actor.cachedRealm(for: configuration, storageAdmission: storageAdmission)
+        return try await realm.asyncWritePreservingOwnership {
+            try Task.checkCancellation()
+            guard storageAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: configuration) }) else {
+                throw RealmBackgroundActorError.realmFileChangedDuringOpen
+            }
+            guard let source = realm.object(ofType: Feed.self, forPrimaryKey: target.sourceFeedID),
+                  !source.isDeleted, !source.isArchived, source.createdAt == target.sourceCreatedAt,
+                  source.canonicalFollowingFeedURLKey == target.canonicalFeedURLKey else {
+                throw FeedGroupSeenCommandError.sourceFeedUnavailable
+            }
+            let ids = Set(Feed.activeFeedGroupIDs(canonicalFeedURLKey: target.canonicalFeedURLKey, in: realm))
+            let members = realm.objects(Feed.self).where { $0.id.in(ids) }
+            let field = intent.timestamp
+            // These two fields are device-local. Preserve the same value for
+            // each admitted member without generating synchronized changes.
+            for member in members where member[keyPath: field].map({ $0 < markedAt }) ?? true {
+                member[keyPath: field] = markedAt
+            }
+            try Task.checkCancellation()
+            guard storageAdmission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: configuration) }) else {
+                throw RealmBackgroundActorError.realmFileChangedDuringOpen
+            }
+            return FeedGroupSeenReceipt(
+                target: target, storageIdentity: storageAdmission.scopeIdentity,
+                feedIDs: ids, intent: intent, markedAt: markedAt
+            )
+        }
+    }
+}
 
 public extension Feed {
     static let automaticEntriesRefreshInterval: TimeInterval = 30 * 60

@@ -1,10 +1,186 @@
 import XCTest
 import RealmSwift
+@testable import RealmSwiftGaps
 import Combine
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
+@testable import LakeOfFireLibrary
 
 final class FeedStateIndicatorTests: XCTestCase {
+    @MainActor
+    func testSeenCommandMarksOnlyTheActiveCanonicalGroupAndKeepsLaterEntriesNew() async throws {
+        let configuration = makeConfiguration()
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let feedURL = URL(string: "https://example.com/group.xml")!
+        let source = Feed()
+        source.rssUrl = feedURL
+        source.showsUnseenBadge = true
+        let duplicate = Feed()
+        duplicate.rssUrl = feedURL
+        let archived = Feed()
+        archived.rssUrl = feedURL
+        archived.isArchived = true
+        let other = Feed()
+        other.rssUrl = URL(string: "https://example.com/other.xml")!
+        try realm.write { realm.add([source, duplicate, archived, other]) }
+
+        let target = FeedGroupSeenTarget(
+            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
+            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
+        )
+        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
+        let viewedAt = Date(timeIntervalSince1970: 10)
+        let viewed = try await FeedGroupSeenCommand.perform(
+            target: target, intent: .viewed, configuration: configuration,
+            storageAdmission: admission, markedAt: viewedAt
+        )
+        await realm.asyncRefresh()
+        XCTAssertEqual(viewed.feedIDs, Set([source.id, duplicate.id]))
+        XCTAssertEqual(source.lastViewedAt, viewedAt)
+        XCTAssertEqual(duplicate.lastViewedAt, viewedAt)
+        XCTAssertNil(archived.lastViewedAt)
+        XCTAssertNil(other.lastViewedAt)
+        XCTAssertNil(source.lastSeenFeedEntriesAt)
+        XCTAssertNil(duplicate.lastSeenFeedEntriesAt)
+
+        let allSeenAt = Date(timeIntervalSince1970: 20)
+        _ = try await FeedGroupSeenCommand.perform(
+            target: target, intent: .allEntries, configuration: configuration,
+            storageAdmission: admission, markedAt: allSeenAt
+        )
+        _ = try await FeedGroupSeenCommand.perform(
+            target: target, intent: .allEntries, configuration: configuration,
+            storageAdmission: admission, markedAt: viewedAt
+        )
+        await realm.asyncRefresh()
+        XCTAssertEqual(source.lastViewedAt, viewedAt)
+        XCTAssertEqual(source.lastSeenFeedEntriesAt, allSeenAt)
+        XCTAssertEqual(duplicate.lastSeenFeedEntriesAt, allSeenAt)
+        XCTAssertNil(archived.lastSeenFeedEntriesAt)
+        XCTAssertNil(other.lastSeenFeedEntriesAt)
+
+        let arrived = FeedEntry()
+        arrived.createdAt = allSeenAt
+        XCTAssertFalse(source.isEntryUnseen(arrived, latestHistoryLastVisitedAt: nil))
+        arrived.createdAt = allSeenAt.addingTimeInterval(1)
+        XCTAssertTrue(source.isEntryUnseen(arrived, latestHistoryLastVisitedAt: nil))
+        XCTAssertTrue(realm.objects(HistoryRecord.self).isEmpty)
+    }
+
+    @MainActor
+    func testSeenCommandRejectsRecreatedSourceBeforeChangingOtherGroupMembers() async throws {
+        let configuration = makeConfiguration()
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let feedURL = URL(string: "https://example.com/recreated.xml")!
+        let source = Feed()
+        source.rssUrl = feedURL
+        let duplicate = Feed()
+        duplicate.rssUrl = feedURL
+        try realm.write { realm.add([source, duplicate]) }
+        let target = FeedGroupSeenTarget(
+            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
+            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
+        )
+        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
+        let replacement = Feed()
+        replacement.id = target.sourceFeedID
+        replacement.rssUrl = feedURL
+        replacement.createdAt = target.sourceCreatedAt.addingTimeInterval(60)
+        try realm.write {
+            realm.delete(source)
+            realm.add(replacement)
+        }
+
+        do {
+            _ = try await FeedGroupSeenCommand.perform(
+                target: target, intent: .allEntries, configuration: configuration,
+                storageAdmission: admission, markedAt: Date()
+            )
+            XCTFail("The recreated feed must not inherit the old command")
+        } catch FeedGroupSeenCommandError.sourceFeedUnavailable {}
+        await realm.asyncRefresh()
+        XCTAssertNil(replacement.lastSeenFeedEntriesAt)
+        XCTAssertNil(duplicate.lastSeenFeedEntriesAt)
+    }
+
+    @MainActor
+    func testExplicitSeenWriteFinishesAfterFeedViewRetiresWithoutPublishing() async throws {
+        let configuration = makeConfiguration()
+        let originalConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        defer { ReaderContentLoader.feedEntryRealmConfiguration = originalConfiguration }
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let url = URL(string: "https://example.com/queued-seen.xml")!
+        let source = Feed()
+        source.rssUrl = url
+        let duplicate = Feed()
+        duplicate.rssUrl = url
+        try realm.write { realm.add([source, duplicate]) }
+        let request = try XCTUnwrap(FeedGroupSeenRequest.capture(feed: source))
+        let coordinator = FeedGroupSeenCoordinator()
+        coordinator.updateScope(request.scope)
+
+        try await { @RealmBackgroundActor in
+            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            try writer.beginWrite()
+        }()
+        let queued = expectation(description: "Explicit seen write is waiting for the Realm writer")
+        let task = RealmWriteSubmissionObservation.$willSubmit.withValue({
+            Task { @RealmBackgroundActor in queued.fulfill() }
+        }) {
+            coordinator.submit(request, intent: .allEntries)
+        }
+        if task != nil { await fulfillment(of: [queued], timeout: 5) }
+        coordinator.retire(scope: request.scope)
+        try await { @RealmBackgroundActor in
+            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            defer { if writer.isInWriteTransaction { writer.cancelWrite() } }
+            try writer.commitWrite()
+        }()
+        await task?.value
+        XCTAssertNotNil(task)
+        await realm.asyncRefresh()
+
+        let markedAt = try XCTUnwrap(source.lastSeenFeedEntriesAt)
+        XCTAssertEqual(duplicate.lastSeenFeedEntriesAt, markedAt)
+        XCTAssertTrue(coordinator.receipts.isEmpty)
+        XCTAssertNil(coordinator.errorMessage)
+    }
+
+    @MainActor
+    func testSeenCommandCannotAdoptAnotherStoreWithTheSameFeedIdentity() async throws {
+        let originalConfiguration = makeConfiguration()
+        let successorConfiguration = makeConfiguration()
+        let originalRealm = try await Realm(configuration: originalConfiguration, actor: MainActor.shared)
+        let successorRealm = try await Realm(configuration: successorConfiguration, actor: MainActor.shared)
+        let url = URL(string: "https://example.com/replaced-store.xml")!
+        let source = Feed()
+        source.rssUrl = url
+        try originalRealm.write { originalRealm.add(source) }
+        let target = FeedGroupSeenTarget(
+            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
+            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
+        )
+        let copiedFeed = Feed()
+        copiedFeed.id = target.sourceFeedID
+        copiedFeed.createdAt = target.sourceCreatedAt
+        copiedFeed.rssUrl = url
+        try successorRealm.write { successorRealm.add(copiedFeed) }
+        let capturedAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: originalConfiguration)
+
+        do {
+            _ = try await FeedGroupSeenCommand.perform(
+                target: target, intent: .allEntries, configuration: successorConfiguration,
+                storageAdmission: capturedAdmission, markedAt: Date()
+            )
+            XCTFail("An old command must not write to a different feed store")
+        } catch RealmBackgroundActorError.realmFileChangedDuringOpen {}
+        await originalRealm.asyncRefresh()
+        await successorRealm.asyncRefresh()
+        XCTAssertNil(source.lastSeenFeedEntriesAt)
+        XCTAssertNil(copiedFeed.lastSeenFeedEntriesAt)
+    }
+
     private func makeConfiguration(identifier: String = UUID().uuidString) -> Realm.Configuration {
         var configuration = Realm.Configuration(inMemoryIdentifier: identifier)
         configuration.objectTypes = [

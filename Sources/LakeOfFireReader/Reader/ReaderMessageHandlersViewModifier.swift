@@ -320,7 +320,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     }
 
     private func scheduleAutomaticReadability(
-        reason: String, windowURL: URL?, frameInfo: WKFrameInfo,
+        windowURL: URL?, frameInfo: WKFrameInfo,
         receiptBinding: WebViewScriptCaller.JavaScriptBindingToken?
     ) {
         guard let receipt = captureReadabilityReceipt(
@@ -329,9 +329,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         automaticReadabilityTask?.cancel()
         automaticReadabilityTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let delayNanoseconds: UInt64 = reason == "mutation" ? 3_000_000_000 : 100_000_000
+            // The user script already debounces DOM mutations for three seconds.
             do {
-                try await Task.sleep(nanoseconds: delayNanoseconds)
+                try await Task.sleep(nanoseconds: 100_000_000)
             } catch {
                 return
             }
@@ -533,6 +533,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     }
                     return
                 }
+                guard ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
+                    claimedURL: pageURL,
+                    frameRequestURL: message.requestURL,
+                    frameMainDocumentURL: message.mainDocumentURL,
+                    selectedContentURL: readerContent.pageURL,
+                    isMainFrame: message.isMainFrame
+                ), let receipt = captureReadabilityReceipt(
+                    binding: message.javaScriptBindingToken, expectedURL: readerViewModel.state.pageURL
+                ) else { return }
+
                 let currentContentURL = readerContent.content?.url
                 let currentContentOwnsCompletedRender = currentContentURL.map { contentURL in
                     self.readerContent.pageURL.matchesReaderURL(contentURL)
@@ -545,7 +555,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     pageURL: renderOwnerURL,
                     hasReaderContent: true,
                     renderGeneration: renderGeneration,
-                    navigator: navigator
+                    navigator: navigator,
+                    binding: receipt.binding,
+                    ownsDocument: receipt.isCurrent
                 )
                 ReaderSnippetFinalDocumentDiagnostics.record(
                     "doc-ready.accepted=\(accepted)"
@@ -554,23 +566,21 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     contentURL: pageURL,
                     generation: renderGeneration
                 )
-                guard accepted else { return }
+                guard accepted, receipt.isCurrent() else { return }
                 if !readerViewModel.state.hasReaderRenderReady {
                     var newState = readerViewModel.state
                     newState.markReaderRenderReady()
                     readerViewModel.state = newState
                 }
-                if readerContent.pageURL.matchesReaderURL(pageURL) {
+                if receipt.isCurrent(), readerContent.pageURL.matchesReaderURL(pageURL) {
                     readerContent.isRenderingReaderHTML = false
                 }
             }),
             ("readabilityNeedsUpdate", { @MainActor [weak self] message in
                 guard let self else { return }
                 guard let body = message.body as? [String: Any] else { return }
-                let reason = body["reason"] as? String ?? "unknown"
                 let windowURL = (body["windowURL"] as? String).flatMap(URL.init(string:))
                 scheduleAutomaticReadability(
-                    reason: reason,
                     windowURL: windowURL,
                     frameInfo: message.frameInfo,
                     receiptBinding: message.javaScriptBindingToken
@@ -814,6 +824,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 ), ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
                     claimedURL: result.windowURL,
                     frameMainDocumentURL: message.frameInfo.request.mainDocumentURL,
+                    frameRequestURL: message.frameInfo.request.url,
                     currentPageURL: readerViewModel.state.pageURL,
                     requiresMainFrame: false,
                     isMainFrame: message.frameInfo.isMainFrame
@@ -917,6 +928,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 ), ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
                     claimedURL: result.windowURL,
                     frameMainDocumentURL: message.frameInfo.request.mainDocumentURL,
+                    frameRequestURL: message.frameInfo.request.url,
                     currentPageURL: readerViewModel.state.pageURL,
                     requiresMainFrame: false,
                     isMainFrame: message.frameInfo.isMainFrame
