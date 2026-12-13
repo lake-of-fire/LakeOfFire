@@ -72,6 +72,60 @@ class WritingDirectionTests(unittest.TestCase):
         }""")
         return page
 
+    def test_japanese_mixed_text_stays_inside_columns(self):
+        token = 'ReaderFestival2026RegistrationCode' * 4
+
+        def chapter(name):
+            segment, metadata = prepared_segment(name, token)
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title><style>
+                    p {{font-size:22px;line-height:1.6}}
+                    .publisher {{overflow-wrap:normal}}
+                </style></head>
+                <body data-is-ebook="true" class="readability-mode">
+                    <p>受付は<ruby>明日<rt>あした</rt></ruby>までです。</p>
+                    <p><a href="https://example.jp/"><span id="url">{token}</span></a></p>
+                    <p>番号は<m-c>{segment}</m-c>です。</p>
+                    <div id="direct">{token}</div>
+                    <section class="publisher"><p><span>「受け付けました」</span></p></section>
+                    <table><tr><td><p>会場</p></td></tr></table>
+                    {'<p>またお会いしましょう。</p>' * 24}
+                {metadata}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'original', 'readerFontSize': 22})
+        theme = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
+        if theme.is_file():
+            page.evaluate("""css => {
+                const doc = originalDocument
+                const style = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style')
+                style.textContent = css
+                doc.head.append(style)
+            }""", theme.read_text())
+        for direction in ('vertical', 'horizontal', 'original'):
+            with self.subTest(direction=direction):
+                page.evaluate('direction => setEbookViewerWritingDirection(direction)', direction)
+                page.evaluate("""({direction, token}) => {
+                    const doc = paginator.getContents()[0].doc
+                    const column = parseFloat(getComputedStyle(doc.documentElement).columnWidth)
+                    const extent = direction === 'vertical' ? 'height' : 'width'
+                    for (const id of ['#url', 'm-m m-t', '#direct']) {
+                        const el = doc.querySelector(id)
+                        const range = doc.createRange()
+                        range.selectNodeContents(el)
+                        if (range.toString() !== token) throw Error('Changed selectable text')
+                        const lengths = [...range.getClientRects()].map(r => r[extent])
+                        if (direction === 'original') {
+                            if (getComputedStyle(el).overflowWrap !== 'normal') throw Error('Stale override')
+                        } else if (lengths.length < 2 || lengths.some(n => n > column + 1))
+                            throw Error(id + ' exceeds ' + column + 'px column: ' + lengths)
+                    }
+                    for (const el of doc.querySelectorAll('.publisher span, ruby, rt, td p'))
+                        if (getComputedStyle(el).overflowWrap !== 'normal')
+                            throw Error('Changed publisher wrapping or ruby')
+                }""", {'direction': direction, 'token': token})
+
     def test_japanese_heading_and_two_line_reply_at_page_edge(self):
         def chapter(name):
             return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
