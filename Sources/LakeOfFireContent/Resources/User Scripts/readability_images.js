@@ -16,6 +16,7 @@
     }
  
     const inlineWrapperClass = 'mnb-vertical-inline-image-wrapper'
+    const inlineWrapperSelector = '#reader-content .' + inlineWrapperClass
     const managedSizing = 'mnbManagedReaderImageSizing'
 
     // Older cached articles may retain the inline declarations without their
@@ -84,8 +85,12 @@
         const direction = document.body.dataset?.mnbWritingDirection
         const vertical = direction === 'vertical'
             || (direction !== 'horizontal' && document.body.classList.contains('reader-vertical-writing'))
-        if (!loadedImage) {
-            document.querySelectorAll('#reader-content .' + inlineWrapperClass)
+        if (loadedImage) {
+            // A caption may have arrived since the first pass. Recheck this
+            // wrapper before the image's load handlers restore the reading position.
+            loadedImage.closest?.(inlineWrapperSelector)?.classList.remove(inlineWrapperClass)
+        } else {
+            document.querySelectorAll(inlineWrapperSelector)
                 .forEach(wrapper => wrapper.classList.remove(inlineWrapperClass))
         }
         if (vertical) {
@@ -144,6 +149,15 @@
     function initialize() {
         var observer = new MutationObserver(function (mutations) {
             mutations.forEach(function (mutation) {
+                // An already decoded image gets no further load event when its
+                // publisher appends a caption to the wrapper or its link.
+                const target = mutation.target
+                if (mutation.addedNodes.length && (target?.classList?.contains(inlineWrapperClass)
+                    || target?.tagName === 'A' || target?.tagName === 'PICTURE')
+                    && document.body?.classList.contains('readability-mode')) {
+                    const wrapper = target.closest(inlineWrapperSelector)
+                    if (wrapper?.textContent.trim()) wrapper.classList.remove(inlineWrapperClass)
+                }
                 mutation.addedNodes.forEach(addedNode => {
                     if (addedNode.tagName?.toUpperCase() === 'IMG' || addedNode.querySelector?.('img')) {
                         debouncedUpdateImageMargins()
