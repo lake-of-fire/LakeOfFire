@@ -142,7 +142,7 @@ private extension View {
 
 
 
-typealias ReaderSettingsJavaScriptEvaluator = (_ js: String, _ duplicateInMultiTargetFrames: Bool) async throws -> Void
+typealias ReaderSettingsJavaScriptEvaluator = @MainActor (_ js: String, _ duplicateInMultiTargetFrames: Bool) async throws -> Void
 
 
 @MainActor
@@ -613,9 +613,14 @@ fileprivate struct ThemeModifier: ViewModifier {
         readerFontSize ?? Double(defaultFontSize)
     }
 
-    private var initialReaderPresentationSettingsTaskID: String {
-        [
-            readerViewModel.state.pageURL.absoluteString,
+    private struct PresentationTaskID: Equatable {
+        let pageURL: URL
+        let binding: WebViewScriptCaller.JavaScriptBindingToken?
+        let settings: String
+    }
+
+    private var initialReaderPresentationSettingsTaskID: PresentationTaskID {
+        let settings = [
             String(readerViewModel.state.hasReaderRenderReady),
             String(scriptCaller.hasAsyncCaller),
             String(resolvedReaderFontSize),
@@ -623,145 +628,106 @@ fileprivate struct ThemeModifier: ViewModifier {
             lightModeTheme.rawValue,
             darkModeTheme.rawValue,
         ].joined(separator: "|")
+        return PresentationTaskID(
+            pageURL: readerViewModel.state.pageURL,
+            binding: scriptCaller.currentJavaScriptBindingToken,
+            settings: settings
+        )
     }
 
-    private var isCurrentPageEBook: Bool {
-        readerViewModel.state.pageURL.scheme == "ebook"
-    }
-
-    private func applyFontSize(_ size: Double, reason: String) async {
-        await applyReaderFontSize(
-            size,
-            readerFontSize: size,
-            lightModeTheme: lightModeTheme,
-            darkModeTheme: darkModeTheme,
-            reason: reason,
-            hasAsyncCaller: scriptCaller.hasAsyncCaller
-        ) { js, duplicateInMultiTargetFrames in
+    // User changes also apply to EPUBs. Only the initial presentation pass
+    // belongs exclusively to ordinary articles.
+    @MainActor
+    private func evaluator(for taskID: PresentationTaskID) -> ReaderSettingsJavaScriptEvaluator? {
+        guard !Task.isCancelled, taskID.pageURL.absoluteString != "about:blank",
+              readerViewModel.state.pageURL == taskID.pageURL,
+              let binding = taskID.binding, scriptCaller.currentJavaScriptBindingToken == binding else { return nil }
+        return { js, duplicateInMultiTargetFrames in
+            guard !Task.isCancelled, readerViewModel.state.pageURL == taskID.pageURL,
+                  scriptCaller.currentJavaScriptBindingToken == binding else { return }
             _ = try await scriptCaller.evaluateJavaScript(
-                js,
-                duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                js, duplicateInMultiTargetFrames: duplicateInMultiTargetFrames, requiring: binding
             )
         }
     }
 
     @MainActor
-    private func applyTheme(reason: String) async {
+    private func applyTheme(
+        for taskID: PresentationTaskID,
+        reason: String,
+        refreshGeometry: Bool = false
+    ) async {
+        guard let evaluate = evaluator(for: taskID) else { return }
         await applyReaderTheme(
             colorScheme: colorScheme,
             lightModeTheme: lightModeTheme,
             darkModeTheme: darkModeTheme,
             reason: reason,
-            hasAsyncCaller: scriptCaller.hasAsyncCaller
-        ) { js, duplicateInMultiTargetFrames in
-            _ = try await scriptCaller.evaluateJavaScript(
-                js,
-                duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-            )
+            hasAsyncCaller: scriptCaller.hasAsyncCaller,
+            evaluateJavaScript: evaluate
+        )
+        if refreshGeometry {
+            await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluate)
         }
     }
 
     func body(content: Content) -> some View {
-        content
-            .onChange(of: lightModeTheme) { newValue in
+        let taskID = initialReaderPresentationSettingsTaskID
+        return content
+            .onChange(of: lightModeTheme) { _ in
                 Task { @MainActor in
-                    await applyReaderTheme(
-                        colorScheme: colorScheme,
-                        lightModeTheme: newValue,
-                        darkModeTheme: darkModeTheme,
-                        reason: "light-theme-change",
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller
-                    ) { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
-                    await requestReaderTrackingSectionGeometryBake(reason: "light-theme-change") { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
+                    await applyTheme(for: taskID, reason: "light-theme-change", refreshGeometry: true)
                 }
             }
-            .onChange(of: darkModeTheme) { newValue in
+            .onChange(of: darkModeTheme) { _ in
                 Task { @MainActor in
-                    await applyReaderTheme(
-                        colorScheme: colorScheme,
-                        lightModeTheme: lightModeTheme,
-                        darkModeTheme: newValue,
-                        reason: "dark-theme-change",
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller
-                    ) { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
-                    await requestReaderTrackingSectionGeometryBake(reason: "dark-theme-change") { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
+                    await applyTheme(for: taskID, reason: "dark-theme-change", refreshGeometry: true)
                 }
             }
-            .onChange(of: colorScheme) { newValue in
+            .onChange(of: colorScheme) { _ in
                 Task { @MainActor in
-                    await applyReaderTheme(
-                        colorScheme: newValue,
-                        lightModeTheme: lightModeTheme,
-                        darkModeTheme: darkModeTheme,
-                        reason: "color-scheme-change",
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller
-                    ) { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
+                    await applyTheme(for: taskID, reason: "color-scheme-change")
                 }
             }
             .onChange(of: scenePhase) { scenePhase in
                 guard scenePhase == .active else { return }
                 Task { @MainActor in
-                    await applyTheme(reason: "scene-active")
+                    await applyTheme(for: taskID, reason: "scene-active")
                 }
             }
-            .task(id: initialReaderPresentationSettingsTaskID) { @MainActor in
-                guard !isCurrentPageEBook else { return }
+            .task(id: taskID) { @MainActor in
+                guard taskID.pageURL.scheme != "ebook", let evaluate = evaluator(for: taskID) else { return }
                 await applyInitialReaderPresentationSettings(
                     readerFontSize: resolvedReaderFontSize,
                     colorScheme: colorScheme,
                     lightModeTheme: lightModeTheme,
                     darkModeTheme: darkModeTheme,
-                    hasAsyncCaller: scriptCaller.hasAsyncCaller
-                ) { js, duplicateInMultiTargetFrames in
-                    _ = try await scriptCaller.evaluateJavaScript(
-                        js,
-                        duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                    hasAsyncCaller: scriptCaller.hasAsyncCaller,
+                    evaluateJavaScript: evaluate
+                )
+            }
+            .onChange(of: readerFontSize) { newValue in
+                let size = newValue ?? resolvedReaderFontSize
+                Task { @MainActor in
+                    guard let evaluate = evaluator(for: taskID) else { return }
+                    await applyAdaptiveReaderWidth(
+                        readerFontSize: size,
+                        reason: "reader-width-change",
+                        requestGeometryBake: false,
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller,
+                        evaluateJavaScript: evaluate
+                    )
+                    await applyReaderFontSize(
+                        size,
+                        readerFontSize: size,
+                        lightModeTheme: lightModeTheme,
+                        darkModeTheme: darkModeTheme,
+                        reason: "font-size-change",
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller,
+                        evaluateJavaScript: evaluate
                     )
                 }
             }
-            .onChange(of: readerFontSize) { newValue in
-                let newValue = newValue ?? resolvedReaderFontSize
-                Task { @MainActor in
-                    await applyAdaptiveReaderWidth(
-                        readerFontSize: newValue,
-                        reason: "reader-width-change",
-                        requestGeometryBake: false,
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller
-                    ) { js, duplicateInMultiTargetFrames in
-                        _ = try await scriptCaller.evaluateJavaScript(
-                            js,
-                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
-                        )
-                    }
-                    await applyFontSize(newValue, reason: "font-size-change")
-                }
-            }
-    }
 }
 
 fileprivate struct PageMetadataModifier: ViewModifier {
