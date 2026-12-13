@@ -166,10 +166,12 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
             XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
             XCTAssertNotEqual(local.id, cloud.id)
 
+            local.isActive = true
             controller.activeDownloads.insert(local)
             let transferringLocally = try await resolve()
             XCTAssertTrue(transferringLocally === local)
             controller.activeDownloads.remove(local)
+            local.isActive = false
 
             local.shouldCheckForUpdates = false
             await controller.ensureDownloaded(download: local)
@@ -183,10 +185,12 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
             let partial = try await resolve()
             XCTAssertEqual(partial.id, local.id)
 
+            cloud.isActive = true
             controller.activeDownloads.insert(cloud)
             let transferringToCloud = try await resolve()
             XCTAssertTrue(transferringToCloud === cloud)
             controller.activeDownloads.remove(cloud)
+            cloud.isActive = false
 
             cloud.shouldCheckForUpdates = false
             await controller.ensureDownloaded(download: cloud)
