@@ -505,8 +505,10 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         defer { withExtendedLifetime(messageHandlers) {} }
         let receive = try XCTUnwrap(messageHandlers.webViewMessageHandlers.handlers["readerDocState"])
         let nativeFixture = ReaderGeneratedReadinessFixture(
-            html: generated, loaded: loaded, pending: pending, ready: ready,
-            receive: receive, nativeIsReady: { handler.readerViewModel.state.hasReaderRenderReady }
+            loaded: loaded, pending: pending, ready: ready,
+            receive: receive,
+            currentBinding: { handler.scriptCaller.currentJavaScriptBindingToken },
+            nativeIsReady: { handler.readerViewModel.state.hasReaderRenderReady }
         )
         let controller = WKUserContentController()
         controller.add(nativeFixture, name: "readerDocState")
