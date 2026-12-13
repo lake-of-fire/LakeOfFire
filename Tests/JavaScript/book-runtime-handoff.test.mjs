@@ -619,3 +619,33 @@ test('legacy coverage-only projection does not manufacture owned support arrays'
         }
     }
 })
+
+test('finishFromEndcap clears finishCheck on handoff so late setEndcapBusy(false) and duplicates are ignored', async t => {
+    const f = fixture(t)
+    const { endcap, bridge, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const context = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, context.contextID, context.locationRevision), true)
+
+    const finishing = f.runtime.finishFromEndcap(context)
+    assert.equal(f.commands.length, 1)
+    assert.equal(endcap.busy, true)
+
+    // Handing off to performConfirmedFinish cleared finishCheck: a late
+    // setEndcapBusy(false, ...) or duplicate finishFromEndcap must be rejected.
+    assert.equal(f.runtime.setEndcapBusy(false, 'stale error', context.contextID, context.locationRevision), false)
+    assert.equal(endcap.error.hidden, true)
+    assert.equal(f.runtime.finishFromEndcap(context), false)
+    assert.equal(f.commands.length, 1)
+
+    const [command] = f.commands
+    assert.equal(bridge.acknowledge(command.deliveryID, {
+        requestID: command.requestID,
+        accountPresentation: '1:1',
+        ok: true,
+        committed: true,
+    }), true)
+    assert.equal(await finishing, true)
+    assert.equal(endcap.busy, false)
+})

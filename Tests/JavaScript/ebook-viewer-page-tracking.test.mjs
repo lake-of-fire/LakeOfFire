@@ -1683,3 +1683,63 @@ test('sync-empty and terminal unavailable reasons are not swallowed by renderSig
     assert.equal(f.packets.at(-1)?.available, false)
     assert.equal(f.packets.at(-1)?.reason, 'chapter-state-unavailable')
 })
+
+test('guardedVisibleRendererGoTo forwards same-page targets during navigationInFlight and in scrolled mode', async () => {
+    const { reader } = fixture()
+    const { renderer } = reader.view
+    const calls = []
+    renderer.goTo = async (...args) => { calls.push(args); return true }
+    renderer.scrolled = false
+    renderer.navigationInFlight = false
+    reader.navHUD = {
+        rendererTextPage: 2,
+        rendererPageSnapshot: { current: 2, total: 5, scrolled: false },
+    }
+    reader.testInstallGoToGuard()
+
+    // Idle paginated same-page jump legitimately short-circuits (returning undefined / not-accepted).
+    assert.equal(await renderer.goTo({ index: 0, anchor: 0.25 }), undefined)
+    assert.equal(calls.length, 0)
+
+    // Returning to the currently displayed page while another navigation is in flight must reach the renderer.
+    renderer.navigationInFlight = true
+    assert.equal(await renderer.goTo({ index: 0, anchor: 0.25 }), true)
+    assert.equal(calls.length, 1)
+    renderer.navigationInFlight = false
+
+    // Continuous scrolled mode must never short-circuit based on coarse viewport page bands.
+    renderer.scrolled = true
+    reader.navHUD.rendererPageSnapshot.scrolled = true
+    assert.equal(await renderer.goTo({ index: 0, anchor: 0.25 }), true)
+    assert.equal(calls.length, 2)
+    assert.equal(await renderer.goTo({ index: 0 }), true)
+    assert.equal(calls.length, 3)
+})
+
+test('scheduleGoToFraction in reflowable mode supersedes navigationInFlight and exits visible endcap', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    f.context.manabiBeginReaderProgressScrub('sheet')
+    const scheduler = f.fractionSchedulers[0]
+
+    // Idle reflowable scrub to the current fraction (0.2) skips redundant navigation.
+    f.reader.view.renderer.navigationInFlight = false
+    f.reader.bookEndcap = { visible: false }
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.2, 'sheet'), true)
+    scheduler.flush()
+    assert.deepEqual(f.moves, [])
+
+    // While navigationInFlight is true, scrubbing back to 0.2 must supersede the in-flight load.
+    f.reader.view.renderer.navigationInFlight = true
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.2, 'sheet'), true)
+    scheduler.flush()
+    assert.deepEqual(f.moves, ['fraction:0.2'])
+    f.reader.view.renderer.navigationInFlight = false
+
+    // While bookEndcap is visible, scrubbing back to 0.2 must reach goToFraction to leave the endcap.
+    f.reader.bookEndcap = { visible: true }
+    assert.equal(f.context.manabiScheduleReaderFractionGoTo(0.2, 'sheet'), true)
+    scheduler.flush()
+    assert.deepEqual(f.moves, ['fraction:0.2', 'fraction:0.2'])
+    assert.equal(hud.scrubSession?.active, true)
+})

@@ -6936,8 +6936,11 @@ class Reader {
     async _goToDescriptor(descriptor, navigationOptions = {}) {
         if (!descriptor || !this.view) return false;
         this.#cancelScheduledJumps();
-        const fractionInSection = historyPageAnchor(descriptor);
-        if (fractionInSection != null && this.view.renderer?.goTo) {
+        const renderer = this.view.renderer;
+        const isScrolled = renderer?.scrolled === true
+            || (renderer?.scrolled == null && this.navHUD?.rendererPageSnapshot?.scrolled === true);
+        const fractionInSection = isScrolled ? null : historyPageAnchor(descriptor);
+        if (fractionInSection != null && renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
@@ -7345,11 +7348,13 @@ class Reader {
                 && currentLocationTotal === targetLocationTotal;
             const samePercent = roundedCurrentPercent != null && roundedCurrentPercent === roundedTargetPercent;
             const renderer = this.view.renderer;
-            if (Number.isInteger(targetPage) && Number.isInteger(renderer?.currentIndex)) {
-                // Returning to the displayed page must supersede an older load.
-                if (targetPage === renderer.currentIndex && !renderer.navigationInFlight && !this.bookEndcap?.visible) return;
-            } else if (sameFraction || sameLocation || samePercent) {
-                return;
+            if (!renderer?.navigationInFlight && !this.bookEndcap?.visible) {
+                if (Number.isInteger(targetPage) && Number.isInteger(renderer?.currentIndex)) {
+                    // Returning to the displayed page must supersede an older load.
+                    if (targetPage === renderer.currentIndex) return;
+                } else if (sameFraction || sameLocation || samePercent) {
+                    return;
+                }
             }
             runWithNavigationIntent({
                 source: 'live-schedule',
@@ -13171,9 +13176,15 @@ class Reader {
             const sameIndex = typeof targetIndex === 'number'
                 && typeof currentIndex === 'number'
                 && targetIndex === currentIndex;
+            const isScrolled = renderer.scrolled === true
+                || (renderer.scrolled == null && reader.navHUD?.rendererPageSnapshot?.scrolled === true);
             // A synthetic restore carries localPage rather than anchor.
             // Let the renderer reposition it and return an owned receipt.
+            // Never short-circuit while a navigation is in flight (returning to
+            // the visible page must supersede it) or in continuous scrolled mode.
             const sameVisiblePage = sameIndex
+                && !renderer.navigationInFlight
+                && !isScrolled
                 && !Number.isFinite(target?.localPage)
                 // A fragment or CFI resolver needs the mounted document before
                 // we can know which page it targets.

@@ -293,7 +293,7 @@ extension Bookmark: SyncSkippablePropertiesModel {
 public extension Bookmark {
     internal static func existingContent(forKey key: String?, url: URL?, html: String? = nil, in realm: Realm) throws -> Self? {
         let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
-        if let primary, Self.self != Bookmark.self || !primary.isDeleted { return primary }
+        if let primary, !primary.isDeleted { return primary }
 
         let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
         if let legacy, !legacy.isDeleted { return legacy }

@@ -169,6 +169,25 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         )
     }
 
+    func testDeleteBlockedByStatusMatchesFileEligibility() {
+        for blockedStatus in [CloudDriveSyncStatus.cloudOnly, .downloading, .loadingStatus] {
+            XCTAssertTrue(
+                isReaderContentDeleteBlocked(contentIsFile: true, status: blockedStatus),
+                "ContentFile delete must be blocked while status is \(blockedStatus)"
+            )
+            XCTAssertFalse(
+                isReaderContentDeleteBlocked(contentIsFile: false, status: blockedStatus),
+                "Non-file content delete must not be blocked by cloud file status \(blockedStatus)"
+            )
+        }
+        for allowedStatus in [CloudDriveSyncStatus.localOnly, .availableLocally, .uploading, .fileMissing] {
+            XCTAssertFalse(
+                isReaderContentDeleteBlocked(contentIsFile: true, status: allowedStatus),
+                "ContentFile delete must stay enabled while status is \(allowedStatus)"
+            )
+        }
+    }
+
     private func contentFile(path: String) -> ContentFile {
         let file = ContentFile()
         file.url = URL(string: "ebook://book/\(path)")!

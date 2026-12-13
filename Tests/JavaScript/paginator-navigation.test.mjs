@@ -1439,3 +1439,271 @@ test('preparePageTurn posts native begin before foregroundPageTurnActivity and c
         document.createRange = originalCreateRange
     }
 })
+
+test('keepClosingPair skips reader-sentinel and mnb-kern siblings in Manabi-processed chapters', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const makeEl = (tag, { attrs = {}, rect = { width: 20, height: 300, x: 0, y: 0 } } = {}) => {
+        const attrMap = new Map(Object.entries(attrs))
+        return {
+            localName: tag,
+            nodeType: 1,
+            children: [],
+            childNodes: [],
+            style: {},
+            dataset: {},
+            classList: new FakeClassList(),
+            previousElementSibling: null,
+            nextElementSibling: null,
+            get lastElementChild() { return this.children.at(-1) ?? null },
+            getAttribute: name => attrMap.get(name) ?? null,
+            setAttribute(name, value) { attrMap.set(name, String(value)) },
+            removeAttribute(name) { attrMap.delete(name) },
+            hasAttribute: name => attrMap.has(name),
+            getBoundingClientRect: () => rect,
+            matches(selector) {
+                if (selector === 'p:lang(ja):not([class], [style])') {
+                    return tag === 'p' && !attrMap.has('class') && !attrMap.has('style')
+                }
+                const parts = selector.split(',').map(s => s.trim())
+                return parts.some(part => part === tag)
+            },
+        }
+    }
+    const linkSiblings = children => {
+        for (let i = 0; i < children.length; i += 1) {
+            children[i].previousElementSibling = children[i - 1] ?? null
+            children[i].nextElementSibling = children[i + 1] ?? null
+        }
+    }
+
+    const p1 = makeEl('p', { rect: { width: 20, height: 24, x: 0, y: 0 } })
+    const p2 = makeEl('p', { rect: { width: 20, height: 24, x: 400, y: 0 } })
+    const kern = makeEl('mnb-kern')
+    const sentinelStart = makeEl('reader-sentinel', { attrs: { id: 'reader-sentinel-0' } })
+    const sentinelEnd = makeEl('reader-sentinel', { attrs: { id: 'reader-sentinel-1' } })
+    p1.getBoundingClientRect = () => (p1.hasAttribute('data-mnb-closing-pair')
+        ? { width: 20, height: 24, x: 400, y: 0 }
+        : { width: 20, height: 24, x: 0, y: 0 })
+
+    const children = [sentinelStart, p1, kern, p2, sentinelEnd]
+    linkSiblings(children)
+    const doc = makeLayoutDocument()
+    doc.body.textContent = '日本語の本文。'
+    doc.body.dataset.mnbForcedWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.children = children
+    Object.defineProperty(doc.body, 'lastElementChild', { get: () => doc.body.children.at(-1) ?? null })
+    doc.body.querySelector = sel => (sel === '[data-mnb-closing-pair]'
+        ? doc.body.children.find(c => c.hasAttribute('data-mnb-closing-pair')) ?? null
+        : null)
+    doc.defaultView.getComputedStyle = () => ({
+        display: 'block',
+        breakBefore: 'auto',
+        breakAfter: 'auto',
+        writingMode: 'horizontal-tb',
+        lineHeight: '24px',
+        direction: 'ltr',
+    })
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    container.getBoundingClientRect = () => ({ width: 400, height: 800, top: 0, left: 0 })
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'closing.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=closing.xhtml',
+                unload() {},
+            },
+            {
+                id: 'closing-heading.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=closing-heading.xhtml',
+                unload() {},
+            },
+        ],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(p1.hasAttribute('data-mnb-closing-pair'), true)
+
+        // A preceding heading separated by mnb-kern must still disqualify the pair.
+        const heading = makeEl('h2')
+        doc.body.children = [sentinelStart, heading, makeEl('mnb-kern'), p1, kern, p2, sentinelEnd]
+        linkSiblings(doc.body.children)
+        await paginator.goTo({ index: 1, anchor: 0, requireNavigationReceipt: true })
+        assert.equal(p1.hasAttribute('data-mnb-closing-pair'), false)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('setImageSize uses doc.defaultView.getComputedStyle and restores vertical block caps on displaced figures', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalGlobalGetComputedStyle = globalThis.getComputedStyle
+
+    const makeStyle = () => {
+        const props = new Map()
+        return {
+            maxHeight: '',
+            maxWidth: '',
+            getPropertyValue: name => props.get(name)?.value ?? '',
+            getPropertyPriority: name => props.get(name)?.priority ?? '',
+            setProperty(name, value, priority = '') { props.set(name, { value, priority }) },
+        }
+    }
+    const figureAttrs = new Map()
+    const img = {
+        localName: 'img',
+        nodeType: 1,
+        style: makeStyle(),
+        naturalWidth: 600,
+        naturalHeight: 400,
+        closest: sel => (sel === 'figure' ? figure : null),
+    }
+    const prose = {
+        localName: 'p',
+        nodeType: 1,
+        clientHeight: 700,
+        childNodes: [{ nodeType: 3, textContent: '日本語の本文が続きます。' }],
+        querySelector: () => null,
+        getClientRects: () => [{ top: 100 }],
+    }
+    const figure = {
+        localName: 'figure',
+        nodeType: 1,
+        childElementCount: 1,
+        childNodes: [img],
+        style: {},
+        nextElementSibling: prose,
+        getAttribute: name => figureAttrs.get(name) ?? null,
+        setAttribute(name, value) { figureAttrs.set(name, String(value)) },
+        removeAttribute(name) { figureAttrs.delete(name) },
+        hasAttribute: name => figureAttrs.has(name),
+        querySelector: () => null,
+        querySelectorAll: () => [img],
+        matches: () => false,
+        getBoundingClientRect: () => ({ top: 600 }),
+    }
+    img.parentElement = figure
+    globalThis.getComputedStyle = el => {
+        if (el === img || el === figure || el === prose) {
+            throw new Error('outer-window getComputedStyle must not be called on iframe elements')
+        }
+        return originalGlobalGetComputedStyle(el)
+    }
+
+    const doc = makeLayoutDocument()
+    doc.body.setAttribute('data-mnb-writing-direction', 'vertical')
+    doc.body.textContent = '日本語の本文が続きます。'
+    doc.body.dataset.mnbForcedWritingDirection = 'vertical'
+    doc.body.dataset.mnbFoliateWritingDirection = 'vertical'
+    doc.body.dataset.mnbFoliateWritingMode = 'vertical-rl'
+    doc.body.querySelectorAll = sel => {
+        if (sel === 'img, svg, video') return [img]
+        if (sel === 'figure[data-mnb-wrap-illustration]') return figure.hasAttribute('data-mnb-wrap-illustration') ? [figure] : []
+        return []
+    }
+    doc.createTreeWalker = () => {
+        let yielded = false
+        return {
+            nextNode() {
+                if (yielded) return null
+                yielded = true
+                return prose.childNodes[0]
+            },
+        }
+    }
+    doc.defaultView.CSS = { supports: () => true }
+    doc.defaultView.getComputedStyle = el => {
+        if (el === doc.documentElement || el === doc.body) {
+            return { writingMode: 'vertical-rl', direction: 'ltr' }
+        }
+        if (el === prose) {
+            return {
+                writingMode: 'vertical-rl', display: 'block', clear: 'none', float: 'none',
+                fontSize: '16px', letterSpacing: '0px', textIndent: '0px',
+                paddingTop: '0px', paddingBottom: '0px', lineHeight: '24px',
+            }
+        }
+        if (el === figure) {
+            return {
+                writingMode: 'vertical-rl', clear: 'none', float: 'none',
+                fontSize: '16px', marginLeft: '0px', marginRight: '0px',
+            }
+        }
+        return {
+            writingMode: 'vertical-rl', clear: 'none', float: 'none',
+            maxWidth: 'none', maxHeight: 'none',
+        }
+    }
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'rtl',
+        sections: [{
+            id: 'vertical-fig.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=vertical-fig.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(figure.hasAttribute('data-mnb-wrap-illustration'), false)
+        assert.equal(img.style.maxHeight, '100%')
+        assert.equal(img.style.maxWidth, '200px')
+    } finally {
+        paginator.destroy()
+        globalThis.getComputedStyle = originalGlobalGetComputedStyle
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})

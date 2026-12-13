@@ -5,7 +5,7 @@ globalThis.document = { getElementById: () => null }
 globalThis.requestAnimationFrame = callback => { callback(); return 0 }
 globalThis.cancelAnimationFrame = () => {}
 
-const { NavigationHUD } = await import(
+const { NavigationHUD, historyPageAnchor } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
 )
 
@@ -575,4 +575,32 @@ test('destroy invalidates pending navigation HUD publication and owned work', as
 
     assert.deepEqual(applied, [])
     assert.equal(hud.lastRelocateDetail, null)
+})
+
+test('scrolled mode omits paginated history anchors so Back/Forward falls back to CFI or fraction', () => {
+    const hud = historyHUD()
+    hud.getRenderer = () => ({ scrolled: true, localName: 'foliate-paginator' })
+    hud.rendererPageSnapshot = hud._normalizeRendererPageInfo(3, 10, { scrolled: true })
+    const scrolledDescriptor = hud._makeLocationDescriptor({ sectionIndex: 1, fraction: 0.42 })
+    assert.equal(scrolledDescriptor.localSectionIndex, null)
+    assert.equal(scrolledDescriptor.rendererTotal, null)
+    assert.equal(historyPageAnchor(scrolledDescriptor), null)
+    assert.equal(
+        historyPageAnchor({ sectionIndex: 1, localSectionIndex: 2, rendererTotal: 10, scrolled: true }),
+        null,
+    )
+
+    // Paginated and fixed-layout descriptors still produce exact history page anchors.
+    hud.getRenderer = () => ({ scrolled: false, localName: 'foliate-paginator' })
+    hud.rendererPageSnapshot = hud._normalizeRendererPageInfo(3, 7, { scrolled: false })
+    const paginatedDescriptor = hud._makeLocationDescriptor({ sectionIndex: 1, fraction: 0.42 })
+    assert.equal(paginatedDescriptor.localSectionIndex, 2)
+    assert.equal(paginatedDescriptor.rendererTotal, 5)
+    assert.equal(historyPageAnchor(paginatedDescriptor), 0.5)
+
+    hud.getRenderer = () => ({ localName: 'foliate-fxl' })
+    const fxlDescriptor = hud._makeLocationDescriptor({ sectionIndex: 2, fraction: 0.9 })
+    assert.equal(fxlDescriptor.localSectionIndex, 0)
+    assert.equal(fxlDescriptor.rendererTotal, 1)
+    assert.equal(historyPageAnchor(fxlDescriptor), 0)
 })

@@ -703,6 +703,7 @@ fileprivate struct ThemeModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: lightModeTheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
                     await applyReaderTheme(
                         colorScheme: colorScheme,
@@ -725,6 +726,7 @@ fileprivate struct ThemeModifier: ViewModifier {
                 }
             }
             .onChange(of: darkModeTheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
                     await applyReaderTheme(
                         colorScheme: colorScheme,
@@ -747,6 +749,7 @@ fileprivate struct ThemeModifier: ViewModifier {
                 }
             }
             .onChange(of: colorScheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
                     await applyReaderTheme(
                         colorScheme: newValue,
@@ -784,6 +787,7 @@ fileprivate struct ThemeModifier: ViewModifier {
                 }
             }
             .onChange(of: readerFontSize) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 let newValue = newValue ?? resolvedReaderFontSize
                 Task { @MainActor in
                     await applyAdaptiveReaderWidth(

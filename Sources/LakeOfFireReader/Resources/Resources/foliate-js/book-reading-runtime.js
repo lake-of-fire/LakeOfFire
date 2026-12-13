@@ -256,6 +256,7 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
             if (closed || !context?.isEndPage || context.locationRevision !== state.locationRevision
                 || !finishCheck || finishCheck.contextID !== context.contextID
                 || finishCheck.locationRevision !== context.locationRevision) return false
+            finishCheck = null
             return endcap.performConfirmedFinish(() => bridge.perform('finishBook', context))
         },
         accountDidChange(stamp) {

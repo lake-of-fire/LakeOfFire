@@ -584,8 +584,14 @@ export class LayeredPageTurnController {
             this.queuedDeferredFlickIsTouch = false
             this.queuedDeferredFlickStartEpochMs = null
             const eventWindow = event.view ?? event.target?.ownerDocument?.defaultView ?? target.defaultView ?? this.env
-            const eventEpochMs = eventWindow.performance?.timeOrigin + event.timeStamp
-            const startEpochMs = Number.isFinite(eventEpochMs) ? eventEpochMs : (this.env.Date ?? Date).now()
+            const nowEpochMs = (this.env.Date ?? Date).now()
+            const perfNow = eventWindow.performance?.now?.()
+            const eventEpochMs = Number.isFinite(perfNow) && Number.isFinite(event.timeStamp)
+                ? nowEpochMs + Math.min(0, event.timeStamp - perfNow)
+                : (Number.isFinite(eventWindow.performance?.timeOrigin) && Number.isFinite(event.timeStamp)
+                    ? eventWindow.performance.timeOrigin + event.timeStamp
+                    : NaN)
+            const startEpochMs = Number.isFinite(eventEpochMs) ? eventEpochMs : nowEpochMs
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp, startEpochMs,
                 claimed: false, deferredCommit: false, frameRectNeedsRefresh: startedDuringTransition,
                 lastPoint: null, lastTime: null,

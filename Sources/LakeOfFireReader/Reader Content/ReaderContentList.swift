@@ -764,6 +764,18 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
     }
 }
 
+internal func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDriveSyncStatus) -> Bool {
+    guard contentIsFile else {
+        return false
+    }
+    switch status {
+    case .cloudOnly, .downloading, .loadingStatus:
+        return true
+    default:
+        return false
+    }
+}
+
 fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let content: C
     @Binding var entrySelection: String?
@@ -781,15 +793,10 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     @ScaledMetric(relativeTo: .headline) private var maxCellHeight: CGFloat = 120
 
     private var isDeleteBlockedByStatus: Bool {
-        guard content is ContentFile else {
-            return false
-        }
-        switch cloudDriveSyncStatusModel.status {
-        case .cloudOnly, .loadingStatus:
-            return true
-        default:
-            return false
-        }
+        isReaderContentDeleteBlocked(
+            contentIsFile: content is ContentFile,
+            status: cloudDriveSyncStatusModel.status
+        )
     }
 
     @MainActor

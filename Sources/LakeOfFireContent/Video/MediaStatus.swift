@@ -44,15 +44,22 @@ public class MediaStatus: Object, UnownedSyncableObject, ChangeMetadataRecordabl
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: LibraryDataManager.realmConfiguration)
         let key = makeCompoundKey(url: url)
         return try await realm.asyncWritePreservingOwnership {
+            let primary = realm.object(ofType: MediaStatus.self, forPrimaryKey: key)
+            if let primary, !primary.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) {
+                throw ReaderContentIdentityError.conflictingURL
+            }
+            if let primary, !primary.isDeleted {
+                return primary
+            }
+            let legacy = realm.object(
+                ofType: MediaStatus.self,
+                forPrimaryKey: ReaderPersistentIdentity.legacy(url.absoluteString)
+            ).flatMap { $0.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) ? $0 : nil }
+            if let legacy, !legacy.isDeleted {
+                return legacy
+            }
             let status: MediaStatus
-            let legacy = realm.object(ofType: MediaStatus.self,
-                forPrimaryKey: ReaderPersistentIdentity.legacy(url.absoluteString))
-            if let existing = realm.object(ofType: MediaStatus.self, forPrimaryKey: key)
-                ?? legacy.flatMap({ $0.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) ? $0 : nil }) {
-                guard existing.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8) else {
-                    throw ReaderContentIdentityError.conflictingURL
-                }
-                guard existing.isDeleted else { return existing }
+            if let existing = primary ?? legacy {
                 status = existing
                 status.isDeleted = false
             } else {

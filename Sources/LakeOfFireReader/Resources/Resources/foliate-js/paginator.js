@@ -1457,16 +1457,22 @@ class View {
 
         // Only the last two ordinary paragraphs can qualify. Do not move
         // an entire passage or override a deliberate chapter break.
+        const ignored = 'script, style, template, reader-sentinel, mnb-kern'
+        const prevContentElement = el => {
+            let cur = el?.previousElementSibling ?? null
+            while (cur?.matches(ignored)) cur = cur.previousElementSibling
+            return cur
+        }
         let end = doc.body.lastElementChild
         while (end) {
-            if (end.matches('script, style, template')) end = end.previousElementSibling
+            if (end.matches(ignored)) end = end.previousElementSibling
             else if (end.matches('main, article, section, div')) end = end.lastElementChild
             else break
         }
-        const prior = end?.previousElementSibling
+        const prior = prevContentElement(end)
         const simple = 'p:lang(ja):not([class], [style])'
         if (!prior?.matches(simple) || !end.matches(simple)
-            || prior.previousElementSibling?.matches('h1,h2,h3,h4,h5,h6')) return
+            || prevContentElement(prior)?.matches('h1,h2,h3,h4,h5,h6')) return
 
         const [extent, axis] = this.#vertical ? ['width', 'y'] : ['height', 'x']
         const line = p => {
@@ -1501,6 +1507,8 @@ class View {
         } = this.layout || {};
         const vertical = this.#vertical;
         const doc = this.document;
+        const view = doc?.defaultView;
+        if (!view) return;
         const numericWidth = Number.isFinite(width) ? width : 0;
         const numericHeight = Number.isFinite(height) ? height : 0;
         const verticalMaxWidth = Math.max(1, numericWidth - margin * 2);
@@ -1588,7 +1596,7 @@ class View {
                 if (figure.childElementCount !== 1) {
                     if (figure.childElementCount !== 2 || caption?.localName !== 'figcaption'
                         || caption.querySelector(mediaSelector + ', br')) continue
-                    const style = getComputedStyle(caption)
+                    const style = view.getComputedStyle(caption)
                     if (style.writingMode !== 'vertical-rl') continue
                     const em = parseFloat(style.fontSize)
                     const range = doc.createRange()
@@ -1605,9 +1613,9 @@ class View {
                 const prose = figure.nextElementSibling
                 if (prose?.localName !== 'p' || prose.querySelector(mediaSelector)
                     || !hasSubstantiveTextExcludingMedia(prose)) continue
-                const text = getComputedStyle(prose)
-                const art = getComputedStyle(figure)
-                const image = getComputedStyle(img)
+                const text = view.getComputedStyle(prose)
+                const art = view.getComputedStyle(figure)
+                const image = view.getComputedStyle(img)
                 if (text.writingMode !== 'vertical-rl' || text.display !== 'block'
                     || art.writingMode !== text.writingMode || image.clear !== 'none' || image.float !== 'none'
                     || text.clear !== 'none' || text.float !== 'none' || art.clear !== 'none'
@@ -1634,23 +1642,16 @@ class View {
         const sizeLimit = (source, cap) => {
             if (source === 'none' || source === cap) return cap
             const limit = `min(${source}, ${cap})`
-            return CSS.supports('max-width', limit) ? limit : cap
+            const css = view.CSS ?? globalThis.CSS
+            return css?.supports?.('max-width', limit) ? limit : cap
         }
         const limits = new Map()
         for (const el of media) {
-            const { maxWidth, maxHeight } = getComputedStyle(el)
+            const { maxWidth, maxHeight } = view.getComputedStyle(el)
             limits.set(el, { maxWidth, maxHeight })
         }
-        for (const el of media) {
-            imageCount += 1;
+        const applyMediaSizeLimits = (el, { inlineIllustration, wrapIllustration }) => {
             const { maxWidth, maxHeight } = limits.get(el)
-            // Leave space for adjacent text on small vertical pages. Covers
-            // and full-page artwork keep the entire page.
-            const figure = el.closest('figure')
-            const inlineIllustration = figure && forcedVertical
-            const wrapIllustration = wrappedImages.has(el)
-            if (wrapIllustration) figure.setAttribute('data-mnb-wrap-illustration', wrappedImages.get(el))
-            else figure?.removeAttribute('data-mnb-wrap-illustration')
             const mediaWidth = inlineIllustration
                 ? Math.min(verticalMaxWidth, illustrationWidths.get(el) ?? numericWidth * (wrapIllustration ? 0.45 : 0.5))
                 : verticalMaxWidth
@@ -1658,6 +1659,19 @@ class View {
             Object.assign(el.style, {
                 maxHeight: sizeLimit(maxHeight, vertical ? verticalMaxHeight : `${horizontalMaxHeight}px`),
                 maxWidth: sizeLimit(maxWidth, vertical ? `${mediaWidth}px` : '100%'),
+            })
+        }
+        for (const el of media) {
+            imageCount += 1;
+            // Leave space for adjacent text on small vertical pages. Covers
+            // and full-page artwork keep the entire page.
+            const figure = el.closest('figure')
+            const inlineIllustration = figure && forcedVertical
+            const wrapIllustration = wrappedImages.has(el)
+            if (wrapIllustration) figure.setAttribute('data-mnb-wrap-illustration', wrappedImages.get(el))
+            else figure?.removeAttribute('data-mnb-wrap-illustration')
+            applyMediaSizeLimits(el, { inlineIllustration, wrapIllustration })
+            Object.assign(el.style, {
                 objectFit: 'contain',
                 pageBreakInside: vertical ? 'auto' : 'avoid',
                 breakInside: vertical ? 'auto' : 'avoid',
@@ -1700,15 +1714,18 @@ class View {
         // first, then let normal block flow preserve the reading order.
         // Read all geometry together so each fallback costs one layout.
         if (wrappedImages.size) {
-            const figures = Array.from(wrappedImages.keys(), img => img.parentElement)
+            const entries = Array.from(wrappedImages.keys(), img => [img, img.parentElement])
             const displaced = figure => {
-                const first = figure.nextElementSibling.getClientRects()[0]
+                const first = figure.nextElementSibling?.getClientRects?.()[0]
                 return first && figure.getBoundingClientRect().top > first.top + columnLength / 2
             }
-            const compact = figures.filter(figure =>
+            const compact = entries.filter(([, figure]) =>
                 figure.getAttribute('data-mnb-wrap-illustration') === 'compact-caption' && displaced(figure))
-            for (const figure of compact) figure.setAttribute('data-mnb-wrap-illustration', 'caption')
-            for (const figure of figures.filter(displaced)) figure.removeAttribute('data-mnb-wrap-illustration')
+            for (const [, figure] of compact) figure.setAttribute('data-mnb-wrap-illustration', 'caption')
+            for (const [img, figure] of entries.filter(([, figure]) => displaced(figure))) {
+                figure.removeAttribute('data-mnb-wrap-illustration')
+                applyMediaSizeLimits(img, { inlineIllustration: true, wrapIllustration: false })
+            }
         }
     }
     #makeExpandSignature() {

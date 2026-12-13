@@ -609,7 +609,7 @@ public class ReaderFileManager: ObservableObject {
         }
         let status = (try? await cloudDriveSyncStatus(forReaderBackingURL: canonicalURL)) ?? .loadingStatus
         switch status {
-        case .cloudOnly:
+        case .cloudOnly, .downloading:
             return .blockedCloudOnly
         case .loadingStatus:
             return .blockedLoadingStatus
@@ -688,7 +688,7 @@ public class ReaderFileManager: ObservableObject {
         }
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
         switch status {
-        case .cloudOnly: throw ReaderFileDeleteError.blockedCloudOnly
+        case .cloudOnly, .downloading: throw ReaderFileDeleteError.blockedCloudOnly
         case .loadingStatus: throw ReaderFileDeleteError.blockedLoadingStatus
         default: break
         }

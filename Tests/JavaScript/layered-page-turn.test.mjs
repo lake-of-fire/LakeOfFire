@@ -2564,3 +2564,30 @@ test('a deferred flick reversed at release yields to the authored nested scrolle
     assert.equal(controller.queuedDeferredFlickDirection, null)
     controller.destroy()
 })
+
+test('startEpochMs anchors to Date.now via performance.now delta to resist post-sleep timeOrigin drift', () => {
+    const { controller, renderer, doc, env, pointer } = fixture()
+    const targets = []
+    renderer.hasNativeSlideBridge = true
+    renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+    // Simulate a device waking from sleep where timeOrigin + timeStamp (1_100)
+    // permanently trails wall-clock Date.now() (50_000).
+    env.Date = { now: () => 50_000 }
+    doc.defaultView = {
+        getComputedStyle: computedStyle,
+        performance: { timeOrigin: 1_000, now: () => 120 },
+    }
+    pointer('pointerdown', 500, 100, {
+        timeStamp: 100,
+        isTrusted: true,
+        composedPath: () => [doc],
+    }, doc)
+    assert.deepEqual(targets, [{
+        startEpochMs: 49_980,
+        x: 500,
+        y: 100,
+        allowLeft: true,
+        allowRight: true,
+    }])
+    controller.destroy()
+})

@@ -7,7 +7,8 @@ import { paginatorAnchorForLocalPage } from './paginator-decisions.js'
 // History navigation and button availability must use the same anchor.
 // A one-page chapter with a CFI restores by that locator instead.
 export const historyPageAnchor = descriptor => {
-    if (!Number.isInteger(descriptor?.sectionIndex)
+    if (descriptor?.scrolled === true
+        || !Number.isInteger(descriptor?.sectionIndex)
         || !Number.isInteger(descriptor.localSectionIndex)
         || !Number.isInteger(descriptor.rendererTotal)
         || descriptor.rendererTotal < 1
@@ -1549,9 +1550,14 @@ export class NavigationHUD {
                         : null)));
         // Fixed-layout sections are single pages. Keep that page anchor when
         // scrub and jump history omit the CFI, since completion can name the next page.
+        // Scrolled mode reports coarse viewport bands, not discrete pages, so omit
+        // paginated history anchors and let Back/Forward restore by CFI or fraction.
         const fixedPage = renderer?.localName === 'foliate-fxl' && sectionIndex != null;
-        const rendererSnapshotCurrent = this.rendererTextPage;
-        const rendererSnapshotTotal = typeof this.rendererPageSnapshot?.total === 'number'
+        const isPaginated = !fixedPage
+            && (renderer?.scrolled === false
+                || (renderer?.scrolled == null && this.rendererPageSnapshot?.scrolled === false));
+        const rendererSnapshotCurrent = isPaginated ? this.rendererTextPage : null;
+        const rendererSnapshotTotal = isPaginated && typeof this.rendererPageSnapshot?.total === 'number'
             ? Math.max(1, Math.round(this.rendererPageSnapshot.total))
             : null;
         const localSectionIndex = rendererSnapshotCurrent != null ? rendererSnapshotCurrent - 1 : null;
