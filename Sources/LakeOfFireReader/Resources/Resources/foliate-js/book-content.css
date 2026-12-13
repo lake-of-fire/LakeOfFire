@@ -9,6 +9,15 @@ body:lang(ja),
     line-break: strict;
     -webkit-line-break: strict;
     word-break: normal;
+}
+/* Allow emergency breaks for identifiers wider than a whole column.
+   Inherit from the body so publishers can opt out on any wrapper and
+   plain div chapters wrap the same way as paragraphs. */
+:where(body[data-mnb-forced-writing-direction]:lang(ja)) {
+    overflow-wrap: anywhere;
+}
+:where(body:not([data-mnb-forced-writing-direction]), body:not([data-mnb-forced-writing-direction]) *):lang(ja),
+:where(ruby, rt, pre, table):lang(ja) {
     overflow-wrap: normal;
 }
 /* Supply a horizontal Japanese default at the root so a publisher can
