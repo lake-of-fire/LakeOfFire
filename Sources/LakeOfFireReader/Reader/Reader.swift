@@ -52,16 +52,19 @@ private func currentWindowTopSafeAreaInset() -> CGFloat {
 }
 #endif
 
-private enum EBookViewportStabilityCoordinator {
+enum EBookViewportStabilityCoordinator {
     static let suspiciousTopSafeAreaChangeThreshold: CGFloat = 32
 
     static func acceptedSampledTopInset(
         current: CGFloat,
         previous: CGFloat?,
+        isLandscapePhone: Bool,
+        wasLandscapePhone: Bool,
         preservesPreviousWhenDecreasing: Bool = false
     ) -> CGFloat {
         let clampedCurrent = min(max(0, current), 88)
-        guard let previous, previous > 0 else { return clampedCurrent }
+        guard !isLandscapePhone, !wasLandscapePhone,
+              let previous, previous > 0 else { return clampedCurrent }
         if clampedCurrent <= 0 {
             return previous
         }
@@ -74,6 +77,11 @@ private enum EBookViewportStabilityCoordinator {
         }
         return clampedCurrent
     }
+}
+
+private struct ReaderObscuredGeometry: Equatable {
+    let safeAreaInsets: EdgeInsets
+    let isLandscapePhone: Bool
 }
 
 private struct ReaderStatusBarFadeOverlay: ViewModifier {
@@ -1222,7 +1230,7 @@ public struct Reader: View {
     @AppStorage("readerFontSize") private var readerFontSize: Double?
     
     @State private var obscuredInsets: EdgeInsets? = nil
-    @State private var obscuredGeometrySize: CGSize? = nil
+    @State private var obscuredGeometryWasLandscapePhone = false
     
     public init(
         persistentWebViewID: String? = nil,
@@ -1383,8 +1391,16 @@ public struct Reader: View {
         .background {
             GeometryReader { geometry in
                 WithPerceptionTracking {
-                    let geometrySize = geometry.size
-                    let geometrySafeAreaInsets = geometry.safeAreaInsets
+#if os(iOS)
+                    let isLandscapePhone = UIDevice.current.userInterfaceIdiom == .phone
+                        && geometry.size.width > geometry.size.height
+#else
+                    let isLandscapePhone = false
+#endif
+                    let obscuredGeometry = ReaderObscuredGeometry(
+                        safeAreaInsets: geometry.safeAreaInsets,
+                        isLandscapePhone: isLandscapePhone
+                    )
                     let currentPageURL = pageURL
                     let currentObscuredInsets = obscuredInsets
                     let currentHideNavigationDueToScroll = hideNavigationDueToScroll
@@ -1399,26 +1415,30 @@ public struct Reader: View {
                         .accessibilityIdentifier("ReaderWebView.Surface")
 #endif
                         .onAppear {
+                            let safeAreaInsets = obscuredGeometry.safeAreaInsets
                             var sampledInsets = EdgeInsets(
-                                top: max(0, geometrySafeAreaInsets.top),
-                                leading: max(0, geometrySafeAreaInsets.leading),
-                                bottom: max(0, geometrySafeAreaInsets.bottom),
-                                trailing: max(0, geometrySafeAreaInsets.trailing)
+                                top: max(0, safeAreaInsets.top),
+                                leading: max(0, safeAreaInsets.leading),
+                                bottom: max(0, safeAreaInsets.bottom),
+                                trailing: max(0, safeAreaInsets.trailing)
                             )
                             if currentPageURL.isEBookURL {
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: currentObscuredInsets?.top,
+                                    isLandscapePhone: obscuredGeometry.isLandscapePhone,
+                                    wasLandscapePhone: obscuredGeometryWasLandscapePhone,
                                     preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
                                 )
                             } else if explicitTopInset > 0,
                                       sampledInsets.top > explicitTopInset {
                                 sampledInsets.top = explicitTopInset
                             }
-                            obscuredGeometrySize = geometrySize
+                            obscuredGeometryWasLandscapePhone = obscuredGeometry.isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
-                        .onChange(of: geometry.safeAreaInsets) { safeAreaInsets in
+                        .onChange(of: obscuredGeometry) { obscuredGeometry in
+                            let safeAreaInsets = obscuredGeometry.safeAreaInsets
                             var sampledInsets = EdgeInsets(
                                 top: max(0, safeAreaInsets.top),
                                 leading: max(0, safeAreaInsets.leading),
@@ -1430,6 +1450,8 @@ public struct Reader: View {
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: previousInsets?.top,
+                                    isLandscapePhone: obscuredGeometry.isLandscapePhone,
+                                    wasLandscapePhone: obscuredGeometryWasLandscapePhone,
                                     preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
                                 )
                             } else {
@@ -1443,7 +1465,7 @@ public struct Reader: View {
                                     sampledInsets.top = previousInsets.top
                                 }
                             }
-                            obscuredGeometrySize = geometrySize
+                            obscuredGeometryWasLandscapePhone = obscuredGeometry.isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
                 }
