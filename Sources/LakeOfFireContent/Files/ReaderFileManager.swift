@@ -808,7 +808,7 @@ public class ReaderFileManager: ObservableObject {
     
     @MainActor
     public static func get(fileURL: URL) async throws -> ContentFile? {
-        let realm = try await Realm.open(configuration: ReaderContentLoader.historyRealmConfiguration)
+        let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.historyRealmConfiguration)
         //        try validate(readerFileURL: fileURL)
         let existing = realm.objects(ContentFile.self).filter(NSPredicate(format: "isDeleted == %@ AND url == %@", NSNumber(booleanLiteral: false), fileURL.absoluteString as CVarArg)).first
         return existing
@@ -979,7 +979,7 @@ public class ReaderFileManager: ObservableObject {
         _ discoveredFileRefs: [ThreadSafeReference<ContentFile>],
         realmConfiguration: Realm.Configuration = ReaderContentLoader.historyRealmConfiguration,
         openRealm: @MainActor (Realm.Configuration) async throws -> Realm = {
-            try await Realm.open(configuration: $0)
+            try await RealmWriteExecutionProtection.open(configuration: $0)
         }
     ) async throws {
         let selection = try metadataRefreshSelection(realmConfiguration: realmConfiguration)
@@ -993,7 +993,7 @@ public class ReaderFileManager: ObservableObject {
         selection: MetadataRefreshSelection,
         requireComplete: Bool = false,
         openRealm: @MainActor (Realm.Configuration) async throws -> Realm = {
-            try await Realm.open(configuration: $0)
+            try await RealmWriteExecutionProtection.open(configuration: $0)
         }
     ) async throws -> [ContentFile] {
         try validateMetadataRefreshSelection(selection)
@@ -1097,7 +1097,7 @@ public class ReaderFileManager: ObservableObject {
                 forceFreshScan: true
             )
             try validateMetadataRefreshSelection(selection)
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             try validateMetadataRefreshSelection(selection)
             let importedFileURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
             let importedReaderFileURL = try await readerFileURL(for: importedFileURL, drive: drive)
@@ -1162,7 +1162,7 @@ public class ReaderFileManager: ObservableObject {
     @MainActor
     public func refreshMigratedCloudDocumentsMetadata(containerURL: URL) async throws {
         try await refreshMigratedCloudDocumentsMetadata(containerURL: containerURL,
-            openRealm: { try await Realm.open(configuration: $0) })
+            openRealm: { try await RealmWriteExecutionProtection.open(configuration: $0) })
     }
 
     @MainActor
@@ -1377,7 +1377,7 @@ public class ReaderFileManager: ObservableObject {
             }()
 
             try Task.checkCancellation()
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             try Task.checkCancellation()
             try self.validateMetadataRefreshSelection(selection)
             // Retain unknown-root records in the published inventory too.

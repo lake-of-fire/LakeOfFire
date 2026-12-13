@@ -78,7 +78,7 @@ class LibraryCategoriesViewModel: ObservableObject {
             
             try await { @MainActor [weak self] in
                 guard let self else { return }
-                let realm = try await Realm.open(configuration: realmConfiguration)
+                let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
                 
                 guard let libraryConfiguration = realm.object(ofType: LibraryConfiguration.self, forPrimaryKey: libraryConfigurationID) else { return }
                 self.libraryConfiguration = libraryConfiguration
@@ -608,7 +608,7 @@ struct LibraryCategoriesView: View {
     private func createCategory(scrollProxy: ScrollViewProxy) {
         Task { @MainActor in
             let categoryID = try await viewModel.createCategory()
-            let realm = try await Realm.open(configuration: viewModel.realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: viewModel.realmConfiguration)
             guard let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID) else { return }
             categoryIDNeedsScrollTo = category.id.uuidString
             try await Task.sleep(nanoseconds: 100_000_000)

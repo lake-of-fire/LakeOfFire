@@ -1479,6 +1479,30 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
+    func testDiscoveredPublicationSurvivesDeniedExecutionAndCanRetry() async throws {
+        enum Failure: Error { case denied }
+        try await withFixture { f in
+            let incoming = try await self.seedRefreshRecord("incoming", in: f.realm)
+            let keep = try await self.seedRefreshRecord("keep", in: f.realm)
+            f.manager.files = [keep]
+            let before = self.refreshStorageSnapshot(f.realm)
+            let reference = ThreadSafeReference(to: incoming)
+            do {
+                try await RealmWriteExecutionProtection.$synchronousAcquisition.withValue({
+                    throw Failure.denied
+                }) {
+                    try await f.manager.publishDiscoveredFiles([reference], realmConfiguration: f.configuration)
+                }
+                XCTFail("A denied open cannot publish inventory")
+            } catch Failure.denied {}
+            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [keep.compoundKey])
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+            try await f.manager.publishDiscoveredFiles([reference], realmConfiguration: f.configuration)
+            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [keep.compoundKey, incoming.compoundKey])
+            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+        }
+    }
+
     func testDiscoveredPublicationRejectsCancelledRealmOpenWithoutJournalChanges() async throws {
         try await withFixture { f in
             let row = try await self.seedRefreshRecord("incoming", in: f.realm)

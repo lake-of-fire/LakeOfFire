@@ -82,7 +82,7 @@ final class WebFeedButtonLibraryState: ObservableObject {
 
         try await { @MainActor [weak self] in
             guard let self else { return }
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             let libraryConfiguration = realm.object(ofType: LibraryConfiguration.self, forPrimaryKey: libraryConfigurationID)
             self.libraryConfiguration = libraryConfiguration
             self.setCategories(from: libraryConfiguration)
@@ -98,7 +98,7 @@ final class WebFeedButtonLibraryState: ObservableObject {
 
         try await { @MainActor [weak self] in
             guard let self else { return }
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             var feedsByRSSURL: [URL: Feed] = [:]
             for feedID in feedIDs {
                 guard let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else {

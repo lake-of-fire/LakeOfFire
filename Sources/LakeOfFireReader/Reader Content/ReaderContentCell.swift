@@ -150,7 +150,7 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
             historyState = .loading
         }
 
-        let historyRealm = try await Realm.open(
+        let historyRealm = try await RealmWriteExecutionProtection.open(
             configuration: ReaderContentLoader.historyRealmConfiguration
         )
         try Task.checkCancellation()
@@ -213,7 +213,7 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
         try Task.checkCancellation()
         guard generation == loadGeneration else { throw CancellationError() }
         let nextDisplayState = try await { @ReaderContentCellActor in
-            let realm = try await Realm(configuration: config, actor: ReaderContentCellActor.shared)
+            let realm = try await RealmWriteExecutionProtection.openRealm(configuration: config, actor: ReaderContentCellActor.shared)
             guard let item = realm.object(ofType: C.self, forPrimaryKey: pk) else {
                 return nil as ReaderContentCellDisplayState?
             }

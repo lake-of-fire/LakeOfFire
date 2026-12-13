@@ -458,7 +458,7 @@ public extension ReaderContentProtocol {
                 try await RealmBackgroundActor.shared.prepareStorage(
                     for: configuration, storageAdmission: admission
                 )
-                let realm = try await Realm.open(configuration: configuration)
+                let realm = try await RealmWriteExecutionProtection.open(configuration: configuration)
                 guard admission.matchesCurrentStorageIdentity({
                     RealmBackgroundActor.shared.realmCacheKey(for: configuration)
                 }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
@@ -769,7 +769,7 @@ public extension ReaderContentProtocol {
     
     func bookmarkExists(realmConfiguration: Realm.Configuration) -> Bool {
         let html = html
-        guard let realm = try? Realm(configuration: realmConfiguration),
+        guard let realm = try? RealmWriteExecutionProtection.openRealm(configuration: realmConfiguration),
               let bookmark = try? Bookmark.existingContent(
                 forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
               ) else { return false }
@@ -777,7 +777,7 @@ public extension ReaderContentProtocol {
     }
     
     func fetchBookmarks(realmConfiguration: Realm.Configuration) -> [Bookmark] {
-        let realm = try! Realm(configuration: realmConfiguration)
+        guard let realm = try? RealmWriteExecutionProtection.openRealm(configuration: realmConfiguration) else { return [] }
         return Array(realm.objects(Bookmark.self).where({ $0.isDeleted == false }).sorted(by: \.createdAt)).reversed()
     }
     

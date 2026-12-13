@@ -53,7 +53,7 @@ class LibraryScriptsListViewModel: ObservableObject {
 
             try await { @MainActor [weak self] in
                 guard let self else { return }
-                let realm = try await Realm.open(configuration: realmConfiguration)
+                let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
                 self.userScripts = userScriptIDs.compactMap {
                     realm.object(ofType: UserScript.self, forPrimaryKey: $0)
                 }

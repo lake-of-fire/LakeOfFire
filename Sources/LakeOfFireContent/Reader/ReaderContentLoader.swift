@@ -181,7 +181,7 @@ public struct ReaderContentLoader {
         public func resolveOnMainActor() async throws -> (any ReaderContentProtocol)? {
             try await RealmBackgroundActor.shared.prepareStorage(for: realmConfiguration, storageAdmission: storageAdmission)
             try validateStorage()
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             try validateStorage()
             await realm.asyncRefresh()
             try validateStorage()

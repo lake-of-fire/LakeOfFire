@@ -316,7 +316,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
                         let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
                         let ref = ThreadSafeReference(to: libraryConfiguration)
                         try await { @MainActor [weak self] in
-                            let realm = try await Realm.open(configuration: realmConfiguration)
+                            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
                             guard let libraryConfiguration = realm.resolve(ref) else { return }
                             let webViewSystemScripts = systemScripts + libraryConfiguration.systemScripts
                             let webViewUserScripts = libraryConfiguration.getActiveWebViewUserScripts()
@@ -352,7 +352,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
         let ref = ThreadSafeReference(to: libraryConfiguration)
         try await { @MainActor [weak self] in
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             guard let scripts = realm.resolve(ref)?.getActiveWebViewUserScripts() else { return }
             guard let self = self else { return }
             if self.webViewUserScripts != scripts {

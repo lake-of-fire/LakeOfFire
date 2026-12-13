@@ -779,7 +779,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
                 let resolvedContents: [C]
                 let resolvedIDs: [String]
                 if let realmConfig {
-                    let realm = try await Realm(configuration: realmConfig, actor: MainActor.shared)
+                    let realm = try await RealmWriteExecutionProtection.openRealm(configuration: realmConfig, actor: MainActor.shared)
                     guard !Task.isCancelled, self.currentLoadID == loadID else {
                         return
                     }

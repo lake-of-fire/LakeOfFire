@@ -1308,7 +1308,7 @@ public class LibraryDataManager: NSObject {
            !Self.isCurrentAppVersionAtLeast(minimumVersion) {
             return (importedCategories, importedDirectories, importedFeeds, importedScripts)
         }
-        let realm = try await Realm(
+        let realm = try await RealmWriteExecutionProtection.openRealm(
             configuration: realmConfiguration,
             actor: RealmBackgroundActor.shared
         )

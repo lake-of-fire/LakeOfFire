@@ -500,7 +500,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
         let assignRef = ThreadSafeReference(to: category)
         try await { @MainActor in
-            let realm = try await Realm.open(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             await realm.asyncRefresh()
             if let category = realm.resolve(assignRef) {
                 showCategory(category.id)
@@ -520,7 +520,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             realmConfiguration: realmConfiguration
         ) else { return }
         try await { @MainActor in
-            let realm = try await Realm(configuration: realmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
                   let categoryID = newFeed.categoryID
             else { return }

@@ -49,7 +49,7 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadEntries(feedID: UUID, reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
             let feedIDs = Feed.activeFeedGroupIDs(
                 canonicalFeedURLKey: canonicalFeedURLKey,
                 in: realm,
@@ -67,7 +67,7 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadCollections(feedID: UUID, reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
             let feedIDs = Feed.activeFeedGroupIDs(
                 canonicalFeedURLKey: canonicalFeedURLKey,
                 in: realm,
@@ -84,7 +84,7 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadFollowedStatus(reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
             isFeedGroupFollowed = realm.objects(Feed.self)
                 .where { !$0.isDeleted }
                 .filter { $0.canonicalFollowingFeedURLKey == self.canonicalFeedURLKey }

@@ -255,7 +255,7 @@ class LibraryCategoryViewModel: ObservableObject {
             )
         }.value
         guard let feedID else { return nil }
-        let realm = try await Realm.open(configuration: realmConfiguration)
+        let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
         selectedFeed = realm.object(ofType: Feed.self, forPrimaryKey: feedID)
         return feedID
     }
