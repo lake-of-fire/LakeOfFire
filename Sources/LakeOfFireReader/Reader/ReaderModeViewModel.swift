@@ -2950,11 +2950,11 @@ public class ReaderModeViewModel: ObservableObject {
         let key = canonicalRenderKey(url)
         guard let render = activeRendersByURL[key],
               isCurrentRender(for: url, generation: generation) else { return false }
-        let accepted = navigator.load(
+        let issued = navigator.loadPreparedData(
             data, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: baseURL,
             progressSourceID: render.progressSource?.id
         )
-        guard accepted, let issued = navigator.issuedDataNavigationIdentity,
+        guard let issued, navigator.isCurrent(issued),
               ownsRender(for: url, generation: generation),
               !render.task.isCancelled, render.originatingContentIsCurrent() else {
             if navigator.issuedNavigationIdentity != nil {
