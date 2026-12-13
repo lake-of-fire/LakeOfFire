@@ -1426,6 +1426,7 @@ class View {
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         this.#prepareTextLayout(doc)
         this.setImageSize()
+        if (!this.#isCacheWarmer) this.#keepClosingPair(doc)
         // Don't infinite loop.
         //        if (!this.needsRenderForMutation) {
         //        console.log("columnize... await expand")
@@ -1433,6 +1434,43 @@ class View {
         //        console.log("columnize... await'd expand")
         //            //            this.#debouncedExpand()
         //        }
+    }
+    #keepClosingPair(doc) {
+        // Recheck the unadjusted page after a font or viewport change.
+        doc.body.querySelector('[data-mnb-closing-pair]')?.removeAttribute('data-mnb-closing-pair')
+        if (!doc.body.dataset.mnbForcedWritingDirection || !doc.defaultView) return
+
+        // Only the last two ordinary paragraphs can qualify. Do not move
+        // an entire passage or override a deliberate chapter break.
+        let end = doc.body.lastElementChild
+        while (end) {
+            if (end.matches('script, style, template')) end = end.previousElementSibling
+            else if (end.matches('main, article, section, div')) end = end.lastElementChild
+            else break
+        }
+        const prior = end?.previousElementSibling
+        const simple = 'p:lang(ja):not([class], [style])'
+        if (!prior?.matches(simple) || !end.matches(simple)
+            || prior.previousElementSibling?.matches('h1,h2,h3,h4,h5,h6')) return
+
+        const [extent, axis] = this.#vertical ? ['width', 'y'] : ['height', 'x']
+        const line = p => {
+            const style = doc.defaultView.getComputedStyle(p)
+            if (style.display !== 'block' || style.breakBefore !== 'auto' || style.breakAfter !== 'auto'
+                || style.writingMode !== doc.body.dataset.mnbFoliateWritingMode) return
+            const rect = p.getBoundingClientRect()
+            if (rect[extent] > 0 && rect[extent] <= parseFloat(style.lineHeight) + 1) return rect
+        }
+        const a = line(prior), b = line(end)
+        // Require aligned starts exactly one column apart. An indented
+        // closing credit on the same page must not trigger a page turn.
+        const stride = this.layout.columnWidth + this.layout.gap
+        if (!a || !b || Math.abs(Math.abs(a[axis] - b[axis]) - stride) > 2) return
+        prior.setAttribute('data-mnb-closing-pair', '')
+        // At large type sizes even two single lines may not fit together.
+        const start = prior.getBoundingClientRect()[axis]
+        if (Math.abs(start - end.getBoundingClientRect()[axis]) > 2)
+            prior.removeAttribute('data-mnb-closing-pair')
     }
     async #awaitDirection() {
         if (this.#vertical === null) await this.#directionReady;
