@@ -662,7 +662,10 @@ fileprivate struct ThemeModifier: ViewModifier {
     }
 
     private var isCurrentPageAboutBlank: Bool {
-        readerViewModel.state.pageURL.absoluteString == "about:blank"
+        let url = readerViewModel.state.pageURL
+        return url.scheme?.caseInsensitiveCompare("about") == .orderedSame
+            && url.host == nil
+            && url.path.caseInsensitiveCompare("blank") == .orderedSame
     }
 
     private func applyFontSize(_ size: Double, reason: String) async {
