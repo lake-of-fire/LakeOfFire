@@ -1213,6 +1213,21 @@ class View {
         const foliateWritingMode = this.#vertical
             ? (this.#verticalRTL ? 'vertical-rl' : 'vertical-lr')
             : 'horizontal-tb'
+        // When turning horizontal prose vertical, WebKit can keep the
+        // uncombined advance of publisher 縦中横. Recompute the combine
+        // style once before pagination, without changing nested passages
+        // during normal horizontal display.
+        if (this.#vertical && doc.body.dataset.mnbFoliateWritingDirection === 'horizontal') {
+            const combined = doc.body.querySelector('.tcy, .upright, .upright-1')
+            if (combined) {
+                doc.body.setAttribute('data-mnb-reset-tcy', '')
+                try {
+                    void doc.defaultView.getComputedStyle(combined).textCombineUpright
+                } finally {
+                    doc.body.removeAttribute('data-mnb-reset-tcy')
+                }
+            }
+        }
         doc.body.dataset.mnbFoliateWritingDirection = this.#vertical ? 'vertical' : 'horizontal'
         doc.body.dataset.mnbFoliateWritingMode = foliateWritingMode
         doc.body.classList.toggle('reader-vertical-writing', this.#vertical)

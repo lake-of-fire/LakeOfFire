@@ -1447,10 +1447,12 @@ class LayeredPageTurnTests(unittest.TestCase):
             return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
                 <head><title>{name}</title><style>
                     .tcy {{ -webkit-text-combine: horizontal; text-combine-upright: all }}
+                    .panel {{ writing-mode:vertical-rl; display:inline-block }}
                     .tight {{ text-autospace: no-autospace }}
                 </style></head>
                 <body data-is-ebook="true" style="font-family:Hiragino Sans">
                 <p>第<span class="tcy">12</span>回</p>
+                <p><span class="panel">第<span class="tcy" id="local">34</span>回</span></p>
                 <p id="normal">春AI春</p><p class="tight">春AI春</p>
                 <p style="break-before:column">次のページ</p></body></html>'''
 
@@ -1470,6 +1472,9 @@ class LayeredPageTurnTests(unittest.TestCase):
                     if (pair.textContent !== '12' || pair.childElementCount !== 0 ||
                         (vertical && Math.abs(pair.getBoundingClientRect().height - em) > 1))
                         throw Error('Publisher tate-chu-yoko was altered')
+                    const local = doc.querySelector('#local')
+                    if (Math.abs(local.getBoundingClientRect().height - em) > 1)
+                        throw Error('Nested vertical text lost its combined digits')
                     if (!CSS.supports('text-autospace: normal')) continue
                     const advance = selector => {
                         const r = doc.createRange()

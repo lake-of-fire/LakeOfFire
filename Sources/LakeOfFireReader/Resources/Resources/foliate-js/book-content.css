@@ -33,6 +33,11 @@ body:lang(ja),
 ) {
     text-autospace: no-autospace;
 }
+/* Applied only during a horizontal-to-vertical style change. */
+body[data-mnb-reset-tcy] :is(.tcy, .upright, .upright-1) {
+    -webkit-text-combine: none !important;
+    text-combine-upright: none !important;
+}
 @supports not (text-spacing-trim: normal) {
     mnb-kern:empty {
         margin-inline-end: -.5em;
