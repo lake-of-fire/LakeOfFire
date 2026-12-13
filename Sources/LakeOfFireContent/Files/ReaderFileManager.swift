@@ -1833,17 +1833,19 @@ public class ReaderFileManager: ObservableObject {
         return true
     }
 
+    @discardableResult
     private static func validateContainedPath(
         _ relativePath: RootRelativePath,
         within rootURL: URL
-    ) throws {
-        let standardizedRootURL = rootURL.standardizedFileURL
-        let candidateURL: URL
+    ) throws -> URL {
+        let url: URL
         do {
-            candidateURL = try relativePath.fileURL(forRoot: rootURL).standardizedFileURL
+            url = try relativePath.fileURL(forRoot: rootURL)
         } catch is RootRelativePathError {
             throw ReaderFileManagerError.invalidFileURL
         }
+        let standardizedRootURL = rootURL.standardizedFileURL
+        let candidateURL = url.standardizedFileURL
         let lexicalRootComponents = standardizedRootURL.pathComponents
         let lexicalCandidateComponents = candidateURL.pathComponents
         guard lexicalCandidateComponents.count > lexicalRootComponents.count,
@@ -1873,6 +1875,7 @@ public class ReaderFileManager: ObservableObject {
                 throw ReaderFileManagerError.invalidFileURL
             }
         }
+        return url
     }
 
     private func readerBackingPathContext(for readerBackingURL: URL) throws -> ReaderBackingPathContext {
@@ -1885,31 +1888,12 @@ public class ReaderFileManager: ObservableObject {
             throw ReaderFileManagerError.invalidFileURL
         }
 
-        let localRootURL: URL? = storageLocation == .local
-            ? try relativePath.fileURL(forRoot: localDrive?.rootDirectory ?? Self.getDocumentsDirectory()) : nil
-        let cloudRootURL: URL? = storageLocation == .icloud
-            ? try cloudDrive.map { try relativePath.fileURL(forRoot: $0.rootDirectory) } : nil
-        let activeRootURL: URL?
-        switch storageLocation {
-        case .local:
-            activeRootURL = localRootURL
-        case .icloud:
-            activeRootURL = cloudRootURL
-        }
-
-        // `RootRelativePath` intentionally remains a lightweight string type;
-        // prove that each filesystem URL derived from the untrusted URL stays
-        // below its drive root before it is used for availability or reads.
-        switch storageLocation {
-        case .local:
-            try Self.validateContainedPath(
-                relativePath, within: localDrive?.rootDirectory ?? Self.getDocumentsDirectory()
-            )
-        case .icloud:
-            if let cloudDrive {
-                try Self.validateContainedPath(relativePath, within: cloudDrive.rootDirectory)
-            }
-        }
+        let localRootURL = storageLocation == .local
+            ? try Self.validateContainedPath(relativePath, within: localDrive?.rootDirectory ?? Self.getDocumentsDirectory())
+            : nil
+        let cloudRootURL = storageLocation == .icloud
+            ? try cloudDrive.map { try Self.validateContainedPath(relativePath, within: $0.rootDirectory) }
+            : nil
 
         return ReaderBackingPathContext(
             readerBackingURL: readerBackingURL,
@@ -1918,7 +1902,7 @@ public class ReaderFileManager: ObservableObject {
             canonicalURL: canonicalURL,
             localRootURL: localRootURL,
             cloudRootURL: cloudRootURL,
-            activeRootURL: activeRootURL,
+            activeRootURL: localRootURL ?? cloudRootURL,
             localRootExists: try localRootURL.map { try Self.fileSystemEntryExists(at: $0) } ?? false,
             cloudRootExists: try cloudRootURL.map { try Self.fileSystemEntryExists(at: $0) } ?? false
         )
@@ -2288,11 +2272,11 @@ public extension ReaderFileManager {
             .appending(filename)
 
         func descriptor(on drive: CloudDrive) throws -> Downloadable {
-            try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
+            let destination = try Self.validateContainedPath(targetFilePath, within: drive.rootDirectory)
             return Downloadable(
                 url: url,
                 name: name,
-                localDestination: try targetFilePath.fileURL(forRoot: drive.rootDirectory),
+                localDestination: destination,
                 transferPolicy: ReaderFileStoragePaths.isDeclaredEPUB(mediaType) ? .verbatim : .inferFromSourceURL
             )
         }
