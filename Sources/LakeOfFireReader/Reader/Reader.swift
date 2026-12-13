@@ -661,6 +661,10 @@ fileprivate struct ThemeModifier: ViewModifier {
         readerViewModel.state.pageURL.scheme == "ebook"
     }
 
+    private var isCurrentPageAboutBlank: Bool {
+        readerViewModel.state.pageURL.absoluteString == "about:blank"
+    }
+
     private func applyFontSize(_ size: Double, reason: String) async {
         await applyReaderFontSize(
             size,
@@ -756,13 +760,13 @@ fileprivate struct ThemeModifier: ViewModifier {
                 }
             }
             .onChange(of: scenePhase) { scenePhase in
-                guard scenePhase == .active else { return }
+                guard scenePhase == .active, !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
                     await applyTheme(reason: "scene-active")
                 }
             }
             .task(id: initialReaderPresentationSettingsTaskID) { @MainActor in
-                guard !isCurrentPageEBook else { return }
+                guard !isCurrentPageEBook, !isCurrentPageAboutBlank else { return }
                 await applyInitialReaderPresentationSettings(
                     readerFontSize: resolvedReaderFontSize,
                     colorScheme: colorScheme,
