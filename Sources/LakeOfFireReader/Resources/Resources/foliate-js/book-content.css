@@ -57,6 +57,10 @@ body[data-mnb-foliate-writing-direction="horizontal"] :is(.tcy, .upright, .uprig
     margin-block-end: -3em;
     pointer-events: none;
 }
+/* Move the preceding short reply only when the closer is alone. */
+:where(body[data-mnb-forced-writing-direction] p[data-mnb-closing-pair]) {
+    break-before: column;
+}
 /* https://github.com/whatwg/html/issues/5426 */
 @media (prefers-color-scheme: dark) {
     a:link {

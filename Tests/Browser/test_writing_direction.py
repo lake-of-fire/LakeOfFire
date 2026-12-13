@@ -142,6 +142,65 @@ class WritingDirectionTests(unittest.TestCase):
                         throw Error('Heading allowance persisted in the original layout')
                 }""", direction == 'vertical')
 
+    def test_short_japanese_closing_pair_reflows_without_extra_page(self):
+        for direction in ('vertical', 'horizontal'):
+            with self.subTest(direction=direction):
+                # Leave space for one 35px line in the phone column. The
+                # larger window has room for both, with no forced break.
+                lead = 284 if direction == 'vertical' else 639
+
+                def chapter(name):
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>p {{margin:0; font-size:22px; line-height:1.6}}</style></head>
+                        <body data-is-ebook="true"><section>
+                            <div style="block-size:{lead}px">夏の夜</div>
+                            <p>「また明日」</p><p>「うん」</p>
+                        </section></body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 22})
+                page.evaluate("""() => {
+                    window.paired = second => {
+                        const [lead, a, b] = [...originalDocument.querySelector('section').children]
+                            .map(el => el.getBoundingClientRect())
+                        const axis = getComputedStyle(originalDocument.body).writingMode.startsWith('vertical') ? 'y' : 'x'
+                        return Math.abs(a[axis] - b[axis]) < 2 && (Math.abs(a[axis] - lead[axis]) > 50) === second
+                    }
+                }""")
+                self.assertTrue(page.evaluate('paired(true)'), 'single closing line on the last page')
+                page.set_viewport_size({'width': 500, 'height': 970})
+                wait_for_reader(page, 'paired(false)')
+                page.set_viewport_size({'width': 390, 'height': 844})
+                wait_for_reader(page, 'paired(true)')
+
+    def test_japanese_closing_pair_respects_publisher_and_page_size(self):
+        for style in (
+            'p:last-child {margin-inline-start:60%}',
+            'p:last-child {break-before:column}',
+            'p {line-height:400px}',
+        ):
+            with self.subTest(style=style):
+                def chapter(name):
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>
+                            p {{margin:0; font-size:22px; line-height:1.6}}
+                            {style}
+                        </style></head>
+                        <body data-is-ebook="true">
+                            <div style="block-size:100px">夏の夜</div>
+                            <p>また明日。</p><p>完</p>
+                        </body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 22})
+                self.assertTrue(page.evaluate("""() => {
+                    const first = originalDocument.querySelector('div').getBoundingClientRect()
+                    const reply = originalDocument.querySelector('p').getBoundingClientRect()
+                    return Math.abs(first.x - reply.x) < 2
+                }"""), 'pushed the reply off the first page')
+
     def test_japanese_spacing_respects_publisher_digit_pairs_on_direction_changes(self):
         def chapter(name):
             return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
