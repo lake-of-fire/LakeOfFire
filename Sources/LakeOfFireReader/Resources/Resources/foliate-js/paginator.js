@@ -1194,6 +1194,39 @@ class View {
             }
         }
     }
+    #revealForMeasurement(doc) {
+        // Processed chapters start hidden. Check the publisher's live styles
+        // after revealing the final viewport and before measuring the pages.
+        manabiRevealPaginatorDocument(doc)
+        if (this.#isCacheWarmer || this.isSingleMediaElementWithoutText()) return
+        if (this._column && doc.body.dataset.mnbForcedWritingDirection && doc.defaultView) {
+            // WebKit needs a fit allowance even with break-after:avoid.
+            // Respect chapter breaks and publisher-generated decorations.
+            // Read styles together before changing any heading.
+            const keep = []
+            for (const heading of doc.body.querySelectorAll(':is(h1,h2,h3,h4,h5,h6):lang(ja)')) {
+                const next = heading.nextElementSibling
+                if (!next?.matches('p') || heading.matches('[class], [style]')) continue
+                const style = doc.defaultView.getComputedStyle(heading)
+                const prose = doc.defaultView.getComputedStyle(next)
+                const after = doc.defaultView.getComputedStyle(heading, '::after')
+                // An empty generated box can also be a publisher's ornament.
+                // Only accept it on reflow if this view added the allowance.
+                const available = after.content === 'none' || after.content === 'normal'
+                    || (after.content === '""' && heading.hasAttribute('data-mnb-keep-heading'))
+                if (available && style.breakAfter === 'avoid' && prose.breakBefore === 'auto'
+                    && style.display === 'block' && prose.display === 'block') keep.push(heading)
+            }
+            const previous = new Set(doc.body.querySelectorAll('[data-mnb-keep-heading]'))
+            for (const heading of keep) {
+                if (!previous.delete(heading)) heading.setAttribute('data-mnb-keep-heading', '')
+            }
+            for (const heading of previous) heading.removeAttribute('data-mnb-keep-heading')
+        } else {
+            for (const heading of doc.body.querySelectorAll('[data-mnb-keep-heading]'))
+                heading.removeAttribute('data-mnb-keep-heading')
+        }
+    }
     async scrolled({
         gap,
         columnWidth
@@ -1243,7 +1276,7 @@ class View {
         this.setImageSize()
         // Direct processed-section responses start hidden so WebKit does not lay
         // out source styles before these final paginator styles are installed.
-        manabiRevealPaginatorDocument(doc)
+        this.#revealForMeasurement(doc)
         this.#debouncedExpand()
         //        await this.expand()
     }
@@ -1306,9 +1339,7 @@ class View {
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         this.setImageSize()
-        // Reveal immediately before expand performs the first geometry read. The
-        // resulting layout therefore uses the final column and media styles once.
-        manabiRevealPaginatorDocument(doc)
+        this.#revealForMeasurement(doc)
         // Don't infinite loop.
         //        if (!this.needsRenderForMutation) {
         //        console.log("columnize... await expand")

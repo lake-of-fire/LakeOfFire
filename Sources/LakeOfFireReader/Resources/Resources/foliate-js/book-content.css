@@ -36,6 +36,27 @@ body[data-mnb-foliate-writing-direction="horizontal"] :is(.tcy, .upright, .uprig
         margin-inline-end: -.5em;
     }
 }
+/* In WebKit multicol, an explicit orphan count keeps a two-line reply
+   together even though the default computed value also reports two.
+   Set a root default so publisher choices still inherit. */
+:where(html:has(> body[data-mnb-forced-writing-direction]:lang(ja))) {
+    orphans: 2;
+}
+:where(body[data-mnb-forced-writing-direction] :is(h1, h2, h3, h4, h5, h6):lang(ja)) {
+    break-inside: avoid;
+    break-after: avoid;
+    text-wrap: balance;
+}
+/* WebKit can ignore break-after between column boxes. On simple headings
+   followed by prose, reserve the paragraph opening and its margin,
+   then return the space without adding text nodes or changing CFIs. */
+:where(body[data-mnb-forced-writing-direction] [data-mnb-keep-heading])::after {
+    content: "";
+    display: block;
+    block-size: 3em;
+    margin-block-end: -3em;
+    pointer-events: none;
+}
 /* https://github.com/whatwg/html/issues/5426 */
 @media (prefers-color-scheme: dark) {
     a:link {
