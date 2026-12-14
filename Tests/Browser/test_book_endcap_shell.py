@@ -1311,6 +1311,90 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertTrue(page.evaluate('reader.view.prev()'))
             self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'])
 
+    def open_middle_for_rotation(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.rendererTextPage > 1')
+        return page
+
+    def test_superseded_chapter_start_does_not_replace_the_reflow_anchor(self):
+        page = self.open_middle_for_rotation()
+        original = page.evaluate('reader.navHUD.rendererTextPage')
+        page.evaluate('''() => {
+            const renderer = reader.view.renderer
+            const {scrollToAnchor, pageMetrics} = renderer
+            // Pause after choosing chapter two's start, before scrolling there.
+            renderer.scrollToAnchor = function (...args) {
+                this.scrollToAnchor = scrollToAnchor
+                this.pageMetrics = async function (...metricsArgs) {
+                    this.pageMetrics = pageMetrics
+                    await new Promise(resolve => { window.resumeMetrics = resolve })
+                    return pageMetrics.apply(this, metricsArgs)
+                }
+                return scrollToAnchor.apply(this, args)
+            }
+            window.jump = manabiGoToReaderHref('OPS/two.xhtml')
+        }''')
+        wait_for_reader(page, '!!window.resumeMetrics')
+        self.assertFalse(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#mnb-segment-metadata")'))
+        self.assertFalse(page.evaluate('() => { resumeMetrics(); return jump }'))
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), original)
+        page.set_viewport_size({'width': 844, 'height': 390})
+        wait_for_reader(page, f'reader.navHUD.rendererTextPage !== {original}')
+        after = self.rotation_position(page)
+        self.assertEqual(after['index'], 0)
+        self.assertTrue(after['visible'])
+
+    def rotation_position(self, page):
+        return page.evaluate('''async () => {
+            const {view, navHUD} = reader
+            const {page, size, start, index} = await view.renderer.pageMetrics()
+            const doc = view.renderer.getContents()[0].doc
+            const frame = doc.defaultView.frameElement
+            const container = frame.getRootNode().getElementById('container')
+            const offset = frame.getBoundingClientRect().left - container.getBoundingClientRect().left
+            const marker = doc.getElementById('middle').getBoundingClientRect()
+            return {
+                index, page, size, start, width: container.clientWidth,
+                visible: marker.width > 0 && marker.left + offset >= 0 && marker.right + offset <= container.clientWidth,
+                label: navHUD.rendererTextPage, history: navHUD.relocateStacks.back.length,
+            }
+        }''')
+
+    def test_rejected_chapter_jump_reflows_the_original_page_after_rotation(self):
+        page = self.open_middle_for_rotation()
+        for width, height in [(844, 390), (390, 844)]:
+            before = self.rotation_position(page)
+            self.assertTrue(before['visible'])
+            # Keep both iframes mounted while the resize observer fires.
+            page.evaluate('''() => {
+                const renderer = reader.view.renderer
+                const doc = renderer.getContents()[0].doc
+                window.readerRoot = doc.defaultView.frameElement.getRootNode()
+                const css = doc.getElementById('foliate-book-content-style')?.textContent ?? ''
+                renderer.setBookContentStyles(new Promise(resolve => {
+                    window.finishStyles = () => resolve(css)
+                }))
+                window.jump = manabiGoToReaderHref('OPS/two.xhtml#mnb-segment-metadata')
+            }''')
+            wait_for_reader(page, 'readerRoot.querySelectorAll("iframe").length > 1')
+            page.set_viewport_size({'width': width, 'height': height})
+            wait_for_reader(page, f'readerRoot.getElementById("container").clientWidth !== {before["width"]}')
+            page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+            self.assertTrue(page.evaluate('reader.view.renderer.navigationInFlight'))
+            self.assertFalse(page.evaluate('() => { finishStyles(); return jump }'))
+            after = self.rotation_position(page)
+            self.assertEqual(after['index'], 0)
+            self.assertEqual(after['size'], after['width'])
+            self.assertTrue(after['visible'])
+            self.assertEqual(after['label'], after['page'])
+            self.assertEqual(after['history'], before['history'])
+        self.assertTrue(page.evaluate('reader.view.next()'))
+        self.assertEqual(self.rotation_position(page)['start'], after['start'] + after['width'])
+        self.assertTrue(page.evaluate('reader.view.prev()'))
+        self.assertEqual(self.rotation_position(page), after)
+
     def test_hidden_fragment_preserves_current_chapter_and_history(self):
         page = self.open_toc_fixture(long_chapters=True)
         page.evaluate('reader.closeSideBar()')
