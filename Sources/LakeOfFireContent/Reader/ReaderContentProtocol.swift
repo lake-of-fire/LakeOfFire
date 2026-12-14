@@ -604,7 +604,6 @@ public extension ReaderContentProtocol {
         let isReaderModeOfferHidden = isReaderModeOfferHidden
         let voiceFrameURL = voiceFrameUrl
         let resolvedVoiceAudioURLList = resolvedVoiceAudioURLs
-        let resolvedVoiceAudioURL = resolvedVoiceAudioURLList.first
         let resolvedAudioSubtitlesURL = audioSubtitlesURL
         let resolvedAudioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
         let resolvedRedditTranslationsURL = redditTranslationsUrl
@@ -671,32 +670,22 @@ public extension ReaderContentProtocol {
                         if let sourceContent {
                             sourceContent.configureBookmark(managedBookmark)
                         } else {
-                            managedBookmark.voiceFrameUrl = voiceFrameURL
-                            managedBookmark.voiceAudioURL = resolvedVoiceAudioURL
-                            managedBookmark.voiceAudioURLs.removeAll()
-                            managedBookmark.voiceAudioURLs.append(objectsIn: resolvedVoiceAudioURLList)
-                            managedBookmark.audioSubtitlesURL = resolvedAudioSubtitlesURL
-                            managedBookmark.audioSubtitlesRoleRawValue = resolvedAudioSubtitlesRoleRawValue ?? (resolvedAudioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil)
-                            managedBookmark.redditTranslationsUrl = resolvedRedditTranslationsURL
-                            managedBookmark.redditTranslationsTitle = resolvedRedditTranslationsTitle
-                            managedBookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
-                            if !author.isEmpty {
-                                managedBookmark.author = author
-                            }
-                            if !sourceRSSURLs.isEmpty {
-                                managedBookmark.rssURLs.removeAll()
-                                managedBookmark.rssURLs.append(objectsIn: sourceRSSURLs)
-                                managedBookmark.rssTitles.removeAll()
-                                managedBookmark.rssTitles.append(objectsIn: sourceRSSTitles)
-                                managedBookmark.isRSSAvailable = true
-                            } else if isRSSAvailable {
-                                managedBookmark.isRSSAvailable = true
-                            }
-                            if meaningfulContentMinLength > 0 {
-                                managedBookmark.meaningfulContentMinLength = meaningfulContentMinLength
-                            }
-                            managedBookmark.injectEntryImageIntoHeader = injectEntryImageIntoHeader
-                            managedBookmark.displayPublicationDate = displayPublicationDate
+                            managedBookmark.mergeBookmarkMetadata(
+                                voiceFrameUrl: voiceFrameURL,
+                                voiceAudioURLs: resolvedVoiceAudioURLList,
+                                audioSubtitlesURL: resolvedAudioSubtitlesURL,
+                                audioSubtitlesRoleRawValue: resolvedAudioSubtitlesRoleRawValue,
+                                redditTranslationsUrl: resolvedRedditTranslationsURL,
+                                redditTranslationsTitle: resolvedRedditTranslationsTitle,
+                                autoOpenMediaPlayer: autoOpenMediaPlayer,
+                                author: author,
+                                rssURLs: sourceRSSURLs,
+                                rssTitles: sourceRSSTitles,
+                                isRSSAvailable: isRSSAvailable,
+                                meaningfulContentMinLength: meaningfulContentMinLength,
+                                injectEntryImageIntoHeader: injectEntryImageIntoHeader,
+                                displayPublicationDate: displayPublicationDate
+                            )
                         }
                     }
                 )

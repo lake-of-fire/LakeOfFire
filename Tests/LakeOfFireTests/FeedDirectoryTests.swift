@@ -509,4 +509,63 @@ final class FeedDirectoryTests: XCTestCase {
         XCTAssertNil(realm.object(ofType: Feed.self, forPrimaryKey: rejectedUserChildFeedID))
         XCTAssertEqual(category.getFeeds()?.map(\.id), [])
     }
+
+    @RealmBackgroundActor
+    func testLocalOPMLRevivalOfDeletedManagedDirectoryClearsOpmlURLAndAllowsSubsequentLocalUpdates() async throws {
+        let realm = try await makeOPMLRoundTripRealm()
+        let manager = LibraryDataManager(observesChanges: false)
+
+        let categoryID = UUID()
+        let directoryID = UUID()
+        let childFeedID = UUID()
+        let remoteOPMLURL = URL(string: "https://example.com/managed.opml")!
+
+        let category = FeedCategory()
+        category.id = categoryID
+        category.title = "News"
+
+        let deletedRemoteDirectory = FeedDirectory()
+        deletedRemoteDirectory.id = directoryID
+        deletedRemoteDirectory.categoryID = categoryID
+        deletedRemoteDirectory.title = "Deleted Managed Folder"
+        deletedRemoteDirectory.opmlURL = remoteOPMLURL
+        deletedRemoteDirectory.isDeleted = true
+
+        try realm.write {
+            realm.add([category, deletedRemoteDirectory])
+        }
+
+        let reviveOPMLFile = try writeOPMLRoundTripXML("""
+        <opml version="2.0"><head/><body>
+          <outline text="News" uuid="\(categoryID.uuidString)">
+            <outline text="Revived Local Folder" uuid="\(directoryID.uuidString)" />
+          </outline>
+        </body></opml>
+        """)
+        try await manager.importOPML(fileURL: reviveOPMLFile, realmConfiguration: realm.configuration)
+        realm.refresh()
+
+        let revived = try XCTUnwrap(realm.object(ofType: FeedDirectory.self, forPrimaryKey: directoryID))
+        XCTAssertFalse(revived.isDeleted)
+        XCTAssertEqual(revived.title, "Revived Local Folder")
+        XCTAssertNil(revived.opmlURL)
+
+        let updatedOPMLFile = try writeOPMLRoundTripXML("""
+        <opml version="2.0"><head/><body>
+          <outline text="News" uuid="\(categoryID.uuidString)">
+            <outline text="Updated Local Folder" uuid="\(directoryID.uuidString)">
+              <outline text="Local Child Feed" uuid="\(childFeedID.uuidString)" type="rss" xmlUrl="https://example.com/local-child.xml" />
+            </outline>
+          </outline>
+        </body></opml>
+        """)
+        try await manager.importOPML(fileURL: updatedOPMLFile, realmConfiguration: realm.configuration)
+        realm.refresh()
+
+        XCTAssertFalse(revived.isDeleted)
+        XCTAssertEqual(revived.title, "Updated Local Folder")
+        XCTAssertNil(revived.opmlURL)
+        let childFeed = try XCTUnwrap(realm.object(ofType: Feed.self, forPrimaryKey: childFeedID))
+        XCTAssertEqual(childFeed.directoryID, directoryID)
+    }
 }

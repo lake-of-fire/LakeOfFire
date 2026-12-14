@@ -145,53 +145,84 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
         return imageUrl
     }
     
+    internal func mergeBookmarkMetadata(
+        voiceFrameUrl: URL?,
+        voiceAudioURLs: [URL],
+        audioSubtitlesURL: URL?,
+        audioSubtitlesRoleRawValue: String?,
+        redditTranslationsUrl: URL?,
+        redditTranslationsTitle: String?,
+        autoOpenMediaPlayer: Bool,
+        author: String,
+        rssURLs: [URL],
+        rssTitles: [String],
+        isRSSAvailable: Bool,
+        meaningfulContentMinLength: Int,
+        injectEntryImageIntoHeader: Bool,
+        displayPublicationDate: Bool
+    ) {
+        if let voiceFrameUrl {
+            self.voiceFrameUrl = voiceFrameUrl
+        }
+        if !voiceAudioURLs.isEmpty {
+            self.voiceAudioURL = voiceAudioURLs.first
+            self.voiceAudioURLs.removeAll()
+            self.voiceAudioURLs.append(objectsIn: voiceAudioURLs)
+        }
+        if let audioSubtitlesURL {
+            self.audioSubtitlesURL = audioSubtitlesURL
+            self.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue ?? AudioSubtitlesRole.content.rawValue
+        } else if let audioSubtitlesRoleRawValue {
+            self.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
+        }
+        if let redditTranslationsUrl {
+            self.redditTranslationsUrl = redditTranslationsUrl
+        }
+        if let redditTranslationsTitle {
+            self.redditTranslationsTitle = redditTranslationsTitle
+        }
+        if autoOpenMediaPlayer {
+            self.autoOpenMediaPlayer = true
+        }
+        if !author.isEmpty {
+            self.author = author
+        }
+        if !rssURLs.isEmpty {
+            self.rssURLs.removeAll()
+            self.rssURLs.append(objectsIn: rssURLs)
+            self.rssTitles.removeAll()
+            self.rssTitles.append(objectsIn: rssTitles)
+            self.isRSSAvailable = true
+        } else if isRSSAvailable {
+            self.isRSSAvailable = true
+        }
+        if meaningfulContentMinLength > 0 {
+            self.meaningfulContentMinLength = meaningfulContentMinLength
+        }
+        self.injectEntryImageIntoHeader = injectEntryImageIntoHeader
+        self.displayPublicationDate = displayPublicationDate
+    }
+
     /// Used by subclasses of Bookmark
     @RealmBackgroundActor
     public func configureBookmark(_ bookmark: Bookmark) {
         if bookmark !== self && !bookmark.isSameObject(as: self) {
-            if let voiceFrameUrl {
-                bookmark.voiceFrameUrl = voiceFrameUrl
-            }
-            let sourceVoiceAudioURLs = resolvedVoiceAudioURLs
-            if !sourceVoiceAudioURLs.isEmpty {
-                bookmark.voiceAudioURL = sourceVoiceAudioURLs.first
-                bookmark.voiceAudioURLs.removeAll()
-                bookmark.voiceAudioURLs.append(objectsIn: sourceVoiceAudioURLs)
-            }
-            if let audioSubtitlesURL {
-                bookmark.audioSubtitlesURL = audioSubtitlesURL
-                bookmark.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue ?? AudioSubtitlesRole.content.rawValue
-            } else if let audioSubtitlesRoleRawValue {
-                bookmark.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
-            }
-            if let redditTranslationsUrl {
-                bookmark.redditTranslationsUrl = redditTranslationsUrl
-            }
-            if let redditTranslationsTitle {
-                bookmark.redditTranslationsTitle = redditTranslationsTitle
-            }
-            if autoOpenMediaPlayer {
-                bookmark.autoOpenMediaPlayer = true
-            }
-            if !author.isEmpty {
-                bookmark.author = author
-            }
-            let sourceRSSURLs = Array(rssURLs)
-            let sourceRSSTitles = Array(rssTitles)
-            if !sourceRSSURLs.isEmpty {
-                bookmark.rssURLs.removeAll()
-                bookmark.rssURLs.append(objectsIn: sourceRSSURLs)
-                bookmark.rssTitles.removeAll()
-                bookmark.rssTitles.append(objectsIn: sourceRSSTitles)
-                bookmark.isRSSAvailable = true
-            } else if isRSSAvailable {
-                bookmark.isRSSAvailable = true
-            }
-            if meaningfulContentMinLength > 0 {
-                bookmark.meaningfulContentMinLength = meaningfulContentMinLength
-            }
-            bookmark.injectEntryImageIntoHeader = injectEntryImageIntoHeader
-            bookmark.displayPublicationDate = displayPublicationDate
+            bookmark.mergeBookmarkMetadata(
+                voiceFrameUrl: voiceFrameUrl,
+                voiceAudioURLs: resolvedVoiceAudioURLs,
+                audioSubtitlesURL: audioSubtitlesURL,
+                audioSubtitlesRoleRawValue: audioSubtitlesRoleRawValue,
+                redditTranslationsUrl: redditTranslationsUrl,
+                redditTranslationsTitle: redditTranslationsTitle,
+                autoOpenMediaPlayer: autoOpenMediaPlayer,
+                author: author,
+                rssURLs: Array(rssURLs),
+                rssTitles: Array(rssTitles),
+                isRSSAvailable: isRSSAvailable,
+                meaningfulContentMinLength: meaningfulContentMinLength,
+                injectEntryImageIntoHeader: injectEntryImageIntoHeader,
+                displayPublicationDate: displayPublicationDate
+            )
         }
 
         let url = url

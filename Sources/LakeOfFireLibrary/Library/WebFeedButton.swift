@@ -123,7 +123,7 @@ final class WebFeedButtonLibraryState: ObservableObject {
             await realm.asyncRefresh()
             var feedsByRSSURL: [URL: Feed] = [:]
             for feedID in feedIDs {
-                guard let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else {
+                guard let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID), !feed.isDeleted else {
                     continue
                 }
                 if feedsByRSSURL[feed.rssUrl] == nil {

@@ -1478,6 +1478,34 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(try formFeedBody?.attr("data-mnb-dark-theme"), "current")
     }
 
+    func testResponseMetadataReplacesBodyAttributesAfterStraySlashInBodyTag() throws {
+        let html = #"<html><head></head><body / data-mnb-writing-mode="horizontal-tb" style="color:red"><p>本文</p></body></html>"#
+        let result = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: EBookProcessedSectionWritingHint(
+                direction: "vertical",
+                writingMode: "vertical-rl"
+            ),
+            bodyAttributes: [:],
+            presentation: EbookSectionPresentation(
+                revision: "presentation-stray-slash",
+                bodyAttributes: ["data-mnb-dark-theme": "current"],
+                bodyStyleProperties: ["font-size": "18px"]
+            )
+        ), as: UTF8.self)
+
+        XCTAssertEqual(result.components(separatedBy: "data-mnb-writing-mode=").count - 1, 1, result)
+        XCTAssertFalse(result.contains("data-mnb-writing-mode=\"horizontal-tb\""), result)
+        XCTAssertTrue(result.contains("data-mnb-writing-mode=\"vertical-rl\""), result)
+        XCTAssertEqual(result.components(separatedBy: "style=").count - 1, 1, result)
+        XCTAssertTrue(result.contains("style=\"color:red;font-size:18px!important;\""), result)
+        let body = try SwiftSoup.parse(result).body()
+        XCTAssertEqual(try body?.attr("data-mnb-writing-mode"), "vertical-rl")
+        XCTAssertEqual(try body?.attr("style"), "color:red;font-size:18px!important;")
+        XCTAssertEqual(try body?.attr("data-mnb-dark-theme"), "current")
+    }
+
     func testNativeSectionPrewarmReadsEntryAndRunsCacheWarmerProcessor() async throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

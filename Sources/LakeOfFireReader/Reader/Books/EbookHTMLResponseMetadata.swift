@@ -504,6 +504,167 @@ private func ebookHTMLDocumentTagLocations(in data: Data) -> EbookHTMLDocumentTa
     }
 }
 
+private struct EbookHTMLAttribute {
+    enum Value {
+        case none
+        case empty(replaceRange: Range<Int>)
+        case quoted(valueRange: Range<Int>, isClosed: Bool)
+        case unquoted(valueRange: Range<Int>)
+    }
+
+    let leadingWhitespaceStart: Int
+    let nameRange: Range<Int>
+    let value: Value
+    let endIndex: Int
+}
+
+private enum EbookHTMLAttributeToken {
+    case slash(index: Int)
+    case attribute(EbookHTMLAttribute)
+    case tagClose(endIndex: Int)
+    case endOfInput
+}
+
+private struct EbookHTMLAttributeCursor {
+    let bytes: UnsafeBufferPointer<UInt8>
+    let limit: Int
+    let stopAtGreaterThan: Bool
+    let stopUnquotedBeforeTrailingSlash: Bool
+    var index: Int
+
+    init(
+        bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        limit: Int,
+        stopAtGreaterThan: Bool = false,
+        stopUnquotedBeforeTrailingSlash: Bool = false
+    ) {
+        self.bytes = bytes
+        self.limit = limit
+        self.stopAtGreaterThan = stopAtGreaterThan
+        self.stopUnquotedBeforeTrailingSlash = stopUnquotedBeforeTrailingSlash
+        self.index = start
+    }
+
+    mutating func nextToken() -> EbookHTMLAttributeToken {
+        while true {
+            let leadingWhitespaceStart = index
+            while index < limit, ebookHTMLAttributeWhitespace(bytes[index]) {
+                index += 1
+            }
+            guard index < limit else {
+                return .endOfInput
+            }
+            if stopAtGreaterThan, bytes[index] == EbookHTMLByte.greaterThan {
+                index += 1
+                return .tagClose(endIndex: index)
+            }
+            if bytes[index] == EbookHTMLByte.slash {
+                let slashIndex = index
+                index += 1
+                return .slash(index: slashIndex)
+            }
+
+            let nameStart = index
+            while index < limit {
+                let byte = bytes[index]
+                if byte == EbookHTMLByte.greaterThan
+                    || ebookHTMLAttributeWhitespace(byte)
+                    || byte == EbookHTMLByte.slash {
+                    break
+                }
+                if byte == EbookHTMLByte.equals, index > nameStart {
+                    break
+                }
+                index += 1
+            }
+            let nameEnd = index
+            guard nameStart < nameEnd else {
+                index += 1
+                continue
+            }
+
+            var cursor = nameEnd
+            while cursor < limit, ebookHTMLAttributeWhitespace(bytes[cursor]) {
+                cursor += 1
+            }
+            if cursor >= limit
+                || (stopAtGreaterThan && bytes[cursor] == EbookHTMLByte.greaterThan)
+                || bytes[cursor] != EbookHTMLByte.equals {
+                index = (cursor >= limit || (stopAtGreaterThan && bytes[cursor] == EbookHTMLByte.greaterThan))
+                    ? cursor
+                    : nameEnd
+                return .attribute(EbookHTMLAttribute(
+                    leadingWhitespaceStart: leadingWhitespaceStart,
+                    nameRange: nameStart..<nameEnd,
+                    value: .none,
+                    endIndex: nameEnd
+                ))
+            }
+
+            cursor += 1
+            let afterEquals = cursor
+            while cursor < limit, ebookHTMLAttributeWhitespace(bytes[cursor]) {
+                cursor += 1
+            }
+            if cursor >= limit || (stopAtGreaterThan && bytes[cursor] == EbookHTMLByte.greaterThan) {
+                index = cursor
+                return .attribute(EbookHTMLAttribute(
+                    leadingWhitespaceStart: leadingWhitespaceStart,
+                    nameRange: nameStart..<nameEnd,
+                    value: .empty(replaceRange: afterEquals..<cursor),
+                    endIndex: cursor
+                ))
+            }
+
+            let firstValueByte = bytes[cursor]
+            if firstValueByte == EbookHTMLByte.singleQuote || firstValueByte == EbookHTMLByte.doubleQuote {
+                cursor += 1
+                let valueStart = cursor
+                while cursor < limit, bytes[cursor] != firstValueByte {
+                    cursor += 1
+                }
+                let valueEnd = cursor
+                let isClosed = cursor < limit
+                if isClosed {
+                    cursor += 1
+                }
+                index = cursor
+                return .attribute(EbookHTMLAttribute(
+                    leadingWhitespaceStart: leadingWhitespaceStart,
+                    nameRange: nameStart..<nameEnd,
+                    value: .quoted(valueRange: valueStart..<valueEnd, isClosed: isClosed),
+                    endIndex: cursor
+                ))
+            } else {
+                let valueStart = cursor
+                while cursor < limit, !ebookHTMLAttributeWhitespace(bytes[cursor]) {
+                    if bytes[cursor] == EbookHTMLByte.greaterThan {
+                        break
+                    }
+                    if stopUnquotedBeforeTrailingSlash,
+                       cursor == limit - 1,
+                       bytes[cursor] == EbookHTMLByte.slash {
+                        break
+                    }
+                    cursor += 1
+                }
+                let valueEnd = cursor
+                index = cursor
+                let value: EbookHTMLAttribute.Value = valueStart < valueEnd
+                    ? .unquoted(valueRange: valueStart..<valueEnd)
+                    : .empty(replaceRange: afterEquals..<valueEnd)
+                return .attribute(EbookHTMLAttribute(
+                    leadingWhitespaceStart: leadingWhitespaceStart,
+                    nameRange: nameStart..<nameEnd,
+                    value: value,
+                    endIndex: valueEnd
+                ))
+            }
+        }
+    }
+}
+
 private func ebookHTMLDataRemovingBodyAttributes(
     named attributeNames: Set<[UInt8]>,
     from data: Data
@@ -517,73 +678,27 @@ private func ebookHTMLDataRemovingBodyAttributes(
 
     let removalRanges: [Range<Int>] = data.withUnsafeBytes { rawBuffer in
         let bytes = rawBuffer.bindMemory(to: UInt8.self)
-        let contentEnd = tagEnd - 1
         var ranges = [Range<Int>]()
-        var index = tagStart + 1 + ebookBodyTagName.count
-        while index < contentEnd {
-            let whitespaceStart = index
-            while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-                index += 1
-            }
-            guard index < contentEnd, bytes[index] != EbookHTMLByte.slash else { break }
-
-            let nameStart = index
-            while index < contentEnd,
-                  !ebookHTMLAttributeWhitespace(bytes[index]),
-                  bytes[index] != EbookHTMLByte.equals,
-                  bytes[index] != EbookHTMLByte.slash,
-                  bytes[index] != EbookHTMLByte.greaterThan {
-                index += 1
-            }
-            let nameEnd = index
-            guard nameStart < nameEnd else {
-                index += 1
+        var cursor = EbookHTMLAttributeCursor(
+            bytes: bytes,
+            start: tagStart + 1 + ebookBodyTagName.count,
+            limit: tagEnd - 1,
+            stopUnquotedBeforeTrailingSlash: true
+        )
+        while true {
+            switch cursor.nextToken() {
+            case .slash:
                 continue
-            }
-
-            var valueCursor = index
-            while valueCursor < contentEnd, ebookHTMLAttributeWhitespace(bytes[valueCursor]) {
-                valueCursor += 1
-            }
-            var attributeEnd = nameEnd
-            if valueCursor < contentEnd, bytes[valueCursor] == EbookHTMLByte.equals {
-                valueCursor += 1
-                while valueCursor < contentEnd, ebookHTMLAttributeWhitespace(bytes[valueCursor]) {
-                    valueCursor += 1
+            case let .attribute(attribute):
+                if attributeNames.contains(where: {
+                    ebookHTMLASCIIEquals($0, bytes: bytes, range: attribute.nameRange)
+                }) {
+                    ranges.append(attribute.leadingWhitespaceStart..<attribute.endIndex)
                 }
-                if valueCursor < contentEnd {
-                    let quote = bytes[valueCursor]
-                    if quote == EbookHTMLByte.singleQuote || quote == EbookHTMLByte.doubleQuote {
-                        valueCursor += 1
-                        while valueCursor < contentEnd, bytes[valueCursor] != quote {
-                            valueCursor += 1
-                        }
-                        if valueCursor < contentEnd { valueCursor += 1 }
-                    } else {
-                        while valueCursor < contentEnd,
-                              !ebookHTMLAttributeWhitespace(bytes[valueCursor]),
-                              bytes[valueCursor] != EbookHTMLByte.greaterThan {
-                            if valueCursor == contentEnd - 1, bytes[valueCursor] == EbookHTMLByte.slash {
-                                break
-                            }
-                            valueCursor += 1
-                        }
-                    }
-                    attributeEnd = valueCursor
-                } else {
-                    attributeEnd = valueCursor
-                }
+            case .tagClose, .endOfInput:
+                return ranges
             }
-
-            let nameRange = nameStart..<nameEnd
-            if attributeNames.contains(where: {
-                ebookHTMLASCIIEquals($0, bytes: bytes, range: nameRange)
-            }) {
-                ranges.append(whitespaceStart..<attributeEnd)
-            }
-            index = max(attributeEnd, nameEnd)
         }
-        return ranges
     }
     guard !removalRanges.isEmpty else { return data }
 
@@ -603,75 +718,36 @@ private func ebookHTMLStyleValueLocation(
     attributesStart: Int,
     tagEnd: Int
 ) -> EbookHTMLStyleValueLocation? {
-    var index = attributesStart
-    let contentEnd = tagEnd - 1
-    while index < contentEnd {
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd, bytes[index] != EbookHTMLByte.slash else {
-            index += 1
+    var cursor = EbookHTMLAttributeCursor(
+        bytes: bytes,
+        start: attributesStart,
+        limit: tagEnd - 1,
+        stopUnquotedBeforeTrailingSlash: true
+    )
+    while true {
+        switch cursor.nextToken() {
+        case .slash:
             continue
-        }
-        let nameStart = index
-        while index < contentEnd,
-              !ebookHTMLAttributeWhitespace(bytes[index]),
-              bytes[index] != EbookHTMLByte.equals,
-              bytes[index] != EbookHTMLByte.slash,
-              bytes[index] != EbookHTMLByte.greaterThan {
-            index += 1
-        }
-        let nameEnd = index
-        guard nameStart < nameEnd else {
-            index += 1
-            continue
-        }
-        let isStyle = ebookHTMLASCIIEquals(ebookStyleAttributeName, bytes: bytes, range: nameStart..<nameEnd)
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd, bytes[index] == EbookHTMLByte.equals else {
-            if isStyle {
-                return .booleanAttribute(insertionIndex: nameEnd)
+        case let .attribute(attribute):
+            guard ebookHTMLASCIIEquals(ebookStyleAttributeName, bytes: bytes, range: attribute.nameRange) else {
+                continue
             }
-            continue
-        }
-        index += 1
-        let afterEquals = index
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd else {
-            return isStyle ? .emptyValue(replaceRange: afterEquals..<contentEnd) : nil
-        }
-        let quote = bytes[index]
-        if quote == EbookHTMLByte.singleQuote || quote == EbookHTMLByte.doubleQuote {
-            index += 1
-            let valueStart = index
-            while index < contentEnd, bytes[index] != quote {
-                index += 1
-            }
-            if isStyle, index < contentEnd {
-                return .quoted(valueStart: valueStart, valueEnd: index)
-            }
-            index += index < contentEnd ? 1 : 0
-        } else {
-            let valueStart = index
-            while index < contentEnd, !ebookHTMLAttributeWhitespace(bytes[index]) {
-                if index == contentEnd - 1, bytes[index] == EbookHTMLByte.slash {
-                    break
+            switch attribute.value {
+            case .none:
+                return .booleanAttribute(insertionIndex: attribute.nameRange.upperBound)
+            case let .empty(replaceRange):
+                return .emptyValue(replaceRange: replaceRange)
+            case let .quoted(valueRange, isClosed):
+                if isClosed {
+                    return .quoted(valueStart: valueRange.lowerBound, valueEnd: valueRange.upperBound)
                 }
-                index += 1
+            case let .unquoted(valueRange):
+                return .unquoted(valueStart: valueRange.lowerBound, valueEnd: valueRange.upperBound)
             }
-            if isStyle {
-                if valueStart < index {
-                    return .unquoted(valueStart: valueStart, valueEnd: index)
-                }
-                return .emptyValue(replaceRange: afterEquals..<index)
-            }
+        case .tagClose, .endOfInput:
+            return nil
         }
     }
-    return nil
 }
 
 private func ebookHTMLOpenTagClosingInsertionIndex(
@@ -797,55 +873,28 @@ private func ebookHTMLTagIsSelfClosing(
     guard tail >= attributesStart, bytes[tail] == EbookHTMLByte.slash else {
         return false
     }
-    var index = attributesStart
     let contentEnd = tagEnd - 1
-    while index < contentEnd {
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd else { break }
-        if bytes[index] == EbookHTMLByte.slash {
-            var trailing = index + 1
+    var cursor = EbookHTMLAttributeCursor(
+        bytes: bytes,
+        start: attributesStart,
+        limit: contentEnd
+    )
+    while true {
+        switch cursor.nextToken() {
+        case let .slash(slashIndex):
+            var trailing = slashIndex + 1
             while trailing < contentEnd, ebookHTMLAttributeWhitespace(bytes[trailing]) {
                 trailing += 1
             }
             if trailing == contentEnd {
                 return true
             }
-            index += 1
+        case .attribute:
             continue
-        }
-        while index < contentEnd,
-              !ebookHTMLAttributeWhitespace(bytes[index]),
-              bytes[index] != EbookHTMLByte.equals,
-              bytes[index] != EbookHTMLByte.slash {
-            index += 1
-        }
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd, bytes[index] == EbookHTMLByte.equals else {
-            continue
-        }
-        index += 1
-        while index < contentEnd, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < contentEnd else { break }
-        let quote = bytes[index]
-        if quote == EbookHTMLByte.singleQuote || quote == EbookHTMLByte.doubleQuote {
-            index += 1
-            while index < contentEnd, bytes[index] != quote {
-                index += 1
-            }
-            if index < contentEnd { index += 1 }
-        } else {
-            while index < contentEnd, !ebookHTMLAttributeWhitespace(bytes[index]) {
-                index += 1
-            }
+        case .tagClose, .endOfInput:
+            return false
         }
     }
-    return false
 }
 
 private func ebookHTMLRawTextElementEnd(
@@ -989,73 +1038,24 @@ private func ebookHTMLOpenTagEnd(
         index += 1
     }
 
-    while index < bytes.count {
-        while index < bytes.count,
-              ebookHTMLAttributeWhitespace(bytes[index]) || bytes[index] == EbookHTMLByte.slash {
-            index += 1
-        }
-        guard index < bytes.count else { return nil }
-        if bytes[index] == EbookHTMLByte.greaterThan {
-            return index + 1
-        }
-
-        var nameLength = 0
-        while index < bytes.count {
-            let byte = bytes[index]
-            if byte == EbookHTMLByte.greaterThan {
-                return index + 1
-            }
-            if ebookHTMLAttributeWhitespace(byte) || byte == EbookHTMLByte.slash {
-                break
-            }
-            if byte == EbookHTMLByte.equals && nameLength > 0 {
-                break
-            }
-            nameLength += 1
-            index += 1
-        }
-
-        while index < bytes.count, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < bytes.count else { return nil }
-        if bytes[index] == EbookHTMLByte.greaterThan {
-            return index + 1
-        }
-        guard bytes[index] == EbookHTMLByte.equals else {
+    var cursor = EbookHTMLAttributeCursor(
+        bytes: bytes,
+        start: index,
+        limit: bytes.count,
+        stopAtGreaterThan: true
+    )
+    while true {
+        switch cursor.nextToken() {
+        case .slash:
             continue
-        }
-
-        index += 1
-        while index < bytes.count, ebookHTMLAttributeWhitespace(bytes[index]) {
-            index += 1
-        }
-        guard index < bytes.count else { return nil }
-        let valueStartByte = bytes[index]
-        if valueStartByte == EbookHTMLByte.greaterThan {
-            return index + 1
-        }
-
-        if valueStartByte == EbookHTMLByte.singleQuote || valueStartByte == EbookHTMLByte.doubleQuote {
-            index += 1
-            while index < bytes.count, bytes[index] != valueStartByte {
-                index += 1
+        case let .attribute(attribute):
+            if case let .quoted(_, isClosed) = attribute.value, !isClosed {
+                return nil
             }
-            guard index < bytes.count else { return nil }
-            index += 1
-        } else {
-            while index < bytes.count {
-                let byte = bytes[index]
-                if byte == EbookHTMLByte.greaterThan {
-                    return index + 1
-                }
-                if ebookHTMLAttributeWhitespace(byte) {
-                    index += 1
-                    break
-                }
-                index += 1
-            }
+        case let .tagClose(endIndex):
+            return endIndex
+        case .endOfInput:
+            return nil
         }
     }
-    return nil
 }

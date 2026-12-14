@@ -1453,33 +1453,19 @@ public struct ReaderContentLoader {
         currentIsTitlePrefixOfContent: Bool? = nil
     ) -> (title: String, isTitlePrefixOfContent: Bool) {
         let trimmedRequestedTitle = requestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedTitle: String
-        if let trimmedRequestedTitle {
-            if trimmedRequestedTitle.isEmpty {
-                resolvedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) ?? currentTitle
-            } else {
-                let shouldAutoRetitle =
-                    trimmedRequestedTitle == currentTitle &&
-                    (currentIsTitlePrefixOfContent
-                        ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML))
-                if shouldAutoRetitle,
-                   let generatedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) {
-                    resolvedTitle = generatedTitle
-                } else {
-                    resolvedTitle = trimmedRequestedTitle
-                }
-            }
+        let fallbackTitle = (trimmedRequestedTitle?.isEmpty == false ? trimmedRequestedTitle : nil) ?? currentTitle
+        let shouldAutoRetitle: Bool
+        if let trimmedRequestedTitle, trimmedRequestedTitle.isEmpty {
+            shouldAutoRetitle = true
+        } else if trimmedRequestedTitle == nil || trimmedRequestedTitle == currentTitle {
+            shouldAutoRetitle = currentIsTitlePrefixOfContent
+                ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML)
         } else {
-            let shouldAutoRetitle =
-                currentIsTitlePrefixOfContent
-                    ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML)
-            if shouldAutoRetitle,
-               let generatedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) {
-                resolvedTitle = generatedTitle
-            } else {
-                resolvedTitle = currentTitle
-            }
+            shouldAutoRetitle = false
         }
+        let resolvedTitle = shouldAutoRetitle
+            ? (generatedSnippetTitle(fromSourceHTML: updatedHTML) ?? fallbackTitle)
+            : fallbackTitle
         return (
             resolvedTitle,
             snippetTitleMatchesGeneratedPrefix(resolvedTitle, sourceHTML: updatedHTML)

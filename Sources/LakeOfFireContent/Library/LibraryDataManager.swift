@@ -1911,7 +1911,7 @@ public class LibraryDataManager: NSObject {
         if directory.opmlOwnerName != newOpmlOwnerName {
             return true
         }
-        if let downloadURL, directory.opmlURL != downloadURL {
+        if directory.opmlURL != downloadURL {
             return true
         }
         let newIconURL = opmlEntry.attributeStringValue("iconUrl").flatMap(URL.init(string:))
@@ -1973,7 +1973,7 @@ public class LibraryDataManager: NSObject {
             directory.opmlOwnerName = newOpmlOwnerName
             didChange = true
         }
-        if let downloadURL, directory.opmlURL != downloadURL {
+        if directory.opmlURL != downloadURL {
             directory.opmlURL = downloadURL
             didChange = true
         }
