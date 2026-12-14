@@ -6945,7 +6945,7 @@ class Reader {
         const renderer = this.view.renderer;
         const isScrolled = renderer?.scrolled === true
             || (renderer?.scrolled == null && this.navHUD?.rendererPageSnapshot?.scrolled === true);
-        const fractionInSection = isScrolled ? null : historyPageAnchor(descriptor);
+        const fractionInSection = historyPageAnchor(descriptor, isScrolled);
         if (fractionInSection != null && renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
@@ -17064,9 +17064,10 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
     const finalizeScrubSession = (committed, relocationID = null) => {
         if (!scrubSessionIsCurrent()) return false;
         // A reflowable page number is valid only after the HUD has applied
-        // this release's renderer snapshot. Fixed pages need only the section.
+        // this release's renderer snapshot. Fixed pages and scroll offsets
+        // already have section-relative positions in the relocation.
         const confirmed = committed && relocationID && view?.lastLocation?.relocationID === relocationID;
-        const confirmedPage = confirmed && view.isFixedLayout
+        const confirmedPage = confirmed && (view.isFixedLayout || view.renderer?.scrolled === true)
             ? navHUD?._makeLocationDescriptor?.(view.lastLocation)
             : confirmed && view.renderer?.scrolled === false && navHUD?.lastRelocateDetail?.relocationID === relocationID
                 ? navHUD.getCurrentLocationDescriptor() : null;

@@ -3,16 +3,22 @@ import {
     getPrimaryRendererContentIndex,
 } from './renderer-content.js'
 import { paginatorAnchorForLocalPage } from './paginator-decisions.js'
+import { parseSpineOnlyEpubCFI } from './ebook-restore-coordination.js'
 
 // History navigation and button availability must use the same anchor.
-// A one-page chapter with a CFI restores by that locator instead.
-export const historyPageAnchor = descriptor => {
-    if (descriptor?.scrolled === true
-        || !Number.isInteger(descriptor?.sectionIndex)
-        || !Number.isInteger(descriptor.localSectionIndex)
+// Keep a precise text CFI across reflow. A spine-only CFI identifies the
+// chapter, but cannot restore a scroll offset within it.
+export const historyPageAnchor = (descriptor, scrolled = descriptor?.scrolled) => {
+    if (!Number.isInteger(descriptor?.sectionIndex)) return null;
+    const hasTextCFI = descriptor.cfi && parseSpineOnlyEpubCFI(descriptor.cfi) == null;
+    if (scrolled || descriptor.scrolled === true) {
+        return !hasTextCFI && Number.isFinite(descriptor.fractionInSection)
+            ? descriptor.fractionInSection : null;
+    }
+    if (!Number.isInteger(descriptor.localSectionIndex)
         || !Number.isInteger(descriptor.rendererTotal)
         || descriptor.rendererTotal < 1
-        || (descriptor.rendererTotal === 1 && descriptor.cfi)) return null;
+        || (descriptor.rendererTotal === 1 && hasTextCFI)) return null;
     return paginatorAnchorForLocalPage({
         localPage: descriptor.localSectionIndex,
         textPageCount: descriptor.rendererTotal,
@@ -650,6 +656,13 @@ export class NavigationHUD {
         }
         const explicitRelocateSource =
             this.#consumeExplicitRelocateHistoryMutation(detail);
+        // Record the receipt before awaiting metrics. A reflow may supersede
+        // this snapshot, but the jump still happened. Only the latest snapshot
+        // publishes the position and finishes the confirmed stack transfer.
+        const pending = this.pendingRelocateJump;
+        if (pending?.relocationID && detail.relocationID === pending.relocationID) {
+            pending.confirmed = true;
+        }
         // Invalidate any older section-progress calculation immediately. A newer
         // relocation can await its renderer snapshot before reaching the normal
         // progress refresh, which must not leave the older request able to commit.
@@ -1445,8 +1458,13 @@ export class NavigationHUD {
             return;
         }
         if (this.isProcessingRelocateJump) {
-            this.currentLocationDescriptor = descriptor;
-            this._finalizePendingRelocateJump(detail);
+            // A second explicit navigation can overtake the metrics for a
+            // confirmed Back/Forward. Branch from the visited destination.
+            // An implicit reflow just refines that destination's position.
+            const jump = this.pendingRelocateJump;
+            const branched = jump?.confirmed && explicitMutate && detail.relocationID !== jump.relocationID;
+            this.currentLocationDescriptor = branched ? jump.targetDescriptor : descriptor;
+            this._finalizePendingRelocateJump();
             if (this.isProcessingRelocateJump || this.pendingRelocateJump) {
                 return;
             }
@@ -1503,13 +1521,9 @@ export class NavigationHUD {
         }
     }
 
-    _pushBackStack(descriptor, { stripCFI = false } = {}) {
-        if (!descriptor) return null;
+    _pushBackStack(descriptor) {
         const entry = this._cloneDescriptor(descriptor);
         if (!entry) return null;
-        if (stripCFI) {
-            entry.cfi = null;
-        }
         const backStack = this.relocateStacks.back;
         backStack.push(entry);
         const index = backStack.length - 1;
@@ -1577,6 +1591,8 @@ export class NavigationHUD {
         const descriptor = {
             cfi: detail.cfi ?? null,
             fraction,
+            scrolled: !fixedPage && !isPaginated && renderer?.scrolled === true,
+            fractionInSection: detail.fractionInSection ?? null,
             sectionIndex,
             localSectionIndex: fixedPage ? 0 : localSectionIndex,
             rendererTotal: fixedPage ? 1 : rendererSnapshotTotal,
@@ -1637,6 +1653,8 @@ export class NavigationHUD {
         return {
             cfi: descriptor.cfi ?? null,
             fraction: typeof descriptor.fraction === 'number' ? descriptor.fraction : null,
+            scrolled: descriptor.scrolled === true,
+            fractionInSection: descriptor.fractionInSection ?? null,
             sectionIndex: typeof descriptor.sectionIndex === 'number' ? descriptor.sectionIndex : null,
             localSectionIndex: typeof descriptor.localSectionIndex === 'number' ? descriptor.localSectionIndex : null,
             rendererTotal: typeof descriptor.rendererTotal === 'number' ? descriptor.rendererTotal : null,
@@ -1772,11 +1790,15 @@ export class NavigationHUD {
         const bSectionIndex = typeof b.sectionIndex === 'number' ? b.sectionIndex : null;
         const aLocalSectionIndex = typeof a.localSectionIndex === 'number' ? a.localSectionIndex : null;
         const bLocalSectionIndex = typeof b.localSectionIndex === 'number' ? b.localSectionIndex : null;
-        if (
-            aSectionIndex != null && bSectionIndex != null
-            && aLocalSectionIndex != null && bLocalSectionIndex != null
-        ) {
-            return aSectionIndex === bSectionIndex && aLocalSectionIndex === bLocalSectionIndex;
+        if (aSectionIndex != null && bSectionIndex != null) {
+            if (aSectionIndex !== bSectionIndex) return false;
+            if (aLocalSectionIndex != null && bLocalSectionIndex != null) {
+                return aLocalSectionIndex === bLocalSectionIndex;
+            }
+            if (a.scrolled && b.scrolled && Number.isFinite(a.fractionInSection)
+                && Number.isFinite(b.fractionInSection)) {
+                return Math.abs(a.fractionInSection - b.fractionInSection) < FRACTION_EPSILON;
+            }
         }
         if (a.cfi && b.cfi && a.cfi === b.cfi) {
             if (typeof a.fraction === 'number' && typeof b.fraction === 'number') {
@@ -2041,7 +2063,7 @@ export class NavigationHUD {
             this.pendingScrubCommit = null;
             return false;
         }
-        const result = this._pushBackStack(origin, { stripCFI: true });
+        const result = this._pushBackStack(origin);
         this.pendingScrubCommit = null;
         if (updateButtons) {
             this._updateRelocateButtons();
@@ -2049,15 +2071,13 @@ export class NavigationHUD {
         return !!result?.entry;
     }
     
-    _finalizePendingRelocateJump(detail) {
+    _finalizePendingRelocateJump() {
         const pending = this.pendingRelocateJump;
         if (!pending) {
             this.isProcessingRelocateJump = false;
             return;
         }
-        // Layout and older relocation updates can arrive while this jump is
-        // loading. Only the jump's own receipt confirms history.
-        if (!pending.relocationID || detail?.relocationID !== pending.relocationID) return;
+        if (!pending.confirmed) return;
         const direction = pending.direction;
         if (!direction) {
             this.pendingRelocateJump = null;
@@ -2072,7 +2092,6 @@ export class NavigationHUD {
         const oppStack = this.relocateStacks[opposite];
         const origin = this._cloneDescriptor(pending.preJumpDescriptor);
         if (origin) {
-            origin.cfi = null;
             oppStack.push(origin);
             // Reflow can put distinct destinations on one page temporarily.
             // Keep them in reverse traversal order for the return trip.
@@ -2110,6 +2129,7 @@ export class NavigationHUD {
 
         const pending = {
             direction,
+            confirmed: false,
             relocationID: explicitRelocateOwnership?.relocationID ?? null,
             targetIndex,
             targetEntry: stack[targetIndex],
@@ -2135,7 +2155,7 @@ export class NavigationHUD {
         // A relocation can confirm this request before its promise settles.
         // A later request may already own the controls by the time we resume.
         this.cancelExplicitRelocateHistoryMutation(explicitRelocateOwnership);
-        if (!this.destroyed && this.pendingRelocateJump === pending) {
+        if (!this.destroyed && this.pendingRelocateJump === pending && !pending.confirmed) {
             this.pendingRelocateJump = null;
             this.isProcessingRelocateJump = false;
             this._updateRelocateButtons();
