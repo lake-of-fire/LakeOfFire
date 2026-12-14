@@ -4801,8 +4801,10 @@ nonisolated public func processForReaderMode(
             markReaderSubscriptionInactiveByDefault(in: doc)
             // TODO: font size and theme set elsewhere already..?
             let readerFontSize = (UserDefaults.standard.object(forKey: "readerFontSize") as? Double) ?? defaultFontSize
-            let lightModeTheme = (UserDefaults.standard.object(forKey: "lightModeTheme") as? LightModeTheme) ?? .white
-            let darkModeTheme = (UserDefaults.standard.object(forKey: "darkModeTheme") as? DarkModeTheme) ?? .black
+            let lightModeTheme = UserDefaults.standard.string(forKey: "lightModeTheme")
+                .flatMap(LightModeTheme.init(rawValue:)) ?? .white
+            let darkModeTheme = UserDefaults.standard.string(forKey: "darkModeTheme")
+                .flatMap(DarkModeTheme.init(rawValue:)) ?? .black
             
             var bodyStyle = "font-size: \(readerFontSize)px;"
             if !(isEBook && readerModeDisableInjectedStylingForEbookLayoutDiagnosis) {
@@ -4834,10 +4836,14 @@ nonisolated public func processForReaderMode(
             let shouldInjectHeaderImage = (injectEntryImageIntoHeader && !readerContentAlreadyHasMedia)
                 || !documentHasImages
             if shouldInjectHeaderImage,
-               let existing = try? doc.select("img[src='\(imageURL.absoluteString)'"),
-               existing.isEmpty() {
+               let header = try? doc.getElementById("reader-header"),
+               (try? doc.getElementsByTag("img").array())?.contains(where: {
+                   (try? $0.attr("src")) == imageURL.absoluteString
+               }) != true {
                 do {
-                    try doc.getElementById("reader-header")?.prepend("<img src='\(imageURL.absoluteString)'>")
+                    let img = try doc.createElement("img")
+                    _ = try img.attr("src", imageURL.absoluteString)
+                    _ = try header.prependChild(img)
                 } catch { }
             }
         }

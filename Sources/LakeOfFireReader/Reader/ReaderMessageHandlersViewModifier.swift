@@ -353,6 +353,14 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         return try await ReaderViewModel.getContent(forURL: windowURL, source: source)
     }
 
+    private func isTrustedTrackingSizeCacheDocumentURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "ebook"
+            || scheme == "ebook-url"
+            || scheme == "internal"
+            || scheme == "reader-file"
+    }
+
     private func documentIsStillCurrent(_ expectedURL: URL) -> Bool {
         urlsMatchWithoutHash(expectedURL, readerViewModel.state.pageURL)
     }
@@ -517,8 +525,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     )
                 }
             }),
-            ("trackingSizeCache", { [weak self] message in
+            ("trackingSizeCache", { @MainActor [weak self] message in
                 guard let self else { return }
+                guard message.isMainFrame,
+                      message.frameInfo.isMainFrame,
+                      let binding = message.javaScriptBindingToken,
+                      scriptCaller.currentJavaScriptBindingToken == binding,
+                      let documentURL = message.mainDocumentURL ?? message.requestURL,
+                      isTrustedTrackingSizeCacheDocumentURL(documentURL) else {
+                    return
+                }
                 guard let body = message.body as? [String: Any],
                       let command = body["command"] as? String,
                       let key = body["key"] as? String else { return }
@@ -533,6 +549,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                   let inlineSize = dict["inlineSize"] as? Double,
                                   let blockSize = dict["blockSize"] as? Double else { return nil }
                             let blockStart = dict["blockStart"] as? Double
+                            guard inlineSize.isFinite,
+                                  blockSize.isFinite,
+                                  blockStart?.isFinite ?? true else { return nil }
                             return ReaderSizeTrackingCacheEntry(
                                 id: id,
                                 inlineSize: inlineSize,
@@ -552,32 +571,30 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     }
                 case "get":
                     guard let requestId = body["requestId"] as? String else { return }
+                    let caller = scriptCaller
+                    let frameInfo = message.frameInfo
+                    let payloadJS: String
                     if let bucket = readerPaginationSizeTrackingCache.value(forKey: bucketKey),
                        let cached = bucket.snapshot(for: key)?.entries {
                         do {
                             let data = try JSONEncoder().encode(cached)
                             if let json = String(data: data, encoding: .utf8) {
-                                let js = "window.manabiResolveTrackingSizeCache(requestId, \(json))"
-                                Task { @MainActor in
-                                    try? await self.scriptCaller.evaluateJavaScript(
-                                        js,
-                                        arguments: ["requestId": requestId],
-                                        in: message.frameInfo
-                                    )
-                                }
+                                payloadJS = "window.manabiResolveTrackingSizeCache(requestId, \(json))"
+                            } else {
+                                payloadJS = "window.manabiResolveTrackingSizeCache(requestId, null)"
                             }
                         } catch {
-                            // Ignore encoding errors.
+                            payloadJS = "window.manabiResolveTrackingSizeCache(requestId, null)"
                         }
                     } else {
-                        Task { @MainActor in
-                            try? await self.scriptCaller.evaluateJavaScript(
-                                "window.manabiResolveTrackingSizeCache(requestId, null)",
-                                arguments: ["requestId": requestId],
-                                in: message.frameInfo
-                            )
-                        }
+                        payloadJS = "window.manabiResolveTrackingSizeCache(requestId, null)"
                     }
+                    try? await caller.evaluateJavaScript(
+                        payloadJS,
+                        arguments: ["requestId": requestId],
+                        in: frameInfo,
+                        requiring: binding
+                    )
                 default:
                     break
                 }

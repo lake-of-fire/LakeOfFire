@@ -1445,6 +1445,75 @@ final class SyncMutationBoundaryTests: XCTestCase {
             forPrimaryKey: object.objectSchema.className + "." + objectIdentifier
         )
     }
+
+    func testMediaTranscriptDecodeWebVTTDataRejectsOversizedFrameHeader() throws {
+        // Construct a minimal 13-byte zstd frame header declaring > maxDecodedWebVTTBytes
+        // (magic 0xFD2FB528, Frame_Header_Descriptor 0xE0 = 8-byte FCS + single-segment, 8-byte LE size).
+        func makeZstdHeader(declaredSize: UInt64) -> Data {
+            var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xE0])
+            var littleEndianSize = declaredSize.littleEndian
+            withUnsafeBytes(of: &littleEndianSize) { data.append(contentsOf: $0) }
+            return data
+        }
+
+        for oversized in [MediaTranscript.maxDecodedWebVTTBytes + 1, UInt64(1) << 40] {
+            let payload = makeZstdHeader(declaredSize: oversized)
+            do {
+                _ = try MediaTranscript.decodeWebVTTData(payload)
+                XCTFail("Expected MediaTranscriptCodecError.contentTooLarge for declared size \(oversized)")
+            } catch MediaTranscriptCodecError.contentTooLarge {
+                // Expected.
+            } catch {
+                XCTFail("Unexpected error for declared size \(oversized): \(error)")
+            }
+        }
+
+        let validWebVTT = "WEBVTT\n\n00:00.000 --> 00:01.000\nこんにちは"
+        let encoded = try MediaTranscript.encodeWebVTT(validWebVTT)
+        XCTAssertEqual(try MediaTranscript.decodeWebVTT(encoded), validWebVTT)
+    }
+
+    func testMediaTranscriptSetWebVTTUpdatesManagedRealmObjectWithoutMutatingPrimaryKey() throws {
+        let configuration = makeConfiguration(objectTypes: [MediaTranscript.self])
+        let realm = try Realm(configuration: configuration)
+
+        let transcript = MediaTranscript()
+        transcript.contentURL = URL(string: "https://example.com/video")!
+        transcript.stableMediaIdentity = MediaTranscript.stableMediaIdentity(
+            url: URL(string: "https://example.com/video.mp4")!
+        )
+        transcript.languageCode = "ja"
+        try transcript.setWebVTT(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n最初",
+            isGenerated: true,
+            transcriptLocale: "ja-JP",
+            sourceDuration: 10.0
+        )
+        let originalKey = transcript.compoundKey
+        XCTAssertFalse(originalKey.isEmpty)
+
+        try realm.write {
+            realm.add(transcript)
+        }
+        XCTAssertNotNil(transcript.realm)
+
+        // Updating WebVTT on a managed Realm object must not reassign primaryKey compoundKey.
+        try realm.write {
+            try transcript.setWebVTT(
+                "WEBVTT\n\n00:00.000 --> 00:02.000\n更新後",
+                isGenerated: false,
+                transcriptLocale: "ja-JP",
+                sourceDuration: 12.0,
+                mediaFingerprint: "fp-2"
+            )
+        }
+
+        XCTAssertEqual(transcript.compoundKey, originalKey)
+        XCTAssertEqual(try transcript.webVTTString(), "WEBVTT\n\n00:00.000 --> 00:02.000\n更新後")
+        XCTAssertEqual(transcript.sourceDuration, 12.0)
+        XCTAssertEqual(transcript.mediaFingerprint, "fp-2")
+        XCTAssertFalse(transcript.isGenerated)
+    }
 }
 
 /// Holds a synchronous transaction on its own queue and Realm. Its transaction

@@ -36,6 +36,7 @@ private extension URL {
 public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadataRecordable {
     public static let currentGeneratorVersion = 1
     public static let zstdCompressionLevel: Int32 = 6
+    public static let maxDecodedWebVTTBytes: UInt64 = 16 * 1024 * 1024
 
     @Persisted(primaryKey: true) public var compoundKey = ""
     @Persisted public var contentURL = URL(string: "about:blank")!
@@ -147,7 +148,9 @@ public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadat
         self.sourceDuration = sourceDuration
         self.mediaFingerprint = mediaFingerprint
         self.generatorVersion = generatorVersion
-        updateCompoundKey()
+        if realm == nil {
+            updateCompoundKey()
+        }
     }
 
     public func webVTTString() throws -> String? {
@@ -165,6 +168,9 @@ public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadat
     }
 
     public static func encodeWebVTTData(_ data: Data) throws -> Data {
+        guard UInt64(data.count) <= maxDecodedWebVTTBytes else {
+            throw MediaTranscriptCodecError.contentTooLarge
+        }
         let maxCompressedSize = ZSTD_compressBound(data.count)
         guard maxCompressedSize > 0 else {
             throw MediaTranscriptCodecError.contentTooLarge
@@ -206,7 +212,7 @@ public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadat
             throw MediaTranscriptCodecError.unknownFrameSize
         }
 
-        guard frameContentSize <= UInt64(Int.max) else {
+        guard frameContentSize <= maxDecodedWebVTTBytes else {
             throw MediaTranscriptCodecError.contentTooLarge
         }
 

@@ -828,3 +828,46 @@ test('scrolled mode omits paginated history anchors so Back/Forward falls back t
     assert.equal(fxlDescriptor.rendererTotal, 1)
     assert.equal(historyPageAnchor(fxlDescriptor), 0)
 })
+
+test('a positionless passive anchor after a link awaiting metrics preserves link position when snapshot resolves', async () => {
+    for (const consumeDuringAwait of [false, true]) {
+        const hud = historyHUD(async () => true)
+        hud.getRenderer = () => ({ scrolled: false })
+        hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 5 }
+        const origin = { sectionIndex: 0, fraction: 0.1, cfi: 'epubcfi(/6/2!/4/2/1:0)' }
+        await hud.handleRelocate(origin)
+
+        const destination = {
+            sectionIndex: 1,
+            cfi: 'epubcfi(/6/4!/4/2/1:42)',
+            fraction: 0.55,
+            fractionInSection: 0.35,
+        }
+        const finishLink = startLinkWithDeferredMetrics(hud, destination)
+
+        let finishAnchorSnapshot
+        hud._refreshRendererSnapshot = () => new Promise(resolve => { finishAnchorSnapshot = resolve })
+        const anchorRelocate = hud.handleRelocate({ sectionIndex: 1, reason: 'anchor' })
+
+        if (consumeDuringAwait) {
+            hud.beginProgressScrubSession(hud.getCurrentDescriptor())
+            hud.endProgressScrubSession(null, { cancel: true })
+        }
+
+        const measured = { scrolled: false, current: 3, total: 5 }
+        hud.rendererPageSnapshot = measured
+        finishAnchorSnapshot(measured)
+        await anchorRelocate
+        await finishLink(measured)
+
+        assert.equal(hud.lastRelocateDetail.cfi, destination.cfi)
+        assert.equal(hud.lastRelocateDetail.fraction, destination.fraction)
+        assert.equal(hud.lastRelocateDetail.fractionInSection, destination.fractionInSection)
+        assert.equal(hud.currentLocationDescriptor.cfi, destination.cfi)
+        assert.equal(hud.currentLocationDescriptor.fraction, destination.fraction)
+        assert.equal(hud.currentLocationDescriptor.fractionInSection, destination.fractionInSection)
+        assert.equal(hud.currentLocationDescriptor.localSectionIndex, 2)
+        assert.equal(hud.currentLocationDescriptor.rendererTotal, 5)
+        assert.deepEqual(hud.relocateStacks.back.map(entry => entry.cfi), [origin.cfi])
+    }
+})

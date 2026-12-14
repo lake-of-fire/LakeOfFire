@@ -137,6 +137,32 @@ private final class ReadabilityReceiptScriptProbe {
     var cancelAfterDispatch = false
 }
 
+@MainActor
+private final class TrackingCacheScriptProbe {
+    var evaluatedScripts: [String] = []
+}
+
+@MainActor
+private final class TrustedCacheFrameProbe: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
+    let onFrame: (WKFrameInfo) -> Void
+    init(onFrame: @escaping (WKFrameInfo) -> Void) { self.onFrame = onFrame }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        onFrame(message.frameInfo)
+    }
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let url = urlSchemeTask.request.url!
+        let isChild = url.lastPathComponent == "child.html"
+        let child = isChild ? "" : "<iframe src='ebook://ebook/load/local/Books/child.html'></iframe>"
+        let html = "<html><body>\(child)<script>window.webkit.messageHandlers.trackingCacheFrame.postMessage('ready')</script></body></html>"
+        urlSchemeTask.didReceive(URLResponse(
+            url: url, mimeType: "text/html", expectedContentLength: html.utf8.count, textEncodingName: "utf-8"
+        ))
+        urlSchemeTask.didReceive(Data(html.utf8))
+        urlSchemeTask.didFinish()
+    }
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+}
+
 extension ReaderDocumentMutationAdmissionTests {
     @MainActor
     private func capturedFrame(for url: URL, captureSubframe: Bool = false) async throws -> (WKWebView, WKFrameInfo) {
@@ -655,5 +681,105 @@ extension ReaderDocumentMutationAdmissionTests {
         await Task.yield()
         XCTAssertTrue(handlers.scriptCaller.frame(forUUID: uuid) === frameB)
         XCTAssertEqual(probe.calls, callsAfterFirstPing)
+    }
+
+    @MainActor
+    func testTrackingSizeCacheRejectsUntrustedOriginSubframeStaleBindingAndNonFiniteDoubles() async throws {
+        let untrustedURL = URL(string: "receipt-fixture://example.invalid/untrusted-cache")!
+        let (untrustedWebView, untrustedFrame) = try await capturedFrame(for: untrustedURL)
+        defer { untrustedWebView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+
+        let trustedURL = URL(string: "ebook://ebook/load/local/Books/cache-test.epub")!
+        let capturedTrustedMain = expectation(description: "Capture trusted ebook main frame")
+        var trustedMainFrame: WKFrameInfo?
+        let capturedTrustedChild = expectation(description: "Capture trusted ebook child frame")
+        var trustedChildFrame: WKFrameInfo?
+
+        let frameProbe = TrustedCacheFrameProbe { frame in
+            if frame.isMainFrame, trustedMainFrame == nil {
+                trustedMainFrame = frame
+                capturedTrustedMain.fulfill()
+            } else if !frame.isMainFrame, trustedChildFrame == nil {
+                trustedChildFrame = frame
+                capturedTrustedChild.fulfill()
+            }
+        }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(frameProbe, name: "trackingCacheFrame")
+        config.setURLSchemeHandler(frameProbe, forURLScheme: "ebook")
+        let trustedWebView = WKWebView(frame: .zero, configuration: config)
+        defer { trustedWebView.configuration.userContentController.removeScriptMessageHandler(forName: "trackingCacheFrame") }
+        trustedWebView.load(URLRequest(url: trustedURL))
+        await fulfillment(of: [capturedTrustedMain, capturedTrustedChild], timeout: 5)
+        let mainFrame = try XCTUnwrap(trustedMainFrame)
+        let childFrame = try XCTUnwrap(trustedChildFrame)
+
+        let (handlers, _, _) = try receiptFixture(url: trustedURL)
+        let scriptProbe = TrackingCacheScriptProbe()
+        handlers.scriptCaller.installBinding(
+            ownedBy: UUID(),
+            asyncCaller: { js, _, _, _ in
+                scriptProbe.evaluatedScripts.append(js)
+                return .init(nil)
+            },
+            unsafeCaller: nil,
+            snapshotCapture: nil,
+            coordinateOriginInWindow: { nil }
+        )
+        let validBinding = handlers.scriptCaller.currentJavaScriptBindingToken
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["trackingSizeCache"])
+        let cacheKey = "book:test-\(UUID().uuidString)|href:ch1.xhtml"
+
+        // Untrusted scheme, subframe, and missing binding must be ignored.
+        for (frame, binding) in [
+            (untrustedFrame, validBinding),
+            (childFrame, validBinding),
+            (mainFrame, nil),
+        ] {
+            await handler(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "trackingSizeCache",
+                body: [
+                    "command": "set",
+                    "key": cacheKey,
+                    "entries": [["id": "bad", "inlineSize": 100.0, "blockSize": 20.0]],
+                ],
+                javaScriptBindingToken: binding
+            ))
+            await handler(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "trackingSizeCache",
+                body: ["command": "get", "key": cacheKey, "requestId": "req-rejected"],
+                javaScriptBindingToken: binding
+            ))
+        }
+        XCTAssertTrue(scriptProbe.evaluatedScripts.isEmpty)
+
+        // Trusted main-frame set must filter out non-finite Doubles while keeping valid entries.
+        await handler(WebViewMessage(
+            frameInfo: mainFrame, uuid: UUID(), name: "trackingSizeCache",
+            body: [
+                "command": "set",
+                "key": cacheKey,
+                "entries": [
+                    ["id": "nan-inline", "inlineSize": Double.nan, "blockSize": 10.0],
+                    ["id": "inf-block", "inlineSize": 10.0, "blockSize": Double.infinity],
+                    ["id": "neg-inf-start", "inlineSize": 10.0, "blockSize": 20.0, "blockStart": -Double.infinity],
+                    ["id": "valid-entry", "inlineSize": 320.0, "blockSize": 48.0, "blockStart": 12.0],
+                ],
+            ],
+            javaScriptBindingToken: validBinding
+        ))
+        await handler(WebViewMessage(
+            frameInfo: mainFrame, uuid: UUID(), name: "trackingSizeCache",
+            body: ["command": "get", "key": cacheKey, "requestId": "req-valid"],
+            javaScriptBindingToken: validBinding
+        ))
+
+        XCTAssertEqual(scriptProbe.evaluatedScripts.count, 1)
+        let reply = try XCTUnwrap(scriptProbe.evaluatedScripts.first)
+        XCTAssertTrue(reply.contains("valid-entry"), reply)
+        XCTAssertFalse(reply.contains("nan-inline"), reply)
+        XCTAssertFalse(reply.contains("inf-block"), reply)
+        XCTAssertFalse(reply.contains("neg-inf-start"), reply)
     }
 }

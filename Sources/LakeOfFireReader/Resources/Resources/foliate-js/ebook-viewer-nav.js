@@ -727,19 +727,33 @@ export class NavigationHUD {
         const historyConsumed = this.#linkAwaitingMetrics !== link;
         this.#linkAwaitingMetrics = null;
         this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
-        this.lastRelocateDetail = detail;
+        const detailHasPosition = !!detail.cfi || Number.isFinite(detail.fraction);
+        const effectiveDetail = (link?.detail && link.detail !== detail && !detailHasPosition)
+            ? {
+                ...detail,
+                cfi: link.detail.cfi,
+                fraction: link.detail.fraction,
+                fractionInSection: Number.isFinite(detail.fractionInSection)
+                    ? detail.fractionInSection
+                    : link.detail.fractionInSection,
+                location: detail.location ?? link.detail.location,
+                pageItem: detail.pageItem ?? link.detail.pageItem,
+                tocItem: detail.tocItem ?? link.detail.tocItem,
+            }
+            : detail;
+        this.lastRelocateDetail = effectiveDetail;
         if (!historyConsumed) {
-            this._handleRelocateHistory(detail, link?.source ?? explicitRelocateSource,
+            this._handleRelocateHistory(effectiveDetail, link?.source ?? explicitRelocateSource,
                 snapshot ? undefined : link?.descriptor);
         } else if (snapshot && this.currentLocationDescriptor === link.descriptor) {
-            this.currentLocationDescriptor = this._makeLocationDescriptor(detail);
+            this.currentLocationDescriptor = this._makeLocationDescriptor(effectiveDetail);
         }
-        this._updatePrimaryLine(detail);
+        this._updatePrimaryLine(effectiveDetail);
         this._toggleCompletionStack();
         await this._updateSectionProgress({ refreshSnapshot: false, source: 'relocate' });
         if (!isCurrentRelocate()) return;
         this._updateRelocateButtons();
-        this._pruneBackStackIfReturnedToOrigin(detail);
+        this._pruneBackStackIfReturnedToOrigin(effectiveDetail);
     }
 
     _applyPageTurnNavigationVisibility(detail, explicitRelocateSource = undefined) {
