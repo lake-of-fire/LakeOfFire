@@ -1198,13 +1198,13 @@ test('synchronous preparation paints frame 0 immediately and caches drag layout 
 })
 
 test('settleProgress is monotonic, continuous across zero velocity, overshoot-free, and matches critically damped spring timing', () => {
-    // Full programmatic turn settles in ~513ms (omega=18, epsilon=0.001), crossing 50% near 93ms and 90% near 216ms.
+    // Full programmatic turn settles in ~420ms (omega=22, epsilon=0.001), crossing 50% near 76ms and 90% near 177ms.
     const fullDuration = settleDurationMs(0, 1, 0)
-    assert.ok(fullDuration >= 505 && fullDuration <= 520, `Expected ~513ms full settle, got ${fullDuration}`)
-    const at93ms = settleProgress(93 / fullDuration, 0, 1, null, fullDuration)
-    const at216ms = settleProgress(216 / fullDuration, 0, 1, null, fullDuration)
-    assert.ok(Math.abs(at93ms - 0.5) < 0.015, `Expected ~0.50 at 93ms, got ${at93ms}`)
-    assert.ok(Math.abs(at216ms - 0.9) < 0.015, `Expected ~0.90 at 216ms, got ${at216ms}`)
+    assert.ok(fullDuration >= 415 && fullDuration <= 425, `Expected ~420ms full settle, got ${fullDuration}`)
+    const at76ms = settleProgress(76 / fullDuration, 0, 1, null, fullDuration)
+    const at177ms = settleProgress(177 / fullDuration, 0, 1, null, fullDuration)
+    assert.ok(Math.abs(at76ms - 0.5) < 0.015, `Expected ~0.50 at 76ms, got ${at76ms}`)
+    assert.ok(Math.abs(at177ms - 0.9) < 0.015, `Expected ~0.90 at 177ms, got ${at177ms}`)
 
     for (const [start, end, velocity] of [
         [0.2, 1, null],

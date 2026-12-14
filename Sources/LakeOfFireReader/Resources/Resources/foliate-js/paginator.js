@@ -2204,6 +2204,12 @@ export class Paginator extends HTMLElement {
         //        })
     })
     #slideController = null
+    #bookEndcap = null
+    get bookEndcap() { return this.#bookEndcap }
+    set bookEndcap(value) {
+        this.#bookEndcap = value
+        this.#slideController?.bindEndcap(value?.element)
+    }
     #slidePreview = null
     #slideCache = null
     #slideSequence = 0
@@ -7421,6 +7427,7 @@ export class Paginator extends HTMLElement {
             this.cancelPageTurn()
             if (enabled) {
                 this.#slideController = new LayeredPageTurnController(this)
+                this.#slideController.bindEndcap(this.bookEndcap?.element)
                 this.#scheduleSlidePreviewPrewarm()
             }
         }
@@ -8484,12 +8491,58 @@ export class Paginator extends HTMLElement {
             preview, direction, page, metrics: settled, current, locationIsCurrent, cleanup, commitTurn,
         })
     }
+    // Slide the two live shell siblings. Neither the snapshot ring nor the
+    // publication's page metrics have a synthetic page for this location.
+    #buildEndcapTurn({ preview, direction, current, cleanup, commitTurn }) {
+        const endcap = this.bookEndcap
+        const { publication, element } = endcap
+        const width = this.getBoundingClientRect().width
+        const reading = this.pageTurnDirection
+        const shade = element.ownerDocument.createElement('div')
+        shade.className = 'manabi-endcap-shade'
+        const originalTransform = publication.style.transform
+        preview.abort.signal.addEventListener('abort', () => {
+            publication.style.transform = originalTransform
+            publication.classList.remove('manabi-endcap-card')
+            element.style.removeProperty('transform')
+            element.removeAttribute('data-preview')
+            element.removeAttribute('aria-hidden')
+            shade.remove()
+        }, { once: true })
+        if (direction > 0) {
+            element.setAttribute('aria-hidden', 'true')
+            element.setAttribute('data-preview', '')
+        }
+        element.append(shade)
+        publication.classList.add('manabi-endcap-card')
+        const update = progress => {
+            if (!current() || this.bookEndcap !== endcap || endcap.visible !== (direction < 0)) return false
+            const pose = slideGeometry(progress, direction, reading, width)
+            const forward = direction > 0
+            publication.style.transform = `translate3d(${forward ? pose.currentX : pose.neighborX}px,0,0)`
+            element.style.transform = `translate3d(${forward ? pose.neighborX : pose.currentX}px,0,0)`
+            shade.style.opacity = String(forward ? pose.neighborShade : pose.currentShade)
+            return true
+        }
+        update(0)
+        return {
+            update,
+            cancel: () => cleanup(false),
+            commit: async options => {
+                try {
+                    if (!update(1)) return false
+                    element.removeAttribute('aria-hidden')
+                    return await commitTurn(options)
+                } finally { cleanup(false) }
+            },
+        }
+    }
     async preparePageTurn(direction, meta = null) {
         if (direction !== -1 && direction !== 1) return null
         this.cancelPageTurn(true)
         this.#cancelSlidePreviewPrewarm()
         if (this.#destroyed || this.navigationInFlight || this.scrolled || this.#isLoading
-            || this.bookEndcap?.visible || !this.#view?.document?.body) return null
+            || (this.bookEndcap?.visible && direction > 0) || !this.#view?.document?.body) return null
         const sequence = this.#slideSequence
         const activeView = this.#view
         const activeIndex = this.#index
@@ -8540,15 +8593,16 @@ export class Paginator extends HTMLElement {
                 index = this.#adjacentIndex(direction)
                 page = direction > 0 ? 1 : -1
             }
+            if (this.bookEndcap?.visible || (index == null && direction > 0)) {
+                this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
+                    input: 'slide', source: 'paginator.slide',
+                })
+                requireCurrent()
+                if (!this.bookEndcap?.element || meta?.allowBookEndcap === false) return fallback()
+                return this.#buildEndcapTurn({ preview, direction, current, cleanup, commitTurn })
+            }
             const bridge = this.#nativeSlideBridge()
             if (bridge) {
-                if (index == null && direction > 0) {
-                    this.#dispatchForegroundPageTurnActivity('forward', {
-                        input: 'slide', source: 'paginator.slide',
-                    })
-                    requireCurrent()
-                    return fallback()
-                }
                 const kind = index == null ? 'rubberBand' : (index !== activeIndex ? 'crossChapter' : 'sameSection')
                 const nativeTurn = this.#buildNativeSlideTurn({
                     preview, sequence, direction, activeIndex, currentPage: metrics.page, beforeMetrics: metrics, page, pages: metrics.pages,
@@ -8568,8 +8622,7 @@ export class Paginator extends HTMLElement {
             })
             requireCurrent()
             // At the very start of the book, provide subtle rubber-band
-            // resistance instead of a frozen screen. Forward at the end of the
-            // book keeps the instant endcap handoff.
+            // resistance instead of a frozen screen.
             if (index == null) {
                 if (direction < 0) {
                     preview.ready = true
@@ -8627,7 +8680,7 @@ export class Paginator extends HTMLElement {
         }
     }
     async prev(distance, options = {}) {
-        return this.#slideController && !this.scrolled && distance == null && !this.bookEndcap?.visible
+        return this.#slideController && !this.scrolled && distance == null && (!this.bookEndcap?.visible || options?.allowBookEndcap !== false)
             ? this.#slideController.turn(-1, options, () => this.#turnPage(-1, distance, options))
             : this.#turnPage(-1, distance, options)
     }

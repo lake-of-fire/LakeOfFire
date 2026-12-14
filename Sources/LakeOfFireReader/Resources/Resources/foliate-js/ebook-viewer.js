@@ -11232,7 +11232,7 @@ class Reader {
             }
         };
         if (window.manabiNativePageTurnOwnsDrag === true
-            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true)) {
+            || this.#usesSlidePageTurns()) {
             clearSwipeState();
             return;
         }
@@ -11269,7 +11269,7 @@ class Reader {
     }
     async #onMainDocumentTouchMove(event) {
         if (window.manabiNativePageTurnOwnsDrag === true
-            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true)) {
+            || this.#usesSlidePageTurns()) {
             return;
         }
         const state = this.#mainDocumentSwipeState;

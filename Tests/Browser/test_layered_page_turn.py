@@ -1584,6 +1584,45 @@ class LayeredPageTurnTests(unittest.TestCase):
         check('vertical-rl', 1)
         self.assertTrue(page.evaluate('paginator.atEnd()'))
 
+    def test_endcap_interactive_card_and_cancel(self):
+        page = self.open_reader(page_turn='slide')
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        page.evaluate("""() => {
+            window.cap = reader.bookEndcap;
+            window.sheet = cap.publication;
+            window.inspectTurn = async direction => {
+                window.turn = await paginator.preparePageTurn(direction);
+                turn.update(.5);
+                return [cap.visible, getComputedStyle(cap.element).display,
+                    sheet.getBoundingClientRect().x, cap.element.getBoundingClientRect().x];
+            };
+        }""")
+        for direction in (1, -1):
+            visible, display, paper, end = page.evaluate('inspectTurn', direction)
+            self.assertEqual(visible, direction < 0)
+            self.assertEqual(display, 'grid')
+            self.assertLess(paper * end, 0)
+            self.assertAlmostEqual(abs(paper), 195, delta=2)
+            page.evaluate('turn.cancel()')
+            self.assertEqual(page.evaluate('cap.visible'), visible)
+            self.assertFalse(page.evaluate('!!sheet.style.transform || !!cap.element.style.transform'))
+            if direction == 1:
+                page.evaluate('paginator.next()')
+                self.assertTrue(page.evaluate('cap.visible'))
+                self.assertEqual(page.evaluate('getComputedStyle(cap.heading).fontWeight'), '500')
+            else:
+                page.evaluate("""() => {
+                    const sign = paginator.pageTurnDirection === 'rtl' ? -1 : 1;
+                    for (const [type, offset] of [['pointerdown',0],['pointermove',240],['pointerup',250]])
+                        cap.element.dispatchEvent(new PointerEvent(type, {
+                            pointerId:2, pointerType:'touch', isPrimary:true, button:0,
+                            clientX:195 + sign * (offset - 120), clientY:120, bubbles:true, cancelable:true
+                        }));
+                }""")
+                wait_for_reader(page, '!cap.visible && !paginator.pageTurnPreviewActive')
+        self.assertTrue(page.evaluate('paginator.atEnd()'))
+        self.assertEqual(page.evaluate('pageTurnErrors'), [])
+
     def test_vertical_direction_keeps_captioned_figure_on_one_page(self):
         def chapter(name):
             # The image fits on page one but its caption would spill onto page two.

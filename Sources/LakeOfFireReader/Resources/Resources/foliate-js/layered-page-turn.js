@@ -27,7 +27,7 @@ export const FLICK_MIN_PROGRESS = 0.08
 export const SLIDE_PARALLAX_RATIO = 0.35
 export const SLIDE_UNDER_SHADE_MAX = 0.35
 export const SLIDE_OUTGOING_LIFT_MAX = 0.125
-export const SLIDE_SPRING_OMEGA = 18.0
+export const SLIDE_SPRING_OMEGA = 22.0
 export const SLIDE_SPRING_SETTLE_EPSILON = 0.001
 const SLIDE_SPRING_MAX_DURATION_SEC = 0.65
 const FLICK_SAMPLE_WINDOW_MS = 100
@@ -545,6 +545,13 @@ export class LayeredPageTurnController {
             this.bind(doc, this.documentEvents.signal)
         }
     }
+    bindEndcap(element) {
+        this.endcapEvents?.abort()
+        if (!element) return
+        const events = this.endcapEvents = new AbortController()
+        this.lifetime.signal.addEventListener('abort', () => events.abort(), { once: true, signal: events.signal })
+        this.bind(element, events.signal)
+    }
     bind(target, signal) {
         target.addEventListener('pointerdown', event => {
             const pointer = this.pointer
@@ -729,13 +736,14 @@ export class LayeredPageTurnController {
             }
         }, { signal, passive: false })
     }
-    move(signed, { isTouch = false, deferredTouchFlick = false } = {}) {
+    move(signed, { isTouch = false, deferredTouchFlick = false, allowBookEndcap = true } = {}) {
         const direction = signed < 0 ? -1 : 1
         if (direction !== this.direction) this.resetTurn()
         this.direction = direction
         this.progress = Math.min(1, Math.abs(signed))
         if (!this.pending && !this.prepared) {
             const prepMeta = { isTouch, deferredTouchFlick, progress: this.progress }
+            if (!allowBookEndcap) prepMeta.allowBookEndcap = false
             const syncTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
             if (syncTurn) {
                 this.prepared = syncTurn
@@ -767,6 +775,7 @@ export class LayeredPageTurnController {
                 this.direction = direction
                 this.progress = targetProgress
                 const prepMeta = { isTouch, deferredTouchFlick, progress: this.progress }
+            if (!allowBookEndcap) prepMeta.allowBookEndcap = false
                 const retryTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
                 if (retryTurn) {
                     this.prepared = retryTurn
@@ -911,7 +920,7 @@ export class LayeredPageTurnController {
         // Lookup boundary turns retain the selection until movement is proven.
         this.explicitTurn = true
         try {
-            this.move(direction * 0.001, isDeferredTouchFlick ? { deferredTouchFlick: true } : {})
+            this.move(direction * 0.001, { deferredTouchFlick: isDeferredTouchFlick, allowBookEndcap: options?.allowBookEndcap })
             return await this.finish(true, cleanTurnOptions, null)
         } finally { this.explicitTurn = false }
     }
