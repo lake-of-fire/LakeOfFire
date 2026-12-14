@@ -179,8 +179,11 @@ export function settleProgress(t, start, end, velocity = null, duration = null) 
     if (durationMs <= 0) return end
     const totalSec = durationMs / 1000
     const v0 = clampedSpringInitialVelocitySec(delta, velocity)
-    const coeffB = SLIDE_SPRING_OMEGA * delta - v0
-    const evalRaw = tau => end - (delta + coeffB * tau) * Math.exp(-SLIDE_SPRING_OMEGA * tau)
+    // Match EBookSlideGeometry. Keep the deadline and cancellation curve,
+    // but use more of the available time for visible travel on a commit.
+    const omega = end === 1 ? Math.max(17, v0 / delta) : SLIDE_SPRING_OMEGA
+    const coeffB = omega * delta - v0
+    const evalRaw = tau => end - (delta + coeffB * tau) * Math.exp(-omega * tau)
     const endRaw = evalRaw(totalSec)
     const span = endRaw - start
     if (Math.abs(span) <= 1e-12) return end
