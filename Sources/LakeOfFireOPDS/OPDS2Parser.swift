@@ -62,7 +62,7 @@ enum OPDS2Parser {
         guard let metadataDict = jsonDict["metadata"] as? [String: Any] else {
             throw OPDS2ParserError.metadataNotFound
         }
-        guard let title = metadataDict["title"] as? String else {
+        guard let title = OPDSLocalizedString.resolve(from: metadataDict["title"]) else {
             throw OPDS2ParserError.missingTitle
         }
 
@@ -113,7 +113,7 @@ enum OPDS2Parser {
     }
 
     static func parseMetadata(into metadata: OpdsMetadata, metadataDict: [String: Any]) {
-        metadata.title = (metadataDict["title"] as? String) ?? metadata.title
+        metadata.title = OPDSLocalizedString.resolve(from: metadataDict["title"]) ?? metadata.title
         metadata.numberOfItem = metadataDict["numberOfItems"] as? Int
         metadata.itemsPerPage = metadataDict["itemsPerPage"] as? Int
         metadata.modified = (metadataDict["modified"] as? String)?.dateFromISO8601
@@ -124,7 +124,7 @@ enum OPDS2Parser {
     private static func parseFacets(into feed: Feed, facets: [[String: Any]], baseURL: URL?) throws {
         for facetDict in facets {
             guard let metadataDict = facetDict["metadata"] as? [String: Any],
-                  let title = metadataDict["title"] as? String
+                  let title = OPDSLocalizedString.resolve(from: metadataDict["title"])
             else {
                 throw OPDS2ParserError.invalidFacet
             }
@@ -139,7 +139,7 @@ enum OPDS2Parser {
     private static func parseGroups(into feed: Feed, groups: [[String: Any]], baseURL: URL?) throws {
         for groupDict in groups {
             guard let metadataDict = groupDict["metadata"] as? [String: Any],
-                  let title = metadataDict["title"] as? String
+                  let title = OPDSLocalizedString.resolve(from: metadataDict["title"])
             else {
                 throw OPDS2ParserError.invalidGroup
             }

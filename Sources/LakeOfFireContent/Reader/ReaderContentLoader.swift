@@ -949,7 +949,7 @@ public struct ReaderContentLoader {
 
     @MainActor
     public static func load(urlString: String, countsAsHistoryVisit: Bool = false) async throws -> (any ReaderContentProtocol)? {
-        guard let url = URL(string: urlString), ["http", "https"].contains(url.scheme ?? ""), url.host != nil else { return nil }
+        guard let url = URL(string: urlString), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         return try await load(
             url: url,
             countsAsHistoryVisit: countsAsHistoryVisit,
@@ -1452,17 +1452,33 @@ public struct ReaderContentLoader {
         requestedTitle: String? = nil,
         currentIsTitlePrefixOfContent: Bool? = nil
     ) -> (title: String, isTitlePrefixOfContent: Bool) {
-        let desiredTitle = requestedTitle ?? currentTitle
-        let shouldAutoRetitle =
-            desiredTitle == currentTitle &&
-            (currentIsTitlePrefixOfContent
-                ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML))
+        let trimmedRequestedTitle = requestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle: String
-        if shouldAutoRetitle,
-           let generatedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) {
-            resolvedTitle = generatedTitle
+        if let trimmedRequestedTitle {
+            if trimmedRequestedTitle.isEmpty {
+                resolvedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) ?? currentTitle
+            } else {
+                let shouldAutoRetitle =
+                    trimmedRequestedTitle == currentTitle &&
+                    (currentIsTitlePrefixOfContent
+                        ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML))
+                if shouldAutoRetitle,
+                   let generatedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) {
+                    resolvedTitle = generatedTitle
+                } else {
+                    resolvedTitle = trimmedRequestedTitle
+                }
+            }
         } else {
-            resolvedTitle = desiredTitle
+            let shouldAutoRetitle =
+                currentIsTitlePrefixOfContent
+                    ?? snippetTitleMatchesGeneratedPrefix(currentTitle, sourceHTML: currentHTML)
+            if shouldAutoRetitle,
+               let generatedTitle = generatedSnippetTitle(fromSourceHTML: updatedHTML) {
+                resolvedTitle = generatedTitle
+            } else {
+                resolvedTitle = currentTitle
+            }
         }
         return (
             resolvedTitle,
@@ -1978,23 +1994,27 @@ public extension ReaderContentLoader {
     static func importPayload(fromText text: String) -> ImportPayload? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        if let url = URL(string: text), ["http", "https"].contains(url.scheme ?? ""), url.host != nil {
+        if let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil {
             return .url(url)
         }
         return .html(snippetHTML(fromRawText: text), fromClipboard: false)
+    }
+
+    static func pasteboardImportPayload(html: String?, text: String?) -> ImportPayload? {
+        if let text, let url = URL(string: text), url.absoluteString == text,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil {
+            return .url(url, fromClipboard: true)
+        }
+        guard let payload = preferredPasteboardPayload(html: html, text: text) else { return nil }
+        let normalized = normalizeIngestedText(payload.text, explicitHTML: payload.explicitHTML, source: .paste)
+        return .html(normalized.html, fromClipboard: true)
     }
 
     /// Snapshot the pasteboard at the user action, not in a later Task.
     @MainActor
     static func capturePasteboardImportPayload() -> ImportPayload? {
         let (html, text) = pasteboardImportStrings()
-        if let text, let url = URL(string: text), url.absoluteString == text,
-           url.scheme != nil, url.host != nil {
-            return .url(url, fromClipboard: true)
-        }
-        guard let payload = preferredPasteboardPayload(html: html, text: text) else { return nil }
-        let normalized = normalizeIngestedText(payload.text, explicitHTML: payload.explicitHTML, source: .paste)
-        return .html(normalized.html, fromClipboard: true)
+        return pasteboardImportPayload(html: html, text: text)
     }
 
     /// Creates a fresh snippet or records an explicit URL visit in one owned

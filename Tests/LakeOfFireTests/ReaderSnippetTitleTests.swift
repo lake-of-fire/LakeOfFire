@@ -2879,5 +2879,97 @@ extension ReaderSnippetTitleTests {
             XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
         }
     }
+
+    @MainActor
+    func testPasteboardAndTextImportRestrictSchemesAndMatchCaseInsensitively() async throws {
+        if case let .url(url, fromClipboard)? = ReaderContentLoader.pasteboardImportPayload(
+            html: nil,
+            text: "HTTPS://Example.com/article"
+        ) {
+            XCTAssertEqual(url.absoluteString, "HTTPS://Example.com/article")
+            XCTAssertTrue(fromClipboard)
+        } else {
+            XCTFail("Expected case-insensitive HTTPS pasteboard URL to resolve as .url")
+        }
+
+        for disallowed in ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/file.txt"] {
+            if case let .html(_, fromClipboard)? = ReaderContentLoader.pasteboardImportPayload(
+                html: nil,
+                text: disallowed
+            ) {
+                XCTAssertTrue(fromClipboard)
+            } else {
+                XCTFail("Disallowed pasteboard scheme must not resolve as .url: \(disallowed)")
+            }
+        }
+
+        if case let .url(url, fromClipboard)? = ReaderContentLoader.importPayload(
+            fromText: "  HTTP://Example.com/post  "
+        ) {
+            XCTAssertEqual(url.absoluteString, "HTTP://Example.com/post")
+            XCTAssertFalse(fromClipboard)
+        } else {
+            XCTFail("Expected case-insensitive HTTP text import to resolve as .url")
+        }
+
+        if case let .html(_, fromClipboard)? = ReaderContentLoader.importPayload(
+            fromText: "file:///tmp/secret.txt"
+        ) {
+            XCTAssertFalse(fromClipboard)
+        } else {
+            XCTFail("Disallowed text scheme must not resolve as .url")
+        }
+
+        let loadedDisallowed = try await ReaderContentLoader.load(urlString: "file:///tmp/secret.txt")
+        XCTAssertNil(loadedDisallowed)
+    }
+
+    @MainActor
+    func testUpdateSnippetContentWithBlankTitleFallsBackToGeneratedOrCurrentTitle() async throws {
+        try await withSnippetRealm { configuration in
+            let loaded = try await ReaderContentLoader.load(html: "<p>Initial body</p>")
+            let snippet = try XCTUnwrap(loaded)
+            let storage = try XCTUnwrap(ReaderContentLoader.SnippetStorage(content: snippet))
+            let realm = try await Realm(configuration: configuration)
+            let record = try XCTUnwrap(realm.object(ofType: HistoryRecord.self, forPrimaryKey: snippet.compoundKey))
+
+            // Trims surrounding whitespace on explicit non-blank titles.
+            let renamed = try await ReaderContentLoader.updateSnippetContent(
+                contentURL: snippet.url,
+                title: "  Custom Title  ",
+                html: "<p>Initial body</p>",
+                storage: storage,
+                permitsCommit: { true }
+            )
+            XCTAssertTrue(renamed)
+            await realm.asyncRefresh()
+            XCTAssertEqual(record.title, "Custom Title")
+
+            // Blank/whitespace title falls back to generated title from updated HTML.
+            let fallbackGenerated = try await ReaderContentLoader.updateSnippetContent(
+                contentURL: snippet.url,
+                title: "   \n\t  ",
+                html: "<p>Generated Heading</p>",
+                storage: storage,
+                permitsCommit: { true }
+            )
+            XCTAssertTrue(fallbackGenerated)
+            await realm.asyncRefresh()
+            XCTAssertEqual(record.title, "Generated Heading")
+            XCTAssertTrue(record.isTitlePrefixOfContent)
+
+            // Blank title with empty HTML falls back to currentTitle instead of erasing title.
+            let fallbackCurrent = try await ReaderContentLoader.updateSnippetContent(
+                contentURL: snippet.url,
+                title: "   ",
+                html: "<html><body></body></html>",
+                storage: storage,
+                permitsCommit: { true }
+            )
+            XCTAssertTrue(fallbackCurrent)
+            await realm.asyncRefresh()
+            XCTAssertEqual(record.title, "Generated Heading")
+        }
+    }
 }
 #endif

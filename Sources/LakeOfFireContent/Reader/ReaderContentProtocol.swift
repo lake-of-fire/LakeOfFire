@@ -610,6 +610,13 @@ public extension ReaderContentProtocol {
         let resolvedRedditTranslationsURL = redditTranslationsUrl
         let resolvedRedditTranslationsTitle = redditTranslationsTitle
         let autoOpenMediaPlayer = autoOpenMediaPlayer
+        let author = author
+        let sourceRSSURLs = Array(rssURLs)
+        let sourceRSSTitles = Array(rssTitles)
+        let isRSSAvailable = isRSSAvailable
+        let meaningfulContentMinLength = meaningfulContentMinLength
+        let injectEntryImageIntoHeader = injectEntryImageIntoHeader
+        let displayPublicationDate = displayPublicationDate
         return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration, storageAdmission: admission)
             let sourceRealm: Realm?
@@ -673,6 +680,23 @@ public extension ReaderContentProtocol {
                             managedBookmark.redditTranslationsUrl = resolvedRedditTranslationsURL
                             managedBookmark.redditTranslationsTitle = resolvedRedditTranslationsTitle
                             managedBookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+                            if !author.isEmpty {
+                                managedBookmark.author = author
+                            }
+                            if !sourceRSSURLs.isEmpty {
+                                managedBookmark.rssURLs.removeAll()
+                                managedBookmark.rssURLs.append(objectsIn: sourceRSSURLs)
+                                managedBookmark.rssTitles.removeAll()
+                                managedBookmark.rssTitles.append(objectsIn: sourceRSSTitles)
+                                managedBookmark.isRSSAvailable = true
+                            } else if isRSSAvailable {
+                                managedBookmark.isRSSAvailable = true
+                            }
+                            if meaningfulContentMinLength > 0 {
+                                managedBookmark.meaningfulContentMinLength = meaningfulContentMinLength
+                            }
+                            managedBookmark.injectEntryImageIntoHeader = injectEntryImageIntoHeader
+                            managedBookmark.displayPublicationDate = displayPublicationDate
                         }
                     }
                 )

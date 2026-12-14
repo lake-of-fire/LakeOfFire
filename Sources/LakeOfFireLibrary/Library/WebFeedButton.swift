@@ -56,6 +56,22 @@ final class WebFeedButtonLibraryState: ObservableObject {
                     })
                     .store(in: &cancellables)
 
+                realm.objects(FeedCategory.self)
+                    .collectionPublisher
+                    .subscribe(on: libraryDataQueue)
+                    .map { @Sendable _ in }
+                    .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryDataQueue)
+                    .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                        Task { @RealmBackgroundActor [weak self] in
+                            do {
+                                try await self?.refreshLibraryConfiguration(realmConfiguration: realmConfiguration)
+                            } catch {
+                                print("Failed to refresh the feed menu's library categories: \(error)")
+                            }
+                        }
+                    })
+                    .store(in: &cancellables)
+
                 realm.objects(Feed.self)
                     .where { !$0.isDeleted }
                     .collectionPublisher
@@ -87,6 +103,7 @@ final class WebFeedButtonLibraryState: ObservableObject {
         try await { @MainActor [weak self] in
             guard let self else { return }
             let realm = try await Realm.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             let libraryConfiguration = realm.object(ofType: LibraryConfiguration.self, forPrimaryKey: libraryConfigurationID)
             self.libraryConfiguration = libraryConfiguration
             self.setCategories(from: libraryConfiguration)
@@ -103,6 +120,7 @@ final class WebFeedButtonLibraryState: ObservableObject {
         try await { @MainActor [weak self] in
             guard let self else { return }
             let realm = try await Realm.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             var feedsByRSSURL: [URL: Feed] = [:]
             for feedID in feedIDs {
                 guard let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else {
@@ -125,7 +143,12 @@ final class WebFeedButtonLibraryState: ObservableObject {
     }
 
     func feed(matching rssURLs: [URL]) -> Feed? {
-        rssURLs.lazy.compactMap { self.feedsByRSSURL[$0] }.first
+        rssURLs.lazy.compactMap { url -> Feed? in
+            guard let feed = self.feedsByRSSURL[url], !feed.isInvalidated, !feed.isDeleted else {
+                return nil
+            }
+            return feed
+        }.first
     }
 }
 
@@ -141,11 +164,15 @@ struct WebFeedMenuAddButtons: View {
     
     var body: some View {
         if let userCategories {
+            let validCategories = userCategories.filter { !$0.isInvalidated && !$0.isDeleted }
             Group {
-                ForEach(userCategories) { category in
+                ForEach(validCategories) { category in
+                    let categoryTitle = category.isInvalidated ? "" : category.title
                     Button {
+                        guard !category.isInvalidated, !category.isDeleted else { return }
+                        let categoryReference = ThreadSafeReference(to: category)
                         libraryWriteTask("Failed to add feed to library") {
-                            try await libraryViewModel.add(rssURL: url, title: title, toCategory: ThreadSafeReference(to: category))
+                            try await libraryViewModel.add(rssURL: url, title: title, toCategory: categoryReference)
 #if os(macOS)
                             openWindow(id: "user-library")
 #else
@@ -153,7 +180,7 @@ struct WebFeedMenuAddButtons: View {
 #endif
                         }
                     } label: {
-                        Label("Add Feed to \(category.title.isEmpty ? "Untitled" : category.title)", systemImage: "plus")
+                        Label("Add Feed to \(categoryTitle.isEmpty ? "Untitled" : categoryTitle)", systemImage: "plus")
                     }
                 }
             }
@@ -186,20 +213,27 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
     
     @EnvironmentObject private var libraryViewModel: LibraryManagerViewModel
     @EnvironmentObject private var scriptCaller: WebViewScriptCaller
+    @Environment(\.openWindow) private var openWindow
     
     @ObservedObject private var libraryState = WebFeedButtonLibraryState.shared
     
     public var body: some View {
-        let rssURLs = Array(readerContent.rssURLs)
-        let rssTitles = Array(readerContent.rssTitles)
+        let rssURLs = readerContent.isInvalidated ? [] : Array(readerContent.rssURLs)
+        let rssTitles = readerContent.isInvalidated ? [] : Array(readerContent.rssTitles)
 
         Menu {
             Group {
-                if let feed = libraryState.feed(matching: rssURLs), !feed.isDeleted, let category = feed.getCategory() {
+                if let feed = libraryState.feed(matching: rssURLs),
+                   !feed.isInvalidated,
+                   !feed.isDeleted,
+                   let category = feed.getCategory(),
+                   !category.isInvalidated,
+                   !category.isDeleted {
                     Button("Edit Feed in Library…") {
-                        libraryViewModel.showCategory(category.id)
-                        libraryViewModel.selectedFeed = feed
-                        LibraryManagerViewModel.shared.isLibraryPresented = true
+                        guard !feed.isInvalidated, !feed.isDeleted,
+                              !category.isInvalidated, !category.isDeleted else { return }
+                        libraryViewModel.selectFeed(feed, inCategory: category.id)
+                        presentLibrary()
                     }
                 } else if !rssURLs.isEmpty {
                     ForEach(Array(rssURLs.indices), id: \.self) { idx in
@@ -224,7 +258,7 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
                     Divider()
                     Button("Manage Library Categories…") {
                         libraryViewModel.showLibraryRoot()
-                        LibraryManagerViewModel.shared.isLibraryPresented = true
+                        presentLibrary()
                     }
                 }
             }
@@ -239,6 +273,14 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
         }
     }
     
+    private func presentLibrary() {
+#if os(macOS)
+        openWindow(id: "user-library")
+#else
+        libraryViewModel.isLibraryPresented = true
+#endif
+    }
+
     public init(readerContent: C) {
         self.readerContent = readerContent
     }

@@ -2,6 +2,7 @@ import BigSyncKit
 import SwiftUIDownloads
 import RealmSwift
 @testable import RealmSwiftGaps
+import WebKit
 import XCTest
 @testable import LakeOfFireContent
 
@@ -19,6 +20,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         destinationCategory.title = "Destination"
         let source = makeFeed(title: "Configured source")
         source.categoryID = sourceCategory.id
+        source.directoryID = UUID()
+        source.ordinal = 5
         source.iconUrl = URL(string: "https://example.com/source-icon.png")!
         source.rssContainsFullContent = true
         source.extractImageFromContent = false
@@ -40,6 +43,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         let copy = try XCTUnwrap(realm.object(ofType: Feed.self, forPrimaryKey: firstID))
         XCTAssertNotEqual(copy.id, source.id)
         XCTAssertEqual(copy.categoryID, destinationCategory.id)
+        XCTAssertNil(copy.directoryID)
+        XCTAssertNil(copy.ordinal)
         XCTAssertFalse(copy.isArchived)
         XCTAssertFalse(copy.isDeleted)
         XCTAssertEqual(copy.iconUrl, source.iconUrl)
@@ -51,6 +56,7 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         )?.generation)
 
         try realm.write {
+            copy.ordinal = 2
             source.iconUrl = URL(string: "https://example.com/revised-icon.png")!
             source.rssContainsFullContent = false
             source.extractImageFromContent = true
@@ -67,6 +73,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(copy.rssContainsFullContent)
         XCTAssertTrue(copy.extractImageFromContent)
         XCTAssertEqual(copy.categoryID, destinationCategory.id)
+        XCTAssertNil(copy.directoryID)
+        XCTAssertEqual(copy.ordinal, 2)
         XCTAssertFalse(copy.isArchived)
         XCTAssertTrue(source.isArchived)
         XCTAssertEqual(source.categoryID, sourceCategory.id)
@@ -303,8 +311,11 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         let destinationCategory = FeedCategory()
         let source = makeFeed(title: "source")
         source.categoryID = sourceCategory.id
+        source.directoryID = UUID()
+        source.ordinal = 9
         let existing = makeFeed(title: "old destination")
         existing.categoryID = destinationCategory.id
+        existing.ordinal = 4
         try await realm.asyncWrite {
             realm.add([sourceCategory, destinationCategory, source, existing])
         }
@@ -317,6 +328,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(resultID, existing.id)
         XCTAssertEqual(destinationCategory.getFeeds()?.map(\.id), [existing.id])
         XCTAssertEqual(destinationCategory.getFeeds()?.first?.title, "source")
+        XCTAssertNil(existing.directoryID)
+        XCTAssertEqual(existing.ordinal, 4)
 
         let createdID = try await LibraryDataManager.shared.duplicateFeed(
             ThreadSafeReference(to: source),
@@ -326,6 +339,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         let created = try XCTUnwrap(createdID.flatMap { realm.object(ofType: Feed.self, forPrimaryKey: $0) })
         XCTAssertNotEqual(created.id, existing.id)
         XCTAssertEqual(created.categoryID, destinationCategory.id)
+        XCTAssertNil(created.directoryID)
+        XCTAssertNil(created.ordinal)
         XCTAssertEqual(created.title, source.title)
         XCTAssertEqual(created.rssUrl, source.rssUrl)
         XCTAssertEqual(destinationCategory.getFeeds()?.count, 2)
@@ -1349,6 +1364,128 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         feed.title = title
         feed.rssUrl = URL(string: "https://example.com/feed.xml")!
         return feed
+    }
+
+    @RealmBackgroundActor
+    func testOPMLUserScriptPercentAndCommaRoundTripAndLegacyUnencodedPreservation() async throws {
+        let sourceConfig = makeOPMLConfiguration()
+        let destinationConfig = makeOPMLConfiguration()
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: sourceConfig)
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: destinationConfig)
+        }
+        let sourceRealm = try await RealmBackgroundActor.shared.cachedRealm(for: sourceConfig)
+        let manager = LibraryDataManager(observesChanges: false)
+
+        let scriptBody = "const rem = x % 2;\nconst pct = '100%'; const literal = '%20';"
+        let script = UserScript()
+        script.title = "Percent & Comma Script"
+        script.script = scriptBody
+        script.previewURL = URL(string: "about:blank")
+        let commaDomain = UserScriptAllowedDomain()
+        commaDomain.domain = "a,b.example.com"
+        let percentDomain = UserScriptAllowedDomain()
+        percentDomain.domain = "c%20d.example.com"
+        script.allowedDomainIDs.append(objectsIn: [commaDomain.id, percentDomain.id])
+        let library = LibraryConfiguration()
+        library.userScriptIDs.append(script.id)
+        try sourceRealm.write {
+            sourceRealm.add([library, script, commaDomain, percentDomain])
+        }
+
+        let exported = try await manager.exportUserOPML(realmConfiguration: sourceConfig)
+        let roundTripURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("script-roundtrip-\(UUID().uuidString).opml")
+        try exported.xml.write(to: roundTripURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: roundTripURL) }
+
+        try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
+        let destinationRealm = try await RealmBackgroundActor.shared.cachedRealm(for: destinationConfig)
+        let imported = try XCTUnwrap(destinationRealm.object(ofType: UserScript.self, forPrimaryKey: script.id))
+        XCTAssertEqual(imported.script, scriptBody)
+        XCTAssertEqual(Set(imported.getAllowedDomains()?.map(\.domain) ?? []), [
+            "a,b.example.com",
+            "c%20d.example.com",
+        ])
+
+        let generationsAfterFirstImport = standardOPMLGenerations(in: destinationRealm)
+        try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
+        XCTAssertEqual(standardOPMLGenerations(in: destinationRealm), generationsAfterFirstImport)
+
+        let legacyID = UUID()
+        let legacyScript = "const r = a % 2; // 100%"
+        let legacyXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <opml version="2.0"><head/><body>
+          <outline text="User Scripts" isUserScriptList="true">
+            <outline text="Legacy Percent Script" uuid="\(legacyID.uuidString)" script="\(legacyScript)" previewURL="about:blank"/>
+          </outline>
+        </body></opml>
+        """
+        let legacyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("legacy-percent-script-\(UUID().uuidString).opml")
+        try legacyXML.write(to: legacyURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: legacyURL) }
+
+        try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)
+        let legacyImported = try XCTUnwrap(destinationRealm.object(ofType: UserScript.self, forPrimaryKey: legacyID))
+        XCTAssertEqual(legacyImported.script, legacyScript)
+
+        let generationsAfterLegacy = standardOPMLGenerations(in: destinationRealm)
+        try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)
+        XCTAssertEqual(standardOPMLGenerations(in: destinationRealm), generationsAfterLegacy)
+    }
+
+    @RealmBackgroundActor
+    func testDuplicateFeedClearsSourceDirectoryIDAndOrdinal() async throws {
+        let configuration = makeConfiguration()
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        let sourceCategory = FeedCategory()
+        let destinationCategory = FeedCategory()
+        let source = makeFeed(title: "Nested source")
+        source.categoryID = sourceCategory.id
+        source.directoryID = UUID()
+        source.ordinal = 4
+        try realm.write {
+            realm.add([sourceCategory, destinationCategory, source])
+        }
+
+        let duplicatedID = try await LibraryDataManager.shared.duplicateFeed(
+            ThreadSafeReference(to: source),
+            inCategory: ThreadSafeReference(to: destinationCategory),
+            overwriteExisting: false,
+            realmConfiguration: configuration
+        )
+        let copy = try XCTUnwrap(duplicatedID.flatMap { realm.object(ofType: Feed.self, forPrimaryKey: $0) })
+        XCTAssertEqual(copy.categoryID, destinationCategory.id)
+        XCTAssertNil(copy.directoryID)
+        XCTAssertNil(copy.ordinal)
+    }
+
+    @RealmBackgroundActor
+    func testUserScriptGetWebViewUserScriptRespectsSandboxedFlag() async throws {
+        let realm = try await Realm(configuration: makeOPMLConfiguration(), actor: RealmBackgroundActor.shared)
+        let unsandboxed = UserScript()
+        unsandboxed.script = "window.unsandboxed = true;"
+        unsandboxed.sandboxed = false
+        let sandboxed = UserScript()
+        sandboxed.script = "window.sandboxed = true;"
+        sandboxed.sandboxed = true
+        try realm.write { realm.add([unsandboxed, sandboxed]) }
+
+        let frozenUnsandboxed = unsandboxed.freeze()
+        let frozenSandboxed = sandboxed.freeze()
+        let sandboxedID = sandboxed.id.uuidString
+        await MainActor.run {
+            let pageScript = frozenUnsandboxed.getWebViewUserScript()
+            XCTAssertTrue(pageScript?.world === WKContentWorld.page)
+
+            let isolatedScript = frozenSandboxed.getWebViewUserScript()
+            XCTAssertEqual(isolatedScript?.world?.name, sandboxedID)
+        }
     }
 }
 

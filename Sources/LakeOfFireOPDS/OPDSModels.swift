@@ -161,14 +161,14 @@ public struct Metadata: Hashable {
     }
 
     init(json: [String: Any], normalizeHREF: (String) -> String = { $0 }) throws {
-        guard let title = json["title"] as? String else {
+        guard let title = OPDSLocalizedString.resolve(from: json["title"]) else {
             throw OPDS2ParserError.missingTitle
         }
 
         self.init(
             identifier: json["identifier"] as? String,
             title: title,
-            subtitle: json["subtitle"] as? String,
+            subtitle: OPDSLocalizedString.resolve(from: json["subtitle"]),
             modified: (json["modified"] as? String)?.dateFromISO8601,
             published: (json["published"] as? String)?.dateFromISO8601,
             languages: String.array(from: json["language"]),
@@ -223,7 +223,8 @@ public struct Contributor: Hashable {
             return
         }
 
-        guard let dict = json as? [String: Any], let name = dict["name"] as? String else {
+        guard let dict = json as? [String: Any],
+              let name = OPDSLocalizedString.resolve(from: dict["name"]) else {
             return nil
         }
 
@@ -272,7 +273,8 @@ public struct Subject: Hashable {
             return
         }
 
-        guard let dict = json as? [String: Any], let name = dict["name"] as? String else {
+        guard let dict = json as? [String: Any],
+              let name = OPDSLocalizedString.resolve(from: dict["name"]) else {
             return nil
         }
 
@@ -321,7 +323,7 @@ public struct Link: Hashable {
         self.init(
             href: Link.isNonResourceAcquisitionReference(href, relations: relations) ? href : normalizeHREF(href),
             type: json["type"] as? String,
-            title: json["title"] as? String,
+            title: OPDSLocalizedString.resolve(from: json["title"]),
             rels: relations
         )
     }
@@ -423,6 +425,55 @@ public struct LinkRelation: Hashable, ExpressibleByStringLiteral {
 extension Array where Element == LinkRelation {
     func contains(_ relation: String) -> Bool {
         contains(LinkRelation(relation))
+    }
+}
+
+enum OPDSLocalizedString {
+    static func resolve(
+        from json: Any?,
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> String? {
+        if let string = json as? String {
+            return string
+        }
+        guard let map = json as? [String: Any] else {
+            return nil
+        }
+        let entries: [(key: String, normalized: String, primary: String, value: String)] = map
+            .compactMap { key, rawValue in
+                guard let value = rawValue as? String,
+                      !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                let normalized = key.replacingOccurrences(of: "_", with: "-").lowercased()
+                let primary = normalized.split(separator: "-").first.map(String.init) ?? normalized
+                return (key: key, normalized: normalized, primary: primary, value: value)
+            }
+            .sorted { $0.key < $1.key }
+
+        guard !entries.isEmpty else {
+            return nil
+        }
+
+        var preferredTags: [String] = ["ja"]
+        preferredTags.append(contentsOf: preferredLanguages)
+        preferredTags.append("en")
+
+        for tag in preferredTags {
+            let normalizedTag = tag.replacingOccurrences(of: "_", with: "-").lowercased()
+            let primaryTag = normalizedTag.split(separator: "-").first.map(String.init) ?? normalizedTag
+            if let exact = entries.first(where: { $0.normalized == normalizedTag }) {
+                return exact.value
+            }
+            if let primaryExact = entries.first(where: { $0.normalized == primaryTag }) {
+                return primaryExact.value
+            }
+            if let primaryPrefix = entries.first(where: { $0.primary == primaryTag }) {
+                return primaryPrefix.value
+            }
+        }
+
+        return entries.first?.value
     }
 }
 

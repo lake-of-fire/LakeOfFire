@@ -958,6 +958,94 @@ final class LibraryExportPresentationTests: XCTestCase {
     }
 
 #endif
+
+    func testSelectFeedAtomicallyUpdatesDestinationFeedAndNavigationPath() async throws {
+        let configuration = makeLibraryRealmConfiguration()
+        let previousLibraryConfiguration = LibraryDataManager.realmConfiguration
+        let previousFeedConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
+        LibraryDataManager.realmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        defer {
+            LibraryDataManager.realmConfiguration = previousLibraryConfiguration
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeedConfiguration
+        }
+
+        let manager = LibraryManagerViewModel(observesRealm: false)
+        let realm = try await Realm.open(configuration: configuration)
+        let cat1 = FeedCategory()
+        cat1.title = "Category 1"
+        let cat2 = FeedCategory()
+        cat2.title = "Category 2"
+        let feed1 = Feed()
+        feed1.title = "Feed 1"
+        feed1.categoryID = cat1.id
+        feed1.directoryID = UUID()
+        feed1.ordinal = 3
+        let feed2 = Feed()
+        feed2.title = "Feed 2"
+        feed2.categoryID = cat2.id
+        let script = UserScript()
+        script.title = "Script 1"
+        try realm.write {
+            realm.add([cat1, cat2, feed1, feed2, script])
+        }
+
+        manager.selectedScript = script
+        manager.selectFeed(feed2, inCategory: cat2.id)
+
+        XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
+        XCTAssertEqual(manager.selectedFeed?.id, feed2.id)
+        XCTAssertNil(manager.selectedScript)
+        XCTAssertEqual(manager.navigationPath.count, 1)
+
+        try await manager.duplicate(
+            feed: ThreadSafeReference(to: feed1),
+            inCategory: ThreadSafeReference(to: cat2),
+            overwriteExisting: false
+        )
+        let duplicated = try XCTUnwrap(manager.selectedFeed)
+        XCTAssertNotEqual(duplicated.id, feed1.id)
+        XCTAssertEqual(duplicated.categoryID, cat2.id)
+        XCTAssertNil(duplicated.directoryID)
+        XCTAssertNil(duplicated.ordinal)
+        XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
+        XCTAssertEqual(manager.navigationPath.count, 1)
+    }
+
+    func testWebFeedButtonLibraryStateObservesFeedCategoryRenameWithoutLibraryConfigMutation() async throws {
+        let configuration = makeLibraryRealmConfiguration()
+        let realm = try await Realm.open(configuration: configuration)
+        let category = FeedCategory()
+        category.title = "Initial Category"
+        let categoryID = category.id
+        let library = LibraryConfiguration()
+        library.categoryIDs.append(categoryID)
+        try realm.write {
+            realm.add([category, library])
+        }
+
+        let state = WebFeedButtonLibraryState(realmConfiguration: configuration)
+        state.startIfNeeded()
+
+        let loadedInitial = await waitUntil {
+            state.userCategories?.first?.title == "Initial Category"
+        }
+        XCTAssertTrue(loadedInitial)
+
+        try await Task { @RealmBackgroundActor in
+            let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            try await bgRealm.asyncWrite {
+                let target = try XCTUnwrap(bgRealm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID))
+                target.title = "Renamed Category"
+                target.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }.value
+
+        let observedRename = await waitUntil {
+            state.userCategories?.first?.title == "Renamed Category"
+        }
+        XCTAssertTrue(observedRename)
+    }
 }
 
 private actor DelayedOPMLExporter {

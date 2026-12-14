@@ -97,15 +97,13 @@ struct LibraryManagerSheetModifier: ViewModifier {
         func body(content: Content) -> some View {
             content
                 .sheet(isPresented: $libraryViewModel.isLibraryPresented.gatedBy(isActive)) {
-                    if #available(iOS 16.4, macOS 13.1, *) {
-                        LibraryManagerView()
+                    LibraryManagerView()
 #if os(iOS)
-                            .presentationDragIndicator(.visible)
+                        .presentationDragIndicator(.visible)
 #endif
 #if os(macOS)
-                            .frame(minWidth: 650, minHeight: 500)
+                        .frame(minWidth: 650, minHeight: 500)
 #endif
-                    }
                 }
         }
     }
@@ -202,6 +200,16 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             selectedFeed = nil
         }
         navigationPath = NavigationPath()
+    }
+
+    @MainActor
+    public func selectFeed(_ feed: Feed, inCategory categoryID: UUID) {
+        selectedSidebarDestination = .category(categoryID)
+        selectedScript = nil
+        selectedFeed = feed
+        var path = NavigationPath()
+        path.append(feed)
+        navigationPath = path
     }
 
     @MainActor
@@ -540,9 +548,10 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             let realm = try await Realm.open(configuration: realmConfiguration)
             await realm.asyncRefresh()
             if let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID) {
-                showCategory(category.id)
                 if let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) {
-                    selectedFeed = feed
+                    selectFeed(feed, inCategory: category.id)
+                } else {
+                    showCategory(category.id)
                 }
             }
         }()
@@ -557,12 +566,12 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             realmConfiguration: realmConfiguration
         ) else { return }
         try await { @MainActor in
-            let realm = try await Realm(configuration: realmConfiguration)
+            let realm = try await Realm.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
                   let categoryID = newFeed.categoryID
             else { return }
-            showCategory(categoryID)
-            selectedFeed = newFeed
+            selectFeed(newFeed, inCategory: categoryID)
         }()
     }
 }

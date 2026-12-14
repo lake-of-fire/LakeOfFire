@@ -1,3 +1,4 @@
+import JavaScriptCore
 import XCTest
 @testable import LakeOfFireReader
 
@@ -141,5 +142,73 @@ final class ReaderJavascriptMessagesTests: XCTestCase {
             ),
             "reason": "scroll",
         ]))
+    }
+
+    @MainActor
+    func testApplyReaderFontSizePreservesInstalledManabiApplierAndFallsBackWhenAbsent() async throws {
+        let lightTheme = try XCTUnwrap(LightModeTheme.allCases.first)
+        let darkTheme = try XCTUnwrap(DarkModeTheme.allCases.first)
+
+        // 1. Without an installed Manabi applier, LakeOfFire installs its basic fallback and updates document + ebook docs.
+        var fallbackScripts: [String] = []
+        await applyReaderFontSize(
+            22,
+            readerFontSize: 22,
+            lightModeTheme: lightTheme,
+            darkModeTheme: darkTheme,
+            reason: "initial",
+            hasAsyncCaller: true
+        ) { js, _ in
+            fallbackScripts.append(js)
+        }
+        let fallbackJS = try XCTUnwrap(fallbackScripts.first)
+
+        let fallbackContext = try XCTUnwrap(JSContext())
+        fallbackContext.evaluateScript("""
+            var document = { body: { style: { fontSize: '' } } };
+            var childDoc = { body: { style: { fontSize: '' } } };
+            globalThis.reader = { view: { renderer: { getContents: () => [{ doc: childDoc }] } } };
+        """)
+        fallbackContext.evaluateScript(fallbackJS)
+        XCTAssertEqual(fallbackContext.evaluateScript("globalThis.__manabiReaderFontSizePx")?.toDouble(), 22)
+        XCTAssertEqual(fallbackContext.evaluateScript("globalThis.manabiReaderFontSizeCSS")?.toString(), "22px")
+        XCTAssertEqual(fallbackContext.evaluateScript("document.body.style.fontSize")?.toString(), "22px")
+        XCTAssertEqual(fallbackContext.evaluateScript("childDoc.body.style.fontSize")?.toString(), "22px")
+        XCTAssertEqual(fallbackContext.evaluateScript("typeof globalThis.manabiApplyReaderFontSizeToEbookDocuments")?.toString(), "function")
+
+        // 2. With Manabi's richer applier installed, LakeOfFire must NOT overwrite it and must invoke it instead.
+        var installedScripts: [String] = []
+        await applyReaderFontSize(
+            26,
+            readerFontSize: 26,
+            lightModeTheme: lightTheme,
+            darkModeTheme: darkTheme,
+            reason: "slider",
+            hasAsyncCaller: true
+        ) { js, _ in
+            installedScripts.append(js)
+        }
+        let installedJS = try XCTUnwrap(installedScripts.first)
+
+        let installedContext = try XCTUnwrap(JSContext())
+        installedContext.evaluateScript("""
+            var document = { body: { style: { fontSize: '18px' } } };
+            var calls = [];
+            var customApplier = (reason, explicitDoc, sizePx) => {
+                calls.push({ reason, sameDoc: explicitDoc === document, sizePx, globalPx: globalThis.__manabiReaderFontSizePx });
+                return { appliedCount: 1 };
+            };
+            globalThis.__manabiReaderFontSizeApplierInstalled = true;
+            globalThis.manabiApplyReaderFontSizeToEbookDocuments = customApplier;
+        """)
+        installedContext.evaluateScript(installedJS)
+        XCTAssertEqual(installedContext.evaluateScript("globalThis.manabiApplyReaderFontSizeToEbookDocuments === customApplier")?.toBool(), true)
+        XCTAssertEqual(installedContext.evaluateScript("globalThis.__manabiReaderFontSizePx")?.toDouble(), 26)
+        XCTAssertEqual(installedContext.evaluateScript("globalThis.manabiReaderFontSizeCSS")?.toString(), "26px")
+        XCTAssertEqual(installedContext.evaluateScript("calls.length")?.toInt32(), 1)
+        XCTAssertEqual(installedContext.evaluateScript("calls[0].reason")?.toString(), "lake-reader-font-size")
+        XCTAssertEqual(installedContext.evaluateScript("calls[0].sameDoc")?.toBool(), true)
+        XCTAssertEqual(installedContext.evaluateScript("calls[0].sizePx")?.toDouble(), 26)
+        XCTAssertEqual(installedContext.evaluateScript("calls[0].globalPx")?.toDouble(), 26)
     }
 }

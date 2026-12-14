@@ -409,4 +409,104 @@ final class FeedDirectoryTests: XCTestCase {
         XCTAssertEqual(snapshot.7, categoryID)
         XCTAssertEqual(snapshot.8, directoryID)
     }
+
+    @RealmBackgroundActor
+    func testFeedDirectoryOPMLImportEnforcesOwnershipAndDownloadURLParity() async throws {
+        let realm = try await makeOPMLRoundTripRealm()
+        let manager = LibraryDataManager(observesChanges: false)
+
+        let categoryID = UUID()
+        let userDirectoryID = UUID()
+        let managedDirectoryID = UUID()
+        let deletedDirectoryID = UUID()
+        let rejectedManagedChildFeedID = UUID()
+        let rejectedManagedChildDirectoryID = UUID()
+        let rejectedUserChildFeedID = UUID()
+        let managedURL = URL(string: "https://example.com/managed.opml")!
+        let newManagedURL = URL(string: "https://example.com/managed-v2.opml")!
+
+        let category = FeedCategory()
+        category.id = categoryID
+        category.title = "News"
+
+        let userDirectory = FeedDirectory()
+        userDirectory.id = userDirectoryID
+        userDirectory.categoryID = categoryID
+        userDirectory.title = "User Folder"
+        userDirectory.opmlURL = nil
+
+        let managedDirectory = FeedDirectory()
+        managedDirectory.id = managedDirectoryID
+        managedDirectory.categoryID = categoryID
+        managedDirectory.title = "Managed Folder"
+        managedDirectory.opmlURL = managedURL
+
+        let deletedDirectory = FeedDirectory()
+        deletedDirectory.id = deletedDirectoryID
+        deletedDirectory.categoryID = categoryID
+        deletedDirectory.title = "Old Deleted"
+        deletedDirectory.opmlURL = managedURL
+        deletedDirectory.isDeleted = true
+
+        try realm.write {
+            realm.add([category, userDirectory, managedDirectory, deletedDirectory])
+        }
+
+        // Managed OPML import must not overwrite a user-owned directory or flatten its children,
+        // but must revive a deleted directory and adopt newManagedURL.
+        let managedOPMLFile = try writeOPMLRoundTripXML("""
+        <opml version="2.0"><head/><body>
+          <outline text="News" uuid="\(categoryID.uuidString)">
+            <outline text="Hijacked User Folder" uuid="\(userDirectoryID.uuidString)">
+              <outline text="Flattened Managed Feed" uuid="\(rejectedManagedChildFeedID.uuidString)" type="rss" xmlUrl="https://example.com/flattened-managed.xml" />
+              <outline text="Flattened Managed Subfolder" uuid="\(rejectedManagedChildDirectoryID.uuidString)" />
+            </outline>
+            <outline text="Revived Folder" uuid="\(deletedDirectoryID.uuidString)" />
+          </outline>
+        </body></opml>
+        """)
+        let newManagedDownload = Downloadable(url: newManagedURL, name: "Managed v2", localDestination: managedOPMLFile)
+        try await manager.importOPML(fileURL: managedOPMLFile, fromDownload: newManagedDownload, realmConfiguration: realm.configuration)
+        realm.refresh()
+
+        XCTAssertEqual(userDirectory.title, "User Folder")
+        XCTAssertNil(userDirectory.opmlURL)
+        XCTAssertNil(realm.object(ofType: Feed.self, forPrimaryKey: rejectedManagedChildFeedID))
+        XCTAssertNil(realm.object(ofType: FeedDirectory.self, forPrimaryKey: rejectedManagedChildDirectoryID))
+        XCTAssertEqual(category.getFeeds()?.map(\.id), [])
+        XCTAssertFalse(deletedDirectory.isDeleted)
+        XCTAssertEqual(deletedDirectory.title, "Revived Folder")
+        XCTAssertEqual(deletedDirectory.opmlURL, newManagedURL)
+
+        let generationsAfterRevive = Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self).map {
+            ($0.recordName, $0.generation)
+        })
+        // Re-importing the exact same managed OPML must be a no-op with no spurious journal update.
+        try await manager.importOPML(fileURL: managedOPMLFile, fromDownload: newManagedDownload, realmConfiguration: realm.configuration)
+        realm.refresh()
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self).map {
+                ($0.recordName, $0.generation)
+            }),
+            generationsAfterRevive
+        )
+
+        // User OPML import (download == nil) must not overwrite a managed directory, clear its opmlURL, or flatten its children.
+        let userOPMLFile = try writeOPMLRoundTripXML("""
+        <opml version="2.0"><head/><body>
+          <outline text="News" uuid="\(categoryID.uuidString)">
+            <outline text="User Attempt Overwrite" uuid="\(managedDirectoryID.uuidString)">
+              <outline text="Flattened User Feed" uuid="\(rejectedUserChildFeedID.uuidString)" type="rss" xmlUrl="https://example.com/flattened-user.xml" />
+            </outline>
+          </outline>
+        </body></opml>
+        """)
+        try await manager.importOPML(fileURL: userOPMLFile, realmConfiguration: realm.configuration)
+        realm.refresh()
+
+        XCTAssertEqual(managedDirectory.title, "Managed Folder")
+        XCTAssertEqual(managedDirectory.opmlURL, managedURL)
+        XCTAssertNil(realm.object(ofType: Feed.self, forPrimaryKey: rejectedUserChildFeedID))
+        XCTAssertEqual(category.getFeeds()?.map(\.id), [])
+    }
 }

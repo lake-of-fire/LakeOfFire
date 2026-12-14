@@ -352,7 +352,8 @@ func applyReaderFontSize(
                     try { console.timeStamp?.(label); } catch (_) {}
                 };
                 mark('start', 'reason=\(reason) size=\(size)');
-                const fontSize = '\(size)px';
+                const fontSizePx = \(size);
+                const fontSize = `${fontSizePx}px`;
                 const applyFontSize = (doc) => {
                     const body = doc?.body;
                     if (!body) { return false; }
@@ -360,27 +361,39 @@ func applyReaderFontSize(
                     body.style.fontSize = fontSize;
                     return true;
                 };
+                globalThis.__manabiReaderFontSizePx = fontSizePx;
                 globalThis.manabiReaderFontSizeCSS = fontSize;
-                globalThis.manabiApplyReaderFontSizeToEbookDocuments = (reason = 'manual', explicitDoc = null) => {
-                    let appliedCount = 0;
-                    const docs = [];
-                    if (explicitDoc) { docs.push(explicitDoc); }
-                    try {
-                        const contents = globalThis.reader?.view?.renderer?.getContents?.() || [];
-                        for (const content of contents) {
-                            const doc = content?.doc ?? content?.document ?? null;
-                            if (doc && !docs.includes(doc)) { docs.push(doc); }
+                const hasInstalledApplier = globalThis.__manabiReaderFontSizeApplierInstalled === true
+                    && typeof globalThis.manabiApplyReaderFontSizeToEbookDocuments === 'function';
+                if (!hasInstalledApplier) {
+                    globalThis.manabiApplyReaderFontSizeToEbookDocuments = (reason = 'manual', explicitDoc = null) => {
+                        let appliedCount = 0;
+                        const docs = [];
+                        if (explicitDoc) { docs.push(explicitDoc); }
+                        try {
+                            const contents = globalThis.reader?.view?.renderer?.getContents?.() || [];
+                            for (const content of contents) {
+                                const doc = content?.doc ?? content?.document ?? null;
+                                if (doc && !docs.includes(doc)) { docs.push(doc); }
+                            }
+                        } catch (_) {}
+                        for (const doc of docs) {
+                            if (applyFontSize(doc)) { appliedCount += 1; }
                         }
+                        return { reason, appliedCount, fontSize };
+                    };
+                }
+                let appliedCount = 0;
+                if (hasInstalledApplier) {
+                    try {
+                        appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments('lake-reader-font-size', document, fontSizePx)?.appliedCount ?? 0;
                     } catch (_) {}
-                    for (const doc of docs) {
-                        if (applyFontSize(doc)) { appliedCount += 1; }
-                    }
-                    return { reason, appliedCount, fontSize };
-                };
-                let appliedCount = applyFontSize(document) ? 1 : 0;
-                try {
-                    appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments?.('lake-reader-font-size')?.appliedCount ?? 0;
-                } catch (_) {}
+                } else {
+                    appliedCount = applyFontSize(document) ? 1 : 0;
+                    try {
+                        appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments?.('lake-reader-font-size')?.appliedCount ?? 0;
+                    } catch (_) {}
+                }
                 mark('finish', `reason=\(reason) size=\(size) appliedCount=${appliedCount}`);
                 return { appliedCount, fontSize };
             })();

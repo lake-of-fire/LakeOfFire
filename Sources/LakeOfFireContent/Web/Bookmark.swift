@@ -148,6 +148,52 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
     /// Used by subclasses of Bookmark
     @RealmBackgroundActor
     public func configureBookmark(_ bookmark: Bookmark) {
+        if bookmark !== self && !bookmark.isSameObject(as: self) {
+            if let voiceFrameUrl {
+                bookmark.voiceFrameUrl = voiceFrameUrl
+            }
+            let sourceVoiceAudioURLs = resolvedVoiceAudioURLs
+            if !sourceVoiceAudioURLs.isEmpty {
+                bookmark.voiceAudioURL = sourceVoiceAudioURLs.first
+                bookmark.voiceAudioURLs.removeAll()
+                bookmark.voiceAudioURLs.append(objectsIn: sourceVoiceAudioURLs)
+            }
+            if let audioSubtitlesURL {
+                bookmark.audioSubtitlesURL = audioSubtitlesURL
+                bookmark.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue ?? AudioSubtitlesRole.content.rawValue
+            } else if let audioSubtitlesRoleRawValue {
+                bookmark.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
+            }
+            if let redditTranslationsUrl {
+                bookmark.redditTranslationsUrl = redditTranslationsUrl
+            }
+            if let redditTranslationsTitle {
+                bookmark.redditTranslationsTitle = redditTranslationsTitle
+            }
+            if autoOpenMediaPlayer {
+                bookmark.autoOpenMediaPlayer = true
+            }
+            if !author.isEmpty {
+                bookmark.author = author
+            }
+            let sourceRSSURLs = Array(rssURLs)
+            let sourceRSSTitles = Array(rssTitles)
+            if !sourceRSSURLs.isEmpty {
+                bookmark.rssURLs.removeAll()
+                bookmark.rssURLs.append(objectsIn: sourceRSSURLs)
+                bookmark.rssTitles.removeAll()
+                bookmark.rssTitles.append(objectsIn: sourceRSSTitles)
+                bookmark.isRSSAvailable = true
+            } else if isRSSAvailable {
+                bookmark.isRSSAvailable = true
+            }
+            if meaningfulContentMinLength > 0 {
+                bookmark.meaningfulContentMinLength = meaningfulContentMinLength
+            }
+            bookmark.injectEntryImageIntoHeader = injectEntryImageIntoHeader
+            bookmark.displayPublicationDate = displayPublicationDate
+        }
+
         let url = url
         let targetBookmarkID = bookmark.compoundKey
         let targetReference = bookmark.realm.map { _ in ThreadSafeReference(to: bookmark) }
@@ -475,7 +521,11 @@ public extension Bookmark {
             bookmark.isReaderModeAvailable = isReaderModeAvailable
             bookmark.rssContainsFullContent = rssContainsFullContent
             bookmark.isReaderModeOfferHidden = isReaderModeOfferHidden
-            bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            if bookmark.isDeleted {
+                bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            } else if autoOpenMediaPlayer {
+                bookmark.autoOpenMediaPlayer = true
+            }
             bookmark.isDeleted = false
             configure(bookmark)
             try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
