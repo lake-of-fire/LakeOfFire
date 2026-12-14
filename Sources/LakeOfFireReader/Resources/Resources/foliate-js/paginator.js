@@ -5575,14 +5575,12 @@ export class Paginator extends HTMLElement {
             detail.visibleSentinelIDs = pageTurnVisibleSentinelIDs
             detail.visibleRangeSource = 'page-sentinel-geometry-range'
         }
-        let relocationMetrics = null
         if ((reason === 'page' || reason === 'navigation') && this.#pendingPageTurnDirection) {
             detail.pageTurnDirection = this.#pendingPageTurnDirection;
         }
+        const metrics = knownMetrics || await this.pageMetrics()
+        requireCurrent?.()
         if (this.scrolled) {
-            const metrics = knownMetrics || await this.pageMetrics()
-            requireCurrent?.()
-            relocationMetrics = metrics
             detail.fraction = metrics.viewSize > 0 ? metrics.start / metrics.viewSize : 0
             logProgressInputs(this.#layoutMetricDiagnostics(metrics, {
                 reason,
@@ -5591,10 +5589,14 @@ export class Paginator extends HTMLElement {
                 ...visibleRangeDiagnostics,
             }));
         } else {
-            const metrics = knownMetrics || await this.pageMetrics()
-            requireCurrent?.()
-            relocationMetrics = metrics
             const { page, pages } = metrics
+            // Keep the page measurement paired with the position it describes.
+            // A later renderer query can already be in another chapter.
+            if (metrics.index === index && metrics.scrolled === false) {
+                detail.pageNumber = page
+                detail.pageCount = pages
+                detail.scrolled = false
+            }
             if (pages <= 2) {
                 detail.fraction = 0;
                 detail.size = 1;

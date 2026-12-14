@@ -188,6 +188,7 @@ export class View extends HTMLElement {
     #externalCleanups = []
     #documentScopes = new Map()
     isFixedLayout = false
+    navigateInternalLink = null
     lastLocation
     history = new History()
     async #runRendererNavigation(operation) {
@@ -441,6 +442,7 @@ export class View extends HTMLElement {
         }
         this.language = null
         this.isFixedLayout = false
+        this.navigateInternalLink = null
         this.#sectionProgress = null
         this.#tocProgress = null
         this.#pageProgress = null
@@ -480,6 +482,9 @@ export class View extends HTMLElement {
         size,
         pageTurnDirection,
         relocationID,
+        pageNumber,
+        pageCount,
+        scrolled,
     }) {
         const progress = this.#sectionProgress?.getProgress(
             index, fraction, size, this.renderer.visibleEndIndex) ?? {}
@@ -499,6 +504,9 @@ export class View extends HTMLElement {
             reason,
             pageTurnDirection,
             relocationID,
+            pageNumber,
+            pageCount,
+            scrolled,
         }
         if (reason === 'snap' || reason === 'page' || reason === 'scroll')
             this.history.replaceState(cfi)
@@ -542,13 +550,17 @@ export class View extends HTMLElement {
                         ? globalThis.open(href, '_blank')
                         : null)
                     .catch(e => console.error(e))
-                    else Promise.resolve(this.#emit('link', { a, href }, true))
-                        .then(async x => this.#isDocumentScopeCurrent(scope) && x
-                            ? await this.goTo(href)
-                            : null)
-                        .catch(e => console.error(e))
-                        }, false)
-            }
+                else Promise.resolve(this.#emit('link', { a, href }, true))
+                    .then(allowed => {
+                        const isCurrent = () => this.#isDocumentScopeCurrent(scope)
+                        if (!allowed || !isCurrent()) return
+                        return this.navigateInternalLink
+                            ? this.navigateInternalLink(href, isCurrent)
+                            : this.goTo(href)
+                    })
+                    .catch(e => console.error(e))
+            }, false)
+    }
     async addAnnotation(
         annotation,
         remove,

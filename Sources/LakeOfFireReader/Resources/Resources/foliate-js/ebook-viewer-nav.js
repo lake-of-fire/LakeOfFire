@@ -160,7 +160,6 @@ export class NavigationHUD {
         this.primaryLineRequestToken = 0;
         this.rendererPageSnapshot = null;
         this.nativeOverlayPageSnapshot = null;
-        this.rendererSnapshotRefreshHandle = null;
         this.rendererSnapshotRequestToken = 0;
         this.lastTerminalPagesLeftSection = null;
         this.lastTerminalPagesLeftPageNumber = null;
@@ -198,10 +197,6 @@ export class NavigationHUD {
         this.primaryLineRequestToken += 1;
         this.rendererSnapshotRequestToken += 1;
         this.sectionProgressRequestToken += 1;
-        if (this.rendererSnapshotRefreshHandle) {
-            cancelAnimationFrame(this.rendererSnapshotRefreshHandle);
-            this.rendererSnapshotRefreshHandle = null;
-        }
         if (this.auxiliaryInsetsFrame) {
             cancelAnimationFrame(this.auxiliaryInsetsFrame);
             this.auxiliaryInsetsFrame = 0;
@@ -678,14 +673,8 @@ export class NavigationHUD {
     async handleRelocate(detail) {
         if (this.destroyed || !detail) return;
         const relocateSequence = ++this.relocateSequence;
-        // A relocation is a new renderer-snapshot publication boundary. Cancel a
-        // callback that has not started and invalidate any older refresh already
-        // awaiting renderer metrics before it can publish over this relocation.
+        // An older metrics query cannot publish over this relocation.
         this.rendererSnapshotRequestToken += 1;
-        if (this.rendererSnapshotRefreshHandle) {
-            cancelAnimationFrame(this.rendererSnapshotRefreshHandle);
-            this.rendererSnapshotRefreshHandle = null;
-        }
         const explicitRelocateSource =
             this.#consumeExplicitRelocateHistoryMutation(detail);
         // Record the receipt before awaiting metrics. A reflow may supersede
@@ -724,15 +713,10 @@ export class NavigationHUD {
             detail.sectionIndex = inferredSectionIndex;
             this.lastSectionIndexSeen = inferredSectionIndex;
         }
-        if (typeof detail.sectionIndex === 'number' && typeof detail.pageCount === 'number' && detail.pageCount > 0) {
-            this.sectionPageCounts.set(detail.sectionIndex, detail.pageCount);
-        }
         const link = this.#linkForRelocation(detail, explicitRelocateSource);
         this.#linkAwaitingMetrics = link;
         let snapshot = this._updateRendererSnapshotFromDetail(detail);
-        if (snapshot) {
-            this._scheduleRendererSnapshotRefresh('relocate-detail');
-        } else {
+        if (!snapshot) {
             const metrics = this._refreshRendererSnapshot();
             if (link) link.metrics = metrics;
             snapshot = await metrics;
@@ -849,8 +833,14 @@ export class NavigationHUD {
         const pageNumber = typeof detail?.pageNumber === 'number' ? detail.pageNumber : null;
         const pageCount = typeof detail?.pageCount === 'number' ? detail.pageCount : null;
         // Only trust detail counts when renderer is paginated (scrolled === false) and counts are positive.
-        if (scrolled === false && pageNumber != null && pageNumber > 0 && pageCount != null && pageCount > 0) {
-            const normalized = this._normalizeRendererPageInfo(pageNumber, pageCount, this.getRenderer?.());
+        const renderer = this.getRenderer?.();
+        if (scrolled === false && renderer?.scrolled === false
+            && Number.isInteger(pageNumber) && pageNumber > 0
+            && Number.isInteger(pageCount) && pageCount >= pageNumber) {
+            const normalized = this._normalizeRendererPageInfo(pageNumber, pageCount, renderer);
+            if (Number.isInteger(detail.sectionIndex)) {
+                this.sectionPageCounts.set(detail.sectionIndex, normalized.total);
+            }
             this.rendererPageSnapshot = normalized;
             this.nativeOverlayPageSnapshot = {
                 current: normalized.current,
@@ -1768,11 +1758,9 @@ export class NavigationHUD {
         return '';
     }
 
-    async _refreshRendererSnapshot(requestToken = null) {
+    async _refreshRendererSnapshot() {
         if (this.destroyed) return null;
-        const resolvedRequestToken = Number.isInteger(requestToken)
-            ? requestToken
-            : ++this.rendererSnapshotRequestToken;
+        const resolvedRequestToken = ++this.rendererSnapshotRequestToken;
         const isCurrentRequest = () => !this.destroyed && resolvedRequestToken === this.rendererSnapshotRequestToken;
         const renderer = this.getRenderer?.();
         if (!renderer || typeof renderer.page !== 'function' || typeof renderer.pages !== 'function') {
@@ -1802,30 +1790,6 @@ export class NavigationHUD {
         } catch (_error) {
             return null;
         }
-    }
-
-    _scheduleRendererSnapshotRefresh(source = 'scheduled') {
-        if (this.destroyed) return;
-        if (this.rendererSnapshotRefreshHandle) {
-            cancelAnimationFrame(this.rendererSnapshotRefreshHandle);
-            this.rendererSnapshotRefreshHandle = null;
-        }
-        const requestToken = ++this.rendererSnapshotRequestToken;
-        this.rendererSnapshotRefreshHandle = requestAnimationFrame(async () => {
-            this.rendererSnapshotRefreshHandle = null;
-            if (this.destroyed) return;
-            try {
-                await this._refreshRendererSnapshot(requestToken);
-                if (requestToken !== this.rendererSnapshotRequestToken) return;
-                if (this.lastRelocateDetail) {
-                    this._updatePrimaryLine(this.lastRelocateDetail);
-                    await this._updateSectionProgress({ refreshSnapshot: false, source: `snapshot-refresh:${source}` });
-                    if (requestToken !== this.rendererSnapshotRequestToken) return;
-                    this._updateRelocateButtons(`snapshot-refresh:${source}`);
-                }
-            } catch (_error) {
-            }
-        });
     }
 
     _isSameDescriptor(a, b) {

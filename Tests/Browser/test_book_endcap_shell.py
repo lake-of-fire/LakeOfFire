@@ -1199,6 +1199,64 @@ class BookEndcapShellTests(unittest.TestCase):
         page.evaluate('reader.openSideBar()')
         return page
 
+    def test_sidebar_chapter_navigation_records_the_original_text_page(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        self.assertTrue(page.evaluate('reader.view.goToFraction(0.15)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        origin = page.evaluate('reader.navHUD.rendererTextPage')
+        page.evaluate('document.querySelector(\'#toc-view [data-toc-href="OPS/two.xhtml"]\').click()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), origin)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [1])
+
+    def test_an_internal_link_can_be_cancelled_then_retraced_once(self):
+        def chapter(name):
+            return prepared_chapter(name).replace('</body>', '<a id="next" href="two.xhtml">Next</a></body>')
+        page = self.open_spine_fixture(chapter_factory=chapter)
+        page.evaluate('''async () => {
+            const view = reader.view;
+            const link = view.renderer.getContents()[0].doc.getElementById('next');
+            view.addEventListener('link', e => e.preventDefault(), {once:true});
+            link.click();
+            await Promise.resolve();
+        }''')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back'), [])
+        page.evaluate('reader.view.renderer.getContents()[0].doc.getElementById("next").click()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [1])
+
+    def test_relocation_publishes_the_measured_page_before_another_layout(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        result = page.evaluate('''async () => {
+            const {view, navHUD} = reader
+            let atReceipt
+            view.addEventListener('relocate', ({detail}) => {
+                atReceipt = {
+                    page: navHUD.rendererTextPage,
+                    total: navHUD.sectionPageCounts.get(detail.sectionIndex),
+                    position: navHUD.currentLocationDescriptor?.localSectionIndex,
+                    receipt: navHUD.lastRelocateDetail === detail,
+                }
+            }, {once: true})
+            await reader.goToPercent(25)
+            const {page, pages} = await view.renderer.pageMetrics()
+            return {atReceipt, page, pages}
+        }''')
+        self.assertGreater(result['page'], 1)
+        self.assertEqual(result['atReceipt'], {
+            'page': result['page'], 'total': result['pages'] - 2,
+            'position': result['page'] - 1, 'receipt': True,
+        })
+
     def test_chapter_only_restore_returns_to_the_start_of_the_open_chapter(self):
         page = self.open_toc_fixture(long_chapters=True)
         page.evaluate('reader.closeSideBar()')

@@ -6996,8 +6996,9 @@ class Reader {
         }
         return false;
     }
-    async goToHref(href, source = 'unknown') {
-        if (!this.view || typeof href !== 'string' || !href) {
+    async goToHref(href, source = 'unknown', documentIsCurrent = null) {
+        const view = this.view;
+        if (!view || typeof href !== 'string' || !href) {
             return false;
         }
         return await this.#performExplicitRelocateNavigation(
@@ -7007,7 +7008,8 @@ class Reader {
                 target: 'view.goTo',
                 href,
                 requestSource: source,
-            }, () => this.view.goTo(href, { relocationID })),
+            }, () => view === this.view && (!documentIsCurrent || documentIsCurrent())
+                ? view.goTo(href, { relocationID }) : null),
             result => result != null
         );
     }
@@ -11738,6 +11740,10 @@ class Reader {
         })
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
+        // Use the same receipt and scheduled-jump cancellation as the Go To
+        // sheet. View still owns link cancellation and the document lifetime.
+        view.navigateInternalLink = (href, documentIsCurrent) =>
+            isCurrent() && this.view === view && this.goToHref(href, 'internal-link', documentIsCurrent)
         this.#listen(this.view, 'relocate', this.#onRelocate.bind(this))
         this.#listen(this.view, 'spreadchange', ({ detail }) => {
             if (detail !== this.view?.lastLocation || !Number.isFinite(detail?.fraction)) return;
@@ -12348,12 +12354,7 @@ class Reader {
         if (toc && !this.#tocView) {
             this.#tocView = createTOCView(toc, async (href) => {
                 if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                this.#cancelScheduledJumps();
-                await runWithNavigationIntent({
-                    source: 'toc',
-                    target: 'view.goTo',
-                    href,
-                }, () => this.view.goTo(href)).catch(e => console.error(e))
+                await this.goToHref(href, 'toc').catch(e => console.error(e))
                 if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
                 this.closeSideBar()
             }, (href, action) => {
@@ -12373,12 +12374,7 @@ class Reader {
                 });
                 this.closeSideBar();
                 if (isOnEndcap || (resolvedLocation && resolvedLocation !== currentLocation)) {
-                    this.#cancelScheduledJumps();
-                    runWithNavigationIntent({
-                        source: 'toc-chapter-action',
-                        target: 'view.goTo',
-                        href,
-                    }, () => this.view.goTo(href)).catch(e => console.error(e));
+                    this.goToHref(href, 'toc-chapter-action').catch(e => console.error(e));
                 }
             })
             $('#toc-view').append(this.#tocView.element)
