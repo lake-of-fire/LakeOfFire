@@ -6140,6 +6140,7 @@ async function runNativeSlideCommitWithTelemetry(
     const startedAt = nowMs();
     const supersededByLiveJump = committed
         && renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind) === true;
+    let finalizedPeekWithoutScrollRestore = false;
     if (
         committed
         && !supersededByLiveJump
@@ -6147,6 +6148,7 @@ async function runNativeSlideCommitWithTelemetry(
         && typeof reader?.finalizePeekForCommittedTurn === 'function'
     ) {
         reader.finalizePeekForCommittedTurn();
+        finalizedPeekWithoutScrollRestore = true;
     }
     const result = await runCommit();
     const scrollDoneAt = nowMs();
@@ -6159,7 +6161,11 @@ async function runNativeSlideCommitWithTelemetry(
         await reader.waitForPendingNativeSlideRelocatePaint();
     }
     if (result?.supersededByChainedJump !== true) {
-        reader?.cleanupPendingPeekTransitionSuppression?.();
+        if (finalizedPeekWithoutScrollRestore && result?.moved !== true) {
+            reader?.cleanupPendingPeekTransitionSuppression?.({ discardDeferredPageProgress: true });
+        } else {
+            reader?.cleanupPendingPeekTransitionSuppression?.();
+        }
     }
     const relocateDoneAt = nowMs();
     if (result && typeof result === 'object') {
@@ -10535,7 +10541,10 @@ class Reader {
         }
         document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
     }
-    cleanupPendingPeekTransitionSuppression() {
+    cleanupPendingPeekTransitionSuppression({ discardDeferredPageProgress = false } = {}) {
+        if (discardDeferredPageProgress) {
+            this.#deferredPageProgress = null;
+        }
         const renderer = this.view?.renderer ?? null;
         if (renderer?.snapshotPeekActive === true) return;
         this.#restorePendingPeekTransitionSuppression('snapshot-peek-commit-cleanup');
@@ -11062,6 +11071,9 @@ class Reader {
                 this.#dispatchUpdateReadingProgressMessage(pending.message);
             }
         }
+        if (!this.view?.renderer?.snapshotPeekActive && this.#bookPositionRefreshNeeded) {
+            this.#refreshBookPositionObservation();
+        }
         const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
         if (deferredInvalidation) {
             globalThis.__manabiDeferredEBookSlideInvalidation = null;
@@ -11539,8 +11551,11 @@ class Reader {
         const state = this.#mainDocumentSwipeState;
         const shouldFlushDeferredEndcapStateReady = state?.deferredEndcapStateReady === true;
         if (window.manabiNativePageTurnOwnsDrag === true
-            || (this.#usesSlidePageTurns() && this.bookEndcap?.visible !== true && !shouldFlushDeferredEndcapStateReady)) {
+            || this.#usesSlidePageTurns()) {
             this.#mainDocumentSwipeState = null;
+            if (shouldFlushDeferredEndcapStateReady && !this.#closed) {
+                this.#postNativeSlideStateReady('book-endcap');
+            }
             return;
         }
         if (state?.chevronActive) {
@@ -14633,6 +14648,12 @@ class Reader {
             });
             return;
         }
+        if (this.view?.renderer?.snapshotPeekActive === true) {
+            if (observationOnly) {
+                this.#bookPositionRefreshNeeded = true;
+            }
+            return;
+        }
         const visibleRange = isDocumentLike(doc) ? this.#visibleRangeForDocument(doc) : null;
         const visibleSnapshot = this.visiblePageSegmentSnapshot;
         const visibleSegmentsResult = isDocumentLike(doc)
@@ -14666,9 +14687,6 @@ class Reader {
             currentDocumentURL,
             currentSectionIndex,
         });
-        if (this.view?.renderer?.snapshotPeekActive === true) {
-            return;
-        }
         if (this.bookEndcap?.visible) {
             globalThis.__manabiRestoreDebugLog?.('ebook.updateReadingProgress.rejected', { stage: 'endcap' });
             return;
@@ -14737,7 +14755,8 @@ class Reader {
         const relocateSequence = ++this.#relocateSequence;
         const lifecycleGeneration = this.#lifecycleGeneration;
         const isCurrentRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)
-            && relocateSequence === this.#relocateSequence;
+            && relocateSequence === this.#relocateSequence
+            && this.view?.renderer?.snapshotPeekActive !== true;
         const {
             fraction,
             location,
@@ -15240,6 +15259,7 @@ class Reader {
         const section = typeof sectionIndex === 'number'
             ? (this.view?.book?.sections?.[sectionIndex] ?? null)
             : null;
+        if (!isCurrentRelocate()) return;
         let livePageMetrics = null;
         try {
             livePageMetrics = typeof this.view?.renderer?.pageMetrics === 'function'

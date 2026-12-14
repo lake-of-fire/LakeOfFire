@@ -2590,3 +2590,121 @@ test('startEpochMs anchors to Date.now via performance.now delta to resist post-
     }])
     controller.destroy()
 })
+
+test('wheel on overflowing book endcap scrolls vertically, ignores inert forward turns, and allows backward turn', () => {
+    const { controller, renderer } = fixture()
+    const endcapDoc = {
+        nodeType: 9,
+        body: {},
+        documentElement: {},
+        defaultView: { getComputedStyle: computedStyle },
+    }
+    const endcap = Object.assign(new EventTarget(), {
+        nodeType: 1,
+        ownerDocument: endcapDoc,
+        scrollHeight: 900,
+        clientHeight: 400,
+        scrollTop: 120,
+        scrollWidth: 400,
+        clientWidth: 400,
+        scrollLeft: 0,
+        style: { overflowY: 'auto', overflowX: 'hidden', overscrollBehaviorY: 'auto', touchAction: '' },
+    })
+    const prepared = []
+    renderer.bookEndcap = { visible: true }
+    renderer.preparePageTurnSync = direction => {
+        const turn = { direction, update() { return true }, commit: async () => true, cancel() {} }
+        prepared.push(turn)
+        return turn
+    }
+    controller.bindEndcap(endcap)
+
+    // Vertical scroll inside overflowing endcap belongs to the endcap, not page-turn.
+    const scrollUp = new Event('wheel', { cancelable: true })
+    Object.assign(scrollUp, { deltaX: 0, deltaY: -40, deltaMode: 0, ctrlKey: false, metaKey: false })
+    scrollUp.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(scrollUp)
+    assert.equal(scrollUp.defaultPrevented, false)
+    assert.equal(prepared.length, 0)
+
+    // At the bottom of the endcap, forward wheel (delta > 0) is still inert and ignored.
+    endcap.scrollTop = 500
+    const forwardWheel = new Event('wheel', { cancelable: true })
+    Object.assign(forwardWheel, { deltaX: 0, deltaY: 80, deltaMode: 0, ctrlKey: false, metaKey: false })
+    forwardWheel.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(forwardWheel)
+    assert.equal(forwardWheel.defaultPrevented, false)
+    assert.equal(prepared.length, 0)
+
+    // At the top of the endcap, horizontal backward wheel (deltaX > 0 -> delta < 0) turns back.
+    endcap.scrollTop = 0
+    const backwardWheel = new Event('wheel', { cancelable: true })
+    Object.assign(backwardWheel, { deltaX: 80, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false })
+    backwardWheel.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(backwardWheel)
+    assert.equal(backwardWheel.defaultPrevented, true)
+    assert.equal(prepared.length, 1)
+    assert.equal(prepared[0].direction, -1)
+    const progressAfterBackward = controller.progress
+    assert.ok(progressAfterBackward > 0)
+
+    // Reversing mid-drag with a smaller forward wheel (deltaX < 0 -> delta > 0) reduces backward progress.
+    const partialReverseWheel = new Event('wheel', { cancelable: true })
+    Object.assign(partialReverseWheel, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false })
+    partialReverseWheel.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(partialReverseWheel)
+    assert.equal(partialReverseWheel.defaultPrevented, true)
+    assert.equal(prepared.length, 1)
+    assert.equal(controller.direction, -1)
+    assert.ok(controller.progress > 0 && controller.progress < progressAfterBackward)
+
+    // Reversing past 0 clamps at 0 and cancels cleanly without preparing a forward turn.
+    const fullReverseWheel = new Event('wheel', { cancelable: true })
+    Object.assign(fullReverseWheel, { deltaX: -120, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false })
+    fullReverseWheel.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(fullReverseWheel)
+    assert.equal(fullReverseWheel.defaultPrevented, true)
+    assert.equal(prepared.length, 1)
+    assert.equal(controller.progress, 0)
+    assert.equal(controller.prepared, null)
+
+    // Once cancelled back to 0 on the endcap, subsequent forward wheel is ignored again.
+    const postCancelForward = new Event('wheel', { cancelable: true })
+    Object.assign(postCancelForward, { deltaX: -80, deltaY: 0, deltaMode: 0, ctrlKey: false, metaKey: false })
+    postCancelForward.composedPath = () => [endcap, endcapDoc]
+    endcap.dispatchEvent(postCancelForward)
+    assert.equal(postCancelForward.defaultPrevented, false)
+    assert.equal(prepared.length, 1)
+
+    controller.destroy()
+})
+
+test('bindEndcap is idempotent, manages touchAction lifecycle, and cleans up pointers on rebind', () => {
+    const { controller, pointer } = fixture()
+    const makeEndcap = (initialTouchAction = 'auto') => Object.assign(new EventTarget(), {
+        nodeType: 1,
+        style: { touchAction: initialTouchAction },
+    })
+    const first = makeEndcap('manipulation')
+    const second = makeEndcap('')
+
+    controller.bindEndcap(first)
+    assert.equal(first.style.touchAction, 'pan-y pinch-zoom')
+
+    // Start an unclaimed pointer on first endcap, then re-call bindEndcap(first) — must be a no-op.
+    pointer('pointerdown', 400, 200, { pointerId: 11, pointerType: 'touch', timeStamp: 10 }, first)
+    assert.equal(controller.pointer?.surface, first)
+    controller.bindEndcap(first)
+    assert.equal(controller.pointer?.surface, first)
+    assert.equal(first.style.touchAction, 'pan-y pinch-zoom')
+
+    // Rebinding to a different endcap restores the old touchAction and releases its pointer.
+    controller.bindEndcap(second)
+    assert.equal(first.style.touchAction, 'manipulation')
+    assert.equal(second.style.touchAction, 'pan-y pinch-zoom')
+    assert.equal(controller.pointer, undefined)
+
+    // Destroying restores the bound endcap's touchAction.
+    controller.destroy()
+    assert.equal(second.style.touchAction, '')
+})

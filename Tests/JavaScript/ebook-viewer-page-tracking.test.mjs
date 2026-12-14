@@ -212,6 +212,10 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testNativeBookReadProjection(state, details = { passChanged: false }) { return this.#applyNativeBookReadProjection(state, details) }
         testSuccessfulPublication() { return this.#successfulBookReadPublication }
         testInvalidateBookPublication() { this.#successfulBookReadPublication = null }
+        testDispatchUpdateReadingProgress(message) { return this.#dispatchUpdateReadingProgressMessage(message) }
+        testPostUpdateReadingProgress(message) { return this.#postUpdateReadingProgressMessage(message) }
+        testOnRelocate(detail) { return this.#onRelocate({ detail }) }
+        testIsBookPositionRefreshNeeded() { return this.#bookPositionRefreshNeeded }
     }; Reader`, context)
     const reader = new Reader()
     context.reader = reader
@@ -1742,4 +1746,166 @@ test('scheduleGoToFraction in reflowable mode supersedes navigationInFlight and 
     scheduler.flush()
     assert.deepEqual(f.moves, ['fraction:0.2', 'fraction:0.2'])
     assert.equal(hud.scrubSession?.active, true)
+})
+
+test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument and re-arms observationOnly refresh', () => {
+    const f = fixture()
+    let visibleRangeCalls = 0
+    const progressPosts = []
+    f.context.parent = f.context
+    f.context.document.location = { href: 'ebook://fixture/book.epub' }
+    f.context.visibleRangeForNavigationHUDDocument = () => {
+        visibleRangeCalls += 1
+        return f.visibleRange
+    }
+    f.context.getVisibleJapaneseTextStateForRenderer = () => ({
+        hasVisibleJapaneseText: true,
+        visibleSegmentCount: 1,
+        observedSegmentCount: 1,
+    })
+    f.context.carryReaderArticleProducerOwner = payload => payload
+    f.context.safeRound = value => value
+    f.context.confirmedPageTurnProgressDecision = () => ({
+        shouldPost: true,
+        fraction: 0.25,
+        persistedLocator: 'epubcfi(/6/4!)',
+        progressReason: 'current-location-observation',
+        sectionIndex: 0,
+        currentDocumentURL: f.doc.location.href,
+        cfi: 'epubcfi(/6/4!)',
+    })
+    f.context.webkit.messageHandlers.updateReadingProgress = {
+        postMessage: payload => progressPosts.push(payload),
+    }
+
+    f.reader.hasLoadedLastPosition = true
+    f.reader.view.lastLocation = { cfi: 'epubcfi(/6/4!)', fraction: 0.25, index: 0 }
+    f.reader.view.renderer.snapshotPeekActive = true
+    f.reader.bookReadingRuntime = {
+        captureEvent: () => ({ scope: { articleProgressID: 'a' }, locationRevision: 1 }),
+        isEventCurrent: () => true,
+        state: { locationRevision: 1 },
+    }
+
+    // During snapshot peek, observationOnly must abort before reading visibleRange and re-arm refresh.
+    f.reader.testDispatchUpdateReadingProgress({
+        fraction: 0.25,
+        cfi: 'epubcfi(/6/4!)',
+        reason: 'current-location-observation',
+        sectionIndex: 0,
+        expectedDocumentURL: f.doc.location.href,
+        expectedSectionIndex: 0,
+        expectedLocationCFI: 'epubcfi(/6/4!)',
+        expectedLocationFraction: 0.25,
+        observationOnly: true,
+    })
+    assert.equal(visibleRangeCalls, 0)
+    assert.equal(progressPosts.length, 0)
+    assert.equal(f.reader.testIsBookPositionRefreshNeeded(), true)
+
+    // Once the peek ends, cleanupPendingPeekTransitionSuppression flushes the re-armed observation.
+    f.reader.view.renderer.snapshotPeekActive = false
+    f.reader.cleanupPendingPeekTransitionSuppression()
+    assert.equal(f.reader.testIsBookPositionRefreshNeeded(), false)
+    assert.equal(visibleRangeCalls, 1)
+    assert.equal(progressPosts.length, 1)
+    assert.equal(progressPosts[0].ebookLocationObservationOnly, true)
+})
+
+test('onRelocate stops before pageMetrics if snapshotPeekActive begins during handleRelocate await', async () => {
+    const f = fixture()
+    let pageMetricsCalls = 0
+    let handleRelocateCalled = false
+    f.context.safeRound = value => value
+    f.context.requestLookupCloseForPageMotion = () => {}
+    f.context.requestClearSelectionForPageMotion = () => {}
+    f.context.syncEbookSlidePageTurnState = () => {}
+    f.context.getPrimaryRendererContentIndex = () => 0
+    f.context.visibleRenderableContentStateForDocument = () => ({
+        hasVisibleJapaneseText: true,
+        hasVisibleMedia: false,
+        hasTerminalVisibleSVGFailure: false,
+        failedVisibleSVGImages: [],
+        hasTerminalVisibleHTMLImageFailure: false,
+        failedVisibleHTMLImages: [],
+    })
+    f.context.removeSVGImageFailureRecovery = () => {}
+    f.reader.view.renderer.snapshotPeekActive = false
+    f.reader.view.renderer.pageMetrics = async () => {
+        pageMetricsCalls += 1
+        return { page: 2, pages: 6 }
+    }
+    f.reader.navHUD = {
+        async handleRelocate() {
+            handleRelocateCalled = true
+            f.reader.view.renderer.snapshotPeekActive = true
+        },
+        refreshAuxiliaryLayout() {},
+    }
+    f.reader.clearLoadingForRelocatedVisibleContent = async () => {}
+
+    await f.reader.testOnRelocate({
+        fraction: 0.5,
+        location: { current: 2, total: 6 },
+        tocItem: null,
+        pageItem: null,
+        cfi: 'epubcfi(/6/4!)',
+        index: 0,
+        reason: 'relocate',
+    })
+    assert.equal(handleRelocateCalled, true)
+    assert.equal(pageMetricsCalls, 0)
+})
+
+test('runNativeSlideCommitWithTelemetry discards deferred page progress when finalized peek commit does not move', async () => {
+    const f = fixture()
+    const progressPosts = []
+    f.context.getVisibleJapaneseTextStateForRenderer = () => ({
+        hasVisibleJapaneseText: true,
+        visibleSegmentCount: 1,
+        observedSegmentCount: 1,
+    })
+    f.context.carryReaderArticleProducerOwner = payload => payload
+    f.context.safeRound = value => value
+    f.context.webkit.messageHandlers.updateReadingProgress = {
+        postMessage: payload => progressPosts.push(payload),
+    }
+
+    const fnStart = source.indexOf('async function runNativeSlideCommitWithTelemetry(')
+    const fnEnd = source.indexOf('\nwindow.manabiInvalidateEBookSlideSnapshots =', fnStart)
+    assert.ok(fnStart >= 0 && fnEnd > fnStart)
+    const runNativeSlideCommitWithTelemetry = vm.runInContext(
+        `${source.slice(fnStart, fnEnd)}; runNativeSlideCommitWithTelemetry`,
+        f.context
+    )
+
+    f.reader.hasLoadedLastPosition = true
+    f.reader.view.lastLocation = { cfi: 'epubcfi(/6/4!)', fraction: 0.25, index: 0 }
+    f.reader.view.renderer.snapshotPeekActive = true
+    f.reader.view.renderer.endSnapshotPeek = () => {
+        f.reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // Queue a deferred page progress message while peek is active.
+    f.reader.testPostUpdateReadingProgress({
+        fraction: 0.25,
+        cfi: 'epubcfi(/6/4!)',
+        reason: 'page-turn',
+        sectionIndex: 0,
+        expectedDocumentURL: f.doc.location.href,
+        expectedSectionIndex: 0,
+        expectedLocationCFI: 'epubcfi(/6/4!)',
+        expectedLocationFraction: 0.25,
+    })
+    assert.equal(progressPosts.length, 0)
+
+    // Commit finalizes peek without restoring scroll, then runCommit reports moved: false.
+    const result = await runNativeSlideCommitWithTelemetry(f.reader, f.reader.view.renderer, {
+        seq: 1,
+        kind: 'sameSection',
+        committed: true,
+        runCommit: async () => ({ moved: false }),
+    })
+    assert.equal(result.moved, false)
+    assert.equal(progressPosts.length, 0, 'deferred page progress must not flush from an unrestored peeked scroll position')
 })

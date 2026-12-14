@@ -17,11 +17,35 @@ let readerViewModelQueue = DispatchQueue(label: "ReaderViewModelQueue")
 
 @MainActor
 public class ReaderViewModel: NSObject, ObservableObject {
+    private final class CurrentDocumentStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pageURL: URL = WebViewState.empty.pageURL
+        private var mainFrameHTTPStatusCode: Int?
+
+        func update(pageURL: URL, mainFrameHTTPStatusCode: Int?) {
+            lock.lock()
+            self.pageURL = pageURL
+            self.mainFrameHTTPStatusCode = mainFrameHTTPStatusCode
+            lock.unlock()
+        }
+
+        func snapshot() -> (pageURL: URL, mainFrameHTTPStatusCode: Int?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (pageURL, mainFrameHTTPStatusCode)
+        }
+    }
+
     private static var inFlightContentTasks: [String: Task<(any ReaderContentProtocol)?, Error>] = [:]
+    private let currentDocumentStateBox = CurrentDocumentStateBox()
 
     public var navigator: WebViewNavigator?
     @Published public var state: WebViewState = .empty {
         didSet {
+            currentDocumentStateBox.update(
+                pageURL: state.pageURL,
+                mainFrameHTTPStatusCode: state.mainFrameHTTPStatusCode
+            )
             if oldValue.pageURL != state.pageURL {
                 setEbookPageTurnStyles([])
                 if ebookViewerLoadedProbeSummary != nil {
@@ -512,8 +536,6 @@ public class ReaderViewModel: NSObject, ObservableObject {
         author: String? = nil,
         expectedDocumentURL: URL? = nil
     ) async throws {
-        let sanitizedIncomingTitle = title?
-            .replacingOccurrences(of: String("\u{fffc}").trimmingCharacters(in: .whitespacesAndNewlines), with: "")
         if ReaderHTTPErrorRecoveryPolicy.isHTTPErrorStatus(state.mainFrameHTTPStatusCode) {
             return
         }
@@ -522,44 +544,57 @@ public class ReaderViewModel: NSObject, ObservableObject {
             return
         }
         let targetURL = expectedDocumentURL ?? state.pageURL
-        guard !targetURL.isNativeReaderView, let title = title?.replacingOccurrences(of: String("\u{fffc}").trimmingCharacters(in: .whitespacesAndNewlines), with: ""), !title.isEmpty else { return }
+        let documentStateBox = currentDocumentStateBox
+        let documentIsStillCurrent: @Sendable () -> Bool = {
+            let snapshot = documentStateBox.snapshot()
+            guard !ReaderHTTPErrorRecoveryPolicy.isHTTPErrorStatus(snapshot.mainFrameHTTPStatusCode) else {
+                return false
+            }
+            return urlsMatchWithoutHash(targetURL, snapshot.pageURL)
+        }
+        guard !targetURL.isNativeReaderView,
+              let sanitizedTitle = title?
+                  .replacingOccurrences(of: "\u{fffc}", with: "")
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !sanitizedTitle.isEmpty else { return }
         let newTitle: String
         if targetURL.isEBookURL {
-            newTitle = title
+            newTitle = sanitizedTitle
         } else {
-            newTitle = fixAnnoyingTitlesWithPipes(title: title, url: targetURL)
+            newTitle = fixAnnoyingTitlesWithPipes(title: sanitizedTitle, url: targetURL)
         }
         let contentRefs = try await { @RealmBackgroundActor in
             let contents = try await ReaderContentLoader.loadAll(url: targetURL)
             return contents.compactMap { ReaderContentLoader.ContentReference(content: $0) }
         }()
         for contentRef in contentRefs {
-            if let expectedDocumentURL,
-               !urlsMatchWithoutHash(expectedDocumentURL, state.pageURL) {
-                return
-            }
+            guard documentIsStillCurrent() else { return }
             guard let content = try await contentRef.resolveOnMainActor() else { continue }
             let shouldStripClipboardIndicator = content.isFromClipboard || content.url.isSnippetURL
             let finalTitle = newTitle.removingClipboardIndicatorIfNeeded(shouldStripClipboardIndicator)
             let existingTitle = content.title
-                .replacingOccurrences(of: String("\u{fffc}"), with: "")
+                .replacingOccurrences(of: "\u{fffc}", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedAuthor = author ?? content.author
             if !finalTitle.isEmpty, existingTitle != finalTitle || content.author != resolvedAuthor {
-                if let expectedDocumentURL,
-                   !urlsMatchWithoutHash(expectedDocumentURL, state.pageURL) {
-                    return
-                }
+                guard documentIsStillCurrent() else { return }
                 try await content.asyncWrite { _, content in
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, documentIsStillCurrent() else { return }
+                    let currentTitle = content.title
+                        .replacingOccurrences(of: "\u{fffc}", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let currentResolvedAuthor = author ?? content.author
+                    guard currentTitle != finalTitle || content.author != currentResolvedAuthor else { return }
                     content.title = finalTitle
                     if let author {
                         content.author = author
                     }
                     try content.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
+                guard documentIsStillCurrent() else { return }
                 try await refreshTitleInWebView(content: content)
             } else if targetURL.isEBookURL {
+                guard documentIsStillCurrent() else { return }
                 try await refreshTitleInWebView(content: content)
             }
         }

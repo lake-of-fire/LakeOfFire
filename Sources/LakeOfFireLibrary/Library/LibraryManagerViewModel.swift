@@ -284,16 +284,27 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                     Task { @MainActor [weak self] in
                         try await { @RealmBackgroundActor in
                             let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-                            let existingConfiguration = bgRealm.objects(LibraryConfiguration.self)
-                                .where { !$0.isDeleted }
-                                .sorted { lhs, rhs in
-                                    if lhs.createdAt != rhs.createdAt {
-                                        return lhs.createdAt < rhs.createdAt
-                                    }
-                                    return lhs.id.uuidString < rhs.id.uuidString
+                            bgRealm.refresh()
+                            let liveConfigurations = Array(
+                                bgRealm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
+                            ).sorted { lhs, rhs in
+                                if lhs.createdAt != rhs.createdAt {
+                                    return lhs.createdAt < rhs.createdAt
                                 }
-                                .first
-                            let frozenLibraryConfiguration = existingConfiguration?.freeze()
+                                return lhs.id.uuidString < rhs.id.uuidString
+                            }
+                            let resolvedConfiguration: LibraryConfiguration?
+                            if liveConfigurations.isEmpty {
+                                resolvedConfiguration = nil
+                            } else if liveConfigurations.count > 1
+                                || LibraryConfiguration.needsMembershipReconciliation(liveConfigurations[0], in: bgRealm) {
+                                resolvedConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
+                                    realmConfiguration: realmConfiguration
+                                )
+                            } else {
+                                resolvedConfiguration = liveConfigurations[0]
+                            }
+                            let frozenLibraryConfiguration = resolvedConfiguration?.freeze()
                             await MainActor.run { [weak self] in
                                 guard let self else { return }
                                 if self.isLibraryPresented {

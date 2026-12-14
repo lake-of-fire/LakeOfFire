@@ -22,29 +22,51 @@ struct OPDSCatalogSnapshot: Identifiable, Hashable, Sendable {
 
 @MainActor
 class OPDSCatalogsViewModel: ObservableObject {
+    private final class NotificationTokenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: NotificationToken?
+
+        func replace(_ newToken: NotificationToken?) -> NotificationToken? {
+            lock.lock()
+            defer { lock.unlock() }
+            let previous = token
+            token = newToken
+            return previous
+        }
+
+        func take() -> NotificationToken? {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = token
+            token = nil
+            return current
+        }
+    }
+
     @Published var catalogs: [OPDSCatalogSnapshot] = []
     @Published var errorMessage: String?
-    
-    @RealmBackgroundActor
-    private var notificationToken: NotificationToken?
-    
+
+    private let notificationTokenBox = NotificationTokenBox()
+
     init() {
         observeCatalogs()
     }
-    
+
     deinit {
-        Task { @RealmBackgroundActor [weak notificationToken] in
-            notificationToken?.invalidate()
+        let box = notificationTokenBox
+        Task { @RealmBackgroundActor in
+            box.take()?.invalidate()
         }
     }
-    
+
     private func observeCatalogs() {
-        Task { @RealmBackgroundActor in
+        Task { @RealmBackgroundActor [weak self] in
+            guard let self else { return }
             do {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: .defaultConfiguration)
                 let results = realm.objects(OPDSCatalog.self)
                     .where { !$0.isDeleted }
-                notificationToken = results.observe { [weak self] changes in
+                let token = results.observe { [weak self] changes in
                     switch changes {
                     case .initial(let catalogs),
                          .update(let catalogs, _, _, _):
@@ -60,6 +82,8 @@ class OPDSCatalogsViewModel: ObservableObject {
                         }
                     }
                 }
+                let previousToken = self.notificationTokenBox.replace(token)
+                previousToken?.invalidate()
             } catch {
                 Task { @MainActor [weak self] in
                     self?.errorMessage =

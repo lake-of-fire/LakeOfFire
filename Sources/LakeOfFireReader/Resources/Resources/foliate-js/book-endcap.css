@@ -131,7 +131,8 @@
 }
 .manabi-endcap-shade {
     position: absolute;
-    inset: 0;
+    inset: calc(0px - var(--mnb-ebook-top-gutter-height, 28px) - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px))
+        0 calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
     pointer-events: none;
     background: black;
 }

@@ -1098,6 +1098,7 @@ public class ReaderFileManager: ObservableObject {
             )
             try validateMetadataRefreshSelection(selection)
             let realm = try await Realm.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             try validateMetadataRefreshSelection(selection)
             let importedFileURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
             let importedReaderFileURL = try await readerFileURL(for: importedFileURL, drive: drive)
@@ -1361,6 +1362,7 @@ public class ReaderFileManager: ObservableObject {
 
             try Task.checkCancellation()
             let realm = try await Realm.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             try Task.checkCancellation()
             try self.validateMetadataRefreshSelection(selection)
             // Retain unknown-root records in the published inventory too.
@@ -1634,12 +1636,15 @@ public class ReaderFileManager: ObservableObject {
                             metadataScan.isComplete = false
                             continue
                         }
-                        if let existing = realm.objects(ContentFile.self).filter(
-                            NSPredicate(
-                                format: "url == %@",
-                                readerFileURL.absoluteString as CVarArg
+                        if let existing = realm.objects(ContentFile.self)
+                            .filter(
+                                NSPredicate(
+                                    format: "url == %@",
+                                    readerFileURL.absoluteString as CVarArg
+                                )
                             )
-                        ).first {
+                            .sorted(byKeyPath: "isDeleted", ascending: true)
+                            .first {
                             try Task.checkCancellation()
                             if try setMetadata(
                                 fileURL: readerFileURL,

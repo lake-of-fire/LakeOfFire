@@ -27,15 +27,15 @@ final class ReaderFileStoragePathsTests: XCTestCase {
         XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: url), "吾輩は猫である.epub")
     }
 
-    func testEPUBMediaTypeSuppliesOnlyAMissingExtension() throws {
+    func testEPUBMediaTypeAppendsExtensionUnlessAlreadyEPUB() throws {
         let type = "APPLICATION/EPUB+ZIP; charset=binary"
         let locator = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2Fb"))
         XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: locator, mediaType: type), "42.epub")
         XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: locator, mediaType: "application/pdf"), "42")
-        for filename in ["book.EPUB", "download.php"] {
-            let named = try XCTUnwrap(URL(string: "https://example.com/download/" + filename))
-            XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: named, mediaType: type), filename)
-        }
+        let alreadyEPUB = try XCTUnwrap(URL(string: "https://example.com/download/book.EPUB"))
+        XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: alreadyEPUB, mediaType: type), "book.EPUB")
+        let dynamicEndpoint = try XCTUnwrap(URL(string: "https://example.com/download/download.php"))
+        XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: dynamicEndpoint, mediaType: type), "download.php.epub")
     }
 
     func testEPUBMediaTypeStillRejectsInvalidFinalFilenames() throws {

@@ -549,10 +549,24 @@ export class LayeredPageTurnController {
         }
     }
     bindEndcap(element) {
+        const previousEndcap = this.boundEndcap
+        if (element === previousEndcap) return
         this.endcapEvents?.abort()
+        if (previousEndcap && previousEndcap !== element && this.pointer?.surface === previousEndcap) {
+            if (this.pointer.claimed) this.cancel()
+            else this.releasePointer(true)
+        }
+        this.boundEndcap = element
         if (!element) return
         const events = this.endcapEvents = new AbortController()
         this.lifetime.signal.addEventListener('abort', () => events.abort(), { once: true, signal: events.signal })
+        if (element.style) {
+            const previousTouchAction = element.style.touchAction
+            element.style.touchAction = 'pan-y pinch-zoom'
+            events.signal.addEventListener('abort', () => {
+                element.style.touchAction = previousTouchAction
+            }, { once: true })
+        }
         this.bind(element, events.signal)
     }
     bind(target, signal) {
@@ -717,7 +731,10 @@ export class LayeredPageTurnController {
             if (this.pointer?.suppressedByNativeChain) this.releasePointer()
             const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
             if (!Number.isFinite(delta) || delta === 0) return
-            if (nestedScrollOwnsInput(event.composedPath(), this.renderer.getContents()[0]?.doc,
+            if (this.renderer.bookEndcap?.visible && delta > 0
+                && !(this.direction === -1 && this.progress > 0)) return
+            const wheelDoc = target?.nodeType === 9 ? target : (target?.ownerDocument ?? this.renderer.getContents()[0]?.doc)
+            if (nestedScrollOwnsInput(event.composedPath(), wheelDoc,
                 event.deltaX, event.deltaY)) return
             event.preventDefault()
             if (this.prepared?.nativeManaged === true && this.settling) {
@@ -729,7 +746,12 @@ export class LayeredPageTurnController {
             } else {
                 this.interrupt()
             }
-            this.move(this.direction * this.progress + delta / this.width())
+            let signed = this.direction * this.progress + delta / this.width()
+            if (this.renderer.bookEndcap?.visible && signed >= 0) {
+                this.resetTurn()
+                return
+            }
+            this.move(signed)
             this.env.clearTimeout(this.wheelTimer)
             if (this.progress >= 1 && this.prepared?.rubberBand !== true) {
                 // Commit immediately at full travel instead of waiting out trailing trackpad inertia.
