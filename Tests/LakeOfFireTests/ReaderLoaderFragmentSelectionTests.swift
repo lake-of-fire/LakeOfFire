@@ -164,4 +164,35 @@ final class ReaderLoaderFragmentSelectionTests: XCTestCase {
         XCTAssertTrue(html.contains("<hr/>"))
         XCTAssertTrue(html.contains("<pre><code>```\n&lt;raw&gt;&amp;\"code\"\n```</code></pre>"))
     }
+
+    func testPasteboardHTMLGeneratorHandlesManyUnclosedDelimitersWithoutQuadraticBlowup() {
+        // Inner valid link after an unclosed outer `[` must still resolve.
+        let nested = "[[inner](https://example.com)"
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: nested),
+            "<p>[<a href=\"https://example.com\">inner</a></p>\n"
+        )
+
+        // Repeated unclosed emphasis, strike, backticks, and brackets must finish quickly.
+        let unclosedEmphasis = String(repeating: "*a ", count: 10_000)
+        let unclosedBrackets = String(repeating: "[", count: 10_000)
+        let unclosedLinkParens = String(repeating: "[a](", count: 5_000)
+        let unclosedStrikethrough = String(repeating: "~~a ", count: 5_000)
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedEmphasis),
+            "<p>\(unclosedEmphasis)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedBrackets),
+            "<p>\(unclosedBrackets)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedLinkParens),
+            "<p>\(unclosedLinkParens)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedStrikethrough),
+            "<p>\(unclosedStrikethrough)</p>\n"
+        )
+    }
 }

@@ -69,6 +69,9 @@ enum EBookViewportStabilityCoordinator {
             if !isLandscapePhone, clampedWindowTopInset > clampedCurrent {
                 return clampedWindowTopInset
             }
+            if isLandscapePhone, clampedWindowTopInset < clampedCurrent {
+                return clampedWindowTopInset
+            }
             return clampedCurrent
         }
         guard let previous, previous > 0 else {
@@ -81,11 +84,15 @@ enum EBookViewportStabilityCoordinator {
             }
             return clampedCurrent
         }
-        if clampedCurrent <= 0 {
-            return previous
-        }
         if preservesPreviousWhenDecreasing,
            clampedCurrent < previous {
+            return previous
+        }
+        if isLandscapePhone,
+           clampedCurrent <= clampedWindowTopInset {
+            return clampedCurrent
+        }
+        if clampedCurrent <= 0 {
             return previous
         }
         if !isLandscapePhone,

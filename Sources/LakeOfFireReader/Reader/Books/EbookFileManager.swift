@@ -18,30 +18,15 @@ public extension RootRelativePath {
 }
 
 public struct EbookFileManager {
-    private static let configurationLock = NSLock()
-    private static var hasConfigured = false
-
     public static func configure() {
-        configurationLock.lock()
-        defer { configurationLock.unlock() }
-
-        for mimeType in [UTType.epub, .epubZip, .directory] {
-            if !ReaderFileManager.shared.readerContentMimeTypes.contains(mimeType) {
-                ReaderFileManager.shared.readerContentMimeTypes.append(mimeType)
-            }
-        }
-
-        let needsProcessorRegistration = !hasConfigured || ReaderFileManager.fileEnrichmentProcessors["epub"] == nil
-        guard needsProcessorRegistration else { return }
-        hasConfigured = true
-
-        ReaderFileManager.fileDestinationProcessors.append({ importedFileURL in
+        ReaderFileManager.shared.registerReaderContentMimeTypes([.epub, .epubZip, .directory])
+        ReaderFileManager.registerFileDestinationProcessor(id: "epub") { importedFileURL in
             importedFileURL.isEBookURL ? .ebooks : nil
-        })
-        ReaderFileManager.readerFileURLProcessors.append({ importedFileURL, encodedPath in
+        }
+        ReaderFileManager.registerReaderFileURLProcessor(id: "epub") { importedFileURL, encodedPath in
             importedFileURL.isEBookURL ? URL(string: "ebook://ebook/load/" + encodedPath) : nil
-        })
-        ReaderFileManager.fileEnrichmentProcessors["epub"] = { contentFiles in
+        }
+        ReaderFileManager.registerFileEnrichmentProcessor(id: "epub") { contentFiles in
             try await enrichMetadata(contentFiles)
         }
     }

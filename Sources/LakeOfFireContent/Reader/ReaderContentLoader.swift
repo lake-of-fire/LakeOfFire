@@ -73,6 +73,14 @@ public struct ReaderContentLoader {
             identity = DiscoveryStorageIdentity(bookmark: bookmark.scopeIdentity,
                 history: history.scopeIdentity, feed: feed.scopeIdentity)
         }
+
+        static func forFeed(configuration: Realm.Configuration) -> Self {
+            Self(
+                bookmarkConfiguration: ReaderContentLoader.bookmarkRealmConfiguration,
+                historyConfiguration: ReaderContentLoader.historyRealmConfiguration,
+                feedConfiguration: configuration
+            )
+        }
         func validate(includeFeed: Bool = true) throws {
             let actor = RealmBackgroundActor.shared
             for (configuration, admission) in [(historyConfiguration, historyAdmission),
@@ -162,8 +170,32 @@ public struct ReaderContentLoader {
         }
     }
     
-    public static var bookmarkRealmConfiguration: Realm.Configuration = .defaultConfiguration
-    public static var historyRealmConfiguration: Realm.Configuration = .defaultConfiguration
+    private static let configurationGenerationLock = NSLock()
+    private static var _bookmarkRealmConfigurationGeneration: UInt64 = 0
+    private static var _historyRealmConfigurationGeneration: UInt64 = 0
+
+    /// Lightweight generation counter bumped whenever `bookmarkRealmConfiguration`
+    /// is updated, avoiding filesystem `stat()` + SHA256 calls in SwiftUI `body`.
+    public static var bookmarkRealmConfigurationGeneration: UInt64 {
+        configurationGenerationLock.withLock { _bookmarkRealmConfigurationGeneration }
+    }
+
+    /// Lightweight generation counter bumped whenever `historyRealmConfiguration`
+    /// is updated, avoiding filesystem `stat()` + SHA256 calls in SwiftUI `body`.
+    public static var historyRealmConfigurationGeneration: UInt64 {
+        configurationGenerationLock.withLock { _historyRealmConfigurationGeneration }
+    }
+
+    public static var bookmarkRealmConfiguration: Realm.Configuration = .defaultConfiguration {
+        didSet {
+            configurationGenerationLock.withLock { _bookmarkRealmConfigurationGeneration &+= 1 }
+        }
+    }
+    public static var historyRealmConfiguration: Realm.Configuration = .defaultConfiguration {
+        didSet {
+            configurationGenerationLock.withLock { _historyRealmConfigurationGeneration &+= 1 }
+        }
+    }
     public static var feedEntryRealmConfiguration: Realm.Configuration = .defaultConfiguration
 
     /// The storage selected when a snippet edit began. A delayed save must not

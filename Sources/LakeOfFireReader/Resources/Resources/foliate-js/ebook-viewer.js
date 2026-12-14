@@ -10921,9 +10921,11 @@ class Reader {
             || this.#snapshotPeekGeneration !== generation
             || this.view?.renderer !== renderer
             || renderer.snapshotPeekActive !== true
-            || peek.atTarget?.() === false
         ) {
             return { ok: false, reason: 'aborted' };
+        }
+        if (peek.atTarget?.() === false) {
+            return { ok: false, reason: 'positionChanged' };
         }
         return {
             ok: true,

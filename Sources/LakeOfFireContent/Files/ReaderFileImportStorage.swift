@@ -12,21 +12,28 @@ enum ReaderFileImportStorage {
     static let maxAPFSFilenameUTF8Bytes = 255
 
     private final class ImportReadCoordination: @unchecked Sendable {
-        private let coordinator = NSFileCoordinator(filePresenter: nil)
+        private static let coordinationQueue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "LakeOfFire.ReaderFileImportStorage.coordination"
+            queue.qualityOfService = .utility
+            queue.maxConcurrentOperationCount = 4
+            return queue
+        }()
+
         private let lock = NSLock()
         private var cancelled = false
+        private var activeCoordinator: NSFileCoordinator?
 
         var isCancelled: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return cancelled
+            lock.withLock { cancelled }
         }
 
         func cancel() {
-            lock.lock()
-            cancelled = true
-            lock.unlock()
-            coordinator.cancel()
+            let coordinator: NSFileCoordinator? = lock.withLock {
+                cancelled = true
+                return activeCoordinator
+            }
+            coordinator?.cancel()
         }
 
         func checkCancellation() throws {
@@ -36,49 +43,78 @@ enum ReaderFileImportStorage {
             try Task.checkCancellation()
         }
 
-        func coordinateReading<T>(at url: URL, _ body: (URL) throws -> T) throws -> T {
+        private func coordinateReading<T: Sendable>(
+            urls: [URL],
+            _ body: @escaping @Sendable ([URL]) throws -> T
+        ) async throws -> T {
             try checkCancellation()
-            var coordinationError: NSError?
-            var result: Result<T, Swift.Error>?
-            coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
-                result = Result {
-                    try self.checkCancellation()
-                    return try body(coordinatedURL)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let intents = urls.map { NSFileAccessIntent.readingIntent(with: $0, options: []) }
+                    let coordinator = NSFileCoordinator(filePresenter: nil)
+                    let alreadyCancelled: Bool = lock.withLock {
+                        if cancelled {
+                            return true
+                        }
+                        activeCoordinator = coordinator
+                        return false
+                    }
+                    if alreadyCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    coordinator.coordinate(with: intents, queue: Self.coordinationQueue) { coordinationError in
+                        self.lock.withLock {
+                            if self.activeCoordinator === coordinator {
+                                self.activeCoordinator = nil
+                            }
+                        }
+                        if let coordinationError {
+                            if self.isCancelled {
+                                continuation.resume(throwing: CancellationError())
+                            } else {
+                                continuation.resume(throwing: coordinationError)
+                            }
+                            return
+                        }
+                        do {
+                            try self.checkCancellation()
+                            let coordinatedURLs = intents.map(\.url)
+                            let value = try body(coordinatedURLs)
+                            try self.checkCancellation()
+                            continuation.resume(returning: value)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                    // Re-check cancellation after registering and starting coordination so a
+                    // cancellation racing the window before `coordinate(with:queue:)` still cancels.
+                    if isCancelled {
+                        coordinator.cancel()
+                    }
                 }
+            } onCancel: {
+                self.cancel()
             }
-            if let coordinationError {
-                throw coordinationError
-            }
-            guard let result else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            return try result.get()
         }
 
-        func coordinateReading<T>(at lhs: URL, and rhs: URL, _ body: @escaping (URL, URL) throws -> T) throws -> T {
-            try checkCancellation()
-            let lhsIntent = NSFileAccessIntent.readingIntent(with: lhs, options: [])
-            let rhsIntent = NSFileAccessIntent.readingIntent(with: rhs, options: [])
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
-            let semaphore = DispatchSemaphore(value: 0)
-            var result: Result<T, Swift.Error>?
-            coordinator.coordinate(with: [lhsIntent, rhsIntent], queue: queue) { coordinationError in
-                defer { semaphore.signal() }
-                if let coordinationError {
-                    result = .failure(coordinationError)
-                    return
-                }
-                result = Result {
-                    try self.checkCancellation()
-                    return try body(lhsIntent.url, rhsIntent.url)
-                }
+        func coordinateReading<T: Sendable>(
+            at url: URL,
+            _ body: @escaping @Sendable (URL) throws -> T
+        ) async throws -> T {
+            try await coordinateReading(urls: [url]) { coordinatedURLs in
+                try body(coordinatedURLs[0])
             }
-            semaphore.wait()
-            guard let result else {
-                throw CocoaError(.fileReadUnknown)
+        }
+
+        func coordinateReading<T: Sendable>(
+            at lhs: URL,
+            and rhs: URL,
+            _ body: @escaping @Sendable (URL, URL) throws -> T
+        ) async throws -> T {
+            try await coordinateReading(urls: [lhs, rhs]) { coordinatedURLs in
+                try body(coordinatedURLs[0], coordinatedURLs[1])
             }
-            return try result.get()
         }
     }
 
@@ -153,79 +189,55 @@ enum ReaderFileImportStorage {
 
     private nonisolated static func coordinatedFileSize(at url: URL) async throws -> Int64? {
         let coordination = ImportReadCoordination()
-        let work = Task.detached(priority: .utility) { () throws -> Int64? in
-            try coordination.coordinateReading(at: url) { coordinatedURL in
-                let values = try coordinatedURL.resourceValues(forKeys: [.fileSizeKey])
-                return values.fileSize.map(Int64.init)
-            }
-        }
-        return try await withTaskCancellationHandler {
-            try await work.value
-        } onCancel: {
-            coordination.cancel()
-            work.cancel()
+        return try await coordination.coordinateReading(at: url) { coordinatedURL in
+            let values = try coordinatedURL.resourceValues(forKeys: [.fileSizeKey])
+            return values.fileSize.map(Int64.init)
         }
     }
 
     nonisolated static func streamingFileSHA256(at url: URL) async throws -> Data {
         let coordination = ImportReadCoordination()
-        let work = Task.detached(priority: .utility) { () throws -> Data in
-            try coordination.coordinateReading(at: url) { coordinatedURL in
-                let handle = try FileHandle(forReadingFrom: coordinatedURL)
-                defer { try? handle.close() }
-                var hasher = SHA256()
-                while true {
-                    try coordination.checkCancellation()
-                    guard let chunk = try handle.read(upToCount: streamChunkSize), !chunk.isEmpty else {
-                        break
-                    }
-                    hasher.update(data: chunk)
+        return try await coordination.coordinateReading(at: url) { coordinatedURL in
+            let handle = try FileHandle(forReadingFrom: coordinatedURL)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                try coordination.checkCancellation()
+                guard let chunk = try handle.read(upToCount: streamChunkSize), !chunk.isEmpty else {
+                    break
                 }
-                return Data(hasher.finalize())
+                hasher.update(data: chunk)
             }
-        }
-        return try await withTaskCancellationHandler {
-            try await work.value
-        } onCancel: {
-            coordination.cancel()
-            work.cancel()
+            return Data(hasher.finalize())
         }
     }
 
     nonisolated static func streamingFilesEqual(at lhs: URL, and rhs: URL) async throws -> Bool {
         let coordination = ImportReadCoordination()
-        let work = Task.detached(priority: .utility) { () throws -> Bool in
-            try coordination.coordinateReading(at: lhs, and: rhs) { coordinatedLHS, coordinatedRHS in
-                let lhsHandle = try FileHandle(forReadingFrom: coordinatedLHS)
-                defer { try? lhsHandle.close() }
-                let rhsHandle = try FileHandle(forReadingFrom: coordinatedRHS)
-                defer { try? rhsHandle.close() }
-                while true {
-                    try coordination.checkCancellation()
-                    let lhsChunk = try readChunk(
-                        from: lhsHandle,
-                        upTo: streamChunkSize,
-                        checkCancellation: coordination.checkCancellation
-                    )
-                    let rhsChunk = try readChunk(
-                        from: rhsHandle,
-                        upTo: streamChunkSize,
-                        checkCancellation: coordination.checkCancellation
-                    )
-                    if lhsChunk != rhsChunk {
-                        return false
-                    }
-                    if lhsChunk.isEmpty {
-                        return true
-                    }
+        return try await coordination.coordinateReading(at: lhs, and: rhs) { coordinatedLHS, coordinatedRHS in
+            let lhsHandle = try FileHandle(forReadingFrom: coordinatedLHS)
+            defer { try? lhsHandle.close() }
+            let rhsHandle = try FileHandle(forReadingFrom: coordinatedRHS)
+            defer { try? rhsHandle.close() }
+            while true {
+                try coordination.checkCancellation()
+                let lhsChunk = try readChunk(
+                    from: lhsHandle,
+                    upTo: streamChunkSize,
+                    checkCancellation: coordination.checkCancellation
+                )
+                let rhsChunk = try readChunk(
+                    from: rhsHandle,
+                    upTo: streamChunkSize,
+                    checkCancellation: coordination.checkCancellation
+                )
+                if lhsChunk != rhsChunk {
+                    return false
+                }
+                if lhsChunk.isEmpty {
+                    return true
                 }
             }
-        }
-        return try await withTaskCancellationHandler {
-            try await work.value
-        } onCancel: {
-            coordination.cancel()
-            work.cancel()
         }
     }
 
@@ -238,11 +250,12 @@ enum ReaderFileImportStorage {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
 
-        let sourceValues = try fileURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let sourceValues = try fileURL.resourceValues(forKeys: [.isDirectoryKey])
         guard let sourceIsDirectory = sourceValues.isDirectory else {
             throw CocoaError(.fileReadUnknown)
         }
-        let sourceFileSize = sourceValues.fileSize.map(Int64.init)
+        var cachedSourceFileSize: Int64?
+        var hasReadSourceFileSize = false
         var sourceDigest: Data?
         var collisionHash: String?
         var collision = 0
@@ -302,16 +315,16 @@ enum ReaderFileImportStorage {
                 return digest == source
             }
 
-            if let sourceFileSize,
+            if !hasReadSourceFileSize {
+                cachedSourceFileSize = try await coordinatedFileSize(at: fileURL)
+                hasReadSourceFileSize = true
+            }
+            if let sourceFileSize = cachedSourceFileSize,
                let destinationFileSize = try await coordinatedFileSize(at: destination),
                sourceFileSize != destinationFileSize {
                 return false
             }
 
-            let source = try await sourceIdentityDigest()
-            let destinationDigest = try await streamingFileSHA256(at: destination)
-            try Task.checkCancellation()
-            guard destinationDigest == source else { return false }
             return try await streamingFilesEqual(at: fileURL, and: destination)
         }
 

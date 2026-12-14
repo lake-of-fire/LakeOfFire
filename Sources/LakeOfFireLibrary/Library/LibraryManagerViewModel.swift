@@ -147,6 +147,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     private var exportOPMLTask: Task<Void, Never>?
     private var reprepareOPMLTask: Task<Void, Never>?
     private var exportOPMLGeneration = 0
+    private var libraryConfigurationRefreshTask: Task<Void, Never>?
+    private var libraryConfigurationRefreshGeneration: UInt64 = 0
     private var opmlExportUIRegistrations = Set<UUID>()
     // Each successful generation has a readiness-checked file and immutable
     // share bytes. Retired files remain available while export UI is mounted.
@@ -235,10 +237,12 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     private func observeRealm() {
         let realmConfiguration = self.realmConfiguration
+        let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
         Task { @RealmBackgroundActor [weak self] in
             guard let self = self else { return }
             let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                for: realmConfiguration
+                for: realmConfiguration,
+                storageAdmission: storageAdmission
             )
 
             // Script contents and their independently edited domain records are
@@ -282,40 +286,86 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: RunLoop.main)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        try await { @RealmBackgroundActor in
-                            let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-                            bgRealm.refresh()
-                            let liveConfigurations = Array(
-                                bgRealm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
-                            ).sorted { lhs, rhs in
-                                if lhs.createdAt != rhs.createdAt {
-                                    return lhs.createdAt < rhs.createdAt
-                                }
-                                return lhs.id.uuidString < rhs.id.uuidString
-                            }
-                            let resolvedConfiguration: LibraryConfiguration?
-                            if liveConfigurations.isEmpty {
-                                resolvedConfiguration = nil
-                            } else if liveConfigurations.count > 1
-                                || LibraryConfiguration.needsMembershipReconciliation(liveConfigurations[0], in: bgRealm) {
-                                resolvedConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
-                                    realmConfiguration: realmConfiguration
-                                )
-                            } else {
-                                resolvedConfiguration = liveConfigurations[0]
-                            }
-                            let frozenLibraryConfiguration = resolvedConfiguration?.freeze()
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
-                                if self.isLibraryPresented {
-                                    self.objectWillChange.send()
-                                }
-                                self.libraryConfiguration = frozenLibraryConfiguration
-                            }
-                        }()
+                        self?.scheduleLibraryConfigurationRefresh(
+                            realmConfiguration: realmConfiguration,
+                            storageAdmission: storageAdmission
+                        )
                     }
                 })
                 .store(in: &cancellables)
+        }
+    }
+
+    @MainActor
+    private func scheduleLibraryConfigurationRefresh(
+        realmConfiguration: Realm.Configuration,
+        storageAdmission: RealmStorageAdmission
+    ) {
+        libraryConfigurationRefreshGeneration &+= 1
+        let generation = libraryConfigurationRefreshGeneration
+        let previousTask = libraryConfigurationRefreshTask
+        libraryConfigurationRefreshTask = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.libraryConfigurationRefreshGeneration == generation else { return }
+            do {
+                let frozenLibraryConfiguration: LibraryConfiguration? = try await { @RealmBackgroundActor in
+                    try Task.checkCancellation()
+                    guard storageAdmission.matchesCurrentStorageIdentity({
+                        RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                    }) else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
+                    let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(
+                        for: realmConfiguration,
+                        storageAdmission: storageAdmission
+                    )
+                    bgRealm.refresh()
+                    try Task.checkCancellation()
+                    let liveConfigurations = Array(
+                        bgRealm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
+                    ).sorted { lhs, rhs in
+                        if lhs.createdAt != rhs.createdAt {
+                            return lhs.createdAt < rhs.createdAt
+                        }
+                        return lhs.id.uuidString < rhs.id.uuidString
+                    }
+                    let resolvedConfiguration: LibraryConfiguration?
+                    if liveConfigurations.isEmpty {
+                        resolvedConfiguration = nil
+                    } else if liveConfigurations.count > 1
+                        || LibraryConfiguration.needsMembershipReconciliation(liveConfigurations[0], in: bgRealm) {
+                        resolvedConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
+                            realmConfiguration: realmConfiguration
+                        )
+                    } else {
+                        resolvedConfiguration = liveConfigurations[0]
+                    }
+                    try Task.checkCancellation()
+                    guard storageAdmission.matchesCurrentStorageIdentity({
+                        RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                    }) else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
+                    return resolvedConfiguration?.freeze()
+                }()
+                guard !Task.isCancelled,
+                      self.libraryConfigurationRefreshGeneration == generation,
+                      storageAdmission.matchesCurrentStorageIdentity({
+                          RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                      }) else { return }
+                if self.isLibraryPresented {
+                    self.objectWillChange.send()
+                }
+                self.libraryConfiguration = frozenLibraryConfiguration
+            } catch is CancellationError {
+                return
+            } catch {
+                debugPrint("Failed to refresh library configuration", error)
+            }
         }
     }
     

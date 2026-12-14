@@ -1775,22 +1775,21 @@ public extension Feed {
         storage: ReaderContentLoader.DiscoveryStorage? = nil
     ) async throws -> Bool {
         let feedID = id
-        let storage = storage ?? ReaderContentLoader.DiscoveryStorage(
-            bookmarkConfiguration: ReaderContentLoader.bookmarkRealmConfiguration,
-            historyConfiguration: ReaderContentLoader.historyRealmConfiguration,
-            feedConfiguration: realmConfiguration
-        )
+        let storage = storage ?? .forFeed(configuration: realmConfiguration)
         return try await { @RealmBackgroundActor in
-            let actor = RealmBackgroundActor.shared
-            let admission = storage.feedAdmission
-            let realm = try await actor.cachedRealm(for: realmConfiguration, storageAdmission: admission)
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                for: realmConfiguration,
+                storageAdmission: storage.feedAdmission
+            )
             await realm.asyncRefresh()
             return try await realm.asyncWritePreservingOwnership {
-                guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                      let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                      !feed.isDeleted,
-                      feed.rssUrl == expectedRSSURL,
-                      FeedRefreshRegistry.shared.isCurrent(refreshLease) else { throw CancellationError() }
+                let feed = try requireOwnedFeed(
+                    in: realm,
+                    feedID: feedID,
+                    storage: storage,
+                    expectedRSSURL: expectedRSSURL,
+                    refreshLease: refreshLease
+                )
                 if let expectedValidators {
                     guard feed.lastFetchedRSSURL == expectedRSSURL,
                           expectedValidators.etag?.isEmpty == false || expectedValidators.lastModifiedAt != nil,
@@ -1822,15 +1821,12 @@ public extension Feed {
         let iconUrl = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
-        let storage = storage ?? ReaderContentLoader.DiscoveryStorage(
-            bookmarkConfiguration: ReaderContentLoader.bookmarkRealmConfiguration,
-            historyConfiguration: ReaderContentLoader.historyRealmConfiguration,
-            feedConfiguration: realmConfiguration
-        )
+        let storage = storage ?? .forFeed(configuration: realmConfiguration)
         try await { @RealmBackgroundActor in
-            let actor = RealmBackgroundActor.shared
-            let admission = storage.feedAdmission
-            let realm = try await actor.cachedRealm(for: realmConfiguration, storageAdmission: admission)
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                for: realmConfiguration,
+                storageAdmission: storage.feedAdmission
+            )
             let batchSize = 128
             var didCommitAnyBatch = false
             var orphanIDs = Set<String>()
@@ -1846,10 +1842,13 @@ public extension Feed {
                     $0.makeEntry(feedID: feedID, iconURL: iconUrl, contentKind: entryContentKind)
                 }
                 await realm.asyncRefresh()
-                guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                      let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                      !feed.isDeleted, feed.rssUrl == expectedRSSURL,
-                      FeedRefreshRegistry.shared.isCurrent(refreshLease) else { throw CancellationError() }
+                try requireOwnedFeed(
+                    in: realm,
+                    feedID: feedID,
+                    storage: storage,
+                    expectedRSSURL: expectedRSSURL,
+                    refreshLease: refreshLease
+                )
                 let changedEntries = try await filterEntriesToPersist(realm: realm, entries: entries)
                 // Remove the verified physical identity, including unchanged
                 // entries that still own a released bookmark/history link.
@@ -1858,11 +1857,14 @@ public extension Feed {
                     await Task.yield()
                     continue
                 }
-                let didCommit = try await realm.asyncWritePreservingOwnership {
-                    guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                          let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                          !feed.isDeleted, feed.rssUrl == expectedRSSURL,
-                          FeedRefreshRegistry.shared.isCurrent(refreshLease) else { return false }
+                try await realm.asyncWritePreservingOwnership {
+                    let feed = try requireOwnedFeed(
+                        in: realm,
+                        feedID: feedID,
+                        storage: storage,
+                        expectedRSSURL: expectedRSSURL,
+                        refreshLease: refreshLease
+                    )
                     if !didCommitAnyBatch { feed.retireFetchMetadata() }
                     for entry in changedEntries {
                         if let existing = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) {
@@ -1872,9 +1874,7 @@ public extension Feed {
                         }
                     }
                     realm.add(changedEntries, update: .modified)
-                    return true
                 }
-                guard didCommit else { throw CancellationError() }
                 didCommitAnyBatch = true
                 if end < snapshots.count {
                     await rssFeedPersistBatchGateForTesting?(end)
@@ -1885,15 +1885,16 @@ public extension Feed {
             // An empty or malformed body also has to retire stale validators.
             if !didCommitAnyBatch {
                 await realm.asyncRefresh()
-                let didCommit = try await realm.asyncWritePreservingOwnership {
-                    guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                          let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                          !feed.isDeleted, feed.rssUrl == expectedRSSURL,
-                          FeedRefreshRegistry.shared.isCurrent(refreshLease) else { return false }
+                try await realm.asyncWritePreservingOwnership {
+                    let feed = try requireOwnedFeed(
+                        in: realm,
+                        feedID: feedID,
+                        storage: storage,
+                        expectedRSSURL: expectedRSSURL,
+                        refreshLease: refreshLease
+                    )
                     feed.retireFetchMetadata()
-                    return true
                 }
-                guard didCommit else { throw CancellationError() }
             }
 
             // Preserve all old entries until the incoming snapshot is complete.
@@ -1901,11 +1902,14 @@ public extension Feed {
             let remaining = Array(orphanIDs)
             for start in stride(from: 0, to: remaining.count, by: batchSize) {
                 let keys = Array(remaining[start..<min(start + batchSize, remaining.count)])
-                let didCommit = try await realm.asyncWritePreservingOwnership {
-                    guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                          let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                          !feed.isDeleted, feed.rssUrl == expectedRSSURL,
-                          FeedRefreshRegistry.shared.isCurrent(refreshLease) else { return false }
+                try await realm.asyncWritePreservingOwnership {
+                    try requireOwnedFeed(
+                        in: realm,
+                        feedID: feedID,
+                        storage: storage,
+                        expectedRSSURL: expectedRSSURL,
+                        refreshLease: refreshLease
+                    )
                     let orphans = realm.objects(FeedEntry.self).where {
                         $0.feedID == feedID && !$0.isDeleted && $0.compoundKey.in(keys)
                     }
@@ -1914,9 +1918,7 @@ public extension Feed {
                         orphan.isDeleted = true
                         try orphan.refreshChangeMetadataThrowing(explicitlyModified: true, at: orphanTimestamp)
                     }
-                    return true
                 }
-                guard didCommit else { throw CancellationError() }
                 await Task.yield()
             }
 
@@ -1949,23 +1951,20 @@ public extension Feed {
         let sourceIconURL = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
-        let storage = storage ?? ReaderContentLoader.DiscoveryStorage(
-            bookmarkConfiguration: ReaderContentLoader.bookmarkRealmConfiguration,
-            historyConfiguration: ReaderContentLoader.historyRealmConfiguration,
-            feedConfiguration: realmConfiguration
-        )
+        let storage = storage ?? .forFeed(configuration: realmConfiguration)
         try await { @RealmBackgroundActor in
-            let actor = RealmBackgroundActor.shared
-            let admission = storage.feedAdmission
-            let realm = try await actor.cachedRealm(for: realmConfiguration, storageAdmission: admission)
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                for: realmConfiguration,
+                storageAdmission: storage.feedAdmission
+            )
             await realm.asyncRefresh()
-            guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                  let initialFeed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                  !initialFeed.isDeleted,
-                  initialFeed.rssUrl == expectedRSSURL,
-                  FeedRefreshRegistry.shared.isCurrent(refreshLease) else {
-                throw CancellationError()
-            }
+            try requireOwnedFeed(
+                in: realm,
+                feedID: feedID,
+                storage: storage,
+                expectedRSSURL: expectedRSSURL,
+                refreshLease: refreshLease
+            )
             let collectionObjects = collections.map { parsedCollection -> FeedEntryCollection in
                 let collection = FeedEntryCollection()
                 collection.feedID = feedID
@@ -2126,61 +2125,56 @@ public extension Feed {
             // Replay the fetched body through the idempotent mirror writer, independently
             // of the entry diff; only changed entries are written to the feed Realm.
             let payloads = feedEntries.map { FeedEntryPayload(entry: $0, containsFullContent: containsFullContent) }
-            let didCommit: Bool
-            do {
-                await realm.asyncRefresh()
-                guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                      let currentFeed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                      !currentFeed.isDeleted,
-                      currentFeed.rssUrl == expectedRSSURL,
-                      FeedRefreshRegistry.shared.isCurrent(refreshLease) else {
-                    throw CancellationError()
+            await realm.asyncRefresh()
+            try requireOwnedFeed(
+                in: realm,
+                feedID: feedID,
+                storage: storage,
+                expectedRSSURL: expectedRSSURL,
+                refreshLease: refreshLease
+            )
+            try await realm.asyncWritePreservingOwnership {
+                let feed = try requireOwnedFeed(
+                    in: realm,
+                    feedID: feedID,
+                    storage: storage,
+                    expectedRSSURL: expectedRSSURL,
+                    refreshLease: refreshLease
+                )
+                feed.retireFetchMetadata()
+                for collection in collectionObjects {
+                    if let existing = realm.object(ofType: FeedEntryCollection.self, forPrimaryKey: collection.compoundKey) {
+                        collection.createdAt = existing.createdAt
+                    }
                 }
-                didCommit = try await realm.asyncWritePreservingOwnership {
-                    guard admission.matchesCurrentStorageIdentity({ actor.realmCacheKey(for: realmConfiguration) }),
-                          let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                          !feed.isDeleted,
-                          feed.rssUrl == expectedRSSURL,
-                          FeedRefreshRegistry.shared.isCurrent(refreshLease) else {
-                        return false
+                realm.add(collectionObjects, update: .modified)
+                if deleteOrphans {
+                    let collectionOrphans = Array(
+                        realm.objects(FeedEntryCollection.self)
+                            .where { !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
+                    )
+                    for orphan in collectionOrphans {
+                        orphan.isDeleted = true
+                        try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
                     }
-                    feed.retireFetchMetadata()
-                    for collection in collectionObjects {
-                        if let existing = realm.object(ofType: FeedEntryCollection.self, forPrimaryKey: collection.compoundKey) {
-                            collection.createdAt = existing.createdAt
-                        }
+                    let orphans = Array(
+                        realm.objects(FeedEntry.self)
+                            .where { !$0.isDeleted && $0.compoundKey.in(existingEntryIDs) && !$0.compoundKey.in(incomingIDs) }
+                    )
+                    for orphan in orphans {
+                        orphan.isDeleted = true
+                        try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
                     }
-                    realm.add(collectionObjects, update: .modified)
-                    if deleteOrphans {
-                        let collectionOrphans = Array(
-                            realm.objects(FeedEntryCollection.self)
-                                .where { !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
-                        )
-                        for orphan in collectionOrphans {
-                            orphan.isDeleted = true
-                            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
-                        }
-                        let orphans = Array(
-                            realm.objects(FeedEntry.self)
-                                .where { !$0.isDeleted && $0.compoundKey.in(existingEntryIDs) && !$0.compoundKey.in(incomingIDs) }
-                        )
-                        for orphan in orphans {
-                            orphan.isDeleted = true
-                            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
-                        }
-                    }
-                    for entry in entriesToPersist {
-                        if let existing = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) {
-                            guard entry.matchesFeedIdentity(existing) else { throw ReaderContentIdentityError.conflictingURL }
-                            entry.createdAt = existing.createdAt
-                            entry.retainedLegacyReaderModeOfferHidden = existing.retainedLegacyReaderModeOfferHidden
-                        }
-                    }
-                    realm.add(entriesToPersist, update: .modified)
-                    return true
                 }
+                for entry in entriesToPersist {
+                    if let existing = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) {
+                        guard entry.matchesFeedIdentity(existing) else { throw ReaderContentIdentityError.conflictingURL }
+                        entry.createdAt = existing.createdAt
+                        entry.retainedLegacyReaderModeOfferHidden = existing.retainedLegacyReaderModeOfferHidden
+                    }
+                }
+                realm.add(entriesToPersist, update: .modified)
             }
-            guard didCommit else { throw CancellationError() }
             for payload in payloads {
                 try await syncRelatedReaderContent(
                     with: payload,
@@ -2198,11 +2192,7 @@ public extension Feed {
         let requestedRSSURL = rssUrl
         let refreshLease = FeedRefreshRegistry.shared.begin(feedID: id)
         defer { FeedRefreshRegistry.shared.end(refreshLease) }
-        let capturedStorage = ReaderContentLoader.DiscoveryStorage(
-            bookmarkConfiguration: ReaderContentLoader.bookmarkRealmConfiguration,
-            historyConfiguration: ReaderContentLoader.historyRealmConfiguration,
-            feedConfiguration: realmConfiguration
-        )
+        let capturedStorage = ReaderContentLoader.DiscoveryStorage.forFeed(configuration: realmConfiguration)
         func checkRequestIsCurrent() throws {
             try Task.checkCancellation()
             try capturedStorage.validate(includeFeed: true)
@@ -2692,6 +2682,35 @@ func applyPayload(_ payload: FeedEntryPayload, to content: any ReaderContentProt
 }
 
 @RealmBackgroundActor
+@discardableResult
+fileprivate func requireOwnedFeed(
+    in realm: Realm,
+    feedID: UUID,
+    storage: ReaderContentLoader.DiscoveryStorage,
+    expectedRSSURL: URL,
+    refreshLease: FeedRefreshLease,
+    validateAllStores: Bool = false
+) throws -> Feed {
+    try Task.checkCancellation()
+    if validateAllStores {
+        try storage.validate(includeFeed: true)
+    } else {
+        guard storage.feedAdmission.matchesCurrentStorageIdentity({
+            RealmBackgroundActor.shared.realmCacheKey(for: storage.feedConfiguration)
+        }) else {
+            throw CancellationError()
+        }
+    }
+    guard FeedRefreshRegistry.shared.isCurrent(refreshLease),
+          let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
+          !feed.isDeleted,
+          feed.rssUrl == expectedRSSURL else {
+        throw CancellationError()
+    }
+    return feed
+}
+
+@RealmBackgroundActor
 fileprivate func syncRelatedReaderContent(
     with payload: FeedEntryPayload,
     sourceRealm: Realm,
@@ -2699,17 +2718,15 @@ fileprivate func syncRelatedReaderContent(
     expectedRSSURL: URL,
     refreshLease: FeedRefreshLease
 ) async throws {
-    func checkOwnership() throws {
-        try Task.checkCancellation()
-        try storage.validate(includeFeed: true)
-        guard FeedRefreshRegistry.shared.isCurrent(refreshLease),
-              let feed = sourceRealm.object(ofType: Feed.self, forPrimaryKey: refreshLease.feedID),
-              !feed.isDeleted,
-              feed.rssUrl == expectedRSSURL
-        else { throw CancellationError() }
-    }
     await sourceRealm.asyncRefresh()
-    try checkOwnership()
+    try requireOwnedFeed(
+        in: sourceRealm,
+        feedID: refreshLease.feedID,
+        storage: storage,
+        expectedRSSURL: expectedRSSURL,
+        refreshLease: refreshLease,
+        validateAllStores: true
+    )
     let mirrors = try await ReaderContentLoader.loadAll(
         url: payload.url,
         skipFeedEntries: true,
@@ -2720,7 +2737,14 @@ fileprivate func syncRelatedReaderContent(
         guard let realm = object.realm else { continue }
         await sourceRealm.asyncRefresh()
         try await realm.asyncWritePreservingOwnership {
-            try checkOwnership()
+            try requireOwnedFeed(
+                in: sourceRealm,
+                feedID: refreshLease.feedID,
+                storage: storage,
+                expectedRSSURL: expectedRSSURL,
+                refreshLease: refreshLease,
+                validateAllStores: true
+            )
             guard !object.isInvalidated, !object.isDeleted,
                   HistoryRecord.canonicalHistoryURL(for: object.url) == HistoryRecord.canonicalHistoryURL(for: payload.url)
             else { return }

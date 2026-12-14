@@ -207,12 +207,50 @@ public enum PasteboardHTMLGenerator {
 
     // MARK: - Inline Rendering
 
+    private struct DelimiterScanKey: Hashable {
+        let char: Character
+        let length: Int
+    }
+
+    private struct InlineScanState {
+        // Earliest start index where scanning to the end of `chars` found no closing run
+        // for a given (delimiter, length) pair; prevents O(N^2) rescans on unclosed runs.
+        var earliestFailedClosingStart: [DelimiterScanKey: Int] = [:]
+        // Lazily computed balanced `[`/`]` and `(`/`)` match maps (O(N) once per line)
+        // to prevent O(N^2) scans on unclosed `[` or `(`.
+        private var bracketMatches: [Int: Int]?
+        private var parenMatches: [Int: Int]?
+
+        mutating func closingBracket(in chars: [Character], for openBracket: Int) -> Int? {
+            if bracketMatches == nil {
+                bracketMatches = PasteboardHTMLGenerator.computeBalancedDelimiterMatches(
+                    in: chars,
+                    open: "[",
+                    close: "]"
+                )
+            }
+            return bracketMatches?[openBracket]
+        }
+
+        mutating func closingParen(in chars: [Character], for openParen: Int) -> Int? {
+            if parenMatches == nil {
+                parenMatches = PasteboardHTMLGenerator.computeBalancedDelimiterMatches(
+                    in: chars,
+                    open: "(",
+                    close: ")"
+                )
+            }
+            return parenMatches?[openParen]
+        }
+    }
+
     private static func renderInline(_ text: String, depth: Int) -> String {
         guard depth < maxInlineDepth else { return escapeHTML(text) }
         var out = ""
         out.reserveCapacity(text.count)
         let chars = Array(text)
         let count = chars.count
+        var scanState = InlineScanState()
         var i = 0
         while i < count {
             let c = chars[i]
@@ -224,8 +262,11 @@ public enum PasteboardHTMLGenerator {
             if c == "`" {
                 var tickCount = 0
                 while i + tickCount < count && chars[i + tickCount] == "`" { tickCount += 1 }
-                if let end = findClosingBackticks(chars, from: i + tickCount, count: tickCount) {
-                    var code = String(chars[(i + tickCount)..<end])
+                let searchStart = i + tickCount
+                let key = DelimiterScanKey(char: "`", length: tickCount)
+                let knownFailed = scanState.earliestFailedClosingStart[key].map { searchStart >= $0 } ?? false
+                if !knownFailed, let end = findClosingBackticks(chars, from: searchStart, count: tickCount) {
+                    var code = String(chars[searchStart..<end])
                     if code.count >= 2 && code.first == " " && code.last == " " && code.contains(where: { $0 != " " }) {
                         code.removeFirst()
                         code.removeLast()
@@ -233,43 +274,45 @@ public enum PasteboardHTMLGenerator {
                     out.append("<code>\(escapeHTML(code))</code>")
                     i = end + tickCount
                     continue
+                } else if !knownFailed {
+                    scanState.earliestFailedClosingStart[key] = searchStart
                 }
                 out.append(String(repeating: "`", count: tickCount))
                 i += tickCount
                 continue
             }
             if c == "!" && i + 1 < count && chars[i + 1] == "[" {
-                if let (alt, url, nextIndex) = parseLink(chars, from: i + 1, allowMailto: false) {
+                if let (alt, url, nextIndex) = parseLink(chars, from: i + 1, allowMailto: false, scanState: &scanState) {
                     out.append("<img src=\"\(escapeAttribute(url))\" alt=\"\(escapeAttribute(alt))\"/>")
                     i = nextIndex
                     continue
                 }
             }
             if c == "[" {
-                if let (label, url, nextIndex) = parseLink(chars, from: i, allowMailto: true) {
+                if let (label, url, nextIndex) = parseLink(chars, from: i, allowMailto: true, scanState: &scanState) {
                     out.append("<a href=\"\(escapeAttribute(url))\">\(renderInline(label, depth: depth + 1))</a>")
                     i = nextIndex
                     continue
                 }
             }
             if c == "*" || c == "_" {
-                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 3) {
+                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 3, scanState: &scanState) {
                     out.append("<strong><em>\(renderInline(inner, depth: depth + 1))</em></strong>")
                     i = nextIndex
                     continue
                 }
-                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 2) {
+                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 2, scanState: &scanState) {
                     out.append("<strong>\(renderInline(inner, depth: depth + 1))</strong>")
                     i = nextIndex
                     continue
                 }
-                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 1) {
+                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: c, length: 1, scanState: &scanState) {
                     out.append("<em>\(renderInline(inner, depth: depth + 1))</em>")
                     i = nextIndex
                     continue
                 }
             } else if c == "~" {
-                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: "~", length: 2) {
+                if let (inner, nextIndex) = matchEmphasisSpan(chars, at: i, char: "~", length: 2, scanState: &scanState) {
                     out.append("<del>\(renderInline(inner, depth: depth + 1))</del>")
                     i = nextIndex
                     continue
@@ -287,17 +330,26 @@ public enum PasteboardHTMLGenerator {
         _ chars: [Character],
         at index: Int,
         char: Character,
-        length: Int
+        length: Int,
+        scanState: inout InlineScanState
     ) -> (inner: String, nextIndex: Int)? {
         guard index + length <= chars.count else { return nil }
         for offset in 0..<length where chars[index + offset] != char {
             return nil
         }
-        guard canOpenEmphasis(chars, at: index, runLength: length, char: char),
-              let end = findClosingRun(chars, from: index + length, char: char, length: length) else {
+        guard canOpenEmphasis(chars, at: index, runLength: length, char: char) else {
             return nil
         }
-        return (String(chars[(index + length)..<end]), end + length)
+        let searchStart = index + length
+        let key = DelimiterScanKey(char: char, length: length)
+        if let failedStart = scanState.earliestFailedClosingStart[key], searchStart >= failedStart {
+            return nil
+        }
+        guard let end = findClosingRun(chars, from: searchStart, char: char, length: length) else {
+            scanState.earliestFailedClosingStart[key] = searchStart
+            return nil
+        }
+        return (String(chars[searchStart..<end]), end + length)
     }
 
     private static func findClosingBackticks(_ chars: [Character], from start: Int, count: Int) -> Int? {
@@ -359,41 +411,45 @@ public enum PasteboardHTMLGenerator {
         return nil
     }
 
-    private static func findBalancedClosingDelimiter(
+    private static func computeBalancedDelimiterMatches(
         in chars: [Character],
-        from openIndex: Int,
         open: Character,
         close: Character
-    ) -> Int? {
+    ) -> [Int: Int] {
+        var stack: [Int] = []
+        var matches: [Int: Int] = [:]
         let total = chars.count
-        var i = openIndex + 1
-        var depth = 1
+        var i = 0
         while i < total {
             if chars[i] == "\\" && i + 1 < total {
                 i += 2
                 continue
             }
             if chars[i] == open {
-                depth += 1
-            } else if chars[i] == close {
-                depth -= 1
-                if depth == 0 { return i }
+                stack.append(i)
+            } else if chars[i] == close, let openIndex = stack.popLast() {
+                matches[openIndex] = i
             }
             i += 1
         }
-        return nil
+        return matches
     }
 
-    private static func parseLink(_ chars: [Character], from openBracket: Int, allowMailto: Bool) -> (String, String, Int)? {
-        guard let closeBracket = findBalancedClosingDelimiter(in: chars, from: openBracket, open: "[", close: "]"),
+    private static func parseLink(
+        _ chars: [Character],
+        from openBracket: Int,
+        allowMailto: Bool,
+        scanState: inout InlineScanState
+    ) -> (String, String, Int)? {
+        guard let closeBracket = scanState.closingBracket(in: chars, for: openBracket),
               closeBracket + 1 < chars.count,
               chars[closeBracket + 1] == "(",
-              let closeParen = findBalancedClosingDelimiter(in: chars, from: closeBracket + 1, open: "(", close: ")") else {
+              let closeParen = scanState.closingParen(in: chars, for: closeBracket + 1) else {
             return nil
         }
-        let label = String(chars[(openBracket + 1)..<closeBracket])
         let rawDestination = String(chars[(closeBracket + 2)..<closeParen])
         guard let url = sanitizedURL(rawDestination, allowMailto: allowMailto) else { return nil }
+        let label = String(chars[(openBracket + 1)..<closeBracket])
         return (label, url, closeParen + 1)
     }
 

@@ -1909,3 +1909,79 @@ test('runNativeSlideCommitWithTelemetry discards deferred page progress when fin
     assert.equal(result.moved, false)
     assert.equal(progressPosts.length, 0, 'deferred page progress must not flush from an unrestored peeked scroll position')
 })
+
+test('beginSilentSnapshotPeek returns positionChanged (not aborted) when atTarget flips false during post-paint rAF while snapshotPeekActive remains true', async () => {
+    const f = fixture()
+    const attrs = new Map()
+    f.doc.body.dataset = {}
+    f.doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
+    f.doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
+    f.doc.body.removeAttribute = name => attrs.delete(name)
+    f.doc.body.offsetHeight = 0
+    f.doc.documentElement = { getBoundingClientRect: () => ({}) }
+    f.doc.getElementById = () => null
+    f.doc.querySelectorAll = () => []
+    f.doc.body.querySelectorAll = () => []
+    f.context.document.documentElement = { classList: { add() {}, remove() {} } }
+    f.context.document.body.getAttribute = () => null
+    f.context.setTimeout = () => 1
+    f.context.clearTimeout = () => {}
+    f.context.requestAnimationFrame = cb => {
+        queueMicrotask(cb)
+        return 1
+    }
+    f.context.collectVisibleSegmentNodesFromRange = () => ({ visibleSegments: [] })
+    f.context.prepareVisibleSegmentsResult = result => result
+    f.context.hydrateVisibleTrackingStatusesForVisibleSegments = () => {}
+
+    let pendingDocRaf = null
+    f.doc.defaultView.Set = Set
+    f.doc.defaultView.getSelection = () => ({ isCollapsed: true })
+    f.doc.defaultView.requestAnimationFrame = cb => {
+        pendingDocRaf = cb
+        return 1
+    }
+    f.doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = () => ({
+        previousTransitionSuppressed: false,
+    })
+
+    let atTarget = true
+    f.reader.view.renderer.getContents = () => [{ doc: f.doc, index: 0 }]
+    f.reader.view.renderer.beginSnapshotPeek = page => {
+        f.reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6, atTarget: () => atTarget }
+    }
+    f.reader.view.renderer.endSnapshotPeek = () => {
+        f.reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+    f.reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        f.reader.view.renderer.snapshotPeekActive = false
+    }
+
+    // 1. Target position drifts during the post-paint rAF wait while snapshotPeekActive is still true.
+    // Must return positionChanged (not aborted) so Swift still invokes endSilentSnapshotPeek().
+    const peekPromise = f.reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(typeof pendingDocRaf, 'function', 'beginSilentSnapshotPeek should await docWin rAF')
+    atTarget = false
+    pendingDocRaf()
+    pendingDocRaf = null
+    const drifted = await peekPromise
+    assert.equal(drifted.ok, false)
+    assert.equal(drifted.reason, 'positionChanged')
+    assert.equal(f.reader.view.renderer.snapshotPeekActive, true)
+
+    await f.reader.endSilentSnapshotPeek()
+    assert.equal(f.reader.view.renderer.snapshotPeekActive, false)
+
+    // 2. When snapshotPeekActive itself becomes false during the rAF wait, reason remains aborted.
+    atTarget = true
+    const abortedPromise = f.reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(typeof pendingDocRaf, 'function')
+    f.reader.view.renderer.snapshotPeekActive = false
+    pendingDocRaf()
+    pendingDocRaf = null
+    const aborted = await abortedPromise
+    assert.equal(aborted.ok, false)
+    assert.equal(aborted.reason, 'aborted')
+})
