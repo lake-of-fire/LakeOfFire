@@ -29,6 +29,9 @@ export const SLIDE_UNDER_SHADE_MAX = 0.35
 export const SLIDE_OUTGOING_LIFT_MAX = 0.125
 export const SLIDE_SPRING_OMEGA = 22.0
 export const SLIDE_SPRING_SETTLE_EPSILON = 0.001
+// Keep committed turns and cancelled drags in sync with EBookSlideGeometry.
+const COMMIT_SPRING_OMEGA = 12.5
+const COMMIT_SPRING_EPSILON = 0.005
 const SLIDE_SPRING_MAX_DURATION_SEC = 0.65
 const FLICK_SAMPLE_WINDOW_MS = 100
 const FLICK_MIN_DT_MS = 8
@@ -133,33 +136,32 @@ export function shouldCommitSlideDrag({ progress, velocity = 0 }) {
     return clamped >= 0.5
 }
 
-function clampedSpringInitialVelocitySec(delta, velocityPerMs) {
+function clampedSpringInitialVelocitySec(delta, velocityPerMs, omega) {
     if (!Number.isFinite(delta) || delta === 0) return 0
     if (velocityPerMs === null || velocityPerMs === undefined || !Number.isFinite(velocityPerMs)) return 0
     const v0 = velocityPerMs * 1000
-    const limit = SLIDE_SPRING_OMEGA * delta
+    const limit = omega * delta
     return delta > 0
         ? Math.max(0, Math.min(limit, v0))
         : Math.max(limit, Math.min(0, v0))
 }
 
-function springDisplacementRemaining(tauSec, absDelta, absV0) {
-    return (absDelta + (SLIDE_SPRING_OMEGA * absDelta - absV0) * tauSec) * Math.exp(-SLIDE_SPRING_OMEGA * tauSec)
-}
-
 export function settleDurationMs(start, end, velocity = 0) {
     const delta = Number.isFinite(start) && Number.isFinite(end) ? end - start : 1
     const absDelta = Math.min(1, Math.abs(delta))
-    if (absDelta <= SLIDE_SPRING_SETTLE_EPSILON) return 0
-    const absV0 = Math.abs(clampedSpringInitialVelocitySec(delta, velocity))
+    const omega = end === 1 ? COMMIT_SPRING_OMEGA : SLIDE_SPRING_OMEGA
+    const epsilon = end === 1 ? COMMIT_SPRING_EPSILON : SLIDE_SPRING_SETTLE_EPSILON
+    if (absDelta <= epsilon) return 0
+    const absV0 = Math.abs(clampedSpringInitialVelocitySec(delta, velocity, omega))
+    const remaining = seconds => (absDelta + (omega * absDelta - absV0) * seconds) * Math.exp(-omega * seconds)
     let lo = 0
     let hi = SLIDE_SPRING_MAX_DURATION_SEC
-    if (springDisplacementRemaining(hi, absDelta, absV0) > SLIDE_SPRING_SETTLE_EPSILON) {
+    if (remaining(hi) > epsilon) {
         return Math.round(hi * 1000)
     }
     for (let i = 0; i < 20; i += 1) {
         const mid = 0.5 * (lo + hi)
-        if (springDisplacementRemaining(mid, absDelta, absV0) > SLIDE_SPRING_SETTLE_EPSILON) {
+        if (remaining(mid) > epsilon) {
             lo = mid
         } else {
             hi = mid
@@ -178,10 +180,8 @@ export function settleProgress(t, start, end, velocity = null, duration = null) 
         : settleDurationMs(start, end, velocity)
     if (durationMs <= 0) return end
     const totalSec = durationMs / 1000
-    const v0 = clampedSpringInitialVelocitySec(delta, velocity)
-    // Match EBookSlideGeometry. Keep the deadline and cancellation curve,
-    // but use more of the available time for visible travel on a commit.
-    const omega = end === 1 ? Math.max(17, v0 / delta) : SLIDE_SPRING_OMEGA
+    const omega = end === 1 ? COMMIT_SPRING_OMEGA : SLIDE_SPRING_OMEGA
+    const v0 = clampedSpringInitialVelocitySec(delta, velocity, omega)
     const coeffB = omega * delta - v0
     const evalRaw = tau => end - (delta + coeffB * tau) * Math.exp(-omega * tau)
     const endRaw = evalRaw(totalSec)

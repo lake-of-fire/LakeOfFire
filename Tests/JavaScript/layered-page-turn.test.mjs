@@ -1198,15 +1198,12 @@ test('synchronous preparation paints frame 0 immediately and caches drag layout 
 })
 
 test('settleProgress is monotonic, continuous across zero velocity, overshoot-free, and matches critically damped spring timing', () => {
-    // A committed turn uses more of its 420ms deadline for visible motion.
-    const fullDuration = settleDurationMs(0, 1, 0)
-    assert.ok(fullDuration >= 415 && fullDuration <= 425, `Expected ~420ms full settle, got ${fullDuration}`)
-    const at99ms = settleProgress(99 / fullDuration, 0, 1, null, fullDuration)
-    const at225ms = settleProgress(225 / fullDuration, 0, 1, null, fullDuration)
-    assert.ok(Math.abs(at99ms - 0.5) < 0.015, `Expected ~0.50 at 99ms, got ${at99ms}`)
-    assert.ok(Math.abs(at225ms - 0.9) < 0.015, `Expected ~0.90 at 225ms, got ${at225ms}`)
-    assert.ok(Math.abs(settleProgress(177 / fullDuration, 1, 0) - 0.1) < 0.015)
-    assert.ok(Math.abs(settleProgress(0.1, 0, 1, 0.025) - 0.5) < 0.015)
+    const fullDuration = settleDurationMs(0, 1)
+    assert.ok(Math.abs(fullDuration - 594) <= 1)
+    assert.ok(Math.abs(settleProgress(134 / fullDuration, 0, 1) - 0.5) < 0.015)
+    assert.ok(Math.abs(settleProgress(307 / fullDuration, 0, 1) - 0.9) < 0.015)
+    assert.ok(Math.abs(settleDurationMs(0.25, 1, 0.004) - 526) <= 1)
+    assert.ok(Math.abs(settleDurationMs(1, 0) - 420) <= 1)
 
     for (const [start, end, velocity] of [
         [0.2, 1, null],
