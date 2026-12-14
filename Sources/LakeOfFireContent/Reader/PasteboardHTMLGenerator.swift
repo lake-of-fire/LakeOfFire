@@ -117,10 +117,12 @@ public enum PasteboardHTMLGenerator {
         for (idx, line) in lines.enumerated() {
             let content: String
             let hasHardBreak: Bool
-            if line.hasSuffix("  ") {
+            let hasNextLine = idx + 1 < lines.count
+            if hasNextLine && line.hasSuffix("  ") {
                 content = String(line.dropLast(2))
                 hasHardBreak = true
-            } else if line.hasSuffix("\\") {
+            } else if hasNextLine && line.hasSuffix("\\")
+                        && !line.reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2) {
                 content = String(line.dropLast())
                 hasHardBreak = true
             } else {
@@ -129,7 +131,7 @@ public enum PasteboardHTMLGenerator {
             }
 
             result.append(renderInline(content, depth: 0))
-            if idx + 1 < lines.count {
+            if hasNextLine {
                 let next = lines[idx + 1]
                 if next.hasPrefix("　") || next.hasPrefix("    ") {
                     result.append("<br/><br/>")
@@ -420,14 +422,12 @@ public enum PasteboardHTMLGenerator {
         }
 
         // Inspect scheme: any `:` appearing before the first `/`, `?`, or `#` denotes a scheme.
-        if let colonIdx = candidate.firstIndex(of: ":") {
-            let beforeColon = candidate[..<colonIdx]
-            let isRelativePathWithColon = beforeColon.contains(where: { $0 == "/" || $0 == "?" || $0 == "#" })
-            if !isRelativePathWithColon {
-                let scheme = beforeColon.lowercased()
-                let isAllowed = scheme == "http" || scheme == "https" || (allowMailto && scheme == "mailto")
-                guard isAllowed else { return nil }
-            }
+        let scalars = candidate.unicodeScalars
+        if let delimiter = scalars.firstIndex(where: { $0 == ":" || $0 == "/" || $0 == "?" || $0 == "#" }),
+           scalars[delimiter] == ":" {
+            let scheme = String(scalars[..<delimiter]).lowercased()
+            let isAllowed = scheme == "http" || scheme == "https" || (allowMailto && scheme == "mailto")
+            guard isAllowed else { return nil }
         }
 
         return candidate
@@ -435,12 +435,18 @@ public enum PasteboardHTMLGenerator {
 
     // MARK: - HTML Escaping
 
-    private static func appendEscapedHTML(_ character: Character, to output: inout String) {
-        switch character {
-        case "&": output.append("&amp;")
-        case "<": output.append("&lt;")
-        case ">": output.append("&gt;")
-        default: output.append(character)
+    private static func appendEscapedHTML(_ character: Character, to output: inout String, attribute: Bool = false) {
+        // HTML delimiters are individual scalars, even when a combining
+        // mark or variation selector belongs to the same Swift Character.
+        for scalar in character.unicodeScalars {
+            switch scalar {
+            case "&": output.append("&amp;")
+            case "<": output.append("&lt;")
+            case ">": output.append("&gt;")
+            case "\"" where attribute: output.append("&quot;")
+            case "'" where attribute: output.append("&#39;")
+            default: output.unicodeScalars.append(scalar)
+            }
         }
     }
 
@@ -457,11 +463,7 @@ public enum PasteboardHTMLGenerator {
         var output = ""
         output.reserveCapacity(string.count)
         for character in string {
-            switch character {
-            case "\"": output.append("&quot;")
-            case "'": output.append("&#39;")
-            default: appendEscapedHTML(character, to: &output)
-            }
+            appendEscapedHTML(character, to: &output, attribute: true)
         }
         return output
     }

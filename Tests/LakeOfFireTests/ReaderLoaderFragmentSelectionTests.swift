@@ -108,6 +108,21 @@ final class ReaderLoaderFragmentSelectionTests: XCTestCase {
         XCTAssertTrue(html.contains("<a href=\"https://en.wikipedia.org/wiki/Kanji_(disambiguation)\">ok-wiki</a>"))
     }
 
+    func testPasteboardPreservesLiteralBackslashesAtLineAndParagraphEnds() {
+        let html = PasteboardHTMLGenerator.generateHTML(from: "one\\\\\ntwo\\\nthree\\\n\nfour\\")
+        XCTAssertEqual(html, "<p>one\\\ntwo<br/>three\\</p>\n<p>four\\</p>\n")
+    }
+
+    func testPasteboardEscapesHTMLDelimitersWithCombiningMarks() {
+        let mark = "\u{0301}"
+        let html = PasteboardHTMLGenerator.generateHTML(
+            from: "<\(mark)&\(mark) ![冠\"\(mark)](https://example.org) [text](custom:\(mark)name)"
+        )
+        XCTAssertTrue(html.contains("&lt;\(mark)&amp;\(mark)"))
+        XCTAssertTrue(html.contains("alt=\"冠&quot;\(mark)\""))
+        XCTAssertFalse(html.contains("<a "))
+    }
+
     func testPasteboardHTMLGeneratorInlineAndBlockEdgeCases() {
         let input = """
         ## Heading Two
