@@ -6233,6 +6233,10 @@ class Reader {
     #snapshotPeekSavedTransitionSuppressed = null;
     #snapshotPeekEndTailPending = false;
     #lastPostedNativeSlideStateKey = null;
+    #lastPostedNativeSlideTrackingState = null;
+    #nativeSlideProgressState = null;
+    #nativeSlideSnapshotReadProofs = new WeakMap();
+    #nextNativeSlideSnapshotReadProof = 0;
     #deferredTrackingStatusRefreshReason = null;
     #deferredNativeSlideStateReadyReason = null;
     #deferredNativeLookupHitTargetRefreshReason = null;
@@ -6495,6 +6499,7 @@ class Reader {
         clearTimeout(this.#navHiddenHarvestRescheduleTimer);
         this.#navHiddenHarvestRescheduleTimer = null;
         const savedPeekState = this.#snapshotPeekSavedState;
+        savedPeekState?.restorePagePaint?.();
         this.#snapshotPeekSavedState = null;
         this.#snapshotPeekSavedTransitionSuppressed = null;
         this.#snapshotPeekEndTailPending = false;
@@ -7268,7 +7273,11 @@ class Reader {
             },
             postMessage: message => {
                 window.webkit.messageHandlers.markSectionAsRead.postMessage(message);
-                window.manabiInvalidateEBookSlideSnapshots?.('markSectionAsRead', true);
+                // The scoped runtime publishes the committed progress separately. The
+                // command can fail or be cancelled before any snapshot pixels change.
+                if (!this.bookReadingRuntime) {
+                    window.manabiInvalidateEBookSlideSnapshots?.('markSectionAsRead', true);
+                }
             },
             isOwnerCurrent: owner => this.#ownsMarkReadOwner(owner),
         });
@@ -10173,7 +10182,7 @@ class Reader {
             this.#nativeSlideThemeBackground(),
         ].join('|');
     }
-    #nativeSlideTrackingSignature() {
+    #nativeSlideTrackingState() {
         const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
         const docBody = primaryDoc?.body ?? null;
         const progress = this.articleReadingProgress ?? primaryDoc?.manabi_articleReadingProgress;
@@ -10182,20 +10191,86 @@ class Reader {
         const trackingEnabledToken = hasServerPrepaint && (trackingEnabledRaw === '' || trackingEnabledRaw === 'true')
             ? 'prepaint'
             : trackingEnabledRaw;
-        const trackingModelVersion = hasServerPrepaint
-            ? String(Number(primaryDoc?.manabi_trackingMutationVersion ?? 0) || 0)
-            : String(Number(primaryDoc?.manabi_trackingModelVersion ?? 0) || 0);
-        return [
+        const trackingModelVersion = Number(hasServerPrepaint
+            ? primaryDoc?.manabi_trackingMutationVersion
+            : primaryDoc?.manabi_trackingModelVersion) || 0;
+        const paintSignature = [
             trackingEnabledToken,
             hasServerPrepaint ? '1' : (primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0'),
             hasServerPrepaint ? '1' : (primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0'),
-            trackingModelVersion,
             String(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0),
-            String(Array.isArray(progress?.readSegmentIdentifiers) ? progress.readSegmentIdentifiers.length : 0),
-            String(Array.isArray(progress?.sentenceIdentifiersRead) ? progress.sentenceIdentifiersRead.length : 0),
             progress?.articleMarkedAsFinished === true ? '1' : '0',
+        ].join('|');
+        const previous = this.#nativeSlideProgressState;
+        const segmentList = progress?.readSegmentIdentifiers;
+        const sentenceList = progress?.sentenceIdentifiersRead;
+        if (!previous || previous.segmentList !== segmentList || previous.sentenceList !== sentenceList) {
+            const segments = new Set(segmentList ?? []);
+            const sentences = new Set(sentenceList ?? []);
+            const sameMembers = (before, after) => {
+                if (before?.size !== after.size) return false;
+                for (const value of after) {
+                    if (!before.has(value)) return false;
+                }
+                return true;
+            };
+            const unchanged = previous
+                && sameMembers(previous.segments, segments) && sameMembers(previous.sentences, sentences);
+            this.#nativeSlideProgressState = {
+                segmentList, sentenceList, segments, sentences,
+                revision: (previous?.revision ?? 0) + (unchanged ? 0 : 1),
+            };
+        }
+        const progressState = this.#nativeSlideProgressState;
+        const signature = [
+            paintSignature,
+            trackingModelVersion,
+            progressState.revision,
             String(progress?.manualSupportRevision ?? ''),
         ].join('|');
+        return { signature, paintSignature, progressState, hasServerPrepaint, trackingModelVersion };
+    }
+    #nativeSlideTrackingSignature() {
+        return this.#nativeSlideTrackingState().signature;
+    }
+    #nativeSlideTrackingReuse(previous, next) {
+        if (!previous || previous.signature === next.signature
+            || previous.doc !== next.doc || previous.layout !== next.layout
+            || previous.paintSignature !== next.paintSignature
+            || MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) return null;
+        let changedEntryIDs = null;
+        if (previous.trackingModelVersion !== next.trackingModelVersion) {
+            const mutation = next.doc?.manabi_lastSnapshotWordMutation;
+            if (!previous.hasServerPrepaint || !next.hasServerPrepaint
+                || next.trackingModelVersion !== previous.trackingModelVersion + 1
+                || mutation?.version !== next.trackingModelVersion
+                || !Array.isArray(mutation.entryIDs) || mutation.entryIDs.length === 0
+                || mutation.entryIDs.length > 128) return null;
+            changedEntryIDs = mutation.entryIDs;
+        }
+        const subjectsUnchanged = (subjects, before, after) => {
+            for (const subject of subjects) {
+                if (before.has(subject) !== after.has(subject)) return false;
+            }
+            return true;
+        };
+        const proofs = this.#nativeSlideSnapshotReadProofs.get(next.doc);
+        if (!proofs) return null;
+        const tokens = [];
+        for (const [token, proof] of proofs) {
+            if (proof.signature !== previous.signature || proof.layout !== next.layout
+                || proof.metadataGeneration !== next.metadataGeneration) continue;
+            if (changedEntryIDs && (!proof.entryIDs || changedEntryIDs.some(id => proof.entryIDs.has(id)))) continue;
+            if (!subjectsUnchanged(proof.segments, previous.progressState.segments, next.progressState.segments)
+                || !subjectsUnchanged(proof.sentences, previous.progressState.sentences, next.progressState.sentences)) continue;
+            proof.signature = next.signature;
+            tokens.push(token);
+        }
+        return tokens.length > 0 ? { from: previous.signature, tokens } : null;
+    }
+    #nativeSlideProofLayout(metrics, presentationSignature, packageURL) {
+        return JSON.stringify([packageURL, metrics?.index, metrics?.pages, metrics?.size, metrics?.scrollProp,
+            metrics?.vertical, metrics?.rtl, presentationSignature]);
     }
     #liveNavigationHiddenState() {
         if (this.navHUD && typeof this.navHUD.hideNavigationDueToScroll === 'boolean') {
@@ -10211,6 +10286,7 @@ class Reader {
     }
     resetNativeSlideStateDedupe() {
         this.#lastPostedNativeSlideStateKey = null;
+        this.#lastPostedNativeSlideTrackingState = null;
     }
     #postNativeSlideStateReady(reason = 'unknown') {
         const bridge = typeof getNativeSlideControllerBridge === 'function'
@@ -10218,7 +10294,7 @@ class Reader {
             : null;
         if (!bridge) return;
         if (this.#closed) {
-            this.#lastPostedNativeSlideStateKey = null;
+            this.resetNativeSlideStateDedupe();
             try { bridge.postMessage({ action: 'stateReady', enabled: false, reason: 'closed' }); } catch (_error) {}
             return;
         }
@@ -10233,7 +10309,7 @@ class Reader {
             && $('#side-bar')?.classList?.contains?.('show') !== true
             && this.bookEndcap?.visible !== true;
         if (!slideEnabled) {
-            this.#lastPostedNativeSlideStateKey = null;
+            this.resetNativeSlideStateDedupe();
             try { bridge.postMessage({ action: 'stateReady', enabled: false, reason }); } catch (_error) {}
             return;
         }
@@ -10256,7 +10332,8 @@ class Reader {
         const packageURL = String(globalThis.manabiLoadEBookURL || '');
         const liveNavHidden = this.#liveNavigationHiddenState();
         const presentationSignature = this.#nativeSlidePresentationSignature();
-        const trackingSignature = this.#nativeSlideTrackingSignature();
+        const trackingState = this.#nativeSlideTrackingState();
+        const trackingSignature = trackingState.signature;
         const themeBackground = this.#nativeSlideThemeBackground();
         const reading = metrics.reading ?? renderer.pageTurnDirection;
         const hasPrevSection = metrics.hasPrevSection === true;
@@ -10285,6 +10362,14 @@ class Reader {
             return;
         }
         this.#lastPostedNativeSlideStateKey = stateKey;
+        const publication = {
+            ...trackingState,
+            doc: primaryDoc,
+            metadataGeneration: primaryDoc?.manabiSegmentMetadataGeneration ?? 0,
+            layout: this.#nativeSlideProofLayout(metrics, presentationSignature, packageURL),
+        };
+        const trackingReuse = this.#nativeSlideTrackingReuse(this.#lastPostedNativeSlideTrackingState, publication);
+        this.#lastPostedNativeSlideTrackingState = publication;
         try {
             bridge.postMessage({
                 action: 'stateReady',
@@ -10297,6 +10382,7 @@ class Reader {
                 liveNavHidden,
                 presentationSignature,
                 trackingSignature,
+                ...(trackingReuse ? { trackingReuse } : {}),
                 themeBackground,
                 reading,
                 hasPrevSection,
@@ -10420,6 +10506,7 @@ class Reader {
         ++this.#snapshotPeekGeneration;
         this.#snapshotPeekEndTailPending = false;
         const renderer = this.view?.renderer ?? null;
+        this.#snapshotPeekSavedState?.restorePagePaint?.();
         this.#snapshotPeekSavedState = null;
         // Intentionally preserve `#snapshotPeekSavedTransitionSuppressed` and
         // `mnb-snapshot-peek-no-transition` until the committing `relocate`
@@ -10456,28 +10543,21 @@ class Reader {
             this.#flushDeferredSnapshotPeekWork();
         }
     }
-    #isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult) {
-        const progress = this.articleReadingProgress;
-        if (!progress) return false;
-        const readSegList = progress.readSegmentIdentifiers;
-        const readSentList = progress.sentenceIdentifiersRead;
-        const hasReadSegs = Array.isArray(readSegList) && readSegList.length > 0;
-        const hasReadSents = Array.isArray(readSentList) && readSentList.length > 0;
-        if (!hasReadSegs && !hasReadSents) return false;
+    *#snapshotReadSubjects(doc, visibleSegmentsResult) {
         const visibleSegments = visibleSegmentsResult?.visibleSegments;
-        if (!Array.isArray(visibleSegments) || visibleSegments.length === 0) return false;
-        const readSegmentIdentifiers = new Set(hasReadSegs ? readSegList : []);
-        const readSentenceIdentifiers = new Set(hasReadSents ? readSentList : []);
+        if (!Array.isArray(visibleSegments) || visibleSegments.length === 0) return;
         const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
         const bootstrap = existingBootstrap && existingBootstrap.renderabilityOnly !== true
             ? existingBootstrap
             : segmentMetadataBootstrap(doc);
-        let visibleCount = 0;
         for (const item of visibleSegments) {
-            const segmentIdentifier = item?.segmentIdentifier;
+            // The prepaint fast path measures geometry without decoding
+            // metadata. Resolve its runtime node through the actual sidecar.
+            const meta = item?.segmentMetadata
+                ?? bootstrap?.byID?.get?.(item?.node?.id)
+                ?? bootstrap?.byID?.get?.(item?.segmentIdentifier) ?? null;
+            const segmentIdentifier = item?.segmentIdentifier ?? meta?.sid;
             if (typeof segmentIdentifier !== 'string' || segmentIdentifier.length === 0) continue;
-            visibleCount += 1;
-            const meta = bootstrap?.byID?.get?.(segmentIdentifier) ?? item?.segmentMetadata ?? null;
             const aliases = Array.isArray(item?.segmentIdentifierAliases) && item.segmentIdentifierAliases.length > 0
                 ? [...item.segmentIdentifierAliases]
                 : [segmentIdentifier];
@@ -10487,14 +10567,98 @@ class Reader {
             if (typeof meta?.i === 'string' && meta.i.length > 0 && !aliases.includes(meta.i)) {
                 aliases.push(meta.i);
             }
-            const isRead = visibleMarkReadSegmentIsRead(segmentIdentifier, {
-                ...item,
+            yield {
+                segmentIdentifier,
+                snapshotSidecarMetadata: meta,
+                snapshotDOMSentenceIdentifier: item.sentenceIdentifier,
                 segmentIdentifierAliases: aliases,
                 sentenceIdentifier: meta?.sentenceID ?? item?.sentenceIdentifier,
-            }, readSegmentIdentifiers, readSentenceIdentifiers);
-            if (!isRead) return false;
+            };
+        }
+    }
+    #isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult) {
+        const { segments: readSegmentIdentifiers, sentences: readSentenceIdentifiers } =
+            this.#nativeSlideTrackingState().progressState;
+        if (readSegmentIdentifiers.size === 0 && readSentenceIdentifiers.size === 0) return false;
+        let visibleCount = 0;
+        for (const item of this.#snapshotReadSubjects(doc, visibleSegmentsResult)) {
+            visibleCount += 1;
+            if (!visibleMarkReadSegmentIsRead(item.segmentIdentifier, item, readSegmentIdentifiers, readSentenceIdentifiers)) return false;
         }
         return visibleCount > 0;
+    }
+    #snapshotWindowCoversPage(doc, result) {
+        if (result?.segmentCandidateSource !== 'ordered-document-window'
+            || !result.visibleSegments?.length || result.missingIdentifierCount > 0
+            || result.seedWindowUnknownProbeCount > 0) return false;
+        // A float or positioned block can bring a later run back on screen.
+        // Ask WebKit for the two excluded ranges, without enumerating their
+        // words or treating a binary search hit as evidence of completeness.
+        try {
+            const nodes = orderedSegmentNodesForDocument(doc).nodes;
+            const start = result.seedWindowStart;
+            const end = result.seedWindowEnd;
+            if (!Number.isInteger(start) || !Number.isInteger(end)
+                || start < 0 || start > end || end >= nodes.length) return false;
+            const bounds = viewportBoundsForReaderDocument(doc).visibleBounds;
+            if (!bounds) return false;
+            const outside = (first, last) => {
+                const range = doc.createRange();
+                range.setStartBefore(nodes[first]);
+                range.setEndAfter(nodes[last]);
+                const rect = range.getBoundingClientRect();
+                return rectHasPositiveFiniteSize(rect) && !rectIntersectsBounds(rect, bounds);
+            };
+            return (start === 0 || outside(0, start - 1))
+                && (end === nodes.length - 1 || outside(end + 1, nodes.length - 1));
+        } catch {
+            return false;
+        }
+    }
+    #rememberNativeSlideSnapshotReadState(doc, page, visibleSegmentsResult) {
+        const renderer = this.view?.renderer;
+        const metrics = renderer?.settledSlideMetricsSnapshot;
+        if (!metrics || getPrimaryRendererContent(renderer)?.doc !== doc
+            || !Number.isInteger(page) || page < 1 || page > metrics.pages - 2
+            || visibleSegmentsResult.visibleSegments.length > 2048) return null;
+        const segments = new Set();
+        const sentences = new Set();
+        let entryIDs = new Set();
+        let visibleCount = 0;
+        for (const item of this.#snapshotReadSubjects(doc, visibleSegmentsResult)) {
+            if (!item.snapshotSidecarMetadata) return null;
+            visibleCount += 1;
+            segments.add(item.segmentIdentifier);
+            for (const alias of item.segmentIdentifierAliases) segments.add(alias);
+            if (item.sentenceIdentifier) sentences.add(item.sentenceIdentifier);
+            if (item.snapshotDOMSentenceIdentifier) sentences.add(item.snapshotDOMSentenceIdentifier);
+            const { j, n } = item.snapshotSidecarMetadata;
+            const lexicalIDs = Array.isArray(j) && j.length === 0 && Array.isArray(n) ? n : j;
+            if (!Array.isArray(lexicalIDs) || !lexicalIDs.every(Number.isSafeInteger)) {
+                entryIDs = null;
+            } else if (entryIDs) {
+                for (const id of lexicalIDs) entryIDs.add(id);
+            }
+        }
+        if (visibleCount === 0 || visibleCount !== visibleSegmentsResult.visibleSegments.length) return null;
+        const token = ++this.#nextNativeSlideSnapshotReadProof;
+        const layout = this.#nativeSlideProofLayout(
+            metrics, this.#nativeSlidePresentationSignature(), String(globalThis.manabiLoadEBookURL || '')
+        );
+        let proofs = this.#nativeSlideSnapshotReadProofs.get(doc);
+        if (!proofs) {
+            proofs = new Map();
+            this.#nativeSlideSnapshotReadProofs.set(doc, proofs);
+        }
+        proofs.set(token, {
+            signature: this.#nativeSlideTrackingSignature(), layout, segments, sentences, entryIDs,
+            metadataGeneration: doc.manabiSegmentMetadataGeneration ?? 0,
+        });
+        // Keep at most two native lookahead windows. Losing evidence makes an entry stale.
+        if (proofs.size > 24) {
+            proofs.delete(proofs.keys().next().value);
+        }
+        return token;
     }
     async beginSilentSnapshotPeek({ page, simulatedNavHidden, allowDuringCovering = false, liveSlideJumpSeq = null } = {}) {
         const renderer = this.view?.renderer ?? null;
@@ -10553,6 +10717,11 @@ class Reader {
                 savedParentHydrationRequestSignature: doc.__manabiLastVisibleStatusHydrationRequestSignature,
             };
         }
+        const previous = this.#snapshotPeekSavedState;
+        if (previous?.restorePagePaint) {
+            previous.restorePagePaint();
+            previous.restorePagePaint = null;
+        }
         const peek = renderer.beginSnapshotPeek(page, { allowDuringCovering, liveSlideJumpSeq });
         if (!peek?.ok) {
             clearStalePeekSuppressionIfIdle(doc);
@@ -10563,8 +10732,18 @@ class Reader {
         if (!this.#snapshotPeekSavedState && pendingSavedState) {
             this.#snapshotPeekSavedState = pendingSavedState;
         }
+        // WebKit may defer a programmatic scroll. Do not use the outgoing
+        // page's geometry to paint or identify the requested destination.
+        if (peek.atTarget?.() === false) {
+            await this.#waitForAnimationFrames(1);
+            if (this.#closed || generation !== this.#snapshotPeekGeneration
+                || this.view?.renderer !== renderer || !peek.atTarget()) {
+                return { ok: false, reason: 'positionChanged' };
+            }
+        }
         let navBarNeedsOuterFrameFlush = false;
         let peekPageIsRead = false;
+        let nativeSlideReadProofToken = null;
         let traceCanSkip = false;
         let traceDidHydrate = false;
         const traceNowMs = () => (typeof performance !== 'undefined' && typeof performance?.now === 'function' ? performance.now() : Date.now());
@@ -10594,59 +10773,58 @@ class Reader {
                 && body.dataset?.mnbShowFamiliar === 'false';
             traceCanSkip = canSkipSnapshotPeekHydration;
             const targetNavHidden = Boolean(simulatedNavHidden);
-            // Align body.__manabiNavigationHiddenDueToScroll with targetNavHidden before
-            // synchronous hydration so newly painted segments on the peeked page are styled
-            // directly at targetNavHidden without needing an extra full-chapter style pass.
-            body.__manabiNavigationHiddenDueToScroll = targetNavHidden;
-            const navHiddenUnchanged = this.#snapshotPeekSavedState?.lastAppliedNavHidden === targetNavHidden;
-            let refresh = null;
-            if (!navHiddenUnchanged) {
-                refresh = doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
-                    targetNavHidden,
-                    {
-                        source: 'snapshot-peek',
-                        suppressTransition: true,
-                    }
+            const saved = this.#snapshotPeekSavedState;
+            const navHiddenUnchanged = saved.lastAppliedNavHidden === targetNavHidden;
+            const localPaint = doc.defaultView?.manabi_applySnapshotNavigationPaint;
+            const useLocalPaint = !allowDuringCovering && liveSlideJumpSeq === null
+                && !saved.didModifyNavPaint && saved.liveNavHidden !== targetNavHidden
+                && typeof localPaint === 'function';
+            // Hydrate at the real visibility so retained words are still valid
+            // when a speculative capture ends. Live jumps keep their final paint.
+            body.__manabiNavigationHiddenDueToScroll = useLocalPaint ? saved.liveNavHidden : targetNavHidden;
+            const refreshChapterPaint = () => {
+                body.__manabiNavigationHiddenDueToScroll = targetNavHidden;
+                saved.didModifyNavPaint = true;
+                return doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                    targetNavHidden, { source: 'snapshot-peek', suppressTransition: true }
                 );
-                if (this.#snapshotPeekSavedState) {
-                    this.#snapshotPeekSavedState.didModifyNavPaint = true;
-                }
-            }
+            };
+            let refresh = !useLocalPaint && !navHiddenUnchanged ? refreshChapterPaint() : null;
             let peekVisible = null;
-            if (!canSkipSnapshotPeekHydration) {
+            const recordCoverage = !allowDuringCovering && liveSlideJumpSeq === null
+                && typeof localPaint === 'function';
+            const progressForPeek = this.articleReadingProgress;
+            const hasAnyChapterReadProgress = Boolean(
+                (Array.isArray(progressForPeek?.readSegmentIdentifiers) && progressForPeek.readSegmentIdentifiers.length > 0)
+                || (Array.isArray(progressForPeek?.sentenceIdentifiersRead) && progressForPeek.sentenceIdentifiersRead.length > 0)
+            );
+            if (!canSkipSnapshotPeekHydration || recordCoverage || hasAnyChapterReadProgress) {
+                // Bypass the live page's visiblePageSegmentSnapshot on every peek.
                 peekVisible = this.#collectVisiblePageSegmentGeometry(doc, null, 'snapshot-peek', {
                     includeClientRects: false,
-                    includeSegmentMetadata: true,
+                    includeSegmentMetadata: !canSkipSnapshotPeekHydration,
                     useOrderedDocumentWindow: true,
                 });
-                if ((peekVisible?.visibleSegments?.length ?? 0) > 0) {
+                if (!canSkipSnapshotPeekHydration && (peekVisible?.visibleSegments?.length ?? 0) > 0) {
                     hydrateVisibleTrackingStatusesForVisibleSegments(doc, peekVisible, 'snapshot-peek', {
                         synchronous: true,
-                        // Non-subscribed chapters only show tracking highlights on Page 1; never
-                        // bleed adjacent hydration across the Page 1 <-> Page 2 boundary.
-                        adjacentSegmentCount: isSubscribed ? 90 : 0,
+                        adjacentSegmentCount: 0,
                         allowPartialTrackedWords: true,
                         retainHiddenEbookStatusClasses: true,
                     });
                     traceDidHydrate = true;
                 }
             }
-            const progressForPeek = this.articleReadingProgress;
-            const hasAnyChapterReadProgress = Boolean(
-                (Array.isArray(progressForPeek?.readSegmentIdentifiers) && progressForPeek.readSegmentIdentifiers.length > 0)
-                || (Array.isArray(progressForPeek?.sentenceIdentifiersRead) && progressForPeek.sentenceIdentifiersRead.length > 0)
-            );
-            if (hasAnyChapterReadProgress) {
-                if (!peekVisible) {
-                    peekVisible = this.#collectVisiblePageSegmentGeometry(doc, null, 'snapshot-peek-read-marker', {
-                        includeClientRects: false,
-                        includeSegmentMetadata: false,
-                        useOrderedDocumentWindow: true,
-                    });
+            const coversPage = !allowDuringCovering && this.#snapshotWindowCoversPage(doc, peekVisible);
+            if (useLocalPaint) {
+                if (coversPage) {
+                    saved.restorePagePaint = localPaint(peekVisible.visibleSegments, targetNavHidden);
                 }
-                peekPageIsRead = this.#isPeekVisibleSegmentsMarkedRead(doc, peekVisible);
-            } else {
-                peekPageIsRead = false;
+                if (!saved.restorePagePaint) refresh = refreshChapterPaint();
+            }
+            peekPageIsRead = hasAnyChapterReadProgress && this.#isPeekVisibleSegmentsMarkedRead(doc, peekVisible);
+            if (coversPage) {
+                nativeSlideReadProofToken = this.#rememberNativeSlideSnapshotReadState(doc, peek.page, peekVisible);
             }
             if (document.body?.setAttribute) {
                 const currentReadMarkerAttr = document.body.getAttribute?.('data-page-read-marker-read') === 'true';
@@ -10684,7 +10862,7 @@ class Reader {
                 }
             }
             if (this.#snapshotPeekSavedState) {
-                this.#snapshotPeekSavedState.lastAppliedNavHidden = targetNavHidden;
+                saved.lastAppliedNavHidden = saved.restorePagePaint ? saved.liveNavHidden : targetNavHidden;
             }
             if (
                 this.#snapshotPeekSavedTransitionSuppressed === null
@@ -10701,7 +10879,9 @@ class Reader {
             }
             void doc.documentElement?.getBoundingClientRect?.();
             void body.offsetHeight;
-        } catch (_error) {}
+        } catch (_error) {
+            return { ok: false, reason: 'snapshotPaintFailed' };
+        }
         const docWin = doc.defaultView;
         const waitForDocFrame = () => (
             typeof docWin?.requestAnimationFrame === 'function'
@@ -10732,6 +10912,7 @@ class Reader {
             || this.#snapshotPeekGeneration !== generation
             || this.view?.renderer !== renderer
             || renderer.snapshotPeekActive !== true
+            || peek.atTarget?.() === false
         ) {
             return { ok: false, reason: 'aborted' };
         }
@@ -10740,6 +10921,7 @@ class Reader {
             page: peek.page,
             totalPages: peek.totalPages,
             pageIsRead: peekPageIsRead,
+            nativeSlideReadProofToken,
             traceCanSkip,
             traceDidHydrate,
             traceNavSync: navBarNeedsOuterFrameFlush,
@@ -10748,6 +10930,7 @@ class Reader {
         };
     }
     #restoreSnapshotPeekDomState(saved, { refreshNavPaint = true } = {}) {
+        saved?.restorePagePaint?.();
         const didModifyNavPaint = saved?.didModifyNavPaint === true;
         const didModifyNavBar = saved?.didModifyNavBar === true;
         if (saved?.body) {

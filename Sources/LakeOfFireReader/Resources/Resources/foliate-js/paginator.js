@@ -65,6 +65,7 @@ const MANABI_ENABLE_PAGINATOR_DIAGNOSTICS = false;
 const MANABI_MAX_SLIDE_PREVIEW_ELEMENTS = 20_000;
 // Optional visual preparation must not hold a page turn behind a stalled asset.
 const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 1200;
+const MANABI_CHAPTER_PREPARATION_TIMEOUT_MS = 1200;
 // WebKit does not reliably fire iframe 'error' when a custom URL scheme fails.
 // Allow generous headroom for cold uncached Japanese chapter processing (esp. in Debug).
 const MANABI_VIEW_LOAD_TIMEOUT_MS = 60000;
@@ -2219,6 +2220,7 @@ export class Paginator extends HTMLElement {
     #slidePrewarmAbort = null
     #currentSlideTopTranslateX = 0
     #pendingNativeSlideTurns = new Map()
+    #chapterLoad = null
     #snapshotPeekActive = false
     #nativeChainedCommitActive = false
     #snapshotPeekSaved = null
@@ -3058,23 +3060,23 @@ export class Paginator extends HTMLElement {
         }
         return entry.fulfilled ? entry : null
     }
-    async #loadOwnedSectionReference(index, operation, navigationOwner = null) {
+    async #loadOwnedSectionReference(section, navigationOwner = null, signal = null) {
         let ownsReference = false
         const release = () => {
             if (!ownsReference) return false
             ownsReference = false
-            this.sections[index]?.unload?.()
+            section.unload?.()
             return true
         }
-        const cleanupLateValue = () => {
-            this.sections[index]?.unload?.()
+        const cleanupLateValue = src => {
+            if (src) section.unload?.()
         }
         const src = await this.#waitForNavigationBoundary(
             navigationOwner,
-            operation,
+            () => signal?.aborted ? null : section.load(),
             { cleanupLateValue }
         )
-        ownsReference = true
+        ownsReference = Boolean(src)
         return {
             src,
             release,
@@ -6423,7 +6425,8 @@ export class Paginator extends HTMLElement {
         index,
         anchor,
         localPage,
-        select
+        select,
+        chapterTurn = null,
     }, navigationOwner = null) {
         this.clearLiveSlideJumpTarget()
         if (this.#snapshotPeekActive) {
@@ -6497,11 +6500,12 @@ export class Paginator extends HTMLElement {
                     }
                     let loadedReference = null
                     try {
-                        loadedReference = await this.#loadOwnedSectionReference(
-                            index,
-                            () => this.sections[index].load(),
-                            navigationOwner
-                        )
+                        const section = this.sections[index]
+                        if (chapterTurn) {
+                            loadedReference = await this.#claimChapterLoad(chapterTurn, index, section)
+                            this.#requireNavigationCurrent(navigationOwner, lifecycleGeneration)
+                        }
+                        loadedReference ??= await this.#loadOwnedSectionReference(section, navigationOwner)
                         await this.#display({
                             index,
                             src: loadedReference.src,
@@ -7282,11 +7286,16 @@ export class Paginator extends HTMLElement {
             let attemptedMovement = scrollDecision?.attemptedMovement === true
             if (shouldGo && Number.isInteger(beforeAdjacentIndex)) {
                 attemptedMovement = true
+                const slidePreview = options.slidePreview
+                const chapterTurn = slidePreview === this.#slidePreview && Number.isSafeInteger(slidePreview?.nativeSeq)
+                    ? { seq: slidePreview.nativeSeq, sectionIndex: beforeIndex, direction: dir }
+                    : null
                 await this.#waitForNavigationBoundary(
                     null,
                     () => this.#goTo({
                         index: beforeAdjacentIndex,
                         anchor: prev ? () => 1 : () => 0,
+                        chapterTurn,
                     }),
                     { lifecycleGeneration }
                 )
@@ -7586,7 +7595,8 @@ export class Paginator extends HTMLElement {
         this.#snapshotPeekActive = true
         if (this.#container.style) this.#container.style.scrollBehavior = 'auto'
         const negativeScroll = metrics.rtl && metrics.scrollProp === 'scrollLeft'
-        this.#container[metrics.scrollProp] = metrics.size * (negativeScroll ? -normalizedTarget : normalizedTarget)
+        const targetOffset = metrics.size * (negativeScroll ? -normalizedTarget : normalizedTarget)
+        this.#container[metrics.scrollProp] = targetOffset
         const orthoProp = metrics.scrollProp === 'scrollLeft' ? 'scrollTop' : 'scrollLeft'
         if (this.#container[orthoProp] !== 0) this.#container[orthoProp] = 0
         if (this.#header?.style) {
@@ -7595,7 +7605,11 @@ export class Paginator extends HTMLElement {
         if (liveSlideJumpSeq !== null) {
             this.setLiveSlideJumpTarget(liveSlideJumpSeq, normalizedTarget)
         }
-        return { ok: true, page: normalizedTarget, totalPages: metrics.pages, doc: this.#view.document }
+        const saved = this.#snapshotPeekSaved
+        const atTarget = () => this.#snapshotPeekSaved === saved
+            && this.#view?.document === metrics.doc
+            && Math.abs(this.#container?.[metrics.scrollProp] - targetOffset) <= 1
+        return { ok: true, page: normalizedTarget, totalPages: metrics.pages, doc: this.#view.document, atTarget }
     }
     endSnapshotPeek({ keepSuppressedUntilCleared = false, skipScrollRestore = false } = {}) {
         if (!skipScrollRestore) {
@@ -7765,6 +7779,79 @@ export class Paginator extends HTMLElement {
             }
         }
     }
+    prepareNativeChapterTurn({ seq, sectionIndex, direction } = {}) {
+        if (!Number.isSafeInteger(seq) || seq >= 0 || !Number.isInteger(sectionIndex)
+            || sectionIndex !== this.#index || (direction !== -1 && direction !== 1)
+            || !MANABI_ENABLE_SIMPLIFIED_SECTION_LOADING || !this.#nativeSlideBridge()
+            || !this.#slideController || this.#destroyed || this.scrolled || this.#isLoading
+            || this.navigationInFlight || this.#nativeChainedCommitActive || this.#snapshotPeekActive
+            || this.#slidePreview || this.bookEndcap?.visible) return false
+
+        const doc = this.#view?.document
+        const metrics = this.#settledSlideMetrics
+        const index = this.#adjacentIndex(direction)
+        if (!doc || !metrics || metrics.doc !== doc || metrics.index !== sectionIndex || index == null
+            || !metrics.scrollProp || Math.abs(Math.abs(this.#container[metrics.scrollProp]) - metrics.start) >= 1
+            || (direction < 0 ? metrics.page > 1 : metrics.page < metrics.pages - 2)) return false
+
+        return this.#prepareChapterLoad({ seq, sectionIndex, direction, index })
+    }
+    cancelNativeChapterTurn(seq) {
+        return Number.isSafeInteger(seq) && seq < 0 && this.#cancelChapterLoad(seq)
+    }
+    #prepareChapterLoad({ seq, sectionIndex, direction, index }) {
+        const doc = this.#view.document
+        const section = this.sections[index]
+        const existing = this.#chapterLoad
+        if (existing) {
+            if (manabiPerfNow() >= existing.expiresAt) this.#cancelChapterLoad(existing.seq)
+            else return existing.seq === seq && existing.doc === doc && existing.sectionIndex === sectionIndex
+                && existing.direction === direction && existing.index === index && existing.section === section
+        }
+
+        const abort = new AbortController()
+        const cancelled = new Promise(resolve => abort.signal.addEventListener('abort', () => resolve(null), { once: true }))
+        const reference = this.#loadOwnedSectionReference(section, null, abort.signal).catch(() => null)
+        const preparation = {
+            seq, sectionIndex, direction, index, section, doc, abort, cancelled, reference,
+            expiresAt: manabiPerfNow() + MANABI_CHAPTER_PREPARATION_TIMEOUT_MS,
+            timer: setTimeout(() => {
+                if (this.#chapterLoad === preparation) this.#cancelChapterLoad(seq)
+            }, MANABI_CHAPTER_PREPARATION_TIMEOUT_MS),
+        }
+        this.#chapterLoad = preparation
+        return true
+    }
+    #cancelChapterLoad(seq = this.#chapterLoad?.seq) {
+        const preparation = this.#chapterLoad
+        if (!preparation || preparation.seq !== seq) return false
+        this.#chapterLoad = null
+        clearTimeout(preparation.timer)
+        preparation.abort.abort()
+        void preparation.reference.then(reference => reference?.release()).catch(() => undefined)
+        return true
+    }
+    async #claimChapterLoad({ seq, sectionIndex, direction }, index, section) {
+        const preparation = this.#chapterLoad
+        if (!preparation || preparation.seq !== seq) return null
+        if (preparation.sectionIndex !== sectionIndex || preparation.direction !== direction
+            || preparation.index !== index || preparation.section !== section || preparation.doc !== this.#view?.document
+            || manabiPerfNow() >= preparation.expiresAt) {
+            this.#cancelChapterLoad(seq)
+            return null
+        }
+        // A stalled acquisition gives way to ordinary navigation at expiry.
+        // Only the pending owner can release a late section reference.
+        const reference = await Promise.race([preparation.reference, preparation.cancelled])
+        if (this.#chapterLoad !== preparation) return null
+        if (manabiPerfNow() >= preparation.expiresAt) {
+            this.#cancelChapterLoad(seq)
+            return null
+        }
+        this.#chapterLoad = null
+        clearTimeout(preparation.timer)
+        return reference?.src ? reference : null
+    }
     async commitNativeChainedTurn({ sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection', seq = null } = {}) {
         const normalizedDir = direction < 0 ? -1 : 1
         this.clearDeferredSlideSwipe({ suppressActivePointer: false })
@@ -7840,6 +7927,7 @@ export class Paginator extends HTMLElement {
                         () => this.#goTo({
                             index: adjacentIndex,
                             anchor: normalizedDir < 0 ? () => 1 : () => 0,
+                            chapterTurn: { seq, sectionIndex, direction },
                         }),
                         { lifecycleGeneration }
                     )
@@ -7925,6 +8013,7 @@ export class Paginator extends HTMLElement {
             return { ok: false, committed: true, moved: false, error: error?.message ?? String(error), ...buildSnapshotFields() }
         } finally {
             this.#nativeChainedCommitActive = false
+            if (kind === 'crossChapter') this.cancelNativeChapterTurn(seq)
         }
     }
     #buildNativeSlideTurn({ preview, sequence, direction, activeIndex, currentPage = null, beforeMetrics = null, page, pages, kind, current, cleanup, commitTurn, bridge, meta }) {
@@ -8003,6 +8092,14 @@ export class Paginator extends HTMLElement {
             awaitNativeFinish: async ({ commit, velocity, fromTouch, force = false, options, onCommitStart = null }) => {
                 finishOptions = options ?? {}
                 commitStartHandler = typeof onCommitStart === 'function' ? onCommitStart : null
+                if (commit && kind === 'crossChapter' && current() && MANABI_ENABLE_SIMPLIFIED_SECTION_LOADING) {
+                    const index = this.#adjacentIndex(direction)
+                    if (index != null) {
+                        // Acquire the section during the native settle. The foreground
+                        // transaction still owns iframe creation, layout and relocation.
+                        this.#prepareChapterLoad({ seq: sequence, sectionIndex: activeIndex, direction, index })
+                    }
+                }
                 if (!fromTouch || force) {
                     bridge.postMessage({
                         action: 'finish',
@@ -8229,6 +8326,7 @@ export class Paginator extends HTMLElement {
         this.#drainPreviewMutations(preview)
     }
     cancelPageTurn(keepSurface = false) {
+        this.#cancelChapterLoad()
         this.#cancelSlidePreviewPrewarm()
         const sequence = ++this.#slideSequence
         const preview = this.#slidePreview
@@ -8467,6 +8565,7 @@ export class Paginator extends HTMLElement {
             reusableCache = cached
         }
 
+        this.#cancelChapterLoad()
         this.#cancelSlidePreviewPrewarm()
         if (reusableCache) this.#slideCache = null
         const sequence = ++this.#slideSequence
@@ -8478,6 +8577,7 @@ export class Paginator extends HTMLElement {
         const commitTurn = options => this.#turnPage(direction, undefined, {
             ...options, navigationSource: options?.navigationSource ?? 'paginator.slide',
             slidePreviewCommit: true,
+            slidePreview: preview,
         })
         this.dispatchEvent(new Event('pageturnpreviewstart'))
         if (!current()) {
@@ -8600,6 +8700,7 @@ export class Paginator extends HTMLElement {
         const commitTurn = options => this.#turnPage(direction, undefined, {
             ...options, navigationSource: options?.navigationSource ?? 'paginator.slide',
             slidePreviewCommit: true,
+            slidePreview: preview,
         })
         const fallback = (isCurrent = current, cleanUp = cleanup) => {
             this.#top.style.removeProperty('transform')

@@ -67,6 +67,7 @@ function loadReaderForHarvest() {
         Array,
         Boolean,
         Promise,
+        MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS: false,
         __manabiVisibleStatusHydrationActiveCount: 0,
         manabiLoadEBookURL: 'ebook://ebook/load/icloud/Books/test.epub',
         document: {
@@ -90,6 +91,11 @@ function loadReaderForHarvest() {
         NavigationHUD: class { refreshAuxiliaryLayout() {} },
         normalizeArticleReadingProgress: v => ({ readSegmentIdentifiers: [], sentenceIdentifiersRead: [], ...v }),
         visibleMarkReadSegmentIsRead,
+        orderedSegmentNodesForDocument: () => ({ nodes: [{}] }),
+        viewportBoundsForReaderDocument: () => ({ visibleBounds: { left: 0, top: 0, right: 390, bottom: 844 } }),
+        rectHasPositiveFiniteSize: rect => rect.width > 0 && rect.height > 0,
+        rectIntersectsBounds: (rect, bounds) => rect.left < bounds.right && rect.right > bounds.left
+            && rect.top < bounds.bottom && rect.bottom > bounds.top,
         segmentMetadataBootstrap: () => null,
         applyStoredChromeInsets() {},
         presentNativeMarkReadPending() {},
@@ -1661,6 +1667,69 @@ test('beginSilentSnapshotPeek applies nav-paint suppression before hydration and
     await reader.endSilentSnapshotPeek()
 })
 
+test('speculative paint follows each actual page, restores on interruption and declines stale offsets', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const events = []
+    const renderer = reader.view.renderer
+    let current = 0
+    let atTarget = true
+    Object.assign(doc.body, {
+        getAttribute: () => 'true',
+        setAttribute() {},
+        removeAttribute() {},
+    })
+    context.requestAnimationFrame = fn => fn()
+    context.setTimeout = () => 0
+    context.clearTimeout = () => {}
+    context.collectVisibleSegmentNodesFromRange = () => ({
+        visibleSegments: [{ node: { id: current }, segmentIdentifier: String(current) }],
+        segmentCandidateSource: 'ordered-document-window',
+        seedWindowStart: 0,
+        seedWindowEnd: 0,
+    })
+    context.prepareVisibleSegmentsResult = result => result
+    context.hydrateVisibleTrackingStatusesForVisibleSegments = (_doc, _result, _reason, opts) => {
+        events.push(['hydrate', current, opts.adjacentSegmentCount, doc.body.__manabiNavigationHiddenDueToScroll])
+    }
+    doc.defaultView.manabi_applySnapshotNavigationPaint = ([{ node }], hidden) => {
+        events.push(['local', node.id, hidden])
+        return () => events.push(['restored', node.id])
+    }
+    doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = () => events.push(['chapter'])
+    renderer.beginSnapshotPeek = page => {
+        renderer.snapshotPeekActive = true
+        current = page
+        return { ok: true, page, totalPages: 6, atTarget: () => atTarget }
+    }
+    renderer.endSnapshotPeek = () => { renderer.snapshotPeekActive = false }
+    for (const page of [3, 4]) {
+        assert.equal((await reader.beginSilentSnapshotPeek({ page, simulatedNavHidden: true })).ok, true)
+    }
+    renderer.snapshotPeekActive = false
+    reader.handleRendererSnapshotPeekEnd()
+    assert.deepEqual(events, [
+        ['hydrate', 3, 0, false], ['local', 3, true], ['restored', 3],
+        ['hydrate', 4, 0, false], ['local', 4, true], ['restored', 4],
+    ])
+    // An out-of-order float can be visible beyond the ordered search window.
+    context.orderedSegmentNodesForDocument = () => ({ nodes: [{}, {}] })
+    doc.createRange = () => ({
+        setStartBefore() {},
+        setEndAfter() {},
+        getBoundingClientRect: () => ({ left: 10, right: 30, top: 15, bottom: 35, width: 20, height: 20 }),
+    })
+    const overlapping = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(overlapping.nativeSlideReadProofToken, null)
+    assert.deepEqual(events.at(-1), ['chapter'])
+    await reader.endSilentSnapshotPeek()
+    const eventCount = events.length
+    atTarget = false
+    const stale = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(stale.reason, 'positionChanged')
+    await reader.endSilentSnapshotPeek()
+    assert.equal(events.length, eventCount)
+})
+
 test('superseded native slide turns preserve newer live-jump peek state and cleanup flushes deferred peek work', async () => {
     const { reader, doc, context, posted } = loadReaderForHarvest()
     const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')
@@ -1947,8 +2016,8 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
 })
 
-test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenceID despite renderabilityOnly bootstrap', async () => {
-    const { reader, doc, context } = loadReaderForHarvest()
+test('peek snapshots preserve disjoint pages across read aliases and attributed tracking changes', async () => {
+    const { reader, doc, context, posted } = loadReaderForHarvest()
     const docAttrs = new Map([['data-mnb-subscription-is-active', 'true']])
     doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
     doc.manabi_trackingMutationVersion = 0
@@ -1982,9 +2051,10 @@ test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenc
     }
 
     const sidecarByID = new Map([
-        ['dom-1', { i: 'dom-1', sid: 'stable-seg-1', sentenceID: 'sent-1' }],
-        ['dom-2', { i: 'dom-2', sid: 'stable-seg-2', sentenceID: 'sent-2' }],
-        ['dom-3', { i: 'dom-3', sid: 'stable-seg-3', sentenceID: 'sent-3' }],
+        ['dom-1', { i: 'dom-1', sid: 'stable-seg-1', sentenceID: 'sent-1', j: [100] }],
+        ['dom-2', { i: 'dom-2', sid: 'stable-seg-2', sentenceID: 'sent-2', j: [102] }],
+        ['dom-3', { i: 'dom-3', sid: 'stable-seg-3', sentenceID: 'sent-2', j: [103] }],
+        ['dom-4', { i: 'dom-4', sid: 'stable-seg-4', sentenceID: 'sent-4', j: [104] }],
     ])
     context.segmentMetadataBootstrap = () => ({ byID: sidecarByID })
 
@@ -1995,11 +2065,15 @@ test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenc
         sentenceIdentifiersRead: ['sent-2'],
     }
     context.collectVisibleSegmentNodesFromRange = () => ({
-        visibleSegments: activePeekPage === 1
-            ? [{ segmentIdentifier: 'dom-1', segmentIdentifierAliases: ['dom-1'], sentenceIdentifier: null }]
-            : activePeekPage === 2
-            ? [{ segmentIdentifier: 'dom-2', segmentIdentifierAliases: ['dom-2'], sentenceIdentifier: null }]
-            : [{ segmentIdentifier: 'dom-3', segmentIdentifierAliases: ['dom-3'], sentenceIdentifier: null }],
+        visibleSegments: [{
+            node: { id: `dom-${activePeekPage}` },
+            segmentIdentifier: null,
+            segmentIdentifierAliases: [],
+            sentenceIdentifier: null,
+        }],
+        segmentCandidateSource: 'ordered-document-window',
+        seedWindowStart: 0,
+        seedWindowEnd: 0,
         segmentMetadataBootstrap: { byID: new Map(), renderabilityOnly: true },
     })
     context.prepareVisibleSegmentsResult = result => result
@@ -2012,11 +2086,14 @@ test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenc
         reader.view.renderer.snapshotPeekActive = false
         return { ok: true, restored: true }
     }
+    reader.notifyNativeSlideStateReady('didDisplay')
+    const initialSignature = posted.at(-1).trackingSignature
 
     // Page 1 matches via durable sid from sidecar despite renderabilityOnly stub.
     const sidPeek = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
     assert.equal(sidPeek.ok, true)
     assert.equal(sidPeek.traceCanSkip, true)
+    assert.ok(Number.isSafeInteger(sidPeek.nativeSlideReadProofToken))
     assert.equal(sidPeek.pageIsRead, true)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
 
@@ -2026,8 +2103,10 @@ test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenc
     assert.equal(sentencePeek.pageIsRead, true)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
 
-    // Page 3 is unread.
-    const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    // The same sentence identifier can appear on both sides of a page boundary.
+    const sharedSentencePeek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: true })
+    assert.equal(sharedSentencePeek.pageIsRead, true)
+    const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 4, simulatedNavHidden: true })
     assert.equal(unreadPeek.ok, true)
     assert.equal(unreadPeek.pageIsRead, false)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
@@ -2035,4 +2114,33 @@ test('beginSilentSnapshotPeek fast path resolves durable sid and sidecar sentenc
     await reader.endSilentSnapshotPeek()
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
+
+    // Equal counts can describe different read subjects. Both pages containing the
+    // old sentence become stale while the page with the stable segment remains exact.
+    reader.articleReadingProgress = {
+        readSegmentIdentifiers: ['stable-seg-1'],
+        sentenceIdentifiersRead: ['sent-4'],
+    }
+    reader.notifyNativeSlideStateReady('progress-applied')
+    const progressReady = posted.at(-1)
+    assert.notEqual(progressReady.trackingSignature, initialSignature)
+    assert.equal(progressReady.trackingReuse.from, initialSignature)
+    assert.deepEqual(Array.from(progressReady.trackingReuse.tokens), [sidPeek.nativeSlideReadProofToken])
+
+    // A precise off-page JMDict change can carry that image forward again.
+    doc.manabi_trackingMutationVersion = 1
+    doc.manabi_lastSnapshotWordMutation = { version: 1, entryIDs: [102] }
+    reader.notifyNativeSlideStateReady('trackedWordsUpdated')
+    const wordReady = posted.at(-1)
+    assert.equal(wordReady.trackingReuse.from, progressReady.trackingSignature)
+    assert.deepEqual(Array.from(wordReady.trackingReuse.tokens), [sidPeek.nativeSlideReadProofToken])
+
+    doc.manabi_trackingMutationVersion = 2
+    doc.manabi_lastSnapshotWordMutation = { version: 2, entryIDs: [100] }
+    reader.notifyNativeSlideStateReady('trackedWordsUpdated')
+    assert.equal(posted.at(-1).trackingReuse, undefined)
+
+    doc.manabi_visibleTrackingPaintVersion++
+    reader.notifyNativeSlideStateReady('visibleStatusHydrated')
+    assert.equal(posted.at(-1).trackingReuse, undefined)
 })

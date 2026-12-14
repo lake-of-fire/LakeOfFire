@@ -1224,6 +1224,151 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertEqual(page.evaluate('paginator.getAttribute("page-turn")'), 'instant')
         self.assertEqual(page.evaluate('paginatorRoots.get(paginator).querySelectorAll("iframe").length'), 1)
 
+    def hold_native_chapter_load(self, page):
+        page.evaluate("""() => {
+            const section = paginator.sections[1];
+            const load = section.load.bind(section);
+            const unload = section.unload.bind(section);
+            window.chapterTurn = {loads: 0, unloads: 0, goTos: 0, loaded: false, finish: null};
+            section.load = async () => {
+                chapterTurn.loads++;
+                if (chapterTurn.loads === 1) await new Promise((resolve, reject) => {
+                    chapterTurn.release = resolve;
+                    chapterTurn.fail = () => reject(new Error('Prepared chapter failed'));
+                });
+                const src = await load();
+                chapterTurn.loaded = true;
+                return src;
+            };
+            section.unload = () => { chapterTurn.unloads++; return unload(); };
+            paginator.addEventListener('goTo', () => chapterTurn.goTos++);
+            window.webkit.messageHandlers.ebookSlideController = {
+                postMessage(message) {
+                    if (message.action === 'finish') chapterTurn.finish = message;
+                },
+            };
+            setEbookViewerPageTurnStyle('slide');
+        }""")
+
+    def test_native_cross_chapter_settle_loads_one_section_until_commit_or_cancellation(self):
+        for commit in (True, False):
+            with self.subTest(commit=commit):
+                page = self.open_reader()
+                self.hold_native_chapter_load(page)
+                page.evaluate('chapterTurn.pending = paginator.next(); void 0')
+                wait_for_reader(page, 'chapterTurn.finish?.commit === true && !!chapterTurn.release')
+                self.assertEqual(page.evaluate("""() => ({
+                    loads: chapterTurn.loads,
+                    goTos: chapterTurn.goTos,
+                    index: paginator.displayedIndex,
+                    source: paginator.getContents()[0].doc === originalDocument,
+                    frames: paginatorRoots.get(paginator).querySelectorAll('iframe').length,
+                })"""), {'loads': 1, 'goTos': 0, 'index': 0, 'source': True, 'frames': 1})
+                if commit:
+                    page.evaluate('chapterTurn.release()')
+                    wait_for_reader(page, 'chapterTurn.loaded')
+                result = page.evaluate("""async commit => {
+                    const receipt = await window.manabiCompleteNativeSlideTurn(chapterTurn.finish.seq, commit);
+                    const moved = await chapterTurn.pending;
+                    return { moved: !!moved, receipt: receipt.moved, display: paginator.displayedIndex,
+                        commits, loads: chapterTurn.loads, goTos: chapterTurn.goTos };
+                }""", commit)
+                self.assertEqual(result, {
+                    'moved': commit, 'receipt': commit, 'display': int(commit),
+                    'commits': [1] if commit else [], 'loads': 1, 'goTos': int(commit),
+                })
+                if commit:
+                    self.assertEqual(page.evaluate('chapterTurn.unloads'), 0)
+                else:
+                    self.assertEqual(page.evaluate('chapterTurn.unloads'), 0)
+                    page.evaluate('chapterTurn.release()')
+                    wait_for_reader(page, 'chapterTurn.loaded && chapterTurn.unloads === 1')
+                    self.assertEqual(page.evaluate('paginator.displayedIndex'), 0)
+
+    def test_native_cross_chapter_preview_falls_back_if_preparation_fails_or_stalls(self):
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled):
+                page = self.open_reader()
+                self.hold_native_chapter_load(page)
+                page.evaluate('chapterTurn.pending = paginator.next(); void 0')
+                wait_for_reader(page, 'chapterTurn.finish?.commit === true && !!chapterTurn.release')
+                self.assertGreater(page.evaluate('chapterTurn.finish.seq'), 0)
+                page.evaluate("""() => {
+                    chapterTurn.receipt = window.manabiCompleteNativeSlideTurn(chapterTurn.finish.seq, true);
+                }""")
+                wait_for_reader(page, 'chapterTurn.goTos === 1')
+                self.assertEqual(page.evaluate('[chapterTurn.loads, paginator.displayedIndex]'), [1, 0])
+                if not stalled:
+                    page.evaluate('chapterTurn.fail()')
+                result = page.evaluate("""async () => {
+                    const receipt = await chapterTurn.receipt;
+                    return [receipt.moved, !!(await chapterTurn.pending), chapterTurn.loads,
+                        chapterTurn.goTos, commits, paginator.displayedIndex];
+                }""")
+                self.assertEqual(result, [True, True, 2, 1, [1], 1])
+                if stalled:
+                    page.evaluate('chapterTurn.release()')
+                    wait_for_reader(page, 'chapterTurn.unloads === 1')
+                self.assertEqual(page.evaluate('paginator.displayedIndex'), 1)
+
+    def test_native_chained_cross_chapter_commit_claims_matching_pending_load(self):
+        page = self.open_reader()
+        self.hold_native_chapter_load(page)
+        admission = page.evaluate("""async () => {
+            const request = {seq: -31, sectionIndex: 0, direction: 1};
+            const preview = await paginator.preparePageTurn(1);
+            const busy = paginator.prepareNativeChapterTurn(request);
+            preview.cancel();
+            return [busy,
+                paginator.prepareNativeChapterTurn({...request, sectionIndex: 1}),
+                paginator.prepareNativeChapterTurn({...request, seq: 31}),
+                paginator.prepareNativeChapterTurn(request),
+                paginator.prepareNativeChapterTurn(request),
+                paginator.prepareNativeChapterTurn({...request, seq: -32}),
+                paginator.cancelNativeChapterTurn(-32)];
+        }""")
+        self.assertEqual(admission, [False, False, False, True, True, False, False])
+        wait_for_reader(page, '!!chapterTurn.release')
+        self.assertEqual(page.evaluate('[chapterTurn.loads, chapterTurn.goTos, paginator.displayedIndex]'), [1, 0, 0])
+        page.evaluate("""() => {
+            chapterTurn.pending = window.manabiCommitNativeChainedTurn({seq: -31, sectionIndex: 0, direction: 1, kind: 'crossChapter'});
+        }""")
+        wait_for_reader(page, 'chapterTurn.goTos === 1')
+        self.assertEqual(page.evaluate('[chapterTurn.loads, paginator.displayedIndex]'), [1, 0])
+        page.evaluate('chapterTurn.release()')
+        receipt = page.evaluate('chapterTurn.pending')
+        self.assertTrue(receipt['moved'])
+        self.assertEqual(receipt['sectionIndex'], 1)
+        self.assertEqual(page.evaluate('[chapterTurn.loads, chapterTurn.unloads, commits]'), [1, 0, [1]])
+
+    def test_native_chained_cross_chapter_recovers_after_failed_or_abandoned_preparation(self):
+        for mode in ('failed', 'cancelled', 'expired', 'styleChange', 'stalledInFlight', 'directNavigation'):
+            with self.subTest(mode=mode):
+                page = self.open_reader()
+                self.hold_native_chapter_load(page)
+                self.assertTrue(page.evaluate('paginator.prepareNativeChapterTurn({seq: -41, sectionIndex: 0, direction: 1})'))
+                wait_for_reader(page, '!!chapterTurn.release')
+                if mode == 'failed':
+                    page.evaluate('chapterTurn.fail()')
+                elif mode == 'cancelled':
+                    self.assertTrue(page.evaluate('paginator.cancelNativeChapterTurn(-41)'))
+                elif mode == 'styleChange':
+                    page.evaluate('setEbookViewerPageTurnStyle("instant"); setEbookViewerPageTurnStyle("slide")')
+                if mode in ('cancelled', 'expired', 'styleChange'):
+                    page.evaluate('chapterTurn.release()')
+                    wait_for_reader(page, 'chapterTurn.loaded && chapterTurn.unloads === 1')
+                self.assertEqual(page.evaluate('[chapterTurn.loads, chapterTurn.goTos, paginator.displayedIndex]'), [1, 0, 0])
+                if mode == 'directNavigation':
+                    self.assertTrue(page.evaluate('paginator.goTo({index: 1, anchor: 0})'))
+                else:
+                    receipt = page.evaluate("window.manabiCommitNativeChainedTurn({seq: -41, sectionIndex: 0, direction: 1, kind: 'crossChapter'})")
+                    self.assertTrue(receipt['moved'])
+                    self.assertEqual(receipt['sectionIndex'], 1)
+                if mode in ('stalledInFlight', 'directNavigation'):
+                    page.evaluate('chapterTurn.release()')
+                    wait_for_reader(page, 'chapterTurn.unloads === 1')
+                self.assertEqual(page.evaluate('[chapterTurn.loads, chapterTurn.goTos, commits, paginator.displayedIndex]'), [2, 1, [1], 1])
+
     def test_cross_chapter_commit_failure_cleans_up_spinner_sheet(self):
         page = self.open_reader()
         result = page.evaluate("""async () => {
