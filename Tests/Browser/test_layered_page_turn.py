@@ -1607,8 +1607,29 @@ class LayeredPageTurnTests(unittest.TestCase):
             self.assertEqual(page.evaluate('cap.visible'), visible)
             self.assertFalse(page.evaluate('!!sheet.style.transform || !!cap.element.style.transform'))
             if direction == 1:
-                page.evaluate('paginator.next()')
-                self.assertTrue(page.evaluate('cap.visible'))
+                page.evaluate("""() => {
+                    sheet.setAttribute('data-native-slide', '')
+                    document.documentElement.style.setProperty('--mnb-reader-stage-top-inset', '16px')
+                    window.doc = paginator.getContents()[0].doc
+                    window.sign = paginator.pageTurnDirection === 'rtl' ? 1 : -1
+                    window.drag = (type, offset) => {
+                        const frame = doc.defaultView.frameElement.getBoundingClientRect()
+                        doc.body.dispatchEvent(new doc.defaultView.PointerEvent(type, {
+                            pointerId:1, pointerType:'touch', isPrimary:true, button:0,
+                            clientX:195 + sign * (offset - 120) - frame.left, clientY:120,
+                            bubbles:true, cancelable:true
+                        }))
+                    }
+                    drag('pointerdown', 0)
+                    drag('pointermove', 70)
+                }""")
+                wait_for_reader(page, 'cap.element.hasAttribute("data-preview")')
+                self.assertLessEqual(page.evaluate('sheet.getBoundingClientRect().top + parseFloat(getComputedStyle(sheet, "::before").top)'), 0.5)
+                for offset in (125, 240):
+                    page.evaluate("x => drag('pointermove', x)", offset)
+                    self.assertAlmostEqual(page.evaluate('sign * paginator.currentSlideTopTranslateX'), offset, delta=2)
+                page.evaluate("drag('pointerup', 250)")
+                wait_for_reader(page, 'cap.visible && !paginator.pageTurnPreviewActive')
                 self.assertEqual(page.evaluate('getComputedStyle(cap.heading).fontWeight'), '500')
             else:
                 page.evaluate("""() => {

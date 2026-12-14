@@ -111,6 +111,17 @@
 .manabi-endcap-card {
     visibility: visible !important;
     z-index: 5;
+}
+#reader-stage:has(> .manabi-endcap-card) {
+    overflow: visible;
+}
+.manabi-endcap-card::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: -1;
+    inset: calc(0px - var(--mnb-ebook-top-gutter-height, 28px) - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px))
+        0 calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
     background: var(--theme-background-color, Canvas);
     box-shadow: 0 0 16px rgb(0 0 0 / 20%);
 }

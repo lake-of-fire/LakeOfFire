@@ -8500,6 +8500,9 @@ export class Paginator extends HTMLElement {
         const reading = this.pageTurnDirection
         const shade = element.ownerDocument.createElement('div')
         shade.className = 'manabi-endcap-shade'
+        // Transfer pending motion from the inner sheet to its ancestor.
+        this.#top.style.removeProperty('transform')
+        this.#top.style.removeProperty('z-index')
         const originalTransform = publication.style.transform
         preview.abort.signal.addEventListener('abort', () => {
             publication.style.transform = originalTransform
@@ -8519,7 +8522,8 @@ export class Paginator extends HTMLElement {
             if (!current() || this.bookEndcap !== endcap || endcap.visible !== (direction < 0)) return false
             const pose = slideGeometry(progress, direction, reading, width)
             const forward = direction > 0
-            publication.style.transform = `translate3d(${forward ? pose.currentX : pose.neighborX}px,0,0)`
+            this.#currentSlideTopTranslateX = forward ? pose.currentX : pose.neighborX
+            publication.style.transform = `translate3d(${this.#currentSlideTopTranslateX}px,0,0)`
             element.style.transform = `translate3d(${forward ? pose.neighborX : pose.currentX}px,0,0)`
             shade.style.opacity = String(forward ? pose.neighborShade : pose.currentShade)
             return true

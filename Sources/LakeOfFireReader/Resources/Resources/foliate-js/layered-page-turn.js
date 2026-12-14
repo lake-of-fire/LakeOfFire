@@ -775,7 +775,7 @@ export class LayeredPageTurnController {
                 this.direction = direction
                 this.progress = targetProgress
                 const prepMeta = { isTouch, deferredTouchFlick, progress: this.progress }
-            if (!allowBookEndcap) prepMeta.allowBookEndcap = false
+                if (!allowBookEndcap) prepMeta.allowBookEndcap = false
                 const retryTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
                 if (retryTurn) {
                     this.prepared = retryTurn
