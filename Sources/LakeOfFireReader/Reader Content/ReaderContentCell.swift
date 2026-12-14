@@ -116,6 +116,126 @@ private func usableReaderContentSourceIconURL(_ url: URL?) -> URL? {
     return url
 }
 
+private let openedHistoryURLCacheQueue = DispatchQueue(label: "OpenedHistoryURLCacheQueue")
+
+/// Shared unfiltered `HistoryRecord` observer projecting canonical opened URLs.
+/// Replaces per-cell filtered Realm observers so scrolling lists share one
+/// Realm subscription with downstream per-URL coalescing and account-switch
+/// resubscription.
+@MainActor
+final class OpenedHistoryURLCache {
+    static let shared = OpenedHistoryURLCache()
+
+    private enum SnapshotState: Equatable {
+        case loading(cacheKey: String)
+        case loaded(cacheKey: String, canonicalURLs: Set<String>)
+    }
+
+    private let subject = CurrentValueSubject<SnapshotState?, Never>(nil)
+    @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
+    private var activeRealmCacheKey: String?
+    private var observationTask: Task<Void, Never>?
+
+    init() { }
+
+    func ensureObservingCurrentConfiguration() {
+        let configuration = ReaderContentLoader.historyRealmConfiguration
+        let cacheKey = RealmBackgroundActor.shared.realmCacheKey(for: configuration)
+        guard activeRealmCacheKey != cacheKey || observationTask == nil else { return }
+        activeRealmCacheKey = cacheKey
+        subject.send(.loading(cacheKey: cacheKey))
+        observationTask?.cancel()
+        let cancelPrevious = Task { @RealmBackgroundActor [weak self] in
+            self?.cancellables.removeAll()
+        }
+        observationTask = Task { @RealmBackgroundActor [weak self] in
+            _ = await cancelPrevious.value
+            guard let self, !Task.isCancelled else { return }
+            do {
+                let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
+                let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                    for: configuration,
+                    storageAdmission: admission
+                )
+                try Task.checkCancellation()
+                self.cancellables.removeAll()
+                realm.objects(HistoryRecord.self)
+                    .collectionPublisher
+                    .subscribe(on: openedHistoryURLCacheQueue)
+                    .dropFirst()
+                    .map { @Sendable _ in }
+                    .debounceLeadingTrailing(for: .seconds(0.15), scheduler: openedHistoryURLCacheQueue)
+                    .receive(on: openedHistoryURLCacheQueue)
+                    .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                        Task { @RealmBackgroundActor [weak self] in
+                            guard let self else { return }
+                            guard admission.matchesCurrentStorageIdentity({
+                                RealmBackgroundActor.shared.realmCacheKey(for: configuration)
+                            }),
+                            RealmBackgroundActor.shared.realmCacheKey(
+                                for: ReaderContentLoader.historyRealmConfiguration
+                            ) == cacheKey else {
+                                await MainActor.run { [weak self] in
+                                    self?.ensureObservingCurrentConfiguration()
+                                }
+                                return
+                            }
+                            let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                                for: configuration,
+                                storageAdmission: admission
+                            )
+                            await self.refresh(from: realm, expectedCacheKey: cacheKey)
+                        }
+                    })
+                    .store(in: &self.cancellables)
+                await self.refresh(from: realm, expectedCacheKey: cacheKey)
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.activeRealmCacheKey == cacheKey else { return }
+                    self.activeRealmCacheKey = nil
+                    self.observationTask = nil
+                }
+                debugPrint("Failed to observe opened history URLs", error)
+            }
+        }
+    }
+
+    @RealmBackgroundActor
+    private func refresh(from realm: Realm, expectedCacheKey: String) async {
+        realm.refresh()
+        var canonicalURLs = Set<String>()
+        for record in realm.objects(HistoryRecord.self).where({ !$0.isDeleted }) {
+            canonicalURLs.insert(HistoryRecord.canonicalHistoryURL(for: record.url).absoluteString)
+        }
+        let snapshot = canonicalURLs
+        await MainActor.run { [weak self] in
+            guard let self, self.activeRealmCacheKey == expectedCacheKey else { return }
+            let next: SnapshotState = .loaded(cacheKey: expectedCacheKey, canonicalURLs: snapshot)
+            guard self.subject.value != next else { return }
+            self.subject.send(next)
+        }
+    }
+
+    func historyStatePublisher(for itemURL: URL) -> AnyPublisher<ReaderContentCellHistoryState, Never> {
+        ensureObservingCurrentConfiguration()
+        let canonicalKey = HistoryRecord.canonicalHistoryURL(for: itemURL).absoluteString
+        return subject
+            .map { state -> ReaderContentCellHistoryState in
+                guard let state else { return .loading }
+                switch state {
+                case .loading:
+                    return .loading
+                case let .loaded(_, canonicalURLs):
+                    return canonicalURLs.contains(canonicalKey) ? .read : .unread
+                }
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+}
+
 @MainActor
 class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiable>: ObservableObject {
     @Published var forceShowBookmark = false
@@ -144,51 +264,26 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
         self.imageURLLoader = imageURLLoader
     }
 
-    func observeHistory(for itemURL: URL) async throws {
+    func observeHistory(
+        for itemURL: URL,
+        cache: OpenedHistoryURLCache = .shared
+    ) async throws {
         try Task.checkCancellation()
         if historyState != .loading {
             historyState = .loading
         }
 
-        let historyRealm = try await Realm.open(
-            configuration: ReaderContentLoader.historyRealmConfiguration
-        )
-        try Task.checkCancellation()
-        let historyRecords = HistoryRecord.openedRecords(
-            matching: itemURL,
-            in: historyRealm
-        )
-
-        let historyStatePublisher = historyRecords
-            .collectionPublisher(keyPaths: ["isDeleted", "url"])
-            .map { records in
-                records.isEmpty
-                    ? ReaderContentCellHistoryState.unread
-                    : ReaderContentCellHistoryState.read
+        let historyStatePublisher = cache.historyStatePublisher(for: itemURL)
+        let historyStates = AsyncStream<ReaderContentCellHistoryState> { continuation in
+            let cancellable = historyStatePublisher.sink { state in
+                continuation.yield(state)
             }
-            .removeDuplicates()
-
-        let historyStates = AsyncThrowingStream<ReaderContentCellHistoryState, Error> {
-            continuation in
-            let cancellable = historyStatePublisher.sink(
-                receiveCompletion: { completion in
-                    switch completion {
-                    case .finished:
-                        continuation.finish()
-                    case let .failure(error):
-                        continuation.finish(throwing: error)
-                    }
-                },
-                receiveValue: { state in
-                    continuation.yield(state)
-                }
-            )
             continuation.onTermination = { _ in
                 cancellable.cancel()
             }
         }
 
-        for try await nextState in historyStates {
+        for await nextState in historyStates {
             try Task.checkCancellation()
             guard historyState != nextState else { continue }
             historyState = nextState
@@ -1166,7 +1261,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
         )) {
             try? await viewModel.load(item: item, includeSource: appearance.includeSource)
         }
-        .task(id: "\(item.compoundKey)|\(item.url.absoluteString)") {
+        .task(id: "\(item.compoundKey)|\(item.url.absoluteString)|\(RealmBackgroundActor.shared.realmCacheKey(for: ReaderContentLoader.historyRealmConfiguration))") {
             do {
                 try await viewModel.observeHistory(for: item.url)
             } catch is CancellationError {

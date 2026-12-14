@@ -105,6 +105,7 @@ private final class ReaderCallbackViewModel: ReaderViewModel {
 @MainActor
 private final class ReaderCallbackMediaViewModel: ReaderMediaPlayerViewModel {
     var committedContents: [ObjectIdentifier] = []
+    var committedStartsNewDocument: [Bool] = []
 
     override func onNavigationCommitted(
         content: any ReaderContentProtocol,
@@ -112,6 +113,7 @@ private final class ReaderCallbackMediaViewModel: ReaderMediaPlayerViewModel {
         startsNewDocument: Bool
     ) async throws {
         committedContents.append(ObjectIdentifier(content))
+        committedStartsNewDocument.append(startsNewDocument)
     }
 }
 
@@ -2885,7 +2887,14 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 XCTAssertNotEqual(change, "live")
             }
 
-            XCTAssertEqual(media.committedContents, change == "live" ? [ObjectIdentifier(record)] : [], change)
+            let expectedCommittedContents = change == "live"
+                ? [ObjectIdentifier(record), ObjectIdentifier(record)]
+                : [ObjectIdentifier(record)]
+            XCTAssertEqual(media.committedContents, expectedCommittedContents, change)
+            // This fixture registers an expected synthetic reader-loader commit, so the
+            // pre-suspension media commit does not start a new document, and only the live
+            // case reaches the post-suspension metadata refresh pass.
+            XCTAssertEqual(media.committedStartsNewDocument, change == "live" ? [false, false] : [false], change)
             let missingCurrentContent = ["invalidated", "removed"].contains(change)
             XCTAssertEqual(fixture.readerContent.isRenderingReaderHTML, !missingCurrentContent, change)
             XCTAssertEqual(fixture.readerModeViewModel.isReaderModeLoading, !missingCurrentContent, change)

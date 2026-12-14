@@ -101,7 +101,7 @@ private func wataNoC(doc: Document) throws {
     // Un-bold words that had grammar explanations.
     for strong in try readerContentElement.select("span[title] strong") {
         let surface = try strong.text()
-        try strong.before(surface)
+        try strong.before(TextNode(surface, nil))
         try strong.remove()
     }
     
@@ -126,7 +126,7 @@ private func wataNoC(doc: Document) throws {
     // Collapse spaces and learning markup in the text.
     try articleDiv.getElementsByTag("br").remove()
     for wordWithTipElement in try articleDiv.getElementsByAttribute("data-tipso") {
-        try wordWithTipElement.before(wordWithTipElement.ownText())
+        try wordWithTipElement.before(TextNode(wordWithTipElement.ownText(), nil))
         try wordWithTipElement.remove()
     }
     
@@ -272,7 +272,7 @@ private func nhk(doc: Document) throws {
     // Un-link words that have NHK popup dictionaries.
     for wordLink in try pageElement.select("a.dicWin") {
         if let word = try wordLink.select("span.under").first()?.ownText() {
-            try wordLink.before(word)
+            try wordLink.before(TextNode(word, nil))
             try wordLink.remove()
         }
     }

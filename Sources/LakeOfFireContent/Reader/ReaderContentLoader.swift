@@ -36,13 +36,13 @@ public struct ReaderContentLoader {
     /// Immutable Realm routing for one reader discovery operation. Capture this
     /// before an actor hop: account replacement may otherwise make one query
     /// read one store and a later write land in another.
-    private struct DiscoveryStorageIdentity: Hashable, Sendable {
+    struct DiscoveryStorageIdentity: Hashable, Sendable {
         let bookmark: String
         let history: String
         let feed: String
     }
 
-    private struct DiscoveryStorage: @unchecked Sendable {
+    struct DiscoveryStorage: @unchecked Sendable {
         let bookmarkConfiguration: Realm.Configuration
         let historyConfiguration: Realm.Configuration
         let feedConfiguration: Realm.Configuration
@@ -327,10 +327,10 @@ public struct ReaderContentLoader {
     }
 
     @RealmBackgroundActor
-    private static func loadAll(
+    static func loadAll(
         url: URL,
-        skipContentFiles: Bool,
-        skipFeedEntries: Bool,
+        skipContentFiles: Bool = false,
+        skipFeedEntries: Bool = false,
         storage: DiscoveryStorage
     ) async throws -> [(any ReaderContentProtocol)] {
         let references = try await discoverContentReferences(
@@ -1207,7 +1207,12 @@ public struct ReaderContentLoader {
         var match: (any ReaderContentProtocol)?
         let (html, text) = pasteboardImportStrings()
         
-        if let text, let url = URL(string: text), url.absoluteString == text, url.scheme != nil, url.host != nil {
+        if let text,
+           let url = URL(string: text),
+           url.absoluteString == text,
+           let scheme = url.scheme?.lowercased(),
+           ["http", "https"].contains(scheme),
+           url.host != nil {
             match = try await load(url: url, persist: true, countsAsHistoryVisit: true,
                 source: "ReaderContentLoader.loadPasteboard", storage: storage)
         } else if let payload = preferredPasteboardPayload(html: html, text: text) {

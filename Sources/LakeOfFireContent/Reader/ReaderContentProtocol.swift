@@ -753,7 +753,7 @@ public extension ReaderContentProtocol {
     }
     
     func fetchBookmarks(realmConfiguration: Realm.Configuration) -> [Bookmark] {
-        let realm = try! Realm(configuration: realmConfiguration)
+        guard let realm = try? Realm(configuration: realmConfiguration) else { return [] }
         return Array(realm.objects(Bookmark.self).where({ $0.isDeleted == false }).sorted(by: \.createdAt)).reversed()
     }
     

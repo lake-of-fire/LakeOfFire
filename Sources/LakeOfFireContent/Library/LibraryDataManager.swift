@@ -261,6 +261,44 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
 //    }
     
     @RealmBackgroundActor
+    public static func needsMembershipReconciliation(
+        _ primary: LibraryConfiguration,
+        in realm: Realm
+    ) -> Bool {
+        var seenCategoryIDs = Set<UUID>()
+        for id in primary.categoryIDs {
+            if !seenCategoryIDs.insert(id).inserted {
+                return true
+            }
+            if let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: id),
+               category.isDeleted || category.isArchived {
+                return true
+            }
+        }
+        for category in realm.objects(FeedCategory.self).where({ !$0.isDeleted && !$0.isArchived }) {
+            if !seenCategoryIDs.contains(category.id) {
+                return true
+            }
+        }
+        var seenScriptIDs = Set<UUID>()
+        for id in primary.userScriptIDs {
+            if !seenScriptIDs.insert(id).inserted {
+                return true
+            }
+            if let script = realm.object(ofType: UserScript.self, forPrimaryKey: id),
+               script.isDeleted {
+                return true
+            }
+        }
+        for script in realm.objects(UserScript.self).where({ !$0.isDeleted }) {
+            if !seenScriptIDs.contains(script.id) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @RealmBackgroundActor
     public static func getConsolidatedOrCreate(
         realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration
     ) async throws -> LibraryConfiguration {
@@ -1388,9 +1426,8 @@ public class LibraryDataManager: NSObject {
            !Self.isCurrentAppVersionAtLeast(minimumVersion) {
             return (importedCategories, importedDirectories, importedFeeds, importedScripts)
         }
-        let realm = try await Realm(
-            configuration: realmConfiguration,
-            actor: RealmBackgroundActor.shared
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(
+            for: realmConfiguration
         )
 
         if download == nil, standardImportAllowed,
@@ -1450,7 +1487,7 @@ public class LibraryDataManager: NSObject {
             }
         } else if opmlEntry.attributeStringValue("script") != nil {
             // The attribute identifies a script even when its draft source is empty.
-            if let uuid = uuid, let script = realm.objects(UserScript.self).filter({ $0.id == uuid }).first {
+            if let uuid = uuid, let script = realm.object(ofType: UserScript.self, forPrimaryKey: uuid) {
                 if script.opmlURL == download?.url || script.isDeleted {
                     if try Self.hasChanges(opml: opml, opmlEntry: opmlEntry, script: script) {
                         try Task.checkCancellation()

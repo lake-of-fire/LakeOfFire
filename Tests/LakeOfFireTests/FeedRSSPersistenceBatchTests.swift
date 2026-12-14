@@ -102,6 +102,154 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
         XCTAssertEqual(feed.lastFetchedETag, "\"new\"")
     }
 
+    @MainActor
+    func testFilterEntriesToPersistAvoidsDuplicatesOnArrayDiffAndIgnoresLegacyFlag() async throws {
+        let configuration = makeRealmConfiguration()
+        let entryURL = URL(string: "https://example.com/filter-entry")!
+        let audioA = URL(string: "https://example.com/audio-a.m4a")!
+        let audioB = URL(string: "https://example.com/audio-b.m4a")!
+        let feedID = UUID()
+
+        try await { @RealmBackgroundActor in
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            let existing = FeedEntry()
+            existing.feedID = feedID
+            existing.url = entryURL
+            existing.title = "Original title"
+            existing.voiceAudioURL = audioA
+            existing.voiceAudioURLs.append(audioA)
+            existing.retainedLegacyReaderModeOfferHidden = true
+            existing.explicitlyModifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+            existing.updateCompoundKey()
+            try await realm.asyncWrite {
+                realm.add(existing)
+            }
+
+            let unchanged = FeedEntry()
+            unchanged.feedID = feedID
+            unchanged.url = entryURL
+            unchanged.title = "Original title"
+            unchanged.voiceAudioURL = audioA
+            unchanged.voiceAudioURLs.append(audioA)
+            unchanged.retainedLegacyReaderModeOfferHidden = false
+            unchanged.explicitlyModifiedAt = nil
+            unchanged.updateCompoundKey()
+
+            let unchangedDiff = try await filterEntriesToPersist(realm: realm, entries: [unchanged])
+            XCTAssertTrue(unchangedDiff.isEmpty)
+
+            let changed = FeedEntry()
+            changed.feedID = feedID
+            changed.url = entryURL
+            changed.title = "Updated title"
+            changed.voiceAudioURL = audioB
+            changed.voiceAudioURLs.append(audioB)
+            changed.updateCompoundKey()
+
+            let changedDiff = try await filterEntriesToPersist(realm: realm, entries: [changed])
+            XCTAssertEqual(changedDiff.count, 1)
+            XCTAssertEqual(changedDiff.first?.compoundKey, changed.compoundKey)
+        }()
+    }
+
+    @MainActor
+    func testAtomFetchRejectsSoftDeletedFeedAndPreservesLegacyOfferHiddenFlag() async throws {
+        let configuration = makeRealmConfiguration()
+        let previousLibrary = LibraryDataManager.realmConfiguration
+        let previousBookmarks = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousEntries = ReaderContentLoader.feedEntryRealmConfiguration
+        let previousSession = makeFeedSessionOverrideForTesting
+        let previousHandler = BatchFeedURLProtocol.requestHandler
+        defer {
+            LibraryDataManager.realmConfiguration = previousLibrary
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmarks
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousEntries
+            makeFeedSessionOverrideForTesting = previousSession
+            BatchFeedURLProtocol.requestHandler = previousHandler
+        }
+        LibraryDataManager.realmConfiguration = configuration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        await ReaderContentLoader.resetTransientCachesForTesting()
+        addTeardownBlock {
+            await ReaderContentLoader.resetTransientCachesForTesting()
+        }
+
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let atomURL = URL(string: "https://example.com/feed.atom")!
+        let articleURL = URL(string: "https://example.com/atom-article-1")!
+        let feed = Feed()
+        feed.rssUrl = atomURL
+        feed.title = "Atom Feed"
+        let existingEntry = FeedEntry()
+        existingEntry.feedID = feed.id
+        existingEntry.url = articleURL
+        existingEntry.title = "Old Atom Title"
+        existingEntry.retainedLegacyReaderModeOfferHidden = true
+        existingEntry.updateCompoundKey()
+        try realm.write {
+            realm.add(feed)
+            realm.add(existingEntry)
+        }
+
+        let atomXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Atom Feed</title>
+          <entry>
+            <id>urn:uuid:atom-1</id>
+            <title>New Atom Title</title>
+            <link rel="alternate" type="text/html" href="https://example.com/atom-article-1"/>
+            <updated>2026-12-01T00:00:00Z</updated>
+          </entry>
+        </feed>
+        """.utf8)
+        BatchFeedURLProtocol.requestHandler = { _ in
+            (200, ["Content-Type": "application/atom+xml"], atomXML)
+        }
+        makeFeedSessionOverrideForTesting = {
+            let session = URLSessionConfiguration.ephemeral
+            session.protocolClasses = [BatchFeedURLProtocol.self]
+            return URLSession(configuration: session)
+        }
+
+        // Live Atom update preserves retainedLegacyReaderModeOfferHidden.
+        try await feed.freeze().fetch(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        let updatedEntry = try XCTUnwrap(realm.object(ofType: FeedEntry.self, forPrimaryKey: existingEntry.compoundKey))
+        XCTAssertEqual(updatedEntry.title, "New Atom Title")
+        XCTAssertTrue(updatedEntry.retainedLegacyReaderModeOfferHidden)
+
+        // Soft-deleting the feed fences subsequent Atom fetches.
+        try await realm.asyncWrite { feed.isDeleted = true }
+        let updatedXML = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Atom Feed</title>
+          <entry>
+            <id>urn:uuid:atom-2</id>
+            <title>Should Not Persist</title>
+            <link rel="alternate" type="text/html" href="https://example.com/atom-article-2"/>
+            <updated>2026-12-02T00:00:00Z</updated>
+          </entry>
+        </feed>
+        """.utf8)
+        BatchFeedURLProtocol.requestHandler = { _ in
+            (200, ["Content-Type": "application/atom+xml"], updatedXML)
+        }
+        do {
+            try await feed.freeze().fetch(realmConfiguration: configuration)
+            XCTFail("A soft-deleted feed must cancel Atom persistence")
+        } catch is CancellationError {
+            // Expected.
+        }
+        await realm.asyncRefresh()
+        XCTAssertEqual(realm.objects(FeedEntry.self).where { $0.feedID == feed.id && !$0.isDeleted }.count, 1)
+    }
+
     private func makeRealmConfiguration() -> Realm.Configuration {
         let realmURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -110,7 +258,7 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
         configuration.inMemoryIdentifier = nil
         configuration.fileURL = realmURL
         configuration.objectTypes = (configuration.objectTypes ?? []) + [
-            Feed.self, FeedEntry.self, Bookmark.self, ContentFile.self,
+            Feed.self, FeedEntry.self, FeedEntryCollection.self, Bookmark.self, ContentFile.self,
             ContentPackageFile.self, HistoryRecord.self,
         ]
         configureLakeOfFireMutationTrackingForTesting(&configuration)

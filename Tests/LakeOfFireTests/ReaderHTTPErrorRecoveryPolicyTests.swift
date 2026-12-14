@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import LakeOfFireReader
 
@@ -107,5 +108,95 @@ final class ReaderHTTPErrorRecoveryPolicyTests: XCTestCase {
             )
         )
         XCTAssertTrue(update.didChange)
+    }
+
+    func testEBookViewportStabilityCoordinatorStabilizesLandscapeChromeTogglesAndPortraitRotation() {
+        // Steady-state landscape phone resists chrome hide/show reflow.
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 0,
+                previous: 44,
+                isLandscapePhone: true,
+                wasLandscapePhone: true,
+                preservesPreviousWhenDecreasing: true,
+                windowTopSafeAreaInset: 0
+            ),
+            44
+        )
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 20,
+                previous: 44,
+                isLandscapePhone: true,
+                wasLandscapePhone: true,
+                preservesPreviousWhenDecreasing: true,
+                windowTopSafeAreaInset: 0
+            ),
+            44
+        )
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 44,
+                previous: 0,
+                isLandscapePhone: true,
+                wasLandscapePhone: true,
+                preservesPreviousWhenDecreasing: false,
+                windowTopSafeAreaInset: 0
+            ),
+            0
+        )
+
+        // Portrait -> landscape orientation transition adopts the new orientation inset.
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 0,
+                previous: 59,
+                isLandscapePhone: true,
+                wasLandscapePhone: false,
+                preservesPreviousWhenDecreasing: true,
+                windowTopSafeAreaInset: 0
+            ),
+            0
+        )
+
+        // Landscape -> portrait transition adopts portrait window safe area immediately.
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 0,
+                previous: 0,
+                isLandscapePhone: false,
+                wasLandscapePhone: true,
+                preservesPreviousWhenDecreasing: false,
+                windowTopSafeAreaInset: 59
+            ),
+            59
+        )
+
+        // Post-rotation portrait stabilization allows upward climb to windowTopSafeAreaInset
+        // even when delta exceeds suspiciousTopSafeAreaChangeThreshold (32).
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 59,
+                previous: 20,
+                isLandscapePhone: false,
+                wasLandscapePhone: false,
+                preservesPreviousWhenDecreasing: false,
+                windowTopSafeAreaInset: 59
+            ),
+            59
+        )
+
+        // Portrait nav-bar jump above windowTopSafeAreaInset is still rejected.
+        XCTAssertEqual(
+            EBookViewportStabilityCoordinator.acceptedSampledTopInset(
+                current: 88,
+                previous: 47,
+                isLandscapePhone: false,
+                wasLandscapePhone: false,
+                preservesPreviousWhenDecreasing: false,
+                windowTopSafeAreaInset: 47
+            ),
+            47
+        )
     }
 }

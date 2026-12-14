@@ -253,4 +253,59 @@ final class ReviewReaderFileImportTests: XCTestCase {
             outside.path
         )
     }
+
+    func testStreamingDeduplicationHandlesMultiChunkFilesAndSameSizeLastByteDifference() async throws {
+        let (incoming, library, drive) = try await fixture()
+        let payloadSize = (64 * 1024 * 3) + 123
+        var baseBytes = Data(repeating: 0x41, count: payloadSize)
+        baseBytes[0] = 0x50
+        baseBytes[payloadSize - 1] = 0x5A
+
+        let target = library.appendingPathComponent("large.epub")
+        let identicalSource = incoming.appendingPathComponent("large.epub")
+        try baseBytes.write(to: target)
+        try baseBytes.write(to: identicalSource)
+
+        let reused = try await install(identicalSource, drive: drive)
+        XCTAssertEqual(reused.standardizedFileURL, target.standardizedFileURL)
+
+        // Same file size, differing only in the final byte across chunk boundaries.
+        var modifiedBytes = baseBytes
+        modifiedBytes[payloadSize - 1] = 0x5B
+        try modifiedBytes.write(to: identicalSource)
+
+        let collided = try await install(identicalSource, drive: drive)
+        XCTAssertNotEqual(collided.standardizedFileURL, target.standardizedFileURL)
+        XCTAssertEqual(try Data(contentsOf: target), baseBytes)
+        XCTAssertEqual(try Data(contentsOf: collided), modifiedBytes)
+
+        // Repeated import of the modified multi-chunk file reuses the collision target.
+        let reusedCollision = try await install(identicalSource, drive: drive)
+        XCTAssertEqual(reusedCollision.standardizedFileURL, collided.standardizedFileURL)
+    }
+
+    func testCollisionFilenameTruncatesLongJapaneseBaseNameWithinAPFSByteLimit() async throws {
+        let (incoming, library, drive) = try await fixture()
+        // 82 Japanese characters = 246 UTF-8 bytes; + ".epub" (5 bytes) = 251 bytes (valid on APFS),
+        // so adding " (ABCDEF)" without truncation would exceed the 255-byte APFS limit.
+        let longJapaneseBase = String(repeating: "あ", count: 82)
+        let originalFilename = longJapaneseBase + ".epub"
+        XCTAssertEqual(originalFilename.utf8.count, 251)
+
+        let existing = library.appendingPathComponent(originalFilename)
+        let incomingFile = incoming.appendingPathComponent(originalFilename)
+        try Data("existing epub".utf8).write(to: existing)
+        try Data("different epub".utf8).write(to: incomingFile)
+
+        let installed = try await install(incomingFile, drive: drive)
+        XCTAssertNotEqual(installed.standardizedFileURL, existing.standardizedFileURL)
+        XCTAssertLessThanOrEqual(installed.lastPathComponent.utf8.count, ReaderFileImportStorage.maxAPFSFilenameUTF8Bytes)
+        XCTAssertTrue(installed.lastPathComponent.hasSuffix(".epub"))
+        XCTAssertEqual(try Data(contentsOf: existing), Data("existing epub".utf8))
+        XCTAssertEqual(try Data(contentsOf: installed), Data("different epub".utf8))
+
+        // Re-importing the same content reuses the truncated collision file cleanly.
+        let reinstalled = try await install(incomingFile, drive: drive)
+        XCTAssertEqual(reinstalled.standardizedFileURL, installed.standardizedFileURL)
+    }
 }

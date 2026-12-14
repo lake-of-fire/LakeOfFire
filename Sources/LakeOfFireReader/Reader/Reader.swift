@@ -60,17 +60,38 @@ enum EBookViewportStabilityCoordinator {
         previous: CGFloat?,
         isLandscapePhone: Bool,
         wasLandscapePhone: Bool,
-        preservesPreviousWhenDecreasing: Bool = false
+        preservesPreviousWhenDecreasing: Bool = false,
+        windowTopSafeAreaInset: CGFloat = 0
     ) -> CGFloat {
         let clampedCurrent = min(max(0, current), 88)
-        guard !isLandscapePhone, !wasLandscapePhone,
-              let previous, previous > 0 else { return clampedCurrent }
+        let clampedWindowTopInset = min(max(0, windowTopSafeAreaInset), 88)
+        if isLandscapePhone != wasLandscapePhone {
+            if !isLandscapePhone, clampedWindowTopInset > clampedCurrent {
+                return clampedWindowTopInset
+            }
+            return clampedCurrent
+        }
+        guard let previous, previous > 0 else {
+            if isLandscapePhone,
+               let previous,
+               previous == 0,
+               clampedCurrent > clampedWindowTopInset,
+               clampedCurrent > suspiciousTopSafeAreaChangeThreshold {
+                return previous
+            }
+            return clampedCurrent
+        }
         if clampedCurrent <= 0 {
             return previous
         }
         if preservesPreviousWhenDecreasing,
            clampedCurrent < previous {
             return previous
+        }
+        if !isLandscapePhone,
+           clampedCurrent > previous,
+           clampedCurrent <= clampedWindowTopInset {
+            return clampedCurrent
         }
         if abs(clampedCurrent - previous) > suspiciousTopSafeAreaChangeThreshold {
             return previous
@@ -1423,12 +1444,18 @@ public struct Reader: View {
                                 trailing: max(0, safeAreaInsets.trailing)
                             )
                             if currentPageURL.isEBookURL {
+#if os(iOS)
+                                let windowTopSafeAreaInset = currentWindowTopSafeAreaInset()
+#else
+                                let windowTopSafeAreaInset: CGFloat = 0
+#endif
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: currentObscuredInsets?.top,
                                     isLandscapePhone: obscuredGeometry.isLandscapePhone,
                                     wasLandscapePhone: obscuredGeometryWasLandscapePhone,
-                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
+                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
+                                    windowTopSafeAreaInset: windowTopSafeAreaInset
                                 )
                             } else if explicitTopInset > 0,
                                       sampledInsets.top > explicitTopInset {
@@ -1447,12 +1474,18 @@ public struct Reader: View {
                             )
                             let previousInsets = obscuredInsets
                             if currentPageURL.isEBookURL {
+#if os(iOS)
+                                let windowTopSafeAreaInset = currentWindowTopSafeAreaInset()
+#else
+                                let windowTopSafeAreaInset: CGFloat = 0
+#endif
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: previousInsets?.top,
                                     isLandscapePhone: obscuredGeometry.isLandscapePhone,
                                     wasLandscapePhone: obscuredGeometryWasLandscapePhone,
-                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
+                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
+                                    windowTopSafeAreaInset: windowTopSafeAreaInset
                                 )
                             } else {
                                 if explicitTopInset > 0,
