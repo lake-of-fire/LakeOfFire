@@ -6546,6 +6546,7 @@ class Reader {
 
         this.#cancelScheduledJumps();
         this.#publishConfirmedPageTurnProgress?.cancel?.();
+        this.#deferredPageProgress = null;
         this.#postUpdateReadingProgressMessage?.cancel?.();
         this.#bookPositionRefreshNeeded = false;
         this.#confirmedTurnAwaitingChapter = null;
@@ -10871,6 +10872,13 @@ class Reader {
     }
     #flushDeferredSnapshotPeekWork() {
         if (this.#closed) return;
+        if (this.#deferredPageProgress && !this.view?.renderer?.snapshotPeekActive) {
+            const pending = this.#deferredPageProgress;
+            this.#deferredPageProgress = null;
+            if (pending.renderer === this.view?.renderer && pending.sequence === this.#relocateSequence) {
+                this.#dispatchUpdateReadingProgressMessage(pending.message);
+            }
+        }
         const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
         if (deferredInvalidation) {
             globalThis.__manabiDeferredEBookSlideInvalidation = null;
@@ -14366,7 +14374,16 @@ class Reader {
         }
     }
 
+    #deferredPageProgress = null;
     #postUpdateReadingProgressMessage = debounce(message => {
+        // A neighbor snapshot can straddle the save timer. Read visibility
+        // only on the restored page, using the original event and owner.
+        const renderer = this.view?.renderer;
+        if (!this.#closed && renderer?.snapshotPeekActive === true) {
+            this.#deferredPageProgress = { renderer, sequence: this.#relocateSequence, message };
+            return;
+        }
+        this.#deferredPageProgress = null;
         this.#dispatchUpdateReadingProgressMessage(message);
     }, 400)
     #dispatchUpdateReadingProgressMessage = ({
@@ -14533,6 +14550,7 @@ class Reader {
             suppressNextSave: globalThis.__manabiSuppressNextRestoreRelocateSave === true,
             requiresUserInput: globalThis.__manabiRequireUserInputBeforePositionSave === true,
         });
+        this.#deferredPageProgress = null;
         const relocateSequence = ++this.#relocateSequence;
         const lifecycleGeneration = this.#lifecycleGeneration;
         const isCurrentRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)

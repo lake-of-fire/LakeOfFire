@@ -29,7 +29,10 @@ function loadReaderForHarvest() {
     const classStart = source.indexOf('class Reader {')
     const classEnd = source.indexOf('\n}\n', classStart)
     assert.ok(classStart > 0 && classEnd > classStart, 'expected Reader class in ebook-viewer.js')
-    const readerClass = source.slice(classStart, classEnd + 3)
+    const readerClass = source.slice(classStart, classEnd) + `
+        queuePageProgress(message) { this.#postUpdateReadingProgressMessage(message) }
+        advanceRelocation() { this.#relocateSequence++ }
+    }`
 
     const doc = {
         body: {
@@ -496,6 +499,33 @@ test('beginSilentSnapshotPeek temporarily simulates nav-hidden-due-to-scroll on 
     await endPromise
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
     assert.equal(typeof reader.getNativeSlideTrackingSignature(), 'string')
+})
+
+test('a progress timer during neighbor capture publishes only the latest still-current page after restore', async () => {
+    const { reader, context } = loadReaderForHarvest()
+    const renderer = reader.view.renderer
+    const messages = []
+    reader.hasLoadedLastPosition = true
+    context.location = context.document.location = { href: 'ebook://viewer' }
+    context.parent = context
+    context.isDocumentLike = () => false
+    context.getVisibleJapaneseTextStateForRenderer = () => ({ hasVisibleJapaneseText: true })
+    context.readerDocumentStartedAtMs = () => 10
+    context.carryReaderArticleProducerOwner = message => message
+    context.webkit = { messageHandlers: { updateReadingProgress: { postMessage: m => messages.push(m.cfi) } } }
+    renderer.endSnapshotPeek = () => { renderer.snapshotPeekActive = false }
+    const restore = () => reader.endSilentSnapshotPeek({ skipScrollRestore: true })
+    renderer.snapshotPeekActive = true
+    reader.queuePageProgress({ cfi: 'first' })
+    reader.queuePageProgress({ cfi: 'second' })
+    assert.deepEqual(messages, [])
+    await restore()
+    assert.deepEqual(messages, ['second'])
+    renderer.snapshotPeekActive = true
+    reader.queuePageProgress({ cfi: 'obsolete' })
+    reader.advanceRelocation()
+    await restore()
+    assert.deepEqual(messages, ['second'])
 })
 
 test('notifyNativeSlideStateReady during snapshotPeekActive is deferred and flushed with bumped trackingSignature on endSilentSnapshotPeek', async () => {
