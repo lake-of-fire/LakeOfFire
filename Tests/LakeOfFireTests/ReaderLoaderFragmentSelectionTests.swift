@@ -62,4 +62,91 @@ final class ReaderLoaderFragmentSelectionTests: XCTestCase {
         XCTAssertFalse(snippet.matchesReaderURL(lookalike))
         XCTAssertFalse(snippet.matchesReaderURL(fragmentOnly))
     }
+
+    func testPasteboardHTMLGeneratorPreservesJapaneseIndentBreaksAndMarkdown() {
+        let input = """
+        # Title & <Tag>
+
+        First line
+        　Indented Japanese paragraph with **bold**, *italic*, and `code`.
+
+        - Item [link](https://example.com)
+        - Second item
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertTrue(html.contains("<h1>Title &amp; &lt;Tag&gt;</h1>"))
+        XCTAssertTrue(html.contains("First line<br/><br/>　Indented Japanese paragraph"))
+        XCTAssertTrue(html.contains("<strong>bold</strong>"))
+        XCTAssertTrue(html.contains("<em>italic</em>"))
+        XCTAssertTrue(html.contains("<code>code</code>"))
+        XCTAssertTrue(html.contains("<ul>"))
+        XCTAssertTrue(html.contains("<a href=\"https://example.com\">link</a>"))
+    }
+
+    func testPasteboardHTMLGeneratorRejectsUnsafeURLSchemes() {
+        let input = """
+        [js](javascript:alert(1))
+        [JS](JaVaScRiPt:alert(1))
+        [tab](java\tscript:alert(1))
+        [vb](vbscript:msgbox(1))
+        [data](data:text/html,<script>alert(1)</script>)
+        ![badimg](javascript:alert(1))
+        ![dataimg](data:image/svg+xml,<svg onload=alert(1)>)
+        ![mailtoimg](mailto:user@example.com)
+        [ok-mail](mailto:user@example.com)
+        [ok-rel](/articles/kanji:1)
+        [ok-wiki](https://en.wikipedia.org/wiki/Kanji_(disambiguation) "Wiki")
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertFalse(html.contains("href=\"javascript:"))
+        XCTAssertFalse(html.contains("href=\"JaVaScRiPt:"))
+        XCTAssertFalse(html.contains("href=\"vbscript:"))
+        XCTAssertFalse(html.contains("href=\"data:"))
+        XCTAssertFalse(html.contains("<img"))
+        XCTAssertTrue(html.contains("<a href=\"mailto:user@example.com\">ok-mail</a>"))
+        XCTAssertTrue(html.contains("<a href=\"/articles/kanji:1\">ok-rel</a>"))
+        XCTAssertTrue(html.contains("<a href=\"https://en.wikipedia.org/wiki/Kanji_(disambiguation)\">ok-wiki</a>"))
+    }
+
+    func testPasteboardHTMLGeneratorInlineAndBlockEdgeCases() {
+        let input = """
+        ## Heading Two
+
+        snake_case_identifier and foo__bar__baz and 2 * 3 * 4 and ***both*** and \\*literal\\* and *unclosed
+            Four-space indented line
+        Hard break line  
+        Backslash break\\
+        Next line with ``code ` tick``
+
+        > Quoted line
+        >
+        > Second quoted paragraph
+
+        1. First
+        2. Second
+
+        ---
+
+        ````
+        ```
+        <raw>&"code"
+        ```
+        ````
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertTrue(html.contains("<h2>Heading Two</h2>"))
+        XCTAssertTrue(html.contains("snake_case_identifier"))
+        XCTAssertFalse(html.contains("<em>case</em>"))
+        XCTAssertTrue(html.contains("foo__bar__baz"))
+        XCTAssertFalse(html.contains("<strong>bar</strong>"))
+        XCTAssertTrue(html.contains("2 * 3 * 4"))
+        XCTAssertTrue(html.contains("<strong><em>both</em></strong>"))
+        XCTAssertTrue(html.contains("*literal*"))
+        XCTAssertTrue(html.contains("*unclosed<br/><br/>    Four-space indented line"))
+        XCTAssertTrue(html.contains("Hard break line<br/>Backslash break<br/>Next line with <code>code ` tick</code>"))
+        XCTAssertTrue(html.contains("<blockquote>"))
+        XCTAssertTrue(html.contains("<ol>"))
+        XCTAssertTrue(html.contains("<hr/>"))
+        XCTAssertTrue(html.contains("<pre><code>```\n&lt;raw&gt;&amp;\"code\"\n```</code></pre>"))
+    }
 }

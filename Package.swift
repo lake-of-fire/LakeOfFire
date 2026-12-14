@@ -30,7 +30,7 @@ let package = Package(
         .package(path: "../JapaneseLanguageTools"),
         .package(path: "../SwiftUtilities"),
         .package(path: "../LakeImage"),
-        .package(url: "https://github.com/aehlke/realm-swift.git", revision: "ea971ea2975f9e3cb2cce5ae9339db51e65f2191"),
+        .package(url: "https://github.com/aehlke/realm-swift.git", revision: "0009e696df500fc369f6de00a2e85cbbca6d9d42"),
         .package(url: "https://github.com/lake-of-fire/AsyncView.git", branch: "main"),
         .package(url: "https://github.com/weichsel/ZIPFoundation.git", branch: "development"),
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.5.0"),
@@ -38,7 +38,6 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-collections.git", branch: "main"),
         .package(url: "https://github.com/lake-of-fire/swift-opml.git", branch: "main"),
         .package(url: "https://github.com/nmdias/FeedKit.git", from: "9.1.2"),
-        .package(url: "https://github.com/objecthub/swift-markdownkit.git", branch: "master"),
         .package(url: "https://github.com/satoshi-takano/OpenGraph.git", from: "1.6.0"),
         .package(url: "https://github.com/lake-of-fire/Puppy.git", branch: "main"),
         .package(path: "../FaviconFinder"),
@@ -87,7 +86,6 @@ let package = Package(
                 .product(name: "OrderedCollections", package: "swift-collections"),
                 .product(name: "FeedKit", package: "FeedKit"),
                 .product(name: "LakeKit", package: "LakeKit"),
-                .product(name: "MarkdownKit", package: "Swift-MarkdownKit"),
                 .product(name: "OPML", package: "swift-opml"),
                 .product(name: "RealmSwift", package: "realm-swift"),
                 .product(name: "RealmSwiftGaps", package: "RealmSwiftGaps"),
@@ -149,7 +147,6 @@ let package = Package(
                 .product(name: "FaviconFinder", package: "FaviconFinder"),
                 .product(name: "FilePicker", package: "FilePicker"),
                 .product(name: "LakeKit", package: "LakeKit"),
-                .product(name: "MarkdownKit", package: "Swift-MarkdownKit"),
                 .product(name: "OpenGraph", package: "OpenGraph"),
                 .product(name: "RealmSwift", package: "realm-swift"),
                 .product(name: "RealmSwiftGaps", package: "RealmSwiftGaps"),
@@ -192,7 +189,8 @@ let package = Package(
                 .product(name: "ZIPFoundation", package: "ZipFoundation"),
             ],
             resources: [
-                .copy("Resources/"),
+                .copy("Resources/Resources/foliate-js"),
+                .copy("Resources/Resources/User Scripts"),
             ]
         ),
         .target(

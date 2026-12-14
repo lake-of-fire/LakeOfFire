@@ -3,7 +3,6 @@ import LakeOfFireCore
 import struct LakeKit.AccountSessionAccess
 import struct LakeKit.AccountSessionSnapshot
 import RealmSwift
-import MarkdownKit
 import SwiftSoup
 #if os(macOS)
 import AppKit
@@ -1908,42 +1907,6 @@ This snippet loads when the pasteboard is empty in a debug build.
         try existingBody?.append(appendedBodyHTML)
         return try baseDoc.outerHtml()
     }
-}
-
-/// Forked from: https://github.com/objecthub/swift-markdownkit/issues/6
-open class PasteboardHTMLGenerator: HtmlGenerator {
-    override open func generate(text: MarkdownKit.Text) -> String {
-        var res = ""
-        for (idx, fragment) in text.enumerated() {
-            if (idx + 1) < text.count {
-                let next = text[idx + 1]
-                switch (fragment as TextFragment, next as TextFragment) {
-                case (.softLineBreak, .text(let text)):
-                    if text.hasPrefix("　") || text.hasPrefix("    ") {
-                        res += "<br/><br/>" // TODO: Morph to paragraph
-                        continue
-                    }
-                case (.softLineBreak, .softLineBreak):
-                    res += "<br/><br/>" // TODO: Morph to paragraph
-                    continue
-                default:
-                    break
-                }
-            }
-            
-            res += generate(textFragment: fragment)
-        }
-        return res
-    }
-    
-//    override open func generate(textFragment fragment: TextFragment) -> String {
-//        switch fragment {
-//        case .softLineBreak:
-//            return "<br/>"
-//        default:
-//            return super.generate(textFragment: fragment)
-//        }
-//    }
 }
 
 fileprivate extension URL {
