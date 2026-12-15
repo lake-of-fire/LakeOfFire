@@ -131,7 +131,13 @@ public extension View {
 public class LibraryManagerViewModel: NSObject, ObservableObject {
     public static let shared = LibraryManagerViewModel()
     
-    @Published public var isLibraryPresented = false
+    @Published public var isLibraryPresented = false {
+        didSet {
+            if isLibraryPresented { startObservingRealmIfNeeded() }
+        }
+    }
+    private let observesRealm: Bool
+    private(set) var hasStartedRealmObservation = false
     
     @Published private var preparedOPMLExport: (opml: OPML, fileURL: URL, data: Data)?
     var exportedOPML: OPML? { preparedOPMLExport?.opml }
@@ -209,37 +215,43 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         navigationPath = NavigationPath()
     }
 
-    public override init() {
-        let realmConfiguration = LibraryDataManager.realmConfiguration
-        self.realmConfiguration = realmConfiguration
-        exportUserOPML = {
-            try await LibraryDataManager.shared.exportUserOPML(
-                realmConfiguration: realmConfiguration
-            )
-        }
-        super.init()
-        observeRealm()
+    public override convenience init() {
+        self.init(observesRealm: true)
     }
 
     init(observesRealm: Bool) {
         let realmConfiguration = LibraryDataManager.realmConfiguration
         self.realmConfiguration = realmConfiguration
+        self.observesRealm = observesRealm
         exportUserOPML = {
             try await LibraryDataManager.shared.exportUserOPML(
                 realmConfiguration: realmConfiguration
             )
         }
         super.init()
-        if observesRealm { observeRealm() }
+        startObservingRealmIfNeeded()
     }
 
-    private func observeRealm() {
+    private func startObservingRealmIfNeeded() {
+        guard observesRealm, !hasStartedRealmObservation else { return }
+        hasStartedRealmObservation = true
         let realmConfiguration = self.realmConfiguration
+        let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
         Task { @RealmBackgroundActor [weak self] in
-            guard let self = self else { return }
-            let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                for: realmConfiguration
-            )
+            let realm: Realm
+            do {
+                realm = try await RealmBackgroundActor.shared.cachedRealm(
+                    for: realmConfiguration, storageAdmission: storageAdmission
+                )
+            } catch {
+                // The next presentation can retry an open that made no subscriptions.
+                await MainActor.run { [weak self] in self?.hasStartedRealmObservation = false }
+                if !(error is CancellationError) {
+                    debugPrint("Failed to open library for observation", error)
+                }
+                return
+            }
+            guard let self else { return }
 
             // Script contents and their independently edited domain records are
             // part of OPML too; neither edit needs to mutate LibraryConfiguration.

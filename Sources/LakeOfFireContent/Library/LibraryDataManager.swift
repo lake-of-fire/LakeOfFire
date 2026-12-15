@@ -120,18 +120,13 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     @Persisted public var modifiedAt = Date()
     @Persisted public var isDeleted = false
     
-    public lazy var systemScripts: [WebViewUserScript] = {
-        return [
-            Readability.shared.userScript,
-            ReadabilityImagesUserScript.shared.userScript,
-//            ReaderConsoleLogsUserScript.shared.userScript,
-//            ManabiReaderUserScript().userScript,
-//            YoutubeAdBlockUserScript.userScript,
-//            YoutubeAdSkipUserScript.userScript,
-//            YoutubeCaptionsUserScript.userScript,
-        ]
-    }()
-    
+    public static let defaultSystemScripts: [WebViewUserScript] = [
+        Readability.shared.userScript,
+        ReadabilityImagesUserScript.shared.userScript,
+    ]
+
+    public lazy var systemScripts: [WebViewUserScript] = Self.defaultSystemScripts
+
     public var needsSyncToAppServer: Bool {
         return false
     }
