@@ -320,6 +320,7 @@ public struct LibraryManagerView: View {
             }
         }
         .task { @MainActor in
+            viewModel.startObservingRealmIfNeeded()
             columnVisibility = .all
             if viewModel.selectedFeed != nil || viewModel.selectedScript != nil {
                 syncDetailNavigationPath()

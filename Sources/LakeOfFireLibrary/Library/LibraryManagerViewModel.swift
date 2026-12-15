@@ -61,7 +61,9 @@ struct OPMLExportShareItem: Transferable {
 struct LibraryManagerViewModelEnvironmentModifier: ViewModifier {
     @available(iOS 16, macOS 13, *)
     struct ActiveLibraryManagerViewModelEnvironmentModifier: ViewModifier {
-        @ObservedObject private var libraryViewModel = LibraryManagerViewModel.shared
+        // Inject the singleton without observing every library-sheet state
+        // change at the root ContentView level.
+        private let libraryViewModel = LibraryManagerViewModel.shared
         
         func body(content: Content) -> some View {
             content
@@ -127,9 +129,18 @@ public extension View {
 @available(iOS 16.0, macOS 13.0, *)
 @MainActor
 public class LibraryManagerViewModel: NSObject, ObservableObject {
-    public static let shared = LibraryManagerViewModel()
+    public static let shared = LibraryManagerViewModel(observation: .onDemand)
     
-    @Published public var isLibraryPresented = false
+    @Published public var isLibraryPresented = false {
+        didSet {
+            if isLibraryPresented {
+                startObservingRealmIfNeeded()
+            }
+        }
+    }
+    enum ObservationMode { case disabled, onDemand, immediate }
+    private let observation: ObservationMode
+    private(set) var hasStartedRealmObservation = false
     
     @Published private var preparedOPMLExport: (opml: OPML, fileURL: URL, data: Data)?
     var exportedOPML: OPML? { preparedOPMLExport?.opml }
@@ -170,11 +181,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     @Published var selectedScript: UserScript?
     @Published public var selectedSidebarDestination: LibrarySidebarDestination?
     @Published public var navigationPath = NavigationPath()
-    // Loading the shared library configuration happens during app startup. Publishing
-    // that initial value while the library is off-screen invalidates the entire
-    // environment-dependent SwiftUI graph and can stall an unrelated reader launch.
-    // `isLibraryPresented` publishes the transition that first makes this value
-    // visible; subsequent Realm updates notify explicitly while the library is open.
+    // The standalone macOS Library window does not use the sheet presentation flag.
     var libraryConfiguration: LibraryConfiguration?
     
     @RealmBackgroundActor
@@ -186,6 +193,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showLibraryRoot() {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = nil
         selectedFeed = nil
         selectedScript = nil
@@ -194,6 +202,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showCategory(_ categoryID: UUID) {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = .category(categoryID)
         selectedScript = nil
         if selectedFeed?.categoryID != categoryID {
@@ -204,6 +213,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func selectFeed(_ feed: Feed, inCategory categoryID: UUID) {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = .category(categoryID)
         selectedScript = nil
         selectedFeed = feed
@@ -214,24 +224,22 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showUserScripts() {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = .userScripts
         selectedFeed = nil
         navigationPath = NavigationPath()
     }
 
-    public override init() {
-        let realmConfiguration = LibraryDataManager.realmConfiguration
-        self.realmConfiguration = realmConfiguration
-        exportUserOPML = {
-            try await LibraryDataManager.shared.exportUserOPML(
-                realmConfiguration: realmConfiguration
-            )
-        }
-        super.init()
-        observeRealm()
+    public override convenience init() {
+        self.init(observation: .immediate)
     }
 
-    init(observesRealm: Bool) {
+    convenience init(observesRealm: Bool) {
+        self.init(observation: observesRealm ? .immediate : .disabled)
+    }
+
+    init(observation: ObservationMode) {
+        self.observation = observation
         let realmConfiguration = LibraryDataManager.realmConfiguration
         self.realmConfiguration = realmConfiguration
         exportUserOPML = {
@@ -240,7 +248,14 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             )
         }
         super.init()
-        if observesRealm { observeRealm() }
+        if observation == .immediate { startObservingRealmIfNeeded() }
+    }
+
+    @MainActor
+    func startObservingRealmIfNeeded() {
+        guard observation != .disabled, !hasStartedRealmObservation else { return }
+        hasStartedRealmObservation = true
+        observeRealm()
     }
 
     private func observeRealm() {
@@ -263,6 +278,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                 guard let objectType = objectType as? Object.Type else { continue }
                 realm.objects(objectType)
                     .collectionPublisher
+                    // The first emission covers edits made while the initial
+                    // export was being prepared and observation was attaching.
                     .subscribe(on: libraryDataQueue)
                     .map { @Sendable _ in }
                     .receive(on: RunLoop.main)
@@ -278,6 +295,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             realm.objects(UserScript.self)
                 .collectionPublisher
                 .subscribe(on: libraryDataQueue)
+                .dropFirst()
                 .map { @Sendable _ in }
                 .debounceLeadingTrailing(for: .seconds(0.2), scheduler: RunLoop.main)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
@@ -365,9 +383,13 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                       storageAdmission.matchesCurrentStorageIdentity({
                           RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
                       }) else { return }
+#if os(macOS)
+                self.objectWillChange.send()
+#else
                 if self.isLibraryPresented {
                     self.objectWillChange.send()
                 }
+#endif
                 self.libraryConfiguration = frozenLibraryConfiguration
             } catch is CancellationError {
                 return
@@ -415,6 +437,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     func registerOPMLExportUI(_ registrationID: UUID) {
+        startObservingRealmIfNeeded()
         guard opmlExportUIRegistrations.insert(registrationID).inserted else { return }
         reprepareOPMLTask?.cancel()
         reprepareOPMLTask = nil

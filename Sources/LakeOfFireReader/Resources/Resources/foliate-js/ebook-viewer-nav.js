@@ -717,7 +717,7 @@ export class NavigationHUD {
         this.#linkAwaitingMetrics = link;
         let snapshot = this._updateRendererSnapshotFromDetail(detail);
         if (!snapshot) {
-            const metrics = this._refreshRendererSnapshot();
+            const metrics = this._refreshRendererSnapshot(inferredSectionIndex);
             if (link) link.metrics = metrics;
             snapshot = await metrics;
             if (!isCurrentRelocate()) return;
@@ -1428,7 +1428,7 @@ export class NavigationHUD {
             return null;
         }
         if (refreshSnapshot) {
-            await this._refreshRendererSnapshot();
+            await this._refreshRendererSnapshot(sectionResolution.index);
         }
         const localCurrentIndex = this._rendererSnapshotIndex();
         if (!(typeof localCurrentIndex === 'number' && localCurrentIndex >= 0)) {
@@ -1772,7 +1772,7 @@ export class NavigationHUD {
         return '';
     }
 
-    async _refreshRendererSnapshot() {
+    async _refreshRendererSnapshot(expectedSectionIndex = null) {
         if (this.destroyed) return null;
         const resolvedRequestToken = ++this.rendererSnapshotRequestToken;
         const isCurrentRequest = () => !this.destroyed && resolvedRequestToken === this.rendererSnapshotRequestToken;
@@ -1784,6 +1784,15 @@ export class NavigationHUD {
             let normalized = null;
             if (typeof renderer.pageMetrics === 'function') {
                 const metrics = await renderer.pageMetrics();
+                // The renderer can cross a chapter before its relocate event arrives.
+                if (Number.isInteger(expectedSectionIndex) && Number.isInteger(metrics?.index)
+                    && metrics.index !== expectedSectionIndex) {
+                    if (isCurrentRequest()) {
+                        this.rendererPageSnapshot = null;
+                        this.nativeOverlayPageSnapshot = null;
+                    }
+                    return null;
+                }
                 normalized = this._normalizeRendererPageInfo(metrics?.page, metrics?.pages, renderer);
             } else {
                 const [pageResult, pagesResult] = await Promise.allSettled([renderer.page(), renderer.pages()]);

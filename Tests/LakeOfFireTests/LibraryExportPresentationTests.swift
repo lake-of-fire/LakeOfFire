@@ -15,6 +15,21 @@ import XCTest
 @available(iOS 16.0, macOS 15.0, *)
 @MainActor
 final class LibraryExportPresentationTests: XCTestCase {
+    func testLibraryPresentationRespectsObservationMode() {
+        let previous = LibraryDataManager.realmConfiguration
+        LibraryDataManager.realmConfiguration = makeLibraryRealmConfiguration()
+        defer { LibraryDataManager.realmConfiguration = previous }
+        let disabled = LibraryManagerViewModel(observesRealm: false)
+        disabled.isLibraryPresented = true
+        disabled.showUserScripts()
+        XCTAssertFalse(disabled.hasStartedRealmObservation)
+
+        let deferred = LibraryManagerViewModel(observation: .onDemand)
+        XCTAssertFalse(deferred.hasStartedRealmObservation)
+        deferred.isLibraryPresented = true
+        XCTAssertTrue(deferred.hasStartedRealmObservation)
+    }
+
 #if os(macOS)
     func testFailedFileWriteExposesRetryAndOnlySharesPreparedOPML() async throws {
         let previous = LibraryDataManager.realmConfiguration

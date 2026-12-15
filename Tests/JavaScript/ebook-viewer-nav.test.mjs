@@ -22,6 +22,36 @@ const historyHUD = onJumpRequest => {
     return hud
 }
 
+test('delayed page metrics from a different chapter cannot replace the relocation CFI', async () => {
+    const hud = historyHUD()
+    delete hud._refreshRendererSnapshot
+    let finish
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: () => new Promise(resolve => { finish = resolve }),
+    }
+    hud.getRenderer = () => renderer
+    hud.rendererPageSnapshot = { current: 4, total: 9, scrolled: false }
+    const pending = hud.handleRelocate({ sectionIndex: 1, fraction: 0.4, cfi: 'chapter-one' })
+    finish({ index: 2, page: 7, pages: 12 })
+    await pending
+    assert.equal(hud.currentLocationDescriptor.cfi, 'chapter-one')
+    assert.equal(hud.currentLocationDescriptor.sectionIndex, 1)
+    assert.equal(hud.currentLocationDescriptor.localSectionIndex, null)
+    assert.equal(hud.currentLocationDescriptor.rendererTotal, null)
+})
+
+test('section progress ignores metrics from a chapter ahead of the last relocation', async () => {
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: async () => ({ index: 2, page: 7, pages: 12 }),
+    }
+    const hud = new NavigationHUD({ getRenderer: () => renderer })
+    hud.lastRelocateDetail = { sectionIndex: 1, cfi: 'chapter-one' }
+    assert.equal(await hud._calculatePagesLeftInSection(), null)
+    assert.equal(hud.rendererPageSnapshot, null)
+})
+
 test('a relocation awaiting its snapshot cannot confirm a later failed history jump', async () => {
     let releaseSnapshot
     let snapshotStarted
