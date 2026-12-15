@@ -296,6 +296,14 @@ func applyReaderFontSize(
                 fontSizeProbe.fontSize = '\(size)px'
                 const fontSize = fontSizeProbe.fontSize
                 if (!fontSize) { return { appliedCount: 0, fontSize } }
+                globalThis.manabiReaderFontSizeCSS = fontSize;
+                if (globalThis.__manabiReaderFontSizeApplierInstalled === true
+                    && typeof globalThis.manabiApplyReaderFontSizeToEbookDocuments === 'function') {
+                    const result = globalThis.manabiApplyReaderFontSizeToEbookDocuments('lake-reader-font-size', document, \(size));
+                    const appliedCount = result?.appliedCount ?? 0;
+                    mark('finish', `reason=\(reason) size=\(size) appliedCount=${appliedCount}`);
+                    return { appliedCount, fontSize };
+                }
                 const applyFontSize = (doc) => {
                     const body = doc?.body;
                     if (!body) { return false; }
@@ -309,7 +317,6 @@ func applyReaderFontSize(
                     }
                     return true;
                 };
-                globalThis.manabiReaderFontSizeCSS = fontSize;
                 globalThis.manabiApplyReaderFontSizeToEbookDocuments = (reason = 'manual', explicitDoc = null) => {
                     let appliedCount = 0;
                     const docs = [];

@@ -96,6 +96,35 @@ final class ReaderSettingsSignatureInvalidationTests: XCTestCase {
     }
 
     @MainActor
+    func testFontSizeChangePreservesTheInstalledDocumentApplier() async throws {
+        let webView = try await makeWebView()
+        defer { webView.stopLoading() }
+        try await run("""
+            window.installedApplier = (reason, doc, size) => {
+                window.applierCall = [reason, doc === document, size];
+                doc.body.style.setProperty('--mnb-reader-content-font-size', `${size}px`);
+                return { appliedCount: 1 };
+            };
+            window.manabiApplyReaderFontSizeToEbookDocuments = window.installedApplier;
+            window.__manabiReaderFontSizeApplierInstalled = true;
+            """, in: webView)
+
+        await applyReaderFontSize(
+            20.25, readerFontSize: 20.25, lightModeTheme: .white, darkModeTheme: .black,
+            reason: "test", hasAsyncCaller: true, evaluateJavaScript: evaluator(for: webView)
+        )
+
+        let state = try await webView.evaluateJavaScript("""
+            [
+                String(window.manabiApplyReaderFontSizeToEbookDocuments === window.installedApplier),
+                ...window.applierCall.map(String),
+                document.body.style.getPropertyValue('--mnb-reader-content-font-size')
+            ]
+            """) as? [String]
+        XCTAssertEqual(state, ["true", "lake-reader-font-size", "true", "20.25", "20.25px"])
+    }
+
+    @MainActor
     func testThemeInvalidatesSharedStyleCachesWithoutRetiringFontSizeCaches() async throws {
         let webView = try await makeWebView()
         defer { webView.stopLoading() }
