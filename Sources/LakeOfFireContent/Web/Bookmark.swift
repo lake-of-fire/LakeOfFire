@@ -145,9 +145,86 @@ public class Bookmark: Object, ReaderContentProtocol, PhysicalMediaCapableProtoc
         return imageUrl
     }
     
+    internal func mergeBookmarkMetadata(
+        voiceFrameUrl: URL?,
+        voiceAudioURLs: [URL],
+        audioSubtitlesURL: URL?,
+        audioSubtitlesRoleRawValue: String?,
+        redditTranslationsUrl: URL?,
+        redditTranslationsTitle: String?,
+        autoOpenMediaPlayer: Bool,
+        author: String,
+        rssURLs: [URL],
+        rssTitles: [String],
+        isRSSAvailable: Bool,
+        meaningfulContentMinLength: Int,
+        injectEntryImageIntoHeader: Bool,
+        displayPublicationDate: Bool
+    ) {
+        if let voiceFrameUrl {
+            self.voiceFrameUrl = voiceFrameUrl
+        }
+        if !voiceAudioURLs.isEmpty {
+            self.voiceAudioURL = voiceAudioURLs.first
+            self.voiceAudioURLs.removeAll()
+            self.voiceAudioURLs.append(objectsIn: voiceAudioURLs)
+        }
+        if let audioSubtitlesURL {
+            self.audioSubtitlesURL = audioSubtitlesURL
+            self.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue ?? AudioSubtitlesRole.content.rawValue
+        } else if let audioSubtitlesRoleRawValue {
+            self.audioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
+        }
+        if let redditTranslationsUrl {
+            self.redditTranslationsUrl = redditTranslationsUrl
+        }
+        if let redditTranslationsTitle {
+            self.redditTranslationsTitle = redditTranslationsTitle
+        }
+        if autoOpenMediaPlayer {
+            self.autoOpenMediaPlayer = true
+        }
+        if !author.isEmpty {
+            self.author = author
+        }
+        if !rssURLs.isEmpty {
+            self.rssURLs.removeAll()
+            self.rssURLs.append(objectsIn: rssURLs)
+            self.rssTitles.removeAll()
+            self.rssTitles.append(objectsIn: rssTitles)
+            self.isRSSAvailable = true
+        } else if isRSSAvailable {
+            self.isRSSAvailable = true
+        }
+        if meaningfulContentMinLength > 0 {
+            self.meaningfulContentMinLength = meaningfulContentMinLength
+        }
+        self.injectEntryImageIntoHeader = injectEntryImageIntoHeader
+        self.displayPublicationDate = displayPublicationDate
+    }
+
     /// Used by subclasses of Bookmark
     @RealmBackgroundActor
     public func configureBookmark(_ bookmark: Bookmark) {
+        if bookmark !== self && !bookmark.isSameObject(as: self) {
+            bookmark.mergeBookmarkMetadata(
+                voiceFrameUrl: voiceFrameUrl,
+                voiceAudioURLs: resolvedVoiceAudioURLs,
+                audioSubtitlesURL: audioSubtitlesURL,
+                audioSubtitlesRoleRawValue: audioSubtitlesRoleRawValue,
+                redditTranslationsUrl: redditTranslationsUrl,
+                redditTranslationsTitle: redditTranslationsTitle,
+                autoOpenMediaPlayer: autoOpenMediaPlayer,
+                author: author,
+                rssURLs: Array(rssURLs),
+                rssTitles: Array(rssTitles),
+                isRSSAvailable: isRSSAvailable,
+                meaningfulContentMinLength: meaningfulContentMinLength,
+                injectEntryImageIntoHeader: injectEntryImageIntoHeader,
+                displayPublicationDate: displayPublicationDate
+            )
+        }
+
         let url = url
         let targetBookmarkID = bookmark.compoundKey
         let targetReference = bookmark.realm.map { _ in ThreadSafeReference(to: bookmark) }
@@ -476,7 +553,11 @@ public extension Bookmark {
             bookmark.isReaderModeAvailable = isReaderModeAvailable
             bookmark.rssContainsFullContent = rssContainsFullContent
             bookmark.isReaderModeOfferHidden = isReaderModeOfferHidden
-            bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            if bookmark.isDeleted {
+                bookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+            } else if autoOpenMediaPlayer {
+                bookmark.autoOpenMediaPlayer = true
+            }
             bookmark.isDeleted = false
             configure(bookmark)
             try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)

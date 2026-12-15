@@ -597,3 +597,220 @@ final class ReaderMediaMetadataTests: XCTestCase {
     }
 
 }
+
+extension ReaderMediaMetadataTests {
+    @MainActor
+    func testAddBookmarkFromManagedHistoryRecordAndContentFileCopiesMetadataAndPreservesExisting() async throws {
+        let configuration = makeRealmConfiguration()
+        let previousBookmarkConfiguration = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistoryConfiguration = ReaderContentLoader.historyRealmConfiguration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmarkConfiguration
+            ReaderContentLoader.historyRealmConfiguration = previousHistoryConfiguration
+        }
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+
+        let realm = try await Realm(configuration: configuration)
+        let articleURL = URL(string: "https://example.com/managed-history-bookmark")!
+        let history = HistoryRecord()
+        history.url = articleURL
+        history.title = "History Article"
+        history.author = "Natsume Soseki"
+        history.voiceFrameUrl = URL(string: "https://example.com/frame")!
+        history.voiceAudioURL = URL(string: "https://example.com/audio-1.m4a")!
+        history.voiceAudioURLs.append(objectsIn: [
+            URL(string: "https://example.com/audio-1.m4a")!,
+            URL(string: "https://example.com/audio-2.m4a")!,
+        ])
+        history.audioSubtitlesURL = URL(string: "https://example.com/subtitles.vtt")!
+        history.audioSubtitlesRoleRawValue = AudioSubtitlesRole.media.rawValue
+        history.redditTranslationsUrl = URL(string: "https://reddit.com/r/japanese/comments/1")!
+        history.redditTranslationsTitle = "Discussion"
+        history.autoOpenMediaPlayer = true
+        history.rssURLs.append(URL(string: "https://example.com/rss.xml")!)
+        history.rssTitles.append("Example Feed")
+        history.isRSSAvailable = true
+        history.meaningfulContentMinLength = 250
+        history.injectEntryImageIntoHeader = true
+        history.displayPublicationDate = false
+        history.updateCompoundKey()
+
+        try realm.write { realm.add(history) }
+
+        try await history.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        let bookmark = try XCTUnwrap(
+            realm.objects(Bookmark.self).filter("url == %@", articleURL.absoluteString).first
+        )
+        XCTAssertEqual(bookmark.author, "Natsume Soseki")
+        XCTAssertEqual(bookmark.voiceFrameUrl, URL(string: "https://example.com/frame")!)
+        XCTAssertEqual(bookmark.voiceAudioURL, URL(string: "https://example.com/audio-1.m4a")!)
+        XCTAssertEqual(Array(bookmark.voiceAudioURLs), [
+            URL(string: "https://example.com/audio-1.m4a")!,
+            URL(string: "https://example.com/audio-2.m4a")!,
+        ])
+        XCTAssertEqual(bookmark.audioSubtitlesURL, URL(string: "https://example.com/subtitles.vtt")!)
+        XCTAssertEqual(bookmark.audioSubtitlesRole, .media)
+        XCTAssertEqual(bookmark.redditTranslationsUrl, URL(string: "https://reddit.com/r/japanese/comments/1")!)
+        XCTAssertEqual(bookmark.redditTranslationsTitle, "Discussion")
+        XCTAssertTrue(bookmark.autoOpenMediaPlayer)
+        XCTAssertEqual(Array(bookmark.rssURLs), [URL(string: "https://example.com/rss.xml")!])
+        XCTAssertEqual(Array(bookmark.rssTitles), ["Example Feed"])
+        XCTAssertTrue(bookmark.isRSSAvailable)
+        XCTAssertEqual(bookmark.meaningfulContentMinLength, 250)
+        XCTAssertTrue(bookmark.injectEntryImageIntoHeader)
+        XCTAssertFalse(bookmark.displayPublicationDate)
+
+        // A managed ContentFile with populated metadata copies it onto a new Bookmark.
+        let fileURL = URL(string: "reader-file://file/book.epub")!
+        let contentFile = ContentFile()
+        contentFile.url = fileURL
+        contentFile.title = "Book File"
+        contentFile.author = "Dazai Osamu"
+        contentFile.voiceAudioURL = URL(string: "https://example.com/book-audio.m4a")!
+        contentFile.meaningfulContentMinLength = 120
+        contentFile.injectEntryImageIntoHeader = true
+        contentFile.displayPublicationDate = false
+        contentFile.updateCompoundKey()
+        try realm.write { realm.add(contentFile) }
+
+        try await contentFile.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        let fileBookmark = try XCTUnwrap(
+            realm.objects(Bookmark.self).filter("url == %@", fileURL.absoluteString).first
+        )
+        XCTAssertEqual(fileBookmark.author, "Dazai Osamu")
+        XCTAssertEqual(fileBookmark.voiceAudioURL, URL(string: "https://example.com/book-audio.m4a")!)
+        XCTAssertEqual(fileBookmark.meaningfulContentMinLength, 120)
+        XCTAssertTrue(fileBookmark.injectEntryImageIntoHeader)
+        XCTAssertFalse(fileBookmark.displayPublicationDate)
+
+        // Re-bookmarking from a managed ContentFile with empty author/RSS/media must not wipe existing bookmark metadata.
+        let sparseFile = ContentFile()
+        sparseFile.url = articleURL
+        sparseFile.title = "History Article"
+        sparseFile.injectEntryImageIntoHeader = true
+        sparseFile.displayPublicationDate = false
+        sparseFile.updateCompoundKey()
+        try realm.write { realm.add(sparseFile) }
+
+        try await sparseFile.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        XCTAssertEqual(bookmark.author, "Natsume Soseki")
+        XCTAssertEqual(bookmark.voiceAudioURL, URL(string: "https://example.com/audio-1.m4a")!)
+        XCTAssertEqual(Array(bookmark.rssURLs), [URL(string: "https://example.com/rss.xml")!])
+        XCTAssertTrue(bookmark.isRSSAvailable)
+        XCTAssertEqual(bookmark.meaningfulContentMinLength, 250)
+
+        // Re-bookmarking from a managed source with partial media metadata must merge only
+        // the populated fields and must not wipe unrelated media fields on the existing bookmark.
+        let updatedFrameURL = URL(string: "https://example.com/updated-frame")!
+        try realm.write {
+            sparseFile.voiceFrameUrl = updatedFrameURL
+            sparseFile.redditTranslationsTitle = "Updated Discussion"
+        }
+
+        try await sparseFile.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        XCTAssertEqual(bookmark.voiceFrameUrl, updatedFrameURL)
+        XCTAssertEqual(bookmark.voiceAudioURL, URL(string: "https://example.com/audio-1.m4a")!)
+        XCTAssertEqual(Array(bookmark.voiceAudioURLs), [
+            URL(string: "https://example.com/audio-1.m4a")!,
+            URL(string: "https://example.com/audio-2.m4a")!,
+        ])
+        XCTAssertEqual(bookmark.audioSubtitlesURL, URL(string: "https://example.com/subtitles.vtt")!)
+        XCTAssertEqual(bookmark.audioSubtitlesRole, .media)
+        XCTAssertEqual(bookmark.redditTranslationsUrl, URL(string: "https://reddit.com/r/japanese/comments/1")!)
+        XCTAssertEqual(bookmark.redditTranslationsTitle, "Updated Discussion")
+        XCTAssertTrue(bookmark.autoOpenMediaPlayer)
+    }
+
+    @MainActor
+    func testAddBookmarkFromUnmanagedContentPreservesExistingLiveBookmarkMetadata() async throws {
+        let configuration = makeRealmConfiguration()
+        let previousBookmarkConfiguration = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistoryConfiguration = ReaderContentLoader.historyRealmConfiguration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmarkConfiguration
+            ReaderContentLoader.historyRealmConfiguration = previousHistoryConfiguration
+        }
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+
+        let realm = try await Realm(configuration: configuration)
+        let articleURL = URL(string: "https://example.com/unmanaged-bookmark-preserve")!
+        let voiceFrameURL = URL(string: "https://example.com/frame")!
+        let audioURL1 = URL(string: "https://example.com/audio-1.m4a")!
+        let audioURL2 = URL(string: "https://example.com/audio-2.m4a")!
+        let subtitlesURL = URL(string: "https://example.com/subtitles.vtt")!
+        let redditURL = URL(string: "https://reddit.com/r/japanese/comments/2")!
+        let rssURL = URL(string: "https://example.com/rss.xml")!
+
+        let existing = Bookmark()
+        existing.url = articleURL
+        existing.title = "Existing Article"
+        existing.author = "Akutagawa Ryunosuke"
+        existing.voiceFrameUrl = voiceFrameURL
+        existing.voiceAudioURL = audioURL1
+        existing.voiceAudioURLs.append(objectsIn: [audioURL1, audioURL2])
+        existing.audioSubtitlesURL = subtitlesURL
+        existing.audioSubtitlesRoleRawValue = AudioSubtitlesRole.media.rawValue
+        existing.redditTranslationsUrl = redditURL
+        existing.redditTranslationsTitle = "Original Discussion"
+        existing.autoOpenMediaPlayer = true
+        existing.rssURLs.append(rssURL)
+        existing.rssTitles.append("Example Feed")
+        existing.isRSSAvailable = true
+        existing.meaningfulContentMinLength = 250
+        existing.updateCompoundKey()
+        try realm.write { realm.add(existing) }
+
+        let unmanagedHistory = HistoryRecord()
+        unmanagedHistory.url = articleURL
+        unmanagedHistory.title = "Existing Article"
+        unmanagedHistory.autoOpenMediaPlayer = false
+        unmanagedHistory.updateCompoundKey()
+        XCTAssertNil(unmanagedHistory.realm)
+
+        try await unmanagedHistory.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        let bookmark = try XCTUnwrap(
+            realm.objects(Bookmark.self).filter("url == %@", articleURL.absoluteString).first
+        )
+        XCTAssertTrue(bookmark.autoOpenMediaPlayer)
+        XCTAssertEqual(bookmark.voiceFrameUrl, voiceFrameURL)
+        XCTAssertEqual(bookmark.voiceAudioURL, audioURL1)
+        XCTAssertEqual(Array(bookmark.voiceAudioURLs), [audioURL1, audioURL2])
+        XCTAssertEqual(bookmark.audioSubtitlesURL, subtitlesURL)
+        XCTAssertEqual(bookmark.audioSubtitlesRole, .media)
+        XCTAssertEqual(bookmark.redditTranslationsUrl, redditURL)
+        XCTAssertEqual(bookmark.redditTranslationsTitle, "Original Discussion")
+        XCTAssertEqual(bookmark.author, "Akutagawa Ryunosuke")
+        XCTAssertEqual(Array(bookmark.rssURLs), [rssURL])
+        XCTAssertEqual(Array(bookmark.rssTitles), ["Example Feed"])
+        XCTAssertTrue(bookmark.isRSSAvailable)
+        XCTAssertEqual(bookmark.meaningfulContentMinLength, 250)
+
+        let unmanagedBookmark = Bookmark()
+        unmanagedBookmark.url = articleURL
+        unmanagedBookmark.title = "Existing Article"
+        unmanagedBookmark.autoOpenMediaPlayer = false
+        unmanagedBookmark.updateCompoundKey()
+        XCTAssertNil(unmanagedBookmark.realm)
+
+        try await unmanagedBookmark.addBookmark(realmConfiguration: configuration)
+        await realm.asyncRefresh()
+
+        XCTAssertTrue(bookmark.autoOpenMediaPlayer)
+        XCTAssertEqual(bookmark.voiceAudioURL, audioURL1)
+        XCTAssertEqual(Array(bookmark.voiceAudioURLs), [audioURL1, audioURL2])
+        XCTAssertEqual(bookmark.author, "Akutagawa Ryunosuke")
+        XCTAssertEqual(bookmark.meaningfulContentMinLength, 250)
+    }
+}

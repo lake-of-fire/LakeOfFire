@@ -1,4 +1,5 @@
 import BigSyncKit
+import OPML
 import RealmSwift
 @testable import RealmSwiftGaps
 import XCTest
@@ -724,5 +725,118 @@ private actor OPMLImportFileBoundary {
         let continuation = continuation
         self.continuation = nil
         continuation?.resume()
+    }
+}
+
+extension LibraryRegressionTests {
+    @RealmBackgroundActor
+    func testOPMLUserScriptPercentAndCommaRoundTripAndLegacyUnencodedPreservation() async throws {
+        let sourceConfig = makeOPMLConfiguration()
+        let destinationConfig = makeOPMLConfiguration()
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: sourceConfig)
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: destinationConfig)
+        }
+        let sourceRealm = try await RealmBackgroundActor.shared.cachedRealm(for: sourceConfig)
+        let manager = LibraryDataManager(observesChanges: false)
+
+        let scriptBody = "const rem = x % 2;\nconst pct = '100%'; const literal = '%20';"
+        let script = UserScript()
+        script.title = "Percent & Comma Script"
+        script.script = scriptBody
+        script.previewURL = URL(string: "about:blank")
+        let commaDomain = UserScriptAllowedDomain()
+        commaDomain.domain = "a,b.example.com"
+        let percentDomain = UserScriptAllowedDomain()
+        percentDomain.domain = "c%20d.example.com"
+        script.allowedDomainIDs.append(objectsIn: [commaDomain.id, percentDomain.id])
+        let library = LibraryConfiguration()
+        library.userScriptIDs.append(script.id)
+        try sourceRealm.write {
+            sourceRealm.add([library, script, commaDomain, percentDomain])
+        }
+
+        let exported = try await manager.exportUserOPML(realmConfiguration: sourceConfig)
+        let roundTripURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("script-roundtrip-\(UUID().uuidString).opml")
+        try exported.xml.write(to: roundTripURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: roundTripURL) }
+
+        try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
+        let destinationRealm = try await RealmBackgroundActor.shared.cachedRealm(for: destinationConfig)
+        // v4 exports authored scripts for portability but never installs executable OPML.
+        let parsed = try OPML(Data(contentsOf: roundTripURL))
+        let entry = try XCTUnwrap(parsed.entries.first {
+            $0.attributeBoolValue("isUserScriptList") == true
+        }?.children?.first)
+        XCTAssertEqual(LibraryDataManager.decodedScriptBody(from: entry), scriptBody)
+        XCTAssertEqual(try LibraryDataManager.decodedScriptDomains(from: entry), [
+            "a,b.example.com", "c%20d.example.com",
+        ])
+        XCTAssertTrue(destinationRealm.objects(UserScript.self).isEmpty)
+
+        let generationsAfterFirstImport = standardOPMLGenerations(in: destinationRealm)
+        try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
+        XCTAssertEqual(standardOPMLGenerations(in: destinationRealm), generationsAfterFirstImport)
+
+        let legacyID = UUID()
+        let legacyScript = "const r = a % 2; // 100%"
+        let legacyXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <opml version="2.0"><head/><body>
+          <outline text="User Scripts" isUserScriptList="true">
+            <outline text="Legacy Percent Script" uuid="\(legacyID.uuidString)" script="\(legacyScript)" previewURL="about:blank"/>
+          </outline>
+        </body></opml>
+        """
+        let legacyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("legacy-percent-script-\(UUID().uuidString).opml")
+        try legacyXML.write(to: legacyURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: legacyURL) }
+
+        try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)
+        let legacy = try OPML(Data(contentsOf: legacyURL))
+        let legacyEntry = try XCTUnwrap(legacy.entries.first?.children?.first)
+        XCTAssertEqual(LibraryDataManager.decodedScriptBody(from: legacyEntry), legacyScript)
+        XCTAssertTrue(destinationRealm.objects(UserScript.self).isEmpty)
+
+        let generationsAfterLegacy = standardOPMLGenerations(in: destinationRealm)
+        try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)
+        XCTAssertEqual(standardOPMLGenerations(in: destinationRealm), generationsAfterLegacy)
+    }
+
+    @RealmBackgroundActor
+    func testDuplicateFeedClearsSourceDirectoryIDAndOrdinal() async throws {
+        let configuration = makeConfiguration()
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        let sourceCategory = FeedCategory()
+        let destinationCategory = FeedCategory()
+        let source = makeFeed(title: "Nested source")
+        source.categoryID = sourceCategory.id
+        source.directoryID = UUID()
+        source.ordinal = 4
+        try realm.write {
+            realm.add([sourceCategory, destinationCategory, source])
+        }
+
+        let duplicatedID = try await LibraryDataManager.shared.duplicateFeed(
+            ThreadSafeReference(to: source),
+            inCategory: ThreadSafeReference(to: destinationCategory),
+            overwriteExisting: false,
+            realmConfiguration: configuration
+        )
+        let copy = try XCTUnwrap(duplicatedID.flatMap { realm.object(ofType: Feed.self, forPrimaryKey: $0) })
+        XCTAssertEqual(copy.categoryID, destinationCategory.id)
+        XCTAssertNil(copy.directoryID)
+        XCTAssertNil(copy.ordinal)
+    }
+
+    @RealmBackgroundActor
+    private func standardOPMLGenerations(in realm: Realm) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
+            .map { ($0.recordName, $0.generation) })
     }
 }

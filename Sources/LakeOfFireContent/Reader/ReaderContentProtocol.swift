@@ -628,12 +628,18 @@ public extension ReaderContentProtocol {
         let isReaderModeOfferHidden = isReaderModeOfferHidden
         let voiceFrameURL = voiceFrameUrl
         let resolvedVoiceAudioURLList = resolvedVoiceAudioURLs
-        let resolvedVoiceAudioURL = resolvedVoiceAudioURLList.first
         let resolvedAudioSubtitlesURL = audioSubtitlesURL
         let resolvedAudioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
         let resolvedRedditTranslationsURL = redditTranslationsUrl
         let resolvedRedditTranslationsTitle = redditTranslationsTitle
         let autoOpenMediaPlayer = autoOpenMediaPlayer
+        let author = author
+        let sourceRSSURLs = Array(rssURLs)
+        let sourceRSSTitles = Array(rssTitles)
+        let isRSSAvailable = isRSSAvailable
+        let meaningfulContentMinLength = meaningfulContentMinLength
+        let injectEntryImageIntoHeader = injectEntryImageIntoHeader
+        let displayPublicationDate = displayPublicationDate
         return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration, storageAdmission: admission)
             let sourceRealm: Realm?
@@ -688,15 +694,22 @@ public extension ReaderContentProtocol {
                         if let sourceContent {
                             sourceContent.configureBookmark(managedBookmark)
                         } else {
-                            managedBookmark.voiceFrameUrl = voiceFrameURL
-                            managedBookmark.voiceAudioURL = resolvedVoiceAudioURL
-                            managedBookmark.voiceAudioURLs.removeAll()
-                            managedBookmark.voiceAudioURLs.append(objectsIn: resolvedVoiceAudioURLList)
-                            managedBookmark.audioSubtitlesURL = resolvedAudioSubtitlesURL
-                            managedBookmark.audioSubtitlesRoleRawValue = resolvedAudioSubtitlesRoleRawValue ?? (resolvedAudioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil)
-                            managedBookmark.redditTranslationsUrl = resolvedRedditTranslationsURL
-                            managedBookmark.redditTranslationsTitle = resolvedRedditTranslationsTitle
-                            managedBookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+                            managedBookmark.mergeBookmarkMetadata(
+                                voiceFrameUrl: voiceFrameURL,
+                                voiceAudioURLs: resolvedVoiceAudioURLList,
+                                audioSubtitlesURL: resolvedAudioSubtitlesURL,
+                                audioSubtitlesRoleRawValue: resolvedAudioSubtitlesRoleRawValue,
+                                redditTranslationsUrl: resolvedRedditTranslationsURL,
+                                redditTranslationsTitle: resolvedRedditTranslationsTitle,
+                                autoOpenMediaPlayer: autoOpenMediaPlayer,
+                                author: author,
+                                rssURLs: sourceRSSURLs,
+                                rssTitles: sourceRSSTitles,
+                                isRSSAvailable: isRSSAvailable,
+                                meaningfulContentMinLength: meaningfulContentMinLength,
+                                injectEntryImageIntoHeader: injectEntryImageIntoHeader,
+                                displayPublicationDate: displayPublicationDate
+                            )
                         }
                     }
                 )

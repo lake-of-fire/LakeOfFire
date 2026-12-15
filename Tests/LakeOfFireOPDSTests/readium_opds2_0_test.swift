@@ -130,4 +130,94 @@ final class readium_opds2_0_test: XCTestCase {
             "https://cdn.example.net/opds/catalog/books/book.epub"
         )
     }
+
+    func testLocalizedStringMapsResolveTitlesSubtitlesAndNames() throws {
+        let json = """
+        {
+          "metadata": {
+            "title": { "en": "Catalog", "ja": "カタログ" }
+          },
+          "facets": [{
+            "metadata": {
+              "title": { "xx": "Fallback", "en": "Language" }
+            },
+            "links": [{
+              "href": "facets/ja.json",
+              "title": { "en": "Japanese", "ja": "日本語" }
+            }]
+          }],
+          "groups": [{
+            "metadata": {
+              "title": { "yy": "Second", "xx": "First" }
+            },
+            "publications": [{
+              "metadata": {
+                "title": { "en": "Kokoro", "ja-JP": "こころ" },
+                "subtitle": { "ja": "   ", "en": "A Novel" },
+                "author": [{ "name": { "en": "Natsume Soseki", "ja": "夏目漱石" } }],
+                "subject": [{ "name": { "en": "Literature", "ja": "文学" } }]
+              },
+              "links": [{
+                "href": "books/kokoro.epub",
+                "type": "application/epub+zip",
+                "rel": "http://opds-spec.org/acquisition"
+              }]
+            }]
+          }]
+        }
+        """
+
+        let url = URL(string: "https://catalog.example.com/feed.json")!
+        let response = try XCTUnwrap(
+            HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        )
+        let feed = try XCTUnwrap(
+            try OPDS2Parser.parse(jsonData: Data(json.utf8), url: url, response: response).feed
+        )
+
+        XCTAssertEqual(feed.metadata.title, "カタログ")
+        XCTAssertEqual(feed.facets.first?.metadata.title, "Language")
+        XCTAssertEqual(feed.facets.first?.links.first?.title, "日本語")
+        XCTAssertEqual(feed.groups.first?.metadata.title, "First")
+
+        let publication = try XCTUnwrap(feed.groups.first?.publications.first)
+        XCTAssertEqual(publication.metadata.title, "こころ")
+        XCTAssertEqual(publication.metadata.subtitle, "A Novel")
+        XCTAssertEqual(publication.metadata.authors.map(\.name), ["夏目漱石"])
+        XCTAssertEqual(publication.metadata.subjects.map(\.name), ["文学"])
+
+        XCTAssertEqual(
+            OPDSLocalizedString.resolve(
+                from: ["fr": "Bonjour", "es": "Hola", "en": "Hello"],
+                preferredLanguages: ["es-MX"]
+            ),
+            "Hola"
+        )
+        XCTAssertEqual(
+            OPDSLocalizedString.resolve(
+                from: ["fr": "Langue", "en": "Language"],
+                preferredLanguages: ["fr-FR"]
+            ),
+            "Langue"
+        )
+        XCTAssertEqual(
+            OPDSLocalizedString.resolve(
+                from: ["fr": "Langue", "en": "Language"],
+                preferredLanguages: ["de-DE"]
+            ),
+            "Language"
+        )
+        XCTAssertEqual(
+            OPDSLocalizedString.resolve(
+                from: ["fr": "Nouveau", "de": "Neu"],
+                preferredLanguages: ["es-ES"]
+            ),
+            "Neu"
+        )
+
+        let emptyTitleJSON = #"{"metadata":{"title":{"ja":"   "}},"publications":[]}"#
+        XCTAssertThrowsError(
+            try OPDS2Parser.parse(jsonData: Data(emptyTitleJSON.utf8), url: url, response: response)
+        )
+    }
 }

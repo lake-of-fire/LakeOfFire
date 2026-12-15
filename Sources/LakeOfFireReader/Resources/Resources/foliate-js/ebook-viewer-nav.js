@@ -313,7 +313,7 @@ export class NavigationHUD {
         }
         this.linearSectionCount = this.linearSectionIndexes.size || null;
         this._rebuildPageTargetSectionMetrics();
-        if (this.lastRelocateDetail) {
+        if (this.lastRelocateDetail && this.pendingSnapshotRelocate == null) {
             this._updateRendererSnapshotFromDetail(this.lastRelocateDetail);
             this._updatePrimaryLine(this.lastRelocateDetail);
         }
@@ -668,11 +668,23 @@ export class NavigationHUD {
         if (typeof detail.sectionIndex === 'number' && typeof detail.pageCount === 'number' && detail.pageCount > 0) {
             this.sectionPageCounts.set(detail.sectionIndex, detail.pageCount);
         }
+        this.pendingSnapshotRelocate = null;
         const detailSnapshot = this._updateRendererSnapshotFromDetail(detail);
         if (detailSnapshot) {
             this._scheduleRendererSnapshotRefresh('relocate-detail');
         } else {
-            await this._refreshRendererSnapshot();
+            // Keep same-section reflow anchors, but never carry a page into another chapter.
+            const previousSection = this.rendererPageSnapshot?.sectionIndex;
+            if (Number.isInteger(previousSection) && previousSection !== inferredSectionIndex) {
+                this.rendererPageSnapshot = null;
+                this.nativeOverlayPageSnapshot = null;
+            }
+            this.pendingSnapshotRelocate = relocateSequence;
+            try {
+                await this._refreshRendererSnapshot(null, inferredSectionIndex);
+            } finally {
+                if (this.pendingSnapshotRelocate === relocateSequence) this.pendingSnapshotRelocate = null;
+            }
             if (!isCurrentRelocate()) return;
         }
         this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
@@ -779,6 +791,7 @@ export class NavigationHUD {
         // Only trust detail counts when renderer is paginated (scrolled === false) and counts are positive.
         if (scrolled === false && pageNumber != null && pageNumber > 0 && pageCount != null && pageCount > 0) {
             const normalized = this._normalizeRendererPageInfo(pageNumber, pageCount, this.getRenderer?.());
+            normalized.sectionIndex = detail.sectionIndex;
             this.rendererPageSnapshot = normalized;
             this.nativeOverlayPageSnapshot = {
                 current: normalized.current,
@@ -1319,8 +1332,10 @@ export class NavigationHUD {
         if (sectionResolution.index == null) {
             return null;
         }
+        if (this.pendingSnapshotRelocate != null) return null;
         if (refreshSnapshot) {
-            await this._refreshRendererSnapshot();
+            await this._refreshRendererSnapshot(null, sectionResolution.index);
+            if (this.lastRelocateDetail !== detail || this.pendingSnapshotRelocate != null) return null;
         }
         const localCurrentIndex = this._rendererSnapshotIndex();
         if (!(typeof localCurrentIndex === 'number' && localCurrentIndex >= 0)) {
@@ -1655,7 +1670,7 @@ export class NavigationHUD {
         return '';
     }
 
-    async _refreshRendererSnapshot(requestToken = null) {
+    async _refreshRendererSnapshot(requestToken = null, expectedSectionIndex = this.lastRelocateDetail?.sectionIndex) {
         if (this.destroyed) return null;
         const resolvedRequestToken = Number.isInteger(requestToken)
             ? requestToken
@@ -1667,8 +1682,10 @@ export class NavigationHUD {
         }
         try {
             let normalized = null;
+            let measuredSection;
             if (typeof renderer.pageMetrics === 'function') {
                 const metrics = await renderer.pageMetrics();
+                measuredSection = metrics?.index;
                 normalized = this._normalizeRendererPageInfo(metrics?.page, metrics?.pages, renderer);
             } else {
                 const [pageResult, pagesResult] = await Promise.allSettled([renderer.page(), renderer.pages()]);
@@ -1677,7 +1694,16 @@ export class NavigationHUD {
                 }
                 normalized = this._normalizeRendererPageInfo(pageResult.value, pagesResult.value, renderer);
             }
-            if (!normalized || !isCurrentRequest()) return null;
+            if (!isCurrentRequest()) return null;
+            measuredSection ??= renderer.currentIndex;
+            if (Number.isInteger(expectedSectionIndex) && Number.isInteger(measuredSection)
+                && expectedSectionIndex !== measuredSection) {
+                this.rendererPageSnapshot = null;
+                this.nativeOverlayPageSnapshot = null;
+                return null;
+            }
+            if (!normalized) return null;
+            normalized.sectionIndex = measuredSection ?? expectedSectionIndex;
             this.rendererPageSnapshot = normalized;
             this.nativeOverlayPageSnapshot = {
                 current: normalized.current,
