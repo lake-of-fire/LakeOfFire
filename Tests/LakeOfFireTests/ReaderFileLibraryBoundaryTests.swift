@@ -1484,7 +1484,7 @@ extension ReaderFileLibraryBoundaryTests {
     }
 
     func testDiscoveredPublicationSurvivesDeniedExecutionAndCanRetry() async throws {
-        enum Failure: Error { case denied }
+        enum Failure: Swift.Error { case denied }
         try await withFixture { f in
             let incoming = try await self.seedRefreshRecord("incoming", in: f.realm)
             let keep = try await self.seedRefreshRecord("keep", in: f.realm)
