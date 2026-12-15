@@ -15,6 +15,34 @@ import XCTest
 @available(iOS 16.0, macOS 15.0, *)
 @MainActor
 final class LibraryExportPresentationTests: XCTestCase {
+    func testLibraryPresentationRetriesAfterDeniedObservationOpen() async throws {
+        let previous = LibraryDataManager.realmConfiguration
+        let configuration = makeLibraryRealmConfiguration()
+        LibraryDataManager.realmConfiguration = configuration
+        defer { LibraryDataManager.realmConfiguration = previous }
+        let manager = LibraryManagerViewModel(observation: .onDemand)
+        RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ throw CancellationError() }) {
+            manager.isLibraryPresented = true
+            XCTAssertTrue(manager.hasStartedRealmObservation)
+        }
+        let released = await waitUntil { !manager.hasStartedRealmObservation }
+        XCTAssertTrue(released)
+
+        let id = try await Task { @RealmBackgroundActor in
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            let library = LibraryConfiguration()
+            try await realm.asyncWrite {
+                realm.add(library)
+                library.refreshChangeMetadata(explicitlyModified: true)
+            }
+            return library.id
+        }.value
+        manager.isLibraryPresented = false
+        manager.isLibraryPresented = true
+        let loaded = await waitUntil { manager.libraryConfiguration?.id == id }
+        XCTAssertTrue(loaded)
+    }
+
     func testLibraryPresentationRespectsObservationMode() {
         let previous = LibraryDataManager.realmConfiguration
         LibraryDataManager.realmConfiguration = makeLibraryRealmConfiguration()

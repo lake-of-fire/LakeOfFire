@@ -255,18 +255,25 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     func startObservingRealmIfNeeded() {
         guard observation != .disabled, !hasStartedRealmObservation else { return }
         hasStartedRealmObservation = true
-        observeRealm()
-    }
-
-    private func observeRealm() {
         let realmConfiguration = self.realmConfiguration
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
         Task { @RealmBackgroundActor [weak self] in
             guard let self = self else { return }
-            let realm = try await RealmBackgroundActor.shared.cachedRealm(
-                for: realmConfiguration,
-                storageAdmission: storageAdmission
-            )
+            let realm: Realm
+            do {
+                realm = try await RealmBackgroundActor.shared.cachedRealm(
+                    for: realmConfiguration,
+                    storageAdmission: storageAdmission
+                )
+            } catch {
+                // No subscriptions exist yet. Let the next presentation try again
+                // with a fresh storage admission after a denied or interrupted open.
+                await MainActor.run { self.hasStartedRealmObservation = false }
+                if !(error is CancellationError) {
+                    debugPrint("Failed to open library for observation", error)
+                }
+                return
+            }
 
             // Script contents and their independently edited domain records are
             // part of OPML too; neither edit needs to mutate LibraryConfiguration.

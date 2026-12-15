@@ -316,7 +316,7 @@ export class NavigationHUD {
         }
         this.linearSectionCount = this.linearSectionIndexes.size || null;
         this._rebuildPageTargetSectionMetrics();
-        if (this.lastRelocateDetail) {
+        if (this.lastRelocateDetail && this._isCurrentSection(this.lastRelocateDetail.sectionIndex)) {
             this._updateRendererSnapshotFromDetail(this.lastRelocateDetail);
             this._updatePrimaryLine(this.lastRelocateDetail);
         }
@@ -711,6 +711,13 @@ export class NavigationHUD {
         })();
         if (typeof inferredSectionIndex === 'number') {
             detail.sectionIndex = inferredSectionIndex;
+            // A failed or missing measurement must not give the new chapter
+            // a page anchor from the old one. Keep same-section reflow data.
+            const measuredSection = this.rendererPageSnapshot?.sectionIndex;
+            if (Number.isInteger(measuredSection) && measuredSection !== inferredSectionIndex) {
+                this.rendererPageSnapshot = null;
+                this.nativeOverlayPageSnapshot = null;
+            }
             this.lastSectionIndexSeen = inferredSectionIndex;
         }
         const link = this.#linkForRelocation(detail, explicitRelocateSource);
@@ -855,6 +862,7 @@ export class NavigationHUD {
             if (Number.isInteger(detail.sectionIndex)) {
                 this.sectionPageCounts.set(detail.sectionIndex, normalized.total);
             }
+            normalized.sectionIndex = detail.sectionIndex;
             this.rendererPageSnapshot = normalized;
             this.nativeOverlayPageSnapshot = {
                 current: normalized.current,
@@ -1421,10 +1429,16 @@ export class NavigationHUD {
     }
 
     
+    _isCurrentSection(index) {
+        return !Number.isInteger(this.lastSectionIndexSeen) || index === this.lastSectionIndexSeen;
+    }
+
     async _calculatePagesLeftInSection({ refreshSnapshot = true } = {}) {
         const detail = this.lastRelocateDetail;
         const sectionResolution = this._resolveSectionIndex(detail ?? this.currentLocationDescriptor ?? null);
-        if (sectionResolution.index == null) {
+        // During an awaited relocation, lastRelocateDetail still describes the
+        // previous chapter. Its progress refresh must not supersede the new query.
+        if (sectionResolution.index == null || !this._isCurrentSection(sectionResolution.index)) {
             return null;
         }
         if (refreshSnapshot) {
@@ -1782,17 +1796,10 @@ export class NavigationHUD {
         }
         try {
             let normalized = null;
+            let measuredSection = null;
             if (typeof renderer.pageMetrics === 'function') {
                 const metrics = await renderer.pageMetrics();
-                // The renderer can cross a chapter before its relocate event arrives.
-                if (Number.isInteger(expectedSectionIndex) && Number.isInteger(metrics?.index)
-                    && metrics.index !== expectedSectionIndex) {
-                    if (isCurrentRequest()) {
-                        this.rendererPageSnapshot = null;
-                        this.nativeOverlayPageSnapshot = null;
-                    }
-                    return null;
-                }
+                measuredSection = metrics?.index;
                 normalized = this._normalizeRendererPageInfo(metrics?.page, metrics?.pages, renderer);
             } else {
                 const [pageResult, pagesResult] = await Promise.allSettled([renderer.page(), renderer.pages()]);
@@ -1801,7 +1808,17 @@ export class NavigationHUD {
                 }
                 normalized = this._normalizeRendererPageInfo(pageResult.value, pagesResult.value, renderer);
             }
-            if (!normalized || !isCurrentRequest()) return null;
+            if (!isCurrentRequest()) return null;
+            // Older renderers expose the section separately from their measurements.
+            measuredSection ??= renderer.currentIndex;
+            if (Number.isInteger(expectedSectionIndex) && Number.isInteger(measuredSection)
+                && measuredSection !== expectedSectionIndex) {
+                this.rendererPageSnapshot = null;
+                this.nativeOverlayPageSnapshot = null;
+                return null;
+            }
+            if (!normalized) return null;
+            normalized.sectionIndex = measuredSection ?? expectedSectionIndex;
             this.rendererPageSnapshot = normalized;
             this.nativeOverlayPageSnapshot = {
                 current: normalized.current,

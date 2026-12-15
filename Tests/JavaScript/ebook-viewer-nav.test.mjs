@@ -22,6 +22,57 @@ const historyHUD = onJumpRequest => {
     return hud
 }
 
+test('unavailable chapter measurements leave history anchored by CFI alone', async () => {
+    for (const pageMetrics of [async () => null, async () => { throw new Error('renderer detached') }]) {
+        const hud = historyHUD()
+        delete hud._refreshRendererSnapshot
+        delete hud._updateRendererSnapshotFromDetail
+        const renderer = { scrolled: false, page() {}, pages() {}, pageMetrics }
+        hud.getRenderer = () => renderer
+        await hud.handleRelocate({ sectionIndex: 0, scrolled: false, pageNumber: 4, pageCount: 9, cfi: 'before' })
+        assert.ok(hud.rendererPageSnapshot)
+        const pending = hud.handleRelocate({ sectionIndex: 1, cfi: 'after' })
+        hud.setNavContext({ sections: [{}, {}] })
+        await pending
+        assert.equal(hud.currentLocationDescriptor.cfi, 'after')
+        assert.equal(hud.currentLocationDescriptor.localSectionIndex, null)
+        assert.equal(hud.currentLocationDescriptor.rendererTotal, null)
+        assert.equal(hud.nativeOverlayPageSnapshot, null)
+        assert.equal(await hud._calculatePagesLeftInSection({ refreshSnapshot: false }), null)
+    }
+})
+
+test('old chapter progress cannot supersede a pending relocation measurement', async () => {
+    const hud = historyHUD()
+    delete hud._refreshRendererSnapshot
+    delete hud._updateRendererSnapshotFromDetail
+    let finish
+    let calls = 0
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: () => ++calls === 1 ? new Promise(resolve => { finish = resolve })
+            : Promise.resolve({ index: 0, page: 4, pages: 9 }),
+    }
+    hud.getRenderer = () => renderer
+    await hud.handleRelocate({ sectionIndex: 0, scrolled: false, pageNumber: 4, pageCount: 9, cfi: 'before' })
+    const pending = hud.handleRelocate({ sectionIndex: 1, cfi: 'after' })
+    assert.equal(await hud._calculatePagesLeftInSection(), null)
+    finish({ index: 1, page: 2, pages: 8 })
+    await pending
+    assert.equal(calls, 1)
+    assert.equal(hud.currentLocationDescriptor.localSectionIndex, 1)
+    assert.equal(hud.currentLocationDescriptor.sectionIndex, 1)
+})
+
+test('legacy page queries cannot publish a different chapter after suspension', async () => {
+    const renderer = { currentIndex: 1, scrolled: false, page: async () => 3, pages: async () => 8 }
+    const hud = new NavigationHUD({ getRenderer: () => renderer })
+    const reading = hud._refreshRendererSnapshot(1)
+    renderer.currentIndex = 2
+    assert.equal(await reading, null)
+    assert.equal(hud.rendererPageSnapshot, null)
+})
+
 test('delayed page metrics from a different chapter cannot replace the relocation CFI', async () => {
     const hud = historyHUD()
     delete hud._refreshRendererSnapshot
