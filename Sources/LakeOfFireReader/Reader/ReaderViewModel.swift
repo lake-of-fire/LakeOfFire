@@ -85,8 +85,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadRequestOutcome: String = "none"
     @Published public private(set) var ebookNativeMarkReadRequestErrorCode: String = ""
     public var scriptCaller = WebViewScriptCaller()
-    @Published var webViewUserScripts: [WebViewUserScript]? = nil
-    @Published var webViewSystemScripts: [WebViewUserScript]? = nil
+    @Published private(set) var webViewUserScripts: [WebViewUserScript] = []
+    private var systemScriptsProvider: (@MainActor () -> [WebViewUserScript])?
+    private lazy var systemScripts: [WebViewUserScript] = {
+        defer { systemScriptsProvider = nil }
+        return (systemScriptsProvider?() ?? []) + LibraryConfiguration.defaultSystemScripts
+    }()
     
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
     @AppStorage("darkModeTheme") private var darkModeTheme: DarkModeTheme = .black
@@ -152,7 +156,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @MainActor
     public var allScripts: [WebViewUserScript] {
         Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
-            + (webViewSystemScripts ?? []) + (webViewUserScripts ?? [])
+            + systemScripts + webViewUserScripts
     }
 
     @MainActor
@@ -326,112 +330,68 @@ public class ReaderViewModel: NSObject, ObservableObject {
         }
     }
     
-    public init(
+    public convenience init(
         realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration,
         systemScripts: [WebViewUserScript]
     ) {
+        self.init(realmConfiguration: realmConfiguration, systemScriptsProvider: { systemScripts })
+    }
+
+    public init(
+        realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration,
+        systemScriptsProvider: @escaping @MainActor () -> [WebViewUserScript]
+    ) {
+        self.systemScriptsProvider = systemScriptsProvider
         super.init()
-        let defaultSystemScripts = systemScripts + LibraryConfiguration.defaultSystemScripts
-        webViewSystemScripts = defaultSystemScripts
-        
         Task { @RealmBackgroundActor [weak self, realmConfiguration] in
-            guard let self = self else { return }
-            let libraryRealm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+            guard let self else { return }
 
-            libraryRealm.objects(LibraryConfiguration.self)
-                .collectionPublisher
-                .subscribe(on: readerViewModelQueue)
-                .map { @Sendable _ in }
+            // Membership, script contents and domain restrictions change independently.
+            // Send invalidations only. Never carry a live Realm row across an await.
+            func changes<T: Object>(_ type: T.Type) -> AnyPublisher<Void, Never> {
+                guard realm.schema[type.className()] != nil else {
+                    return Empty().eraseToAnyPublisher()
+                }
+                return realm.objects(type).collectionPublisher
+                    .subscribe(on: readerViewModelQueue)
+                    .map { @Sendable _ in }
+                    .replaceError(with: ())
+                    .eraseToAnyPublisher()
+            }
+            changes(LibraryConfiguration.self)
+                .merge(with: changes(UserScript.self), changes(UserScriptAllowedDomain.self))
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: readerViewModelQueue)
-                .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
-                    Task { @RealmBackgroundActor [weak self] in
-                        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-                        let existingConfiguration = realm.objects(LibraryConfiguration.self)
-                            .where { !$0.isDeleted }
-                            .sorted { lhs, rhs in
-                                if lhs.createdAt != rhs.createdAt {
-                                    return lhs.createdAt < rhs.createdAt
-                                }
-                                return lhs.id.uuidString < rhs.id.uuidString
-                            }
-                            .first
-                        guard let existingConfiguration else {
-                            await { @MainActor [weak self] in
-                                guard let self else { return }
-                                if self.webViewSystemScripts != defaultSystemScripts {
-                                    self.webViewSystemScripts = defaultSystemScripts
-                                }
-                                if !(self.webViewUserScripts ?? []).isEmpty {
-                                    self.webViewUserScripts = []
-                                }
-                            }()
-                            return
-                        }
-                        let ref = ThreadSafeReference(to: existingConfiguration)
-                        try await { @MainActor [weak self] in
-                            let realm = try await Realm.open(configuration: realmConfiguration)
-                            guard let libraryConfiguration = realm.resolve(ref) else { return }
-                            let webViewSystemScripts = systemScripts + libraryConfiguration.systemScripts
-                            let webViewUserScripts = libraryConfiguration.getActiveWebViewUserScripts()
-                            guard let self else { return }
-                            if self.webViewSystemScripts != webViewSystemScripts {
-                                self.webViewSystemScripts = webViewSystemScripts
-                            }
-                            if self.webViewUserScripts != webViewUserScripts {
-                                self.webViewUserScripts = webViewUserScripts
-                            }
-                        }()
-                    }
-                })
-                .store(in: &cancellables)
-
-            libraryRealm.objects(UserScript.self)
-                .collectionPublisher
-                .subscribe(on: readerViewModelQueue)
-                .map { @Sendable _ in }
-                .debounceLeadingTrailing(for: .seconds(1), scheduler: readerViewModelQueue)
-                .receive(on: readerViewModelQueue)
-                .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                .sink { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        try await self?.updateScripts(realmConfiguration: realmConfiguration)
+                        guard let self else { return }
+                        let current = try await Realm.open(configuration: realmConfiguration)
+                        let scripts = Self.activeUserScripts(in: current)
+                        if self.webViewUserScripts != scripts {
+                            self.webViewUserScripts = scripts
+                        }
                     }
-                })
+                }
                 .store(in: &self.cancellables)
         }
     }
-    
-    @RealmBackgroundActor
-    private func updateScripts(realmConfiguration: Realm.Configuration) async throws {
-        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-        let existingConfiguration = realm.objects(LibraryConfiguration.self)
+
+    // Resolve the current membership and construct WebKit content worlds together
+    // on MainActor. A delayed notification always reads the latest configuration.
+    static func activeUserScripts(in realm: Realm) -> [WebViewUserScript] {
+        guard realm.schema[LibraryConfiguration.className()] != nil,
+              realm.schema[UserScript.className()] != nil else { return [] }
+        // A cached Realm may lag the publisher, especially with autorefresh off.
+        realm.refresh()
+        let library = realm.objects(LibraryConfiguration.self)
             .where { !$0.isDeleted }
-            .sorted { lhs, rhs in
-                if lhs.createdAt != rhs.createdAt {
-                    return lhs.createdAt < rhs.createdAt
-                }
+            .min { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
                 return lhs.id.uuidString < rhs.id.uuidString
             }
-            .first
-        guard let existingConfiguration else {
-            await { @MainActor [weak self] in
-                guard let self else { return }
-                if !(self.webViewUserScripts ?? []).isEmpty {
-                    self.webViewUserScripts = []
-                }
-            }()
-            return
-        }
-        let ref = ThreadSafeReference(to: existingConfiguration)
-        try await { @MainActor [weak self] in
-            let realm = try await Realm.open(configuration: realmConfiguration)
-            guard let scripts = realm.resolve(ref)?.getActiveWebViewUserScripts() else { return }
-            guard let self = self else { return }
-            if self.webViewUserScripts != scripts {
-                self.webViewUserScripts = scripts
-            }
-        }()
+        return library?.getActiveWebViewUserScripts() ?? []
     }
-    
+
     @MainActor
     public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
         // The loader only hands off saved HTML. The final article commit

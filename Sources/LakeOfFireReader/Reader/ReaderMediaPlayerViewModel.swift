@@ -143,17 +143,18 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             )
         }
 #if os(iOS)
+        // Observe by name so setup does not initialize the shared audio session.
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance()
+            object: nil
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance()
+            object: nil
         )
 #endif
     }

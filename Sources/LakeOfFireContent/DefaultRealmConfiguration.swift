@@ -5,6 +5,18 @@ public enum DefaultRealmConfiguration {
     // 74 retains the original local hidden-offer flag and repairs historical links.
     public static let schemaVersion: UInt64 = 74
     
+    public static let objectTypes: [ObjectBase.Type] = [
+        FeedCategory.self,
+        FeedDirectory.self,
+        Feed.self,
+        FeedEntryCollection.self,
+        FeedEntry.self,
+        LibraryConfiguration.self,
+        MediaTranscript.self,
+        UserScript.self,
+        UserScriptAllowedDomain.self,
+    ]
+
     public static var configuration: Realm.Configuration {
         var config = Realm.Configuration.defaultConfiguration
         config.schemaVersion = schemaVersion
@@ -18,17 +30,7 @@ public enum DefaultRealmConfiguration {
 //            let targetBytes = 40 * 1024 * 1024
 //            return (totalBytes > targetBytes) && (Double(usedBytes) / Double(totalBytes)) < 0.8
 //        }
-        config.objectTypes = [
-            FeedCategory.self,
-            FeedDirectory.self,
-            Feed.self,
-            FeedEntryCollection.self,
-            FeedEntry.self,
-            LibraryConfiguration.self,
-            MediaTranscript.self,
-            UserScript.self,
-            UserScriptAllowedDomain.self,
-        ]
+        config.objectTypes = objectTypes
         return config
     }
 

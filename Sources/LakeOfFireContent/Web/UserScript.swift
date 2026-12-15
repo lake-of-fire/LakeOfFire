@@ -48,7 +48,8 @@ public class UserScript: Object, UnownedSyncableObject, ObjectKeyIdentifiable, C
     
     public func getWebViewUserScript() -> WebViewUserScript? {
         // An incomplete restriction graph must not become an unrestricted script.
-        guard !isDeleted,
+        guard !isInvalidated, !isDeleted,
+              allowedDomainIDs.isEmpty || realm?.schema[UserScriptAllowedDomain.className()] != nil,
               let allowedDomains = getAllowedDomains(),
               Set(allowedDomains.map(\.id)) == Set(allowedDomainIDs) else { return nil }
         return WebViewUserScript(

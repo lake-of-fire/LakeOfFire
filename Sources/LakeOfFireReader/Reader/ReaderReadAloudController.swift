@@ -26,33 +26,69 @@ extension AVSpeechSynthesizer: ReaderSpeechSynthesizing {}
 /// independently from `AVSpeechSynthesizer` timing and installed voices.
 @MainActor
 final class ReaderReadAloudController {
-    private let synthesizer: any ReaderSpeechSynthesizing
+    private enum SynthesizerState {
+        case pending(@MainActor () -> any ReaderSpeechSynthesizing)
+        case ready(any ReaderSpeechSynthesizing)
+    }
 
-    init(synthesizer: any ReaderSpeechSynthesizing = AVSpeechSynthesizer()) {
-        self.synthesizer = synthesizer
+    private var state: SynthesizerState
+    private weak var pendingDelegate: (any AVSpeechSynthesizerDelegate)?
+
+    // Keep the system speech service off the startup path until speech is enqueued.
+    init(synthesizerFactory: @escaping @MainActor () -> any ReaderSpeechSynthesizing = { AVSpeechSynthesizer() }) {
+        state = .pending(synthesizerFactory)
+    }
+
+    init(synthesizer: any ReaderSpeechSynthesizing) {
+        state = .ready(synthesizer)
+    }
+
+    private var synthesizer: (any ReaderSpeechSynthesizing)? {
+        guard case let .ready(synthesizer) = state else { return nil }
+        return synthesizer
     }
 
     var delegate: (any AVSpeechSynthesizerDelegate)? {
-        get { synthesizer.delegate }
-        set { synthesizer.delegate = newValue }
+        get {
+            guard let synthesizer else { return pendingDelegate }
+            return synthesizer.delegate
+        }
+        set {
+            if let synthesizer {
+                synthesizer.delegate = newValue
+            } else {
+                pendingDelegate = newValue
+            }
+        }
     }
 
-    var isSpeaking: Bool { synthesizer.isSpeaking }
-    var isPaused: Bool { synthesizer.isPaused }
+    var isSpeaking: Bool { synthesizer?.isSpeaking ?? false }
+    var isPaused: Bool { synthesizer?.isPaused ?? false }
 
     func speak(_ utterance: AVSpeechUtterance) {
+        let synthesizer: any ReaderSpeechSynthesizing
+        switch state {
+        case let .ready(readySynthesizer):
+            synthesizer = readySynthesizer
+        case let .pending(makeSynthesizer):
+            synthesizer = makeSynthesizer()
+            state = .ready(synthesizer)
+            let delegate = pendingDelegate
+            pendingDelegate = nil
+            synthesizer.delegate = delegate
+        }
         synthesizer.speak(utterance)
     }
 
     func stopSpeaking(at boundary: AVSpeechBoundary) -> Bool {
-        synthesizer.stopSpeaking(at: boundary)
+        synthesizer?.stopSpeaking(at: boundary) ?? false
     }
 
     func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool {
-        synthesizer.pauseSpeaking(at: boundary)
+        synthesizer?.pauseSpeaking(at: boundary) ?? false
     }
 
     func continueSpeaking() -> Bool {
-        synthesizer.continueSpeaking()
+        synthesizer?.continueSpeaking() ?? false
     }
 }
