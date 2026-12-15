@@ -24,6 +24,8 @@ function image(width = 0) {
         style: {
             properties: new Map(),
             setProperty(name, value, priority) { this.properties.set(name, value + ' !' + priority) },
+            getPropertyValue(name) { return (this.properties.get(name) || '').split(' !')[0] },
+            getPropertyPriority(name) { return (this.properties.get(name) || '').split(' !')[1] || '' },
             removeProperty(name) { this.properties.delete(name) },
             get cssText() { return [...this.properties].map(([k, v]) => k + ': ' + v + ';').join(' ') }
         },
@@ -243,4 +245,27 @@ test('vertical writing releases horizontal sizing and a delayed decode stays ver
     assert.doesNotMatch(target.style.cssText, /width:/)
     reader.setDirection('horizontal')
     assert.match(target.style.cssText, /width: min\(1000px, 850px, 500px\)/)
+})
+
+test('vertical layout recognizes WebKit-folded legacy widths only with matching Reader sizing', () => {
+    for (const [width, priority, maxWidth, cleared] of [
+        ['min(850px, 45%, 195px)', 'important', 'min(850px, 100%)', true],
+        ['min(195px, 45%)', 'important', 'min(850px, 100%)', true],
+        ['min(196.3px, 45%)', 'important', 'min(850px, 100%)', true],
+        ['min(195px, 45%)', 'important', '100%', false],
+        ['min(195px, 45%)', '', 'min(850px, 100%)', false],
+        ['min(200px, 45%)', 'important', 'min(850px, 100%)', false],
+        ['min(850px, 70%)', 'important', 'min(850px, 100%)', false],
+    ]) {
+        const target = image()
+        const reader = mount([target])
+        target.style.setProperty('width', width, priority)
+        target.style.setProperty('max-width', maxWidth, 'important')
+        target.style.setProperty('margin-left', '7px', '')
+        reader.setDirection('vertical')
+        loadImage(target, 300)
+        assert.equal(target.style.getPropertyValue('width'), cleared ? '' : width)
+        assert.equal(target.style.getPropertyValue('max-width'), maxWidth === '100%' ? maxWidth : '')
+        assert.equal(target.style.getPropertyValue('margin-left'), '7px')
+    }
 })

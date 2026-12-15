@@ -24,11 +24,18 @@
     function isLegacyReaderSize(style, property) {
         if (style.getPropertyPriority?.(property) !== 'important') return false
         const value = style.getPropertyValue(property).replace(/\s+/g, '').toLowerCase()
-        return value === 'min(850px,100%)'
-            || (property === 'width' && (
-                /^min\(850px,45%,\d+(?:\.\d+)?px\)$/.test(value)
-                || /^min\(\d+(?:\.\d+)?px,850px,\d+(?:\.\d+)?px\)$/.test(value)
-            ))
+        if (value === 'min(850px,100%)') return true
+        if (property !== 'width') return false
+        if (/^min\(850px,45%,\d+(?:\.\d+)?px\)$/.test(value)
+            || /^min\(\d+(?:\.\d+)?px,850px,\d+(?:\.\d+)?px\)$/.test(value)) return true
+
+        // WebKit folds the two pixel arguments in min(850px, 45%, Npx).
+        // Only recognize the reduced form alongside Reader's max-width and
+        // a cap produced from an integer image width by the 1.3 multiplier.
+        const folded = /^min\((\d+(?:\.\d+)?)px,45%\)$/.exec(value)
+        if (!folded || !isLegacyReaderSize(style, 'max-width')) return false
+        const pixels = Number(folded[1])
+        return pixels === 850 || (pixels < 850 && Number.isInteger(pixels * 10 / 13))
     }
 
     function clearReaderSizing(img) {
