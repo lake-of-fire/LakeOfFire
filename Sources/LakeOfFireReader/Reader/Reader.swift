@@ -728,6 +728,7 @@ fileprivate struct ThemeModifier: ViewModifier {
                     )
                 }
             }
+    }
 }
 
 fileprivate struct PageMetadataModifier: ViewModifier {
