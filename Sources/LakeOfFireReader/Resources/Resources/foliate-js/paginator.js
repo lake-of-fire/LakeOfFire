@@ -3908,10 +3908,11 @@ export class Paginator extends HTMLElement {
         return result
     }
     async render() {
-        if (!this.#view) {
-            return
-        }
+        const view = this.#view
+        if (!view) return
+        const lifecycleGeneration = this.#lifecycleGeneration
         const { width, height } = await this.sizes()
+        if (this.#view !== view || !this.#isLifecycleCurrent(lifecycleGeneration)) return
         const flow = this.getAttribute('flow')
         const typographyMetrics = this.#typographyMetrics()
         const signature = this.#typographyRenderSignature({
@@ -3924,7 +3925,7 @@ export class Paginator extends HTMLElement {
             lineHeight: typographyMetrics.lineHeight,
             inlineCharacterAdvance: typographyMetrics.inlineCharacterAdvance,
         })
-        if (this.#lastTypographyRenderSignature === signature && this.#view.layout) {
+        if (this.#lastTypographyRenderSignature === signature && view.layout) {
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.render.skipSameSignature', {
                 index: this.#index,
                 signature,
@@ -3946,10 +3947,13 @@ export class Paginator extends HTMLElement {
         //        this.#resizeObserver.observe(this.#container);
 
         const renderWork = (async () => {
-            await this.#view.render(await this.#beforeRender({
+            const layout = await this.#beforeRender({
                 vertical: this.#vertical,
+                verticalRTL: this.#verticalRTL,
                 rtl: this.#rtl,
-            }))
+            })
+            if (this.#view !== view || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            await view.render(layout)
         })()
         this.#renderInFlightTypographySignature = signature
         this.#renderInFlightPromise = renderWork
@@ -5345,6 +5349,26 @@ export class Paginator extends HTMLElement {
             }))
         }
     }
+    async #reflowAfterRollback(view, lifecycleGeneration) {
+        // Loading suppresses observer renders. A second resize can arrive
+        // while the first layout is measuring or expanding the restored page.
+        while (this.#view === view && this.#isLifecycleCurrent(lifecycleGeneration)) {
+            const observed = this.#lastResizerRect
+            try {
+                // Later jumps must wait for the restored chapter's layout.
+                await this.#waitForNavigationBoundary(null,
+                    () => this.renderIfContainerSizeChanged('display.rollback'),
+                    { lifecycleGeneration })
+            } catch (error) {
+                // Preserve the navigation's cancellation or failure reason.
+                MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.display.rollbackReflowFailed', {
+                    error: error?.message ?? String(error),
+                })
+                return
+            }
+            if (observed === this.#lastResizerRect) return
+        }
+    }
     async #display(promise, navigationOwner = null) {
         const lifecycleGeneration = this.#lifecycleGeneration
         // A newer display attempt owns any deferred visual correction, even when
@@ -5884,6 +5908,11 @@ export class Paginator extends HTMLElement {
                 ) {
                     this.#index = previousIndexForRollback
                 }
+                if (previousViewForRollback && this.#view === previousViewForRollback
+                    && this.#isLifecycleCurrent(lifecycleGeneration)) {
+                    this.#suspendOnExpandAnchor = false
+                    await this.#reflowAfterRollback(previousViewForRollback, lifecycleGeneration)
+                }
             }
             if (shouldLogReaderLoad) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.display.error', {
@@ -6185,7 +6214,9 @@ export class Paginator extends HTMLElement {
         if (!owner || owner.finished) return false
         owner.finished = true
         owner.cancellationListeners.clear()
-        owner.resolveSettled?.()
+        // A cancelled request can finish while its predecessor restores the
+        // displayed chapter. Keep later jumps behind that rollback.
+        owner.resolveSettled?.(owner.predecessorSettled)
         owner.resolveSettled = null
         if (this.#directNavigationOwner === owner) {
             this.#directNavigationOwner = null

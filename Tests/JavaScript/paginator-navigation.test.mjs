@@ -839,6 +839,90 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
+test('rapid jumps wait for the original rollback even when the intermediate jump is cancelled', { timeout: 5000 }, async t => {
+    const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.visible = false
+    const container = paginator.shadowRoot.nodes.get('container')
+    const reflow = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const render = paginator.render.bind(paginator)
+    paginator.render = async () => {
+        reflow.resolve()
+        await resume.promise
+        return render()
+    }
+    const failed = assert.rejects(paginator.goTo({ index: 1, anchor() {
+        container.clientWidth = 600
+        throw new Error('fragment unavailable')
+    } }), /fragment unavailable/)
+    await reflow.promise
+    const starts = []
+    paginator.addEventListener('goTo', ({ detail }) => starts.push(detail.index))
+    const intermediate = paginator.goTo({ index: 1 })
+    const latest = paginator.goTo({ index: 0 })
+    try {
+        assert.equal((await intermediate).reason, 'rendererNavigationSuperseded')
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(starts, [])
+    } finally {
+        resume.resolve()
+        await failed
+        await latest
+    }
+    assert.deepEqual(starts, [0])
+    assert.equal(paginator.displayedIndex, 0)
+})
+
+test('rollback applies a second resize observed while the restored page is expanding', async t => {
+    const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    const container = paginator.shadowRoot.nodes.get('container')
+    const observer = resizeObservers.find(entry => entry.observed.has(container))
+    const sizes = paginator.sizes.bind(paginator)
+    let measurements = 0
+    await assert.rejects(paginator.goTo({ index: 1, anchor() {
+        container.clientWidth = 600
+        paginator.sizes = async () => {
+            const measured = await sizes()
+            // The render signature and then the layout measure the viewport.
+            if (measured.width === 600 && ++measurements === 2) {
+                container.clientWidth = 480
+                observer.callback([{ contentRect: { width: 480, height: 1000, top: 0, left: 0 } }])
+            }
+            return measured
+        }
+        throw new Error('fragment unavailable')
+    } }), /fragment unavailable/)
+    assert.equal(measurements, 2)
+    assert.equal((await paginator.pageMetrics()).size, 480)
+})
+
+test('a render measurement completing after teardown cannot render a discarded view', async t => {
+    const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    const measurement = Promise.withResolvers()
+    paginator.sizes = () => measurement.promise
+    const rendering = paginator.render()
+    paginator.destroy()
+    measurement.resolve({ width: 600, height: 1000 })
+    await rendering
+})
+
+test('destroy during rollback measurement preserves the original navigation failure', { timeout: 2000 }, async t => {
+    const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    const container = paginator.shadowRoot.nodes.get('container')
+    let measured = false
+    await assert.rejects(paginator.goTo({ index: 1, anchor() {
+        container.clientWidth = 600
+        paginator.sizes = async () => {
+            measured = true
+            paginator.destroy()
+            return new Promise(() => {}) // A backgrounded view may never get another frame.
+        }
+        throw new Error('fragment unavailable')
+    } }), /fragment unavailable/)
+    assert.equal(measured, true)
+    assert.equal(paginator.navigationInFlight, false)
+})
+
 test('paginator confirms an index-only jump from the endcap after a failed chapter load', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => {
         throw new Error('chapter unavailable')
