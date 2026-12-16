@@ -161,17 +161,18 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             )
         }
 #if os(iOS)
+        // Observe by name so setup does not initialize the shared audio session.
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance()
+            object: nil
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioSessionRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance()
+            object: nil
         )
 #endif
     }
@@ -529,6 +530,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         if playbackSource == .aiTextToSpeech {
             stopAITTSIfNeeded()
         }
+        isReadAloudAudioInterruptionActive = false
+        shouldResumeAITTSAfterAudioInterruption = false
         isPlaying = false
         isMediaPlayerPresented = false
     }
@@ -660,14 +663,36 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         if isPlaying {
             pauseAITTS()
         } else {
-            playAITTS()
+            playAITTS(allowInterruptionRecovery: true)
         }
     }
 
     @MainActor
     public func playAITTS() {
+        playAITTS(allowInterruptionRecovery: false)
+    }
+
+    @MainActor
+    private func playAITTS(allowInterruptionRecovery: Bool) {
         playbackInteractionRevision &+= 1
-        guard !isReadAloudAudioInterruptionActive else { return }
+        if isReadAloudAudioInterruptionActive {
+            guard allowInterruptionRecovery else {
+                mediaDebugPrint("# READALOUD ai.play.skip", "reason=audioInterruptionActive")
+                return
+            }
+            guard hasPreparedAITTS, !ttsUtterances.isEmpty else {
+                mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
+                return
+            }
+            // iOS does not guarantee an interruption-ended notification. Allow
+            // explicit user-initiated playback to probe session activation and
+            // clear a stale hold only when the audio session activates cleanly.
+            guard activateReadAloudAudioSession(ignoringInterruption: true) else {
+                mediaDebugPrint("# READALOUD ai.play.skip", "reason=audioInterruptionStillActive")
+                return
+            }
+            isReadAloudAudioInterruptionActive = false
+        }
         shouldResumeAITTSAfterAudioInterruption = false
         guard hasPreparedAITTS else {
             mediaDebugPrint("# READALOUD ai.play.skip", "reason=queueNotPrepared")
@@ -689,19 +714,18 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             let revision = playbackInteractionRevision
             let didContinue = readAloudController.continueSpeaking()
             guard ownsReadAloudPlayback(lease, revision: revision) else { return }
-            guard didContinue else {
-                deactivateReadAloudAudioSession()
-                mediaDebugPrint("# READALOUD ai.play.resumeFailed")
+            if didContinue {
+                if shouldEnqueueSpeechSynthesizerUtterances {
+                    fillAITTSQueueWindow()
+                }
+                guard ownsReadAloudPlayback(lease, revision: revision) else { return }
+                isPlaying = true
+                registerPlaybackStart(contentKey: currentContentKey)
+                mediaDebugPrint("# READALOUD ai.play.resumed")
                 return
             }
-            if shouldEnqueueSpeechSynthesizerUtterances {
-                fillAITTSQueueWindow()
-            }
-            guard ownsReadAloudPlayback(lease, revision: revision) else { return }
-            isPlaying = true
-            registerPlaybackStart(contentKey: currentContentKey)
-            mediaDebugPrint("# READALOUD ai.play.resumed")
-            return
+            needsReadAloudQueueRebuild = true
+            mediaDebugPrint("# READALOUD ai.play.resumeFailed.fallbackRebuild")
         }
         let upperBound = max(ttsProgressUpperBound, 1)
         if ttsProgressValue >= (upperBound - 0.0001) {
@@ -831,6 +855,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         audioURLs = []
         isMediaPlayerPresented = false
         isPlaying = false
+        isReadAloudAudioInterruptionActive = false
+        shouldResumeAITTSAfterAudioInterruption = false
         resetPlaybackStateForIncomingContent()
     }
 
@@ -1139,8 +1165,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         ))
     }
 
-    private func activateReadAloudAudioSession() -> Bool {
-        guard !isReadAloudAudioInterruptionActive else { return false }
+    private func activateReadAloudAudioSession(ignoringInterruption: Bool = false) -> Bool {
+        guard ignoringInterruption || !isReadAloudAudioInterruptionActive else { return false }
         guard readAloudAudioSessionLease == nil else { return true }
         do {
             readAloudAudioSessionLease = try readAloudAudioSessionLeaseFactory()

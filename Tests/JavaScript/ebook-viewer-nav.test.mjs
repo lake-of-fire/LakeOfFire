@@ -5,7 +5,7 @@ globalThis.document = { getElementById: () => null }
 globalThis.requestAnimationFrame = callback => { callback(); return 0 }
 globalThis.cancelAnimationFrame = () => {}
 
-const { NavigationHUD } = await import(
+const { NavigationHUD, historyPageAnchor } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
 )
 
@@ -60,6 +60,98 @@ test('a relocation awaiting its snapshot cannot confirm a later failed history j
     assert.deepEqual(hud.relocateStacks.forward, [])
 })
 
+test('a reflow can supersede page metrics without losing a confirmed history jump', async () => {
+    const hud = historyHUD(async () => true)
+    const target = { sectionIndex: 0, fraction: 0.1 }
+    hud.relocateStacks.back.push(target)
+    hud.currentLocationDescriptor = { sectionIndex: 2, fraction: 0.8 }
+    await hud._handleRelocateJump('back')
+    let finishSnapshot
+    hud._refreshRendererSnapshot = () => new Promise(resolve => { finishSnapshot = resolve })
+    const receipt = hud.handleRelocate({ ...target, reason: 'navigation',
+        relocationID: hud.pendingRelocateJump.relocationID })
+    hud._refreshRendererSnapshot = async () => null
+    await hud.handleRelocate({ ...target, fraction: 0.12, reason: 'anchor' })
+    finishSnapshot()
+    await receipt
+
+    assert.equal(hud.currentLocationDescriptor.fraction, 0.12)
+    assert.equal(hud.pendingRelocateJump, null)
+    assert.equal(hud._relocateButtonEnabled('forward'), true)
+    assert.deepEqual(hud.relocateStacks.forward.map(entry => entry.sectionIndex), [2])
+    assert.deepEqual(hud.relocateStacks.back, [])
+})
+
+test('a link after a confirmed Back branches from the destination even while its metrics are pending', async () => {
+    const hud = historyHUD(async () => true)
+    const target = { sectionIndex: 1, fraction: 0.4, cfi: 'middle' }
+    hud.relocateStacks.back.push(target)
+    hud.currentLocationDescriptor = { sectionIndex: 2, fraction: 0.8 }
+    await hud._handleRelocateJump('back')
+    let finishSnapshot
+    hud._refreshRendererSnapshot = () => new Promise(resolve => { finishSnapshot = resolve })
+    const receipt = hud.handleRelocate({ ...target, reason: 'navigation',
+        relocationID: hud.pendingRelocateJump.relocationID })
+    const link = hud.requestExplicitRelocateHistoryMutation('goToHref')
+    hud._refreshRendererSnapshot = async () => null
+    await hud.handleRelocate({ sectionIndex: 0, fraction: 0.1, reason: 'navigation',
+        relocationID: link.relocationID })
+    finishSnapshot()
+    await receipt
+
+    assert.equal(hud.currentLocationDescriptor.sectionIndex, 0)
+    assert.deepEqual(hud.relocateStacks.back.map(entry => entry.cfi), ['middle'])
+    assert.deepEqual(hud.relocateStacks.forward, [])
+    assert.equal(hud.pendingRelocateJump, null)
+})
+
+test('scrolled chapters at the same completion fraction remain distinct history entries', async () => {
+    const hud = historyHUD(async () => true)
+    hud.getRenderer = () => ({ scrolled: true })
+    await hud.handleRelocate({ sectionIndex: 0, fraction: 0.5, cfi: 'epubcfi(/6/2!/4/2/1:3)' })
+    const jump = hud.requestExplicitRelocateHistoryMutation('goToHref')
+    await hud.handleRelocate({ sectionIndex: 1, fraction: 0.5, cfi: 'epubcfi(/6/4!/4/2/1:9)',
+        reason: 'navigation', relocationID: jump.relocationID })
+    assert.deepEqual(hud.relocateStacks.back.map(entry => entry.sectionIndex), [0])
+})
+
+test('a stale page snapshot cannot collapse distinct scroll offsets in the same chapter', async () => {
+    const hud = historyHUD(async () => true)
+    hud.getRenderer = () => ({ scrolled: true })
+    hud.rendererPageSnapshot = { scrolled: false, sectionIndex: 0, current: 2, total: 3 }
+    const chapter = { sectionIndex: 0, fraction: 0.5, cfi: 'epubcfi(/6/2)' }
+    await hud.handleRelocate({ ...chapter, fractionInSection: 0.2 })
+    const jump = hud.requestExplicitRelocateHistoryMutation('goToHref')
+    await hud.handleRelocate({ ...chapter, fractionInSection: 0.7,
+        reason: 'navigation', relocationID: jump.relocationID })
+    assert.deepEqual(hud.relocateStacks.back.map(entry => historyPageAnchor(entry)), [0.2])
+    assert.equal(historyPageAnchor(hud.currentLocationDescriptor), 0.7)
+})
+
+test('scrubbing and round trips retain text CFIs without mistaking spine CFIs for text', async () => {
+    const hud = historyHUD(async () => true)
+    hud.getRenderer = () => ({ scrolled: true })
+    const origin = { sectionIndex: 0, fraction: 0.15, cfi: 'epubcfi(/6/2!/4/2/1:3)' }
+    const destination = { sectionIndex: 1, fraction: 0.8, cfi: 'epubcfi(/6/4!/4/2/1:9)' }
+    await hud.handleRelocate(origin)
+    hud.beginProgressScrubSession(hud.getCurrentDescriptor())
+    await hud.handleRelocate(destination)
+    hud.endProgressScrubSession(hud.getCurrentDescriptor())
+    assert.equal(hud.relocateStacks.back[0].cfi, origin.cfi)
+    await hud._handleRelocateJump('back')
+    await hud.handleRelocate({ ...origin, relocationID: hud.pendingRelocateJump.relocationID })
+    assert.equal(hud.relocateStacks.forward[0].cfi, destination.cfi)
+    // Non-linear sections are skipped by whole-book fraction navigation.
+    await hud.handleRelocate({ sectionIndex: 0, fraction: 0.2, fractionInSection: 0.65, cfi: 'epubcfi(/6/2)' })
+    await hud._handleRelocateJump('forward')
+    await hud.handleRelocate({ ...destination, relocationID: hud.pendingRelocateJump.relocationID })
+    const saved = hud.relocateStacks.back[0]
+    assert.equal(saved.cfi, 'epubcfi(/6/2)')
+    assert.equal(saved.sectionIndex, 0)
+    assert.equal(historyPageAnchor(saved), 0.65)
+    assert.equal(historyPageAnchor({ ...saved, cfi: origin.cfi }), null)
+})
+
 test('late refusal of an already confirmed jump cannot cancel its successor', async () => {
     let finishFirst
     const firstResult = new Promise(resolve => { finishFirst = resolve })
@@ -83,6 +175,53 @@ test('late refusal of an already confirmed jump cannot cancel its successor', as
     assert.equal(hud.pendingRelocateJump, null)
     assert.equal(hud.relocateStacks.forward.length, 0)
     assert.equal(hud.relocateStacks.back.length, 1)
+})
+
+test('history can revisit a page after a temporary collapse to a single page', async () => {
+    const hud = historyHUD(async () => true)
+    const saved = { sectionIndex: 0, localSectionIndex: 2, rendererTotal: 5 }
+    hud.relocateStacks.back.push(saved)
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 1 }
+    await hud.handleRelocate({ sectionIndex: 0, reason: 'anchor' })
+    assert.equal(hud._relocateButtonEnabled('back'), false)
+    assert.deepEqual(hud.relocateStacks.back, [saved])
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 5 }
+    await hud.handleRelocate({ sectionIndex: 0, reason: 'anchor' })
+    assert.equal(hud._relocateButtonEnabled('back'), true)
+})
+
+test('repagination preserves a one-page chapter’s precise CFI destination', () => {
+    const hud = historyHUD()
+    hud.currentLocationDescriptor = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 4 }
+    const saved = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 1, cfi: 'epubcfi(/6/2!/4/2/1:5)' }
+    hud.relocateStacks.back.push(saved)
+    assert.equal(hud._relocateButtonEnabled('back'), true)
+    saved.cfi = null
+    assert.equal(hud._relocateButtonEnabled('back'), false)
+})
+
+test('a confirmed jump preserves collapsed destinations in traversal order after reflow', async () => {
+    const hud = historyHUD(async () => true)
+    const earlier = { sectionIndex: 0, localSectionIndex: 0, rendererTotal: 1 }
+    const first = { sectionIndex: 1, localSectionIndex: 1, rendererTotal: 5 }
+    const second = { ...first, localSectionIndex: 3 }
+    hud.relocateStacks.back.push(earlier, first, second)
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 1 }
+    await hud.handleRelocate({ sectionIndex: 1, reason: 'anchor' })
+
+    const jump = async (direction, section, local, total) => {
+        assert.equal(await hud._handleRelocateJump(direction), true)
+        const pending = hud.pendingRelocateJump
+        assert.equal(pending.targetDescriptor.sectionIndex, section)
+        assert.equal(pending.targetDescriptor.localSectionIndex, local)
+        hud.rendererPageSnapshot = { scrolled: false, current: local + 1, total }
+        await hud.handleRelocate({ sectionIndex: section, reason: 'navigation',
+            relocationID: pending.relocationID })
+    }
+    await jump('back', 0, 0, 1)
+    // Return to the original layout before revisiting the saved pages.
+    await jump('forward', 1, 1, 5)
+    await jump('forward', 1, 3, 5)
 })
 
 for (const direction of ['back', 'forward']) {
@@ -554,3 +693,86 @@ test('a consumed scrub receipt cannot publish HUD history after retirement', asy
     await pending;
     assert.deepEqual(published, []);
 });
+
+test('unavailable chapter measurements leave history anchored by CFI alone', async () => {
+    for (const pageMetrics of [async () => null, async () => { throw new Error('renderer detached') }]) {
+        const hud = historyHUD()
+        delete hud._refreshRendererSnapshot
+        delete hud._updateRendererSnapshotFromDetail
+        hud._scheduleRendererSnapshotRefresh = () => {}
+        const renderer = { scrolled: false, page() {}, pages() {}, pageMetrics }
+        hud.getRenderer = () => renderer
+        await hud.handleRelocate({ sectionIndex: 0, scrolled: false, pageNumber: 4, pageCount: 9, cfi: 'before' })
+        assert.ok(hud.rendererPageSnapshot)
+        const pending = hud.handleRelocate({ sectionIndex: 1, cfi: 'after' })
+        hud.setNavContext({ sections: [{}, {}] })
+        await pending
+        assert.equal(hud.currentLocationDescriptor.cfi, 'after')
+        assert.equal(hud.currentLocationDescriptor.localSectionIndex, null)
+        assert.equal(hud.currentLocationDescriptor.rendererTotal, null)
+        assert.equal(hud.nativeOverlayPageSnapshot, null)
+        assert.equal(await hud._calculatePagesLeftInSection({ refreshSnapshot: false }), null)
+    }
+})
+
+test('old chapter progress cannot supersede a pending relocation measurement', async () => {
+    const hud = historyHUD()
+    delete hud._refreshRendererSnapshot
+    delete hud._updateRendererSnapshotFromDetail
+    hud._scheduleRendererSnapshotRefresh = () => {}
+    let finish
+    let calls = 0
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: () => ++calls === 1 ? new Promise(resolve => { finish = resolve })
+            : Promise.resolve({ index: 0, page: 4, pages: 9 }),
+    }
+    hud.getRenderer = () => renderer
+    await hud.handleRelocate({ sectionIndex: 0, scrolled: false, pageNumber: 4, pageCount: 9, cfi: 'before' })
+    const pending = hud.handleRelocate({ sectionIndex: 1, cfi: 'after' })
+    assert.equal(await hud._calculatePagesLeftInSection(), null)
+    finish({ index: 1, page: 2, pages: 8 })
+    await pending
+    assert.equal(calls, 1)
+    assert.equal(hud.currentLocationDescriptor.localSectionIndex, 1)
+    assert.equal(hud.currentLocationDescriptor.sectionIndex, 1)
+})
+
+test('legacy page queries cannot publish a different chapter after suspension', async () => {
+    const renderer = { currentIndex: 1, scrolled: false, page: async () => 3, pages: async () => 8 }
+    const hud = new NavigationHUD({ getRenderer: () => renderer })
+    const reading = hud._refreshRendererSnapshot(null, 1)
+    renderer.currentIndex = 2
+    assert.equal(await reading, null)
+    assert.equal(hud.rendererPageSnapshot, null)
+})
+
+test('delayed page metrics from a different chapter cannot replace the relocation CFI', async () => {
+    const hud = historyHUD()
+    delete hud._refreshRendererSnapshot
+    let finish
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: () => new Promise(resolve => { finish = resolve }),
+    }
+    hud.getRenderer = () => renderer
+    hud.rendererPageSnapshot = { current: 4, total: 9, scrolled: false }
+    const pending = hud.handleRelocate({ sectionIndex: 1, fraction: 0.4, cfi: 'chapter-one' })
+    finish({ index: 2, page: 7, pages: 12 })
+    await pending
+    assert.equal(hud.currentLocationDescriptor.cfi, 'chapter-one')
+    assert.equal(hud.currentLocationDescriptor.sectionIndex, 1)
+    assert.equal(hud.currentLocationDescriptor.localSectionIndex, null)
+    assert.equal(hud.currentLocationDescriptor.rendererTotal, null)
+})
+
+test('section progress ignores metrics from a chapter ahead of the last relocation', async () => {
+    const renderer = {
+        scrolled: false, page() {}, pages() {},
+        pageMetrics: async () => ({ index: 2, page: 7, pages: 12 }),
+    }
+    const hud = new NavigationHUD({ getRenderer: () => renderer })
+    hud.lastRelocateDetail = { sectionIndex: 1, cfi: 'chapter-one' }
+    assert.equal(await hud._calculatePagesLeftInSection(), null)
+    assert.equal(hud.rendererPageSnapshot, null)
+})

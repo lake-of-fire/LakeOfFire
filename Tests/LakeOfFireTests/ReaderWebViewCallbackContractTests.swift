@@ -111,6 +111,37 @@ private func makeReaderWebViewHandlerFixture() -> (
 
 
 @MainActor
+private final class TrackingCacheFrameProbe: NSObject, WKURLSchemeHandler, WKScriptMessageHandler {
+    var capture: ((WKFrameInfo) -> Void)?
+    var replyCount = 0
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else {
+            task.didFailWithError(URLError(.badURL))
+            return
+        }
+        let child = url.scheme == "ebook" && url.path == "/book" ? "<iframe src='/chapter'></iframe>" : ""
+        let data = Data("""
+            <!doctype html><body>\(child)
+            <script>
+            window.replies = {};
+            window.manabiResolveTrackingSizeCache = (id, value) => { replies[id] = value; };
+            window.webkit.messageHandlers.capture.postMessage('ready');
+            </script>
+            """.utf8)
+        task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: data.count, textEncodingName: "utf-8"))
+        task.didReceive(data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        capture?(message.frameInfo)
+    }
+}
+
+@MainActor
 private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
     let loaded: XCTestExpectation
     let pending: XCTestExpectation
@@ -253,6 +284,121 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertFalse(model.ebookNativeMarkReadHasBeenAvailable)
         XCTAssertFalse(model.ebookNativeMarkReadIsBusy)
         XCTAssertEqual(model.ebookNativeMarkReadRequestOutcome, "none")
+    }
+
+    func testTrackingSizeCacheRejectsUntrustedFramesStaleBindingsAndNonFiniteMeasurements() async throws {
+        let mainReady = expectation(description: "Trusted book main frame")
+        let childReady = expectation(description: "Trusted book subframe")
+        let untrustedReady = expectation(description: "Untrusted main frame")
+        var main: WKFrameInfo?
+        var child: WKFrameInfo?
+        var untrusted: WKFrameInfo?
+        let trustedProbe = TrackingCacheFrameProbe()
+        trustedProbe.capture = { frame in
+            if frame.isMainFrame, main == nil {
+                main = frame
+                mainReady.fulfill()
+            } else if !frame.isMainFrame, child == nil {
+                child = frame
+                childReady.fulfill()
+            }
+        }
+        let untrustedProbe = TrackingCacheFrameProbe()
+        untrustedProbe.capture = { frame in
+            guard frame.isMainFrame, untrusted == nil else { return }
+            untrusted = frame
+            untrustedReady.fulfill()
+        }
+        func loadFixture(scheme: String, probe: TrackingCacheFrameProbe) -> WKWebView {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = .nonPersistent()
+            configuration.setURLSchemeHandler(probe, forURLScheme: scheme)
+            configuration.userContentController.add(probe, name: "capture")
+            let view = WKWebView(frame: .zero, configuration: configuration)
+            view.load(URLRequest(url: URL(string: "\(scheme)://fixture/book")!))
+            return view
+        }
+        let trustedView = loadFixture(scheme: "ebook", probe: trustedProbe)
+        let untrustedView = loadFixture(scheme: "cache-fixture", probe: untrustedProbe)
+        defer {
+            for view in [trustedView, untrustedView] {
+                view.stopLoading()
+                view.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
+            }
+        }
+        await fulfillment(of: [mainReady, childReady, untrustedReady], timeout: 10)
+        let trustedFrame = try XCTUnwrap(main)
+        let childFrame = try XCTUnwrap(child)
+        let untrustedFrame = try XCTUnwrap(untrusted)
+
+        let fixture = makeReaderWebViewHandlerFixture()
+        let caller = fixture.handler.scriptCaller
+        let handlers = ReaderMessageHandlers(
+            forceReaderModeWhenAvailable: false, scriptCaller: caller,
+            readerViewModel: fixture.handler.readerViewModel, readerModeViewModel: fixture.readerModeViewModel,
+            readerContent: fixture.readerContent, navigator: fixture.handler.navigator,
+            hideNavigationDueToScroll: .constant(false), showOriginalWillBeginHandler: nil,
+            navigationVisibilityWillChangeHandler: nil, colorScheme: .light
+        )
+        defer { withExtendedLifetime(handlers) {} }
+        let receive = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["trackingSizeCache"])
+        func installBinding() {
+            caller.installBinding(
+                ownedBy: UUID(),
+                asyncCaller: { js, arguments, frame, _ in
+                    trustedProbe.replyCount += 1
+                    let result = try await trustedView.callAsyncJavaScript(
+                        "return " + js, arguments: arguments ?? [:], in: frame, contentWorld: .page
+                    )
+                    return .init(result)
+                },
+                unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil }
+            )
+        }
+        installBinding()
+        let stale = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        installBinding()
+        let current = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        XCTAssertNotEqual(stale, current)
+
+        let key = "book:test-\(UUID().uuidString)|href:chapter.xhtml"
+        func deliver(_ body: [String: Any], frame: WKFrameInfo, binding: WebViewScriptCaller.JavaScriptBindingToken?) async {
+            var body = body
+            body["key"] = key
+            await receive(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "trackingSizeCache", body: body, javaScriptBindingToken: binding
+            ))
+        }
+        let rejected: [(WKFrameInfo, WebViewScriptCaller.JavaScriptBindingToken?)] = [
+            (untrustedFrame, current), (childFrame, current), (trustedFrame, nil), (trustedFrame, stale),
+        ]
+        for (frame, binding) in rejected {
+            await deliver([
+                "command": "set", "entries": [["id": "rejected", "inlineSize": 100.0, "blockSize": 20.0]],
+            ], frame: frame, binding: binding)
+            await deliver(["command": "get", "requestId": "rejected"], frame: frame, binding: binding)
+        }
+        XCTAssertEqual(trustedProbe.replyCount, 0)
+        await deliver(["command": "get", "requestId": "empty"], frame: trustedFrame, binding: current)
+        let empty = try await trustedView.evaluateJavaScript("replies.empty === null") as? Bool
+        XCTAssertEqual(empty, true)
+
+        await deliver([
+            "command": "set",
+            "entries": [
+                ["id": "nan-inline", "inlineSize": Double.nan, "blockSize": 10.0],
+                ["id": "inf-block", "inlineSize": 10.0, "blockSize": Double.infinity],
+                ["id": "inf-start", "inlineSize": 10.0, "blockSize": 20.0, "blockStart": -Double.infinity],
+                ["id": "valid", "inlineSize": 320.0, "blockSize": 48.0, "blockStart": 12.0],
+            ],
+        ], frame: trustedFrame, binding: current)
+        await deliver(["command": "get", "requestId": "valid"], frame: trustedFrame, binding: current)
+        let values = try await trustedView.evaluateJavaScript("""
+            replies.valid.map(({ id, inlineSize, blockSize, blockStart }) =>
+                [id, inlineSize, blockSize, blockStart].join(':'))
+            """) as? [String]
+        XCTAssertEqual(values, ["valid:320:48:12"])
+        XCTAssertEqual(trustedProbe.replyCount, 2)
     }
 
     func testGeneratedReadableDocumentFontSettlementPublishesNativeReadiness() async throws {

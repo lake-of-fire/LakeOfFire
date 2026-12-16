@@ -95,6 +95,46 @@ final class ReadabilityImagesUserScriptTests: XCTestCase {
         assertUnrelatedStyles(styles)
     }
 
+    func test_lateLoadRechecksCaptionBeforeRestoringPosition() async throws {
+        let styles = try await runLoad(after: """
+            const wrapper = document.getElementById('wrapper');
+            const picture = document.createElement('picture');
+            picture.append(document.createElement('source'), image);
+            const link = document.createElement('a');
+            link.append(picture);
+            wrapper.append(link);
+            document.body.dataset.mnbWritingDirection = 'vertical';
+            window.manabiUpdateReadabilityImageMargins();
+            if (!wrapper.classList.contains('mnb-vertical-inline-image-wrapper')) {
+                throw Error('Image-only link did not enter inline flow');
+            }
+            link.prepend('Caption text ');
+            image.onload = () => {
+                image.dataset.flowAtRestore = String(wrapper.classList.contains('mnb-vertical-inline-image-wrapper'));
+            };
+            """)
+        XCTAssertEqual(styles["flowAtRestore"], "false")
+        XCTAssertEqual(styles["verticalWrapper"], "false")
+        XCTAssertEqual(styles["width"], "")
+        assertUnrelatedStyles(styles)
+    }
+
+    func test_captionAddedAfterDecodeRestoresParagraphFlowWithoutResize() async throws {
+        let styles = try await runLoad(after: """
+            document.body.dataset.mnbWritingDirection = 'vertical';
+            window.manabiUpdateReadabilityImageMargins();
+            """, afterLoad: """
+            const wrapper = document.getElementById('wrapper');
+            if (!wrapper.classList.contains('mnb-vertical-inline-image-wrapper')) {
+                throw Error('Image-only paragraph did not enter inline flow');
+            }
+            wrapper.append(' Caption text');
+            """)
+        XCTAssertEqual(styles["verticalWrapper"], "false")
+        XCTAssertEqual(styles["borderRadius"], "6px")
+        assertUnrelatedStyles(styles)
+    }
+
     func test_lateLoadAfterContentResize_usesCurrentContentWidth() async throws {
         let styles = try await runLoad(after: "window.fixtureContentWidth = 400;")
         XCTAssertFalse(try XCTUnwrap(styles["width"]).isEmpty)
@@ -131,7 +171,7 @@ final class ReadabilityImagesUserScriptTests: XCTestCase {
 
     // Controlled dimensions and an explicitly delivered pending callback exercise the production
     // script's state transitions. These tests do not claim network/decode timing or rendered layout.
-    private func runLoad(after transition: String) async throws -> [String: String] {
+    private func runLoad(after transition: String, afterLoad: String = "") async throws -> [String: String] {
         let webView = WKWebView(frame: .zero)
         let finished = expectation(description: "Image fixture loaded")
         let navigationDelegate = ReadabilityImageNavigationDelegate(completion: finished)
@@ -166,13 +206,22 @@ final class ReadabilityImagesUserScriptTests: XCTestCase {
             ({});
             """, in: webView)
         _ = try await evaluate(ReadabilityImagesUserScript.shared.userScriptSource + "\n({});", in: webView)
-        return try await evaluate("""
+        _ = try await evaluate("""
             (() => {
                 const image = window.fixtureImage;
                 \(transition)
                 window.fixtureLoaded = true;
                 image.dispatchEvent(new Event('load'));
+                \(afterLoad)
+                return {};
+            })();
+            """, in: webView)
+        // A separate evaluation lets the mutation observer process post-load captions.
+        return try await evaluate("""
+            (() => {
+                const image = window.fixtureImage;
                 return {
+                    flowAtRestore: image.dataset.flowAtRestore || '',
                     width: image.style.width,
                     maxWidth: image.style.maxWidth,
                     widthPriority: image.style.getPropertyPriority('width'),

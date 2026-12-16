@@ -8,7 +8,7 @@ createTOCView
 import { installBookReadingRuntime } from './book-reading-runtime.js'
 import { bookScopeKey } from './book-reading-state.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
-import { NavigationHUD } from './ebook-viewer-nav.js'
+import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
 import { prepareWritingDirectionStylesheets, processedSectionURLForHref } from './ebook-direct-section.js'
 import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
@@ -6239,22 +6239,11 @@ class Reader {
     async _goToDescriptor(descriptor, navigationOptions = {}) {
         if (!descriptor || !this.view) return false;
         this.#cancelScheduledJumps();
-        if (
-            typeof descriptor.sectionIndex === 'number'
-            && typeof descriptor.localSectionIndex === 'number'
-            && typeof descriptor.rendererTotal === 'number'
-            && (descriptor.rendererTotal > 1 || (descriptor.rendererTotal === 1 && !descriptor.cfi))
-            && this.view?.renderer?.goTo
-        ) {
-            const clampedLocalSectionIndex = Math.max(
-                0,
-                Math.min(descriptor.rendererTotal - 1, Math.round(descriptor.localSectionIndex))
-            );
-            // A single page's book fraction points at the next chapter.
-            // Restore the saved section directly when no CFI is available.
-            const fractionInSection = descriptor.rendererTotal === 1
-                ? 0
-                : clampedLocalSectionIndex / (descriptor.rendererTotal - 1);
+        const renderer = this.view.renderer;
+        const isScrolled = renderer?.scrolled === true
+            || (renderer?.scrolled == null && this.navHUD?.rendererPageSnapshot?.scrolled === true);
+        const fractionInSection = historyPageAnchor(descriptor, isScrolled);
+        if (fractionInSection != null && renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
@@ -6264,7 +6253,7 @@ class Reader {
                     rendererTotal: descriptor.rendererTotal,
                     fractionInSection,
                     pageItemKey: descriptor.pageItemKey ?? null,
-                }, () => this.view.renderer.goTo({
+                }, () => renderer.goTo({
                     index: Math.max(0, Math.round(descriptor.sectionIndex)),
                     anchor: fractionInSection,
                 }, navigationOptions));
@@ -11278,6 +11267,12 @@ class Reader {
         if (typeof originalGoTo !== 'function') return;
         const reader = this;
         renderer.goTo = function guardedVisibleRendererGoTo(target, ...args) {
+            // The mounted last chapter is hidden. Keep the endcap until the
+            // renderer confirms a destination, even if it is that same page.
+            if (reader.bookEndcap?.visible) {
+                args[0] = { ...args[0], requireNavigationReceipt: true };
+                return originalGoTo.call(this, target, ...args);
+            }
             const targetIndex = typeof target?.index === 'number' ? Math.max(0, Math.round(target.index)) : null;
             const currentIndex = getPrimaryRendererContentIndex(renderer);
             const currentPage = reader.navHUD?.rendererTextPage ?? null;
@@ -11295,8 +11290,7 @@ class Reader {
                 && targetIndex === currentIndex;
             // A synthetic restore carries localPage rather than anchor.
             // Let the renderer reposition it and return an owned receipt.
-            // The last chapter remains mounted while the endcap covers it.
-            const sameVisiblePage = sameIndex && !reader.bookEndcap?.visible
+            const sameVisiblePage = sameIndex
                 && !Number.isFinite(target?.localPage)
                 // A fragment or CFI resolver needs the mounted document before
                 // we can know which page it targets.
@@ -14482,9 +14476,10 @@ window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID =
     const finalizeScrubSession = (committed, relocationID = null) => {
         if (!scrubSessionIsCurrent()) return false;
         // A reflowable page number is valid only after the HUD has applied
-        // this release's renderer snapshot. Fixed pages need only the section.
+        // this release's renderer snapshot. Fixed pages and scroll offsets
+        // already have section-relative positions in the relocation.
         const confirmed = committed && relocationID && view?.lastLocation?.relocationID === relocationID;
-        const confirmedPage = confirmed && view.isFixedLayout
+        const confirmedPage = confirmed && (view.isFixedLayout || view.renderer?.scrolled === true)
             ? navHUD?._makeLocationDescriptor?.(view.lastLocation)
             : confirmed && view.renderer?.scrolled === false && navHUD?.lastRelocateDetail?.relocationID === relocationID
                 ? navHUD.getCurrentLocationDescriptor() : null;

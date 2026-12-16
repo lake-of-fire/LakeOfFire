@@ -1246,6 +1246,242 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertFalse(result.contains("display:none"))
     }
 
+    func testResponseMetadataScannerSkipsCommentsPIsCDATARawTextAndQuotedAttributes() {
+        let html = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <?pi <html data-fake="1"><head></head><body> ?>
+        <!-- <html data-comment="1"><head></head><body data-mnb-dark-theme="comment"> -->
+        <![CDATA[<head></head><body>]]>
+        <html data-note="<head><body>">
+        <head data-attr="<body>">
+            <title>Guide to <body> and <head></title>
+            <meta name="summary" content="<body>fake</body>">
+            <style>/* <body> */ body { color: black; }</style>
+            <script src="empty.js"/>
+            <script>const decoy = "<body><head>";</script>
+        </head>
+        <body class="real-chapter" data-mnb-dark-theme="stale"><p>本文</p></body>
+        </html>
+        """
+        let result = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: ["data-response": "ready"],
+            presentation: EbookSectionPresentation(
+                revision: "presentation-3",
+                bodyAttributes: ["data-mnb-dark-theme": "current"],
+                bodyStyleProperties: ["font-size": "20px"]
+            )
+        ), as: UTF8.self)
+
+        // Head payload must be injected inside the real <head>, not inside PIs/comments/CDATA/attributes.
+        XCTAssertTrue(result.contains("<head data-attr=\"<body>\"><base href=\"ebook://ebook/entry-source/token/chapter.xhtml\">"), result)
+        XCTAssertTrue(result.contains("<?pi <html data-fake=\"1\"><head></head><body> ?>"), result)
+        XCTAssertTrue(result.contains("<!-- <html data-comment=\"1\"><head></head><body data-mnb-dark-theme=\"comment\"> -->"), result)
+        XCTAssertTrue(result.contains("<![CDATA[<head></head><body>]]>"), result)
+        XCTAssertTrue(result.contains("<title>Guide to <body> and <head></title>"), result)
+        XCTAssertTrue(result.contains("<meta name=\"summary\" content=\"<body>fake</body>\">"), result)
+        XCTAssertTrue(result.contains("<script>const decoy = \"<body><head>\";</script>"), result)
+
+        // Body attributes and style must decorate the real <body> tag and strip stale managed attrs.
+        XCTAssertTrue(
+            result.contains("<body class=\"real-chapter\" style=\"font-size:20px!important;\" data-mnb-dark-theme=\"current\" data-mnb-presentation-revision=\"presentation-3\" data-mnb-presentation-schema-version=\"1\" data-response=\"ready\"><p>本文</p></body>"),
+            result
+        )
+    }
+
+    func testResponseMetadataMergesUnquotedBodyStyleWithoutDuplicateAttribute() {
+        let presentation = EbookSectionPresentation(
+            revision: "presentation-unquoted",
+            bodyAttributes: ["data-mnb-dark-theme": "current"],
+            bodyStyleProperties: [
+                "--mnb-content-font": "'YuKyokasho Yoko'",
+                "font-size": "18px",
+            ]
+        )
+
+        let trailingStyleHTML = "<html><head></head><body style=color:red><p>本文</p></body></html>"
+        let trailingResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(trailingStyleHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(trailingResult.components(separatedBy: "style=").count - 1, 1, trailingResult)
+        XCTAssertTrue(
+            trailingResult.contains("<body style=\"color:red;--mnb-content-font:&#39;YuKyokasho Yoko&#39;!important;font-size:18px!important;\" data-mnb-dark-theme=\"current\" data-mnb-presentation-revision=\"presentation-unquoted\" data-mnb-presentation-schema-version=\"1\"><p>本文</p></body>"),
+            trailingResult
+        )
+
+        let middleStyleHTML = "<html><head></head><body style=color:red class=\"chapter\"><p>本文</p></body></html>"
+        let middleResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(middleStyleHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(middleResult.components(separatedBy: "style=").count - 1, 1, middleResult)
+        XCTAssertTrue(
+            middleResult.contains("<body style=\"color:red;--mnb-content-font:&#39;YuKyokasho Yoko&#39;!important;font-size:18px!important;\" class=\"chapter\" data-mnb-dark-theme=\"current\" data-mnb-presentation-revision=\"presentation-unquoted\" data-mnb-presentation-schema-version=\"1\"><p>本文</p></body>"),
+            middleResult
+        )
+    }
+
+    func testResponseMetadataScannerIgnoresMidTokenQuotesClosingTagQuotesAndNonDoctypeQuotes() {
+        let html = """
+        <!bogus 'not a quote>
+        <html><head><meta name=author content=O'Reilly></head '><body data-mnb-dark-theme="stale"><p>本文</p></body></html>
+        """
+        let result = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: EbookSectionPresentation(
+                revision: "presentation-quotes",
+                bodyAttributes: ["data-mnb-dark-theme": "current"],
+                bodyStyleProperties: ["font-size": "18px"]
+            )
+        ), as: UTF8.self)
+
+        XCTAssertTrue(
+            result.contains("<head><base href=\"ebook://ebook/entry-source/token/chapter.xhtml\"><meta name=author content=O'Reilly></head '>"),
+            result
+        )
+        XCTAssertEqual(result.components(separatedBy: "data-mnb-dark-theme=").count - 1, 1, result)
+        XCTAssertTrue(
+            result.contains("<body style=\"font-size:18px!important;\" data-mnb-dark-theme=\"current\" data-mnb-presentation-revision=\"presentation-quotes\" data-mnb-presentation-schema-version=\"1\"><p>本文</p></body>"),
+            result
+        )
+    }
+
+    func testResponseMetadataHandlesUnquotedStyleEdgeCasesAndFormFeedTagBoundary() throws {
+        let presentation = EbookSectionPresentation(
+            revision: "presentation-edge",
+            bodyAttributes: ["data-mnb-dark-theme": "current"],
+            bodyStyleProperties: ["font-size": "18px"]
+        )
+        let expectedAttrs = #"data-mnb-dark-theme="current" data-mnb-presentation-revision="presentation-edge" data-mnb-presentation-schema-version="1""#
+
+        let quotedFontHTML = #"<html><head></head><body style=font-family:"YuMincho"><p>本文</p></body></html>"#
+        let quotedFontResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(quotedFontHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(quotedFontResult.components(separatedBy: "style=").count - 1, 1, quotedFontResult)
+        XCTAssertTrue(
+            quotedFontResult.contains("<body style=\"font-family:&quot;YuMincho&quot;;font-size:18px!important;\" \(expectedAttrs)><p>本文</p></body>"),
+            quotedFontResult
+        )
+        XCTAssertEqual(
+            try SwiftSoup.parse(quotedFontResult).body()?.attr("style"),
+            #"font-family:"YuMincho";font-size:18px!important;"#
+        )
+
+        let selfClosingHTML = "<html><head></head><body style=color:red/></html>"
+        let selfClosingResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(selfClosingHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(selfClosingResult.components(separatedBy: "style=").count - 1, 1, selfClosingResult)
+        XCTAssertTrue(
+            selfClosingResult.contains("<body style=\"color:red;font-size:18px!important;\" \(expectedAttrs)/>"),
+            selfClosingResult
+        )
+        XCTAssertEqual(
+            try SwiftSoup.parse(selfClosingResult).body()?.attr("style"),
+            "color:red;font-size:18px!important;"
+        )
+
+        let emptyStyleHTML = "<html><head></head><body style=><p>本文</p></body></html>"
+        let emptyStyleResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(emptyStyleHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(emptyStyleResult.components(separatedBy: "style=").count - 1, 1, emptyStyleResult)
+        XCTAssertFalse(emptyStyleResult.contains("style= style="), emptyStyleResult)
+        XCTAssertTrue(
+            emptyStyleResult.contains("<body style=\"font-size:18px!important;\" \(expectedAttrs)><p>本文</p></body>"),
+            emptyStyleResult
+        )
+        XCTAssertEqual(
+            try SwiftSoup.parse(emptyStyleResult).body()?.attr("style"),
+            "font-size:18px!important;"
+        )
+
+        let spacedEmptyStyleHTML = "<html><head></head><body style= class=\"x\"><p>本文</p></body></html>"
+        let spacedEmptyStyleResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(spacedEmptyStyleHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertEqual(spacedEmptyStyleResult.components(separatedBy: "style=").count - 1, 1, spacedEmptyStyleResult)
+        XCTAssertFalse(spacedEmptyStyleResult.contains("style= style="), spacedEmptyStyleResult)
+        XCTAssertEqual(
+            try SwiftSoup.parse(spacedEmptyStyleResult).body()?.attr("style"),
+            #"class="x";font-size:18px!important;"#
+        )
+
+        let formFeedHTML = "<html><head></head><body\u{0C}class=\"chapter\"><p>本文</p></body></html>"
+        let formFeedResult = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(formFeedHTML.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            presentation: presentation
+        ), as: UTF8.self)
+        XCTAssertTrue(
+            formFeedResult.contains("<body\u{0C}class=\"chapter\" style=\"font-size:18px!important;\" \(expectedAttrs)><p>本文</p></body>"),
+            formFeedResult
+        )
+        let formFeedBody = try SwiftSoup.parse(formFeedResult).body()
+        XCTAssertEqual(try formFeedBody?.attr("class"), "chapter")
+        XCTAssertEqual(try formFeedBody?.attr("style"), "font-size:18px!important;")
+        XCTAssertEqual(try formFeedBody?.attr("data-mnb-dark-theme"), "current")
+    }
+
+    func testResponseMetadataReplacesBodyAttributesAfterStraySlashInBodyTag() throws {
+        let html = #"<html><head></head><body / data-mnb-writing-mode="horizontal-tb" style="color:red"><p>本文</p></body></html>"#
+        let result = String(decoding: ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8),
+            baseURL: "ebook://ebook/entry-source/token/chapter.xhtml",
+            writingHint: EBookProcessedSectionWritingHint(
+                direction: "vertical",
+                writingMode: "vertical-rl"
+            ),
+            bodyAttributes: [:],
+            presentation: EbookSectionPresentation(
+                revision: "presentation-stray-slash",
+                bodyAttributes: ["data-mnb-dark-theme": "current"],
+                bodyStyleProperties: ["font-size": "18px"]
+            )
+        ), as: UTF8.self)
+
+        XCTAssertEqual(result.components(separatedBy: "data-mnb-writing-mode=").count - 1, 1, result)
+        XCTAssertFalse(result.contains("data-mnb-writing-mode=\"horizontal-tb\""), result)
+        XCTAssertTrue(result.contains("data-mnb-writing-mode=\"vertical-rl\""), result)
+        XCTAssertEqual(result.components(separatedBy: "style=").count - 1, 1, result)
+        XCTAssertTrue(result.contains("style=\"color:red;font-size:18px!important;\""), result)
+        let body = try SwiftSoup.parse(result).body()
+        XCTAssertEqual(try body?.attr("data-mnb-writing-mode"), "vertical-rl")
+        XCTAssertEqual(try body?.attr("style"), "color:red;font-size:18px!important;")
+        XCTAssertEqual(try body?.attr("data-mnb-dark-theme"), "current")
+    }
+
     func testNativeSectionPrewarmReadsEntryAndRunsCacheWarmerProcessor() async throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

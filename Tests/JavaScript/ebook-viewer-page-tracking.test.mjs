@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
+import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
@@ -148,6 +149,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         $: () => null,
         normalizeArticleReadingProgress: value => ({ readSegmentIdentifiers: [], sentenceIdentifiersRead: [], ...value }),
         applyBookReadingProjection,
+        getPrimaryRendererContentIndex,
         refreshCommittedVisibleMarkReadState,
         committedVisibleMarkReadStateIsPresented,
         captureVisibleMarkReadNavigation,
@@ -237,6 +239,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
         testGoTo(detail) { this.#onGoTo({ detail }) }
+        testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
         testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
@@ -1753,4 +1756,24 @@ test('the native sheet binding retires only the matching progress owner', async 
     assert.equal(hud.scrubSession, null)
     assert.equal(f.context.manabiBeginReaderProgressScrub('sheet', 'second'), false)
     assert.deepEqual(f.moves, [])
+})
+
+test('a TOC jump to the chapter behind the endcap reaches the renderer', async () => {
+    const { reader } = fixture()
+    const { renderer } = reader.view
+    const target = { index: renderer.displayedIndex, anchor: doc => doc.body }
+    const options = { relocationID: 'toc-last-chapter' }
+    const calls = []
+    renderer.goTo = async (...args) => { calls.push(args); return true }
+    reader.testInstallGoToGuard()
+    reader.bookEndcap = { visible: true }
+    assert.equal(await renderer.goTo(target, options), true)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0][0], target)
+    assert.equal(calls[0][1].relocationID, options.relocationID)
+    assert.equal(calls[0][1].requireNavigationReceipt, true)
+    assert.equal(options.requireNavigationReceipt, undefined, 'caller options stay reusable')
+    reader.bookEndcap.visible = false
+    await renderer.goTo({ index: target.index }, options)
+    assert.equal(calls.length, 1, 'an already visible page still skips redundant navigation')
 })

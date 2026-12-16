@@ -16,6 +16,7 @@
     }
  
     const inlineWrapperClass = 'mnb-vertical-inline-image-wrapper'
+    const inlineWrapperSelector = '#reader-content .' + inlineWrapperClass
     const managedSizing = 'mnbManagedReaderImageSizing'
 
     // Older cached articles may retain the inline declarations without their
@@ -23,11 +24,18 @@
     function isLegacyReaderSize(style, property) {
         if (style.getPropertyPriority?.(property) !== 'important') return false
         const value = style.getPropertyValue(property).replace(/\s+/g, '').toLowerCase()
-        return value === 'min(850px,100%)'
-            || (property === 'width' && (
-                /^min\(850px,45%,\d+(?:\.\d+)?px\)$/.test(value)
-                || /^min\(\d+(?:\.\d+)?px,850px,\d+(?:\.\d+)?px\)$/.test(value)
-            ))
+        if (value === 'min(850px,100%)') return true
+        if (property !== 'width') return false
+        if (/^min\(850px,45%,\d+(?:\.\d+)?px\)$/.test(value)
+            || /^min\(\d+(?:\.\d+)?px,850px,\d+(?:\.\d+)?px\)$/.test(value)) return true
+
+        // WebKit folds the two pixel arguments in min(850px, 45%, Npx).
+        // Only recognize the reduced form alongside Reader's max-width and
+        // a cap produced from an integer image width by the 1.3 multiplier.
+        const folded = /^min\((\d+(?:\.\d+)?)px,45%\)$/.exec(value)
+        if (!folded || !isLegacyReaderSize(style, 'max-width')) return false
+        const pixels = Number(folded[1])
+        return pixels === 850 || (pixels < 850 && Number.isInteger(pixels * 10 / 13))
     }
 
     function clearReaderSizing(img) {
@@ -84,8 +92,12 @@
         const direction = document.body.dataset?.mnbWritingDirection
         const vertical = direction === 'vertical'
             || (direction !== 'horizontal' && document.body.classList.contains('reader-vertical-writing'))
-        if (!loadedImage) {
-            document.querySelectorAll('#reader-content .' + inlineWrapperClass)
+        if (loadedImage) {
+            // A caption may have arrived since the first pass. Recheck this
+            // wrapper before the image's load handlers restore the reading position.
+            loadedImage.closest?.(inlineWrapperSelector)?.classList.remove(inlineWrapperClass)
+        } else {
+            document.querySelectorAll(inlineWrapperSelector)
                 .forEach(wrapper => wrapper.classList.remove(inlineWrapperClass))
         }
         if (vertical) {
@@ -144,6 +156,15 @@
     function initialize() {
         var observer = new MutationObserver(function (mutations) {
             mutations.forEach(function (mutation) {
+                // An already decoded image gets no further load event when its
+                // publisher appends a caption to the wrapper or its link.
+                const target = mutation.target
+                if (mutation.addedNodes.length && (target?.classList?.contains(inlineWrapperClass)
+                    || target?.tagName === 'A' || target?.tagName === 'PICTURE')
+                    && document.body?.classList.contains('readability-mode')) {
+                    const wrapper = target.closest(inlineWrapperSelector)
+                    if (wrapper?.textContent.trim()) wrapper.classList.remove(inlineWrapperClass)
+                }
                 mutation.addedNodes.forEach(addedNode => {
                     if (addedNode.tagName?.toUpperCase() === 'IMG' || addedNode.querySelector?.('img')) {
                         debouncedUpdateImageMargins()

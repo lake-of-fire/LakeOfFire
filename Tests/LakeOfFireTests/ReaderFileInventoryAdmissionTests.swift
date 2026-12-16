@@ -657,4 +657,57 @@ final class ReaderFileInventoryAdmissionTests: XCTestCase {
             XCTAssertEqual(self.journals(f), before)
         }
     }
+
+    func testInventoryCannotRetireRecreatedRowWithSameKeyAndTimestamps() async throws {
+        try await withFixture { f in
+            try self.write("hold the scan", named: "gone", in: f)
+            let original = try self.seed("replaced", in: f)
+            let replacement = ContentFile()
+            replacement.url = original.url
+            replacement.compoundKey = original.compoundKey
+            replacement.createdAt = original.createdAt
+            replacement.modifiedAt = original.modifiedAt
+            try await self.duringMappedScan(f, fullInventory: true) {
+                try f.realm.write {
+                    f.realm.delete(original)
+                    f.realm.add(replacement)
+                }
+            }
+            XCTAssertFalse(replacement.isDeleted)
+            XCTAssertEqual(f.manager.files?.contains { $0.compoundKey == replacement.compoundKey }, true)
+        }
+    }
+
+    func testInventoryRechecksMissingPayloadAfterEnumeration() async throws {
+        try await withFixture { f in
+            try self.write("hold the scan", named: "gone", in: f)
+            let retained = try self.seed("arriving", in: f)
+            let generation = self.journals(f)[ContentFile.className() + "." + retained.compoundKey]
+            try await self.duringMappedScan(f, fullInventory: true) {
+                try self.write("arrived after enumeration", named: "arriving", in: f)
+            }
+            XCTAssertFalse(retained.isDeleted)
+            XCTAssertNotNil(generation)
+            XCTAssertEqual(self.journals(f)[ContentFile.className() + "." + retained.compoundKey], generation)
+        }
+    }
+
+    func testRefreshContentFileMetadataIndexesTopLevelDriveFileWithoutProcessCWD() async throws {
+        let directories = InventoryDirectoryRecorder()
+        try await withFixture(directoryContentsProvider: { url in
+            await directories.record(url.lastPathComponent)
+            return try FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .producesRelativePathURLs]
+            )
+        }) { f in
+            try Data("root-level fixture".utf8).write(to: f.library.appendingPathComponent("root-level.txt"))
+            let readerURL = try XCTUnwrap(URL(string: "reader-file://file/load/local/root-level.txt"))
+            let indexed = try await f.manager.refreshContentFileMetadata(forReaderFileURL: readerURL)
+            XCTAssertEqual(indexed?.url, readerURL)
+            let scannedDirectories = await directories.snapshot()
+            XCTAssertEqual(scannedDirectories, [f.library.lastPathComponent])
+        }
+    }
 }

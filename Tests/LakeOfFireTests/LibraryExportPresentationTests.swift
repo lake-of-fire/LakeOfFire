@@ -342,6 +342,33 @@ final class LibraryExportPresentationTests: XCTestCase {
         }()
     }
 
+    func testLibraryPresentationRetriesAfterDeniedObservationOpen() async throws {
+        let previous = LibraryDataManager.realmConfiguration
+        let configuration = makeLibraryRealmConfiguration()
+        LibraryDataManager.realmConfiguration = configuration
+        defer { LibraryDataManager.realmConfiguration = previous }
+
+        let manager = RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ throw CancellationError() }) {
+            LibraryManagerViewModel()
+        }
+        XCTAssertTrue(manager.hasStartedRealmObservation)
+        let released = await waitUntil { !manager.hasStartedRealmObservation }
+        XCTAssertTrue(released)
+
+        let id = try await Task { @RealmBackgroundActor in
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            let library = LibraryConfiguration()
+            try await realm.asyncWrite {
+                realm.add(library)
+                library.refreshChangeMetadata(explicitlyModified: true)
+            }
+            return library.id
+        }.value
+        manager.isLibraryPresented = true
+        let loaded = await waitUntil { manager.libraryConfiguration?.id == id }
+        XCTAssertTrue(loaded)
+    }
+
     func testObservedRealmPublisherKeepsReconciliationAndExportInCapturedConfiguration()
     async throws {
         let previousConfiguration = LibraryDataManager.realmConfiguration

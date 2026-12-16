@@ -139,8 +139,8 @@ const xmlStylesheetHref = data => {
     // cannot be mistaken for the stylesheet href.
     const attributes = /(?:^|[\t\n\r ]+)([^=\t\n\r "'<>]+)[\t\n\r ]*=[\t\n\r ]*(["'])(.*?)\2/gsy
     for (const match of data.matchAll(attributes)) {
-        const [attribute, name, , value] = match
-        if (name === 'href') return { value, start: match.index + attribute.length - value.length - 1 }
+        const [attribute, name, quote, value] = match
+        if (name === 'href') return { value, quote, start: match.index + attribute.length - value.length - 1 }
     }
 }
 
@@ -820,6 +820,20 @@ const splitInternalResourceReference = href => {
     }
 }
 
+// ProcessingInstruction.data keeps XML references verbatim. Decode the quoted
+// pseudo-attribute once, before interpreting URI fragments and percent escapes.
+const stylesheetHref = (value, quote) => {
+    if (!value.includes('&')) return value
+    const xml = new DOMParser().parseFromString(`<link href=${quote}${value}${quote}/>`, MIME.XML)
+    return xml.querySelector('parsererror') ? null : xml.documentElement.getAttribute('href')
+}
+
+// A replacement URL can still carry the publisher's fragment. PI data is
+// serialized verbatim, so protect its quote delimiter and the PI terminator.
+const escapeStylesheetHref = (value, quote) => value
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll(quote, quote === '"' ? '&quot;' : '&apos;')
+
 export class Loader {
     #cache = new Map()
     #children = new Map()
@@ -1166,11 +1180,13 @@ export class Loader {
                     const data = child.data
                     const stylesheet = xmlStylesheetHref(data)
                     if (!stylesheet) continue
-                    const { value, start } = stylesheet
-                    const url = await this.loadHref(value, href, parents)
+                    const { value, start, quote } = stylesheet
+                    const source = stylesheetHref(value, quote)
+                    if (source == null) continue
+                    const url = await this.loadHref(source, href, parents)
                     if (this.#destroyed) return null
-                    if (url && url !== value)
-                        child.data = data.slice(0, start) + url + data.slice(start + value.length)
+                    if (url && url !== source) child.data = data.slice(0, start)
+                        + escapeStylesheetHref(url, quote) + data.slice(start + value.length)
                 }
             }
             // replace hrefs (excluding anchors)

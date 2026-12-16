@@ -120,18 +120,13 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     @Persisted public var modifiedAt = Date()
     @Persisted public var isDeleted = false
     
-    public lazy var systemScripts: [WebViewUserScript] = {
-        return [
-            Readability.shared.userScript,
-            ReadabilityImagesUserScript.shared.userScript,
-//            ReaderConsoleLogsUserScript.shared.userScript,
-//            ManabiReaderUserScript().userScript,
-//            YoutubeAdBlockUserScript.userScript,
-//            YoutubeAdSkipUserScript.userScript,
-//            YoutubeCaptionsUserScript.userScript,
-        ]
-    }()
-    
+    public static let defaultSystemScripts: [WebViewUserScript] = [
+        Readability.shared.userScript,
+        ReadabilityImagesUserScript.shared.userScript,
+    ]
+
+    public lazy var systemScripts: [WebViewUserScript] = Self.defaultSystemScripts
+
     public var needsSyncToAppServer: Bool {
         return false
     }
@@ -601,7 +596,13 @@ public class LibraryDataManager: NSObject {
     @MainActor
     var cancellables = Set<AnyCancellable>()
 
-    private static let attributeCharacterSet: CharacterSet = .alphanumerics.union(.punctuationCharacters.union(.symbols.union(.whitespaces)))
+    private static let attributeCharacterSet: CharacterSet = CharacterSet.alphanumerics
+        .union(.punctuationCharacters)
+        .union(.symbols)
+        .union(.whitespaces)
+        .subtracting(CharacterSet(charactersIn: "%"))
+    private static let allowedDomainAttributeCharacterSet: CharacterSet = attributeCharacterSet
+        .subtracting(CharacterSet(charactersIn: ","))
     
     public override convenience init() {
         self.init(observesChanges: true)
@@ -854,18 +855,20 @@ public class LibraryDataManager: NSObject {
     ) async throws -> UUID? {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
         guard let category = realm.resolve(category), let feed = realm.resolve(feed) else { return nil }
-        let existing = category.getFeeds()?.filter { $0.rssUrl == feed.rssUrl && $0.id != feed.id }.first
-        let value = try JSONDecoder().decode(Feed.self, from: JSONEncoder().encode(feed))
-        value.id = (overwriteExisting ? existing?.id : nil) ?? UUID()
-        value.isDeleted = false
-        value.isArchived = false
-        value.categoryID = category.id
-//        await realm.asyncRefresh()
-        try await realm.asyncWritePreservingOwnership {
+        return try await realm.asyncWritePreservingOwnership {
+            guard !category.isInvalidated, !category.isDeleted, !feed.isInvalidated, !feed.isDeleted else { return nil }
+            let existing = category.getFeeds()?.first { $0.rssUrl == feed.rssUrl && $0.id != feed.id }
+            let value = try JSONDecoder().decode(Feed.self, from: JSONEncoder().encode(feed))
+            value.id = (overwriteExisting ? existing?.id : nil) ?? UUID()
+            value.isDeleted = false
+            value.isArchived = false
+            value.categoryID = category.id
+            value.directoryID = overwriteExisting ? existing?.directoryID : nil
+            value.ordinal = overwriteExisting ? existing?.ordinal : nil
             let duplicatedFeed = realm.create(Feed.self, value: value, update: .modified)
-            duplicatedFeed.refreshChangeMetadata(explicitlyModified: true)
+            try duplicatedFeed.refreshChangeMetadataThrowing(explicitlyModified: true)
+            return duplicatedFeed.id
         }
-        return value.id
     }
     
     @RealmBackgroundActor
@@ -1327,7 +1330,8 @@ public class LibraryDataManager: NSObject {
         importedFeeds: OrderedSet<Feed> = OrderedSet(),
         importedScripts: OrderedSet<UserScript> = OrderedSet(),
         recordAdditiveCategory: @RealmBackgroundActor (UUID) -> Void = { _ in },
-        standardImportAllowed: Bool = true
+        standardImportAllowed: Bool = true,
+        previousCategoryCatalogURL: URL? = nil
     ) async throws -> (OrderedSet<FeedCategory>, OrderedSet<FeedDirectory>, OrderedSet<Feed>, OrderedSet<UserScript>) {
         // Library documents never deliver executable behavior.
         if opmlEntry.attributeStringValue("script") != nil
@@ -1336,6 +1340,7 @@ public class LibraryDataManager: NSObject {
         }
         var category = category
         var directory = directory
+        var previousCategoryCatalogURL = previousCategoryCatalogURL
         let categoryID = category?.id
         let directoryID = directory?.id
         var importedCategories = importedCategories
@@ -1350,7 +1355,7 @@ public class LibraryDataManager: NSObject {
            !Self.isCurrentAppVersionAtLeast(minimumVersion) {
             return (importedCategories, importedDirectories, importedFeeds, importedScripts)
         }
-        let realm = try await Realm(
+        let realm = try await RealmWriteExecutionProtection.openRealm(
             configuration: realmConfiguration,
             actor: RealmBackgroundActor.shared
         )
@@ -1414,6 +1419,7 @@ public class LibraryDataManager: NSObject {
             if category == nil, !(opmlEntry.attributes?.contains(where: { $0.name == "isUserScriptList" }) ?? false) {
                 if let uuid, let existingCategory = realm.object(ofType: FeedCategory.self, forPrimaryKey: uuid) {
                     category = existingCategory
+                    previousCategoryCatalogURL = existingCategory.opmlURL
                     let hasChanges = Self.hasChanges(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)
                     if hasChanges {
                         //                        if existingCategory.opmlURL == download?.url || existingCategory.isDeleted {
@@ -1443,6 +1449,16 @@ public class LibraryDataManager: NSObject {
             } else if category != nil, !(opmlEntry.attributes?.contains(where: { $0.name == "isUserScriptList" }) ?? false) {
                 let downloadURL = download?.url
                 if let uuid, let existingDirectory = realm.object(ofType: FeedDirectory.self, forPrimaryKey: uuid) {
+                    // Only a directory owned by this category's prior catalog can
+                    // move with it or receive a local edit while retaining its source.
+                    let belongsToPriorCatalog = previousCategoryCatalogURL.map {
+                        existingDirectory.categoryID == categoryID && existingDirectory.opmlURL == $0
+                    } ?? false
+                    guard existingDirectory.opmlURL == downloadURL
+                        || existingDirectory.isDeleted || belongsToPriorCatalog else {
+                        return (importedCategories, importedDirectories, importedFeeds, importedScripts)
+                    }
+                    let admittedSourceURL = downloadURL ?? (existingDirectory.isDeleted ? nil : existingDirectory.opmlURL)
                     directory = existingDirectory
                     if Self.hasChanges(
                         opml: opml,
@@ -1451,7 +1467,7 @@ public class LibraryDataManager: NSObject {
                         categoryID: categoryID,
                         parentDirectoryID: directoryID,
                         ordinal: ordinal,
-                        downloadURL: downloadURL
+                        downloadURL: admittedSourceURL
                     ) {
                         try await realm.asyncWritePreservingOwnership {
                             try Self.applyAttributes(
@@ -1461,7 +1477,7 @@ public class LibraryDataManager: NSObject {
                                 categoryID: categoryID,
                                 parentDirectoryID: directoryID,
                                 ordinal: ordinal,
-                                downloadURL: downloadURL
+                                downloadURL: admittedSourceURL
                             )
                         }
                     }
@@ -1505,7 +1521,8 @@ public class LibraryDataManager: NSObject {
                 importedScripts: importedScripts,
                 recordAdditiveCategory: recordAdditiveCategory,
                 standardImportAllowed: standardImportAllowed
-                    && (opmlEntry.attributeStringValue("uuid") == nil || uuid != nil)
+                    && (opmlEntry.attributeStringValue("uuid") == nil || uuid != nil),
+                previousCategoryCatalogURL: previousCategoryCatalogURL
             )
             importedCategories.append(contentsOf: newCategories)
             importedDirectories.append(contentsOf: newDirectories)
@@ -1515,6 +1532,13 @@ public class LibraryDataManager: NSObject {
         return (importedCategories, importedDirectories, importedFeeds, importedScripts)
     }
     
+    static func decodedScriptBody(from entry: OPMLEntry) -> String {
+        guard let rawScript = entry.attributeStringValue("script") else {
+            return ""
+        }
+        return rawScript.removingPercentEncoding ?? rawScript
+    }
+
     static func decodedScriptDomains(from entry: OPMLEntry) throws -> [String] {
         try (entry.attributeStringValue("allowedDomains")?.split(separator: ",") ?? []).map {
             guard let domain = $0.removingPercentEncoding else {
@@ -1577,7 +1601,7 @@ public class LibraryDataManager: NSObject {
         if script.title != opmlEntry.text {
             return true
         }
-        let newScript = opmlEntry.attributeStringValue("script")?.removingPercentEncoding ?? ""
+        let newScript = Self.decodedScriptBody(from: opmlEntry)
         if script.script != newScript {
             return true
         }
@@ -1623,7 +1647,7 @@ public class LibraryDataManager: NSObject {
             script.title = opmlEntry.text
             didChange = true
         }
-        let newScript = opmlEntry.attributeStringValue("script")?.removingPercentEncoding ?? ""
+        let newScript = Self.decodedScriptBody(from: opmlEntry)
         if script.script != newScript {
             script.script = newScript
             didChange = true
@@ -1777,8 +1801,7 @@ public class LibraryDataManager: NSObject {
         if directory.opmlOwnerName != newOpmlOwnerName {
             return true
         }
-        // A local import does not replace a downloaded catalog's ownership.
-        if let downloadURL, directory.opmlURL != downloadURL {
+        if directory.opmlURL != downloadURL {
             return true
         }
         let newIconURL = opmlEntry.attributeStringValue("iconUrl").flatMap(URL.init(string:))
@@ -1840,7 +1863,7 @@ public class LibraryDataManager: NSObject {
             directory.opmlOwnerName = newOpmlOwnerName
             didChange = true
         }
-        if let downloadURL, directory.opmlURL != downloadURL {
+        if directory.opmlURL != downloadURL {
             directory.opmlURL = downloadURL
             didChange = true
         }
@@ -2052,7 +2075,7 @@ public class LibraryDataManager: NSObject {
         ], children: (configuration.getUserScripts() ?? []).filter({ $0.opmlURL == nil }).map({ script in
             return OPMLEntry(text: script.title, attributes: [
                 Attribute(name: "uuid", value: script.id.uuidString),
-                Attribute(name: "allowedDomains", value: (script.getAllowedDomains()?.compactMap { $0.domain.addingPercentEncoding(withAllowedCharacters: Self.attributeCharacterSet) }  ?? []).joined(separator: ",")),
+                Attribute(name: "allowedDomains", value: (script.getAllowedDomains()?.compactMap { $0.domain.addingPercentEncoding(withAllowedCharacters: Self.allowedDomainAttributeCharacterSet) }  ?? []).joined(separator: ",")),
                 Attribute(name: "script", value: script.script.addingPercentEncoding(withAllowedCharacters: Self.attributeCharacterSet) ?? script.script),
                 Attribute(name: "injectAtStart", value: script.injectAtStart ? "true" : "false"),
                 Attribute(name: "mainFrameOnly", value: script.mainFrameOnly ? "true" : "false"),

@@ -175,7 +175,7 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadEntries(feedID: UUID, reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
             let feedIDs = Feed.activeFeedGroupIDs(
                 canonicalFeedURLKey: canonicalFeedURLKey,
                 in: realm,
@@ -193,7 +193,7 @@ public class FeedViewModel: ObservableObject {
     @MainActor
     private func reloadCollections(feedID: UUID, reason: String) async {
         do {
-            let realm = try await Realm.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: ReaderContentLoader.feedEntryRealmConfiguration)
             let feedIDs = Feed.activeFeedGroupIDs(
                 canonicalFeedURLKey: canonicalFeedURLKey,
                 in: realm,
@@ -213,7 +213,7 @@ public class FeedViewModel: ObservableObject {
             let configuration = ReaderContentLoader.feedEntryRealmConfiguration
             let realmActor = RealmBackgroundActor.shared
             let admission = realmActor.captureStorageAdmission(for: configuration)
-            let realm = try await Realm.open(configuration: configuration)
+            let realm = try await RealmWriteExecutionProtection.open(configuration: configuration)
             guard !Task.isCancelled, admission.matchesCurrentStorageIdentity({
                 realmActor.realmCacheKey(for: ReaderContentLoader.feedEntryRealmConfiguration)
             }) else { return }

@@ -2,6 +2,12 @@ import Foundation
 import CryptoKit
 import SwiftUtilities
 
+public extension URL {
+    var canUseHTMLForReaderContentKey: Bool {
+        absoluteString.hasPrefix("about:") || absoluteString.hasPrefix("internal://local")
+    }
+}
+
 /// New keys identify the original bytes, with separate domains for URLs,
 /// snippets and sentence text. A legacy key is only a lookup candidate.
 /// Preserve the actual primary key of a verified legacy object so CloudKit
@@ -44,16 +50,10 @@ public enum ReaderShareUtilities {
     }
 
     public static func makeCompoundKey(url: URL?, html: String?) -> String? {
-        guard url != nil || html != nil else {
-            return nil
+        if let url, !url.canUseHTMLForReaderContentKey || html == nil {
+            return ReaderPersistentIdentity.url(url)
         }
-        var key = ""
-        if let url {
-            key.append(String(format: "%02X", stableHash(url.absoluteString)))
-        } else if let html {
-            key.append(String(format: "%02X", stableHash(html)))
-        }
-        return key
+        return html.map(ReaderPersistentIdentity.html)
     }
 
     private static func escapeHTML(_ text: String) -> String {

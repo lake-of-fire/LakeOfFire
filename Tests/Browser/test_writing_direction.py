@@ -72,6 +72,189 @@ class WritingDirectionTests(unittest.TestCase):
         }""")
         return page
 
+    def test_japanese_mixed_text_stays_inside_columns(self):
+        token = 'ReaderFestival2026RegistrationCode' * 4
+
+        def chapter(name):
+            segment, metadata = prepared_segment(name, token)
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title><style>
+                    p {{font-size:22px;line-height:1.6}}
+                    .publisher {{overflow-wrap:normal}}
+                </style></head>
+                <body data-is-ebook="true" class="readability-mode">
+                    <p>受付は<ruby>明日<rt>あした</rt></ruby>までです。</p>
+                    <p><a href="https://example.jp/"><span id="url">{token}</span></a></p>
+                    <p>番号は<m-c>{segment}</m-c>です。</p>
+                    <div id="direct">{token}</div>
+                    <section class="publisher"><p><span>「受け付けました」</span></p></section>
+                    <table><tr><td><p>会場</p></td></tr></table>
+                    {'<p>またお会いしましょう。</p>' * 24}
+                {metadata}</body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        page = self.open_reader(presentation={'writingDirection': 'original', 'readerFontSize': 22})
+        theme = shell.ROOT.parent / 'ManabiReaderCore/Sources/ManabiReaderCore/Resources/CSS/manabi_reader.css'
+        if theme.is_file():
+            page.evaluate("""css => {
+                const doc = originalDocument
+                const style = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style')
+                style.textContent = css
+                doc.head.append(style)
+            }""", theme.read_text())
+        for direction in ('vertical', 'horizontal', 'original'):
+            with self.subTest(direction=direction):
+                page.evaluate('direction => setEbookViewerWritingDirection(direction)', direction)
+                page.evaluate("""({direction, token}) => {
+                    const doc = paginator.getContents()[0].doc
+                    const column = parseFloat(getComputedStyle(doc.documentElement).columnWidth)
+                    const extent = direction === 'vertical' ? 'height' : 'width'
+                    for (const id of ['#url', 'm-m m-t', '#direct']) {
+                        const el = doc.querySelector(id)
+                        const range = doc.createRange()
+                        range.selectNodeContents(el)
+                        if (range.toString() !== token) throw Error('Changed selectable text')
+                        const lengths = [...range.getClientRects()].map(r => r[extent])
+                        if (direction === 'original') {
+                            if (getComputedStyle(el).overflowWrap !== 'normal') throw Error('Stale override')
+                        } else if (lengths.length < 2 || lengths.some(n => n > column + 1))
+                            throw Error(id + ' exceeds ' + column + 'px column: ' + lengths)
+                    }
+                    for (const el of doc.querySelectorAll('.publisher span, ruby, rt, td p'))
+                        if (getComputedStyle(el).overflowWrap !== 'normal')
+                            throw Error('Changed publisher wrapping or ruby')
+                }""", {'direction': direction, 'token': token})
+
+    def test_japanese_heading_and_two_line_reply_at_page_edge(self):
+        def chapter(name):
+            return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                <head><title>{name}</title><style>
+                    p,h2 {{margin:0; font-size:22px; line-height:1.6}}
+                    section {{orphans:1}}
+                    #publisher {{break-before:column}}
+                    #ornament::after {{content:"◆"}}
+                    #rule::after {{content:""; border-bottom:1px solid}}
+                </style></head>
+                <body data-is-ebook="true">
+                    <div id="lead">湖へ向かう道</div>
+                    <h2 id="title">二　水辺の朝</h2>
+                    <p id="opening">朝の湖には、昨日の雨が残っていた。</p>
+                    <p id="reply">「明日も<br/>来ようね」</p>
+                    <section><h2 id="chapter">第三章</h2><p id="publisher">秋の湖。</p>
+                    <h2 id="ornament">朝の光</h2><p>風が吹いた。</p>
+                    <h2 id="rule">朝の風</h2><p>白い舟が見える。</p></section>
+                    {'<p>二人は坂道を下りた。</p>' * 24}
+                </body></html>'''
+
+        self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+        self.addCleanup(self.server.epub_fixtures.clear)
+        for direction in ('horizontal', 'vertical'):
+            with self.subTest(direction=direction):
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 22})
+                page.evaluate("""async vertical => {
+                    const d = originalDocument, root = d.documentElement
+                    await d.fonts.ready
+                    const lead = d.getElementById('lead'), title = d.getElementById('title')
+                    const opening = d.getElementById('opening'), reply = d.getElementById('reply')
+                    const axis = vertical ? 'y' : 'x'
+                    const extent = vertical ? root.clientWidth : root.clientHeight
+                    const lines = el => {
+                        const range = d.createRange()
+                        range.selectNodeContents(el)
+                        return Array.from(range.getClientRects()).filter(r => r.width && r.height)
+                    }
+                    const first = el => lines(el)[0][axis]
+                    const firstPage = first(lead)
+                    // Fit one line but not the pair, then make space for both.
+                    for (const kind of ['heading', 'reply']) {
+                        if (kind === 'reply') {
+                            title.remove()
+                            opening.remove()
+                        }
+                        for (const spare of [52, 156]) {
+                            lead.style.blockSize = (extent - spare) + 'px'
+                            const a = first(kind === 'heading' ? title : reply)
+                            const b = kind === 'heading' ? first(opening) : lines(reply).at(-1)[axis]
+                            if (Math.abs(a - b) > 2 || (Math.abs(a - firstPage) > 2) !== (spare === 52))
+                                throw Error(kind + ' at page boundary ' + JSON.stringify({spare, a, b, firstPage}))
+                        }
+                    }
+                    const publisher = d.getElementById('publisher')
+                    const chapter = d.getElementById('chapter')
+                    const ornament = getComputedStyle(d.getElementById('ornament'), '::after')
+                    if (getComputedStyle(publisher).orphans !== '1'
+                        || Math.abs(first(chapter) - first(publisher)) < 2
+                        || getComputedStyle(chapter, '::after').content === '""'
+                        || getComputedStyle(d.getElementById('rule'), '::after').display !== 'inline'
+                        || !ornament.content.includes('◆') || ornament.display !== 'inline')
+                        throw Error('Overrode publisher pagination or generated decoration')
+                    lead.after(title, opening)
+                    await setEbookViewerWritingDirection('original')
+                    if (title.hasAttribute('data-mnb-keep-heading')
+                        || getComputedStyle(title, '::after').content === '""')
+                        throw Error('Heading allowance persisted in the original layout')
+                }""", direction == 'vertical')
+
+    def test_short_japanese_closing_pair_reflows_without_extra_page(self):
+        for direction in ('vertical', 'horizontal'):
+            with self.subTest(direction=direction):
+                # Leave space for one 35px line in the phone column. The
+                # larger window has room for both, with no forced break.
+                lead = 284 if direction == 'vertical' else 639
+
+                def chapter(name):
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>p {{margin:0; font-size:22px; line-height:1.6}}</style></head>
+                        <body data-is-ebook="true"><section>
+                            <div style="block-size:{lead}px">夏の夜</div>
+                            <p>「また明日」</p><p>「うん」</p>
+                        </section></body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': direction, 'readerFontSize': 22})
+                page.evaluate("""() => {
+                    window.paired = second => {
+                        const [lead, a, b] = [...originalDocument.querySelector('section').children]
+                            .map(el => el.getBoundingClientRect())
+                        const axis = getComputedStyle(originalDocument.body).writingMode.startsWith('vertical') ? 'y' : 'x'
+                        return Math.abs(a[axis] - b[axis]) < 2 && (Math.abs(a[axis] - lead[axis]) > 50) === second
+                    }
+                }""")
+                self.assertTrue(page.evaluate('paired(true)'), 'single closing line on the last page')
+                page.set_viewport_size({'width': 500, 'height': 970})
+                wait_for_reader(page, 'paired(false)')
+                page.set_viewport_size({'width': 390, 'height': 844})
+                wait_for_reader(page, 'paired(true)')
+
+    def test_japanese_closing_pair_respects_publisher_and_page_size(self):
+        for style in (
+            'p:last-child {margin-inline-start:60%}',
+            'p:last-child {break-before:column}',
+            'p {line-height:400px}',
+        ):
+            with self.subTest(style=style):
+                def chapter(name):
+                    return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">
+                        <head><title>{name}</title><style>
+                            p {{margin:0; font-size:22px; line-height:1.6}}
+                            {style}
+                        </style></head>
+                        <body data-is-ebook="true">
+                            <div style="block-size:100px">夏の夜</div>
+                            <p>また明日。</p><p>完</p>
+                        </body></html>'''
+
+                self.server.epub_fixtures = {'/fixture.epub': shell.make_epub(chapter)}
+                self.addCleanup(self.server.epub_fixtures.clear)
+                page = self.open_reader(presentation={'writingDirection': 'horizontal', 'readerFontSize': 22})
+                self.assertTrue(page.evaluate("""() => {
+                    const first = originalDocument.querySelector('div').getBoundingClientRect()
+                    const reply = originalDocument.querySelector('p').getBoundingClientRect()
+                    return Math.abs(first.x - reply.x) < 2
+                }"""), 'pushed the reply off the first page')
+
     def test_japanese_spacing_respects_publisher_digit_pairs_on_direction_changes(self):
         def chapter(name):
             return f'''<html xmlns="http://www.w3.org/1999/xhtml" lang="ja">

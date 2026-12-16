@@ -149,7 +149,7 @@ public extension Feed {
     private func latestHistoryRecordLastVisitedAtForFeedEntries(
         _ entries: Results<FeedEntry>
     ) -> Date? {
-        guard let historyRealm = try? Realm(configuration: ReaderContentLoader.historyRealmConfiguration) else {
+        guard let historyRealm = try? RealmWriteExecutionProtection.openRealm(configuration: ReaderContentLoader.historyRealmConfiguration) else {
             return nil
         }
         let entryURLStrings = Set(
@@ -176,7 +176,7 @@ public extension Feed {
 
     public func hasUnseenEntries(_ entries: [FeedEntry]) -> Bool {
         guard showsUnseenBadge else { return false }
-        guard let historyRealm = try? Realm(configuration: ReaderContentLoader.historyRealmConfiguration) else {
+        guard let historyRealm = try? RealmWriteExecutionProtection.openRealm(configuration: ReaderContentLoader.historyRealmConfiguration) else {
             return entries.contains { isEntryUnseen($0, latestHistoryLastVisitedAt: nil) }
         }
         return entries.contains { entry in

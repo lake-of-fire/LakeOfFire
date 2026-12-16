@@ -96,6 +96,9 @@ public protocol ReaderContentProtocol: RealmSwift.Object, ObjectKeyIdentifiable,
     var author: String { get set }
     var imageUrl: URL? { get set }
     var sourceIconURL: URL? { get set }
+    // Use the persisted legacy field on Bookmark and its subclasses. Without
+    // a requirement, generic HTML access always calls the nil default below.
+    var htmlContent: String? { get set }
     var content: Data? { get set }
     var publicationDate: Date? { get set }
     var readerContentKindRawValue: String { get set }
@@ -455,7 +458,7 @@ public extension ReaderContentProtocol {
                 try await RealmBackgroundActor.shared.prepareStorage(
                     for: configuration, storageAdmission: admission
                 )
-                let realm = try await Realm.open(configuration: configuration)
+                let realm = try await RealmWriteExecutionProtection.open(configuration: configuration)
                 guard admission.matchesCurrentStorageIdentity({
                     RealmBackgroundActor.shared.realmCacheKey(for: configuration)
                 }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
@@ -630,12 +633,18 @@ public extension ReaderContentProtocol {
         let isReaderModeOfferHidden = isReaderModeOfferHidden
         let voiceFrameURL = voiceFrameUrl
         let resolvedVoiceAudioURLList = resolvedVoiceAudioURLs
-        let resolvedVoiceAudioURL = resolvedVoiceAudioURLList.first
         let resolvedAudioSubtitlesURL = audioSubtitlesURL
         let resolvedAudioSubtitlesRoleRawValue = audioSubtitlesRoleRawValue
         let resolvedRedditTranslationsURL = redditTranslationsUrl
         let resolvedRedditTranslationsTitle = redditTranslationsTitle
         let autoOpenMediaPlayer = autoOpenMediaPlayer
+        let author = author
+        let sourceRSSURLs = Array(rssURLs)
+        let sourceRSSTitles = Array(rssTitles)
+        let isRSSAvailable = isRSSAvailable
+        let meaningfulContentMinLength = meaningfulContentMinLength
+        let injectEntryImageIntoHeader = injectEntryImageIntoHeader
+        let displayPublicationDate = displayPublicationDate
         return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration, storageAdmission: admission)
             let sourceRealm: Realm?
@@ -662,9 +671,7 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                if toggling, let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)), !bookmark.isDeleted {
-                    bookmark.isDeleted = true
-                    try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
+                if toggling, try Bookmark.removeMatchingContent(url: url, html: html, in: realm) {
                     return false
                 }
                 let bookmarkImageURL: URL?
@@ -698,15 +705,22 @@ public extension ReaderContentProtocol {
                         if let sourceContent {
                             sourceContent.configureBookmark(managedBookmark)
                         } else {
-                            managedBookmark.voiceFrameUrl = voiceFrameURL
-                            managedBookmark.voiceAudioURL = resolvedVoiceAudioURL
-                            managedBookmark.voiceAudioURLs.removeAll()
-                            managedBookmark.voiceAudioURLs.append(objectsIn: resolvedVoiceAudioURLList)
-                            managedBookmark.audioSubtitlesURL = resolvedAudioSubtitlesURL
-                            managedBookmark.audioSubtitlesRoleRawValue = resolvedAudioSubtitlesRoleRawValue ?? (resolvedAudioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil)
-                            managedBookmark.redditTranslationsUrl = resolvedRedditTranslationsURL
-                            managedBookmark.redditTranslationsTitle = resolvedRedditTranslationsTitle
-                            managedBookmark.autoOpenMediaPlayer = autoOpenMediaPlayer
+                            managedBookmark.mergeBookmarkMetadata(
+                                voiceFrameUrl: voiceFrameURL,
+                                voiceAudioURLs: resolvedVoiceAudioURLList,
+                                audioSubtitlesURL: resolvedAudioSubtitlesURL,
+                                audioSubtitlesRoleRawValue: resolvedAudioSubtitlesRoleRawValue,
+                                redditTranslationsUrl: resolvedRedditTranslationsURL,
+                                redditTranslationsTitle: resolvedRedditTranslationsTitle,
+                                autoOpenMediaPlayer: autoOpenMediaPlayer,
+                                author: author,
+                                rssURLs: sourceRSSURLs,
+                                rssTitles: sourceRSSTitles,
+                                isRSSAvailable: isRSSAvailable,
+                                meaningfulContentMinLength: meaningfulContentMinLength,
+                                injectEntryImageIntoHeader: injectEntryImageIntoHeader,
+                                displayPublicationDate: displayPublicationDate
+                            )
                         }
                     }
                 )
@@ -729,7 +743,9 @@ public extension ReaderContentProtocol {
                         throw RealmBackgroundActorError.realmFileChangedDuringOpen
                     }
                     if realm != historyRealm { realm.refresh() }
-                    guard let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)), !bookmark.isDeleted else { return }
+                    guard let bookmark = try Bookmark.existingContent(
+                        forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
+                    ), !bookmark.isDeleted else { return }
                     guard let current = historyRealm.resolve(historyReference),
                           !current.isDeleted, current.isDemoted != false else { return }
                     current.isDemoted = false
@@ -770,24 +786,22 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                guard let bookmark = realm.object(
-                    ofType: Bookmark.self, forPrimaryKey: Bookmark.makePrimaryKey(url: url, html: html)
-                ), !bookmark.isDeleted else { return false }
-                bookmark.isDeleted = true
-                try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
-                return true
+                return try Bookmark.removeMatchingContent(url: url, html: html, in: realm)
             }
         }()
     }
     
     func bookmarkExists(realmConfiguration: Realm.Configuration) -> Bool {
-        let realm = try! Realm(configuration: realmConfiguration)
-        let pk = Bookmark.makePrimaryKey(url: url, html: html)
-        return !(realm.object(ofType: Bookmark.self, forPrimaryKey: pk)?.isDeleted ?? true)
+        let html = html
+        guard let realm = try? RealmWriteExecutionProtection.openRealm(configuration: realmConfiguration),
+              let bookmark = try? Bookmark.existingContent(
+                forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
+              ) else { return false }
+        return !bookmark.isDeleted
     }
     
     func fetchBookmarks(realmConfiguration: Realm.Configuration) -> [Bookmark] {
-        let realm = try! Realm(configuration: realmConfiguration)
+        guard let realm = try? RealmWriteExecutionProtection.openRealm(configuration: realmConfiguration) else { return [] }
         return Array(realm.objects(Bookmark.self).where({ $0.isDeleted == false }).sorted(by: \.createdAt)).reversed()
     }
     
@@ -847,8 +861,9 @@ public extension ReaderContentProtocol {
             try admission?.checkActive()
             let timestamp = Date()
             let matchingRecords = HistoryRecord.records(matching: historyURL, in: realm)
-            let canonical = HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html)
-                .flatMap { realm.object(ofType: HistoryRecord.self, forPrimaryKey: $0) }
+            let canonical = try HistoryRecord.existingContent(
+                forKey: HistoryRecord.makePrimaryKey(url: historyURL, html: snapshot.html),
+                url: historyURL, html: snapshot.html, in: realm)
             let sort = [SortDescriptor(keyPath: "lastVisitedAt", ascending: false),
                         SortDescriptor(keyPath: "compoundKey", ascending: true)]
             let record = matchingRecords.where({ !$0.isDeleted }).sorted(by: sort).first
@@ -863,7 +878,10 @@ public extension ReaderContentProtocol {
             record.isDeleted = false
             if isNew {
                 record.updateCompoundKey()
-                realm.add(record, update: .modified)
+                guard realm.object(ofType: HistoryRecord.self, forPrimaryKey: record.compoundKey) == nil else {
+                    throw ReaderContentIdentityError.conflictingURL
+                }
+                realm.add(record)
             }
             if let bookmarkID = snapshot.bookmarkID,
                let targetBookmark = bookmarkRealm.object(ofType: Bookmark.self, forPrimaryKey: bookmarkID),
@@ -946,7 +964,7 @@ private struct ReaderHistorySourceSnapshot {
         sourceIconURL = source.sourceIconURL
         isFromClipboard = source.isFromClipboard
         rssContainsFullContent = source.rssContainsFullContent
-        content = source.content
+        content = source.htmlContent?.readerContentData ?? source.content
         voiceFrameUrl = source.voiceFrameUrl
         audioSubtitlesURL = source.audioSubtitlesURL
         audioSubtitlesRoleRawValue = source.audioSubtitlesRoleRawValue ?? (source.audioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil)
@@ -1006,7 +1024,10 @@ private struct ReaderHistorySourceSnapshot {
         record.isReaderModeAvailable = isReaderModeAvailable
         record.isReaderModeOfferHidden = isReaderModeOfferHidden
         record.displayPublicationDate = displayPublicationDate
-        if rssContainsFullContent { record.content = content }
+        if rssContainsFullContent, let content {
+            record.htmlContent = nil
+            record.content = content
+        }
         record.voiceAudioURL = audioURLs.first
         record.voiceAudioURLs.removeAll()
         record.voiceAudioURLs.append(objectsIn: audioURLs)
@@ -1030,17 +1051,15 @@ private struct ReaderHistorySourceSnapshot {
 }
 
 public func makeReaderContentCompoundKey(url: URL?, html: String?) -> String? {
-    guard url != nil || html != nil else {
-//        fatalError("Needs either url or htmlContent.")
-        return nil
+    ReaderShareUtilities.makeCompoundKey(url: url, html: html)
+}
+
+/// For historical migrations and exact-evidence compatibility lookups only.
+public func legacyReaderContentCompoundKey(url: URL?, html: String?) -> String? {
+    if let url, !url.canUseHTMLForReaderContentKey || html == nil {
+        return ReaderPersistentIdentity.legacy(url.absoluteString)
     }
-    var key = ""
-    if let url = url, !(url.absoluteString.hasPrefix("about:") || url.absoluteString.hasPrefix("internal://local")) || html == nil {
-        key.append(String(format: "%02X", stableHash(url.absoluteString)))
-    } else if let html = html {
-        key.append((String(format: "%02X", stableHash(html))))
-    }
-    return key
+    return html.map(ReaderPersistentIdentity.legacy)
 }
 
 /// Settle the admitted mutation while its captured Session boundary is held.

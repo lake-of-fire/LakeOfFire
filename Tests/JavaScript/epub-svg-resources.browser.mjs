@@ -10,6 +10,9 @@ export async function runSVGResourceReferences() {
     <?xml-stylesheet type="text/css" title="A href='decoy.css'" href="base.css"?>
     <?editor href="decoy.css"?>
     <?xml-stylesheet href='more.css' type="text/css"?>
+    <?xml-stylesheet href='red&amp;blue.css#day&apos;s&amp;night'?>
+    <?xml-stylesheet href="red&#x26;amp;blue.css"?>
+    <?xml-stylesheet href="https://example.invalid/style.css?a=1&amp;b=2"?>
     <svg xmlns="${svgNS}" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:s="${svgNS}" xmlns:foreign="urn:foreign">
       <image id="modern" href="pixel.svg"/>
       <image id="legacy" xlink:href="pixel.svg"/>
@@ -36,6 +39,8 @@ export async function runSVGResourceReferences() {
         ['OPS/art.svg', source],
         ['OPS/base.css', 'svg { color: red }'],
         ['OPS/more.css', 'svg { color: blue }'],
+        ['OPS/red&blue.css', 'text { fill: green }'],
+        ['OPS/red&amp;blue.css', 'text { fill: purple }'],
         ['OPS/decoy.css', 'svg { color: green }'],
         ['OPS/unavailable.svg', null],
         ['OPS/pixel.svg', pixels],
@@ -54,9 +59,18 @@ export async function runSVGResourceReferences() {
         const output = await (await fetch(url)).text()
         const doc = new DOMParser().parseFromString(output, 'image/svg+xml')
         check(!doc.querySelector('parsererror'), 'Rewritten SVG remains valid XML')
-        const [first, editor, last] = [...doc.childNodes].filter(node => node.nodeType === 7)
+        const [first, editor, second, ampersand, literal, remote] =
+            [...doc.childNodes].filter(node => node.nodeType === 7)
         check(first.data.endsWith('"') && first.data.includes(' href="blob:'), 'First CSS file resolves')
-        check(last.data.startsWith("href='blob:"), 'Second CSS file resolves')
+        check(second.data.startsWith("href='blob:"), 'Second CSS file resolves')
+        const ampersandURL = ampersand.data.match(/^href='(blob:[^'#]+)#day&apos;s&amp;night'$/)?.[1]
+        const literalURL = literal.data.match(/^href="(blob:[^"]+)"$/)?.[1]
+        check(ampersandURL && literalURL && ampersandURL !== literalURL,
+            'Stylesheet instructions escape their fragment and resolve distinct decoded filenames')
+        check((await (await fetch(ampersandURL)).text()).includes('green'), 'Decode the ampersand filename')
+        check((await (await fetch(literalURL)).text()).includes('purple'), 'Decode the literal entity filename once')
+        check(remote.data === 'href="https://example.invalid/style.css?a=1&amp;b=2"',
+            'Leave an unchanged remote stylesheet instruction verbatim')
         check(editor.data === 'href="decoy.css"' && !reads.includes('OPS/decoy.css'),
             'Other instructions and quoted pseudo-attributes remain untouched')
         const href = id => doc.getElementById(id).getAttribute('href')

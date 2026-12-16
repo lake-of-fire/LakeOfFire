@@ -985,6 +985,66 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
         self.assertEqual(page.evaluate('reader.view.lastLocation.fractionInSection'), 0)
 
+    def open_endcap_with_back_history(self, *, fixed_layout):
+        page = self.open_spine_fixture(fixed_layout=fixed_layout)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(88)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        page.evaluate('reader.view.next()')
+        wait_for_reader(page, 'reader.bookEndcap.visible')
+        return page
+
+    def test_fixed_layout_last_page_jumps_leave_endcap_with_confirmation(self):
+        page = self.open_endcap_with_back_history(fixed_layout=True)
+        for jump in ['manabiGoToReaderPercent(100)', 'manabiGoToReaderHref("OPS/two.xhtml")',
+                     'reader.view.goTo(1).then(Boolean)']:
+            self.assertTrue(page.evaluate(jump), jump)
+            self.assertFalse(page.evaluate('reader.bookEndcap.visible'))
+            self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 1)
+            self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+            # The same request on the already visible page is still a no-op.
+            self.assertFalse(page.evaluate(jump), jump)
+            page.evaluate('reader.view.next()')
+            wait_for_reader(page, 'reader.bookEndcap.visible')
+
+    def test_fixed_layout_failed_back_keeps_endcap_until_retry(self):
+        self.check_failed_back_from_endcap(fixed_layout=True)
+
+    def test_hidden_chapter_fragment_does_not_dismiss_endcap(self):
+        page = self.open_endcap_with_back_history(fixed_layout=False)
+        # The script exists in the chapter but has no visible anchor rectangle.
+        self.assertFalse(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#mnb-segment-metadata")'))
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 1)
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertFalse(page.evaluate('reader.bookEndcap.visible'))
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+
+    def test_paginated_failed_back_keeps_endcap_until_retry(self):
+        self.check_failed_back_from_endcap(fixed_layout=False)
+
+    def check_failed_back_from_endcap(self, *, fixed_layout):
+        page = self.open_endcap_with_back_history(fixed_layout=fixed_layout)
+        page.evaluate('''() => {
+            const section = reader.view.book.sections[0]
+            const load = section.load
+            section.load = async () => {
+                section.load = load
+                throw new Error('Chapter temporarily unavailable')
+            }
+        }''')
+        self.assertFalse(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        self.assertTrue(page.evaluate('reader.bookEndcap.visible'))
+        self.assertFalse(page.evaluate('!!reader.navHUD.pendingRelocateJump'))
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertFalse(page.evaluate('reader.bookEndcap.visible'))
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 0)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [1])
+
     def test_repeated_bookmark_leaves_the_end_of_book_screen(self):
         page = self.open_toc_fixture()
         page.evaluate('reader.closeSideBar()')
@@ -1138,6 +1198,105 @@ class BookEndcapShellTests(unittest.TestCase):
             const {index, page, pages} = await reader.view.renderer.pageMetrics()
             return index === 0 && page === pages - 2
         }'''))
+
+    def test_failed_chapter_jump_restores_both_text_directions(self):
+        self.check_failed_direction_change('direction: rtl')
+
+    def test_failed_chapter_jump_restores_vertical_pagination(self):
+        self.check_failed_direction_change('writing-mode: vertical-rl')
+
+    def check_failed_direction_change(self, second_style):
+        def chapter(name):
+            paragraphs = '<p>読みます。</p>' * 120
+            content = paragraphs + '<p id="middle">中間です。</p>' + paragraphs
+            src = prepared_chapter(name).replace('</body>', content + '</body>')
+            if name == 'two' and second_style == 'direction: rtl':
+                return src.replace('<html ', '<html dir="rtl" ')
+            style = second_style if name == 'two' else 'writing-mode: horizontal-tb'
+            return src.replace('</style>', f'html,body {{ {style} !important }}</style>')
+
+        page = self.open_spine_fixture(chapter_factory=chapter)
+        page.evaluate('reader.closeSideBar()')
+        for index, (source, target) in enumerate([('one', 'two'), ('two', 'one')]):
+            self.assertTrue(page.evaluate('href => manabiGoToReaderHref(href)', f'OPS/{source}.xhtml#middle'))
+            wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.sectionIndex === {index} && reader.navHUD.rendererTextPage > 1')
+            result = page.evaluate('''async href => {
+                const renderer = reader.view.renderer
+                const root = renderer.getContents()[0].doc.defaultView.frameElement.getRootNode()
+                const container = root.getElementById('container')
+                const snapshot = async () => {
+                    const metrics = await renderer.pageMetrics()
+                    return {
+                        dir: renderer.dir, vertical: metrics.vertical,
+                        verticalGrid: root.getElementById('top').classList.contains('mnb-vertical-paginated'),
+                        left: container.scrollLeft, top: container.scrollTop,
+                        index: metrics.index, page: metrics.page, label: reader.navHUD.rendererTextPage,
+                    }
+                }
+                const before = await snapshot()
+                const accepted = await manabiGoToReaderHref(href)
+                return { before, accepted, after: await snapshot() }
+            }''', f'OPS/{target}.xhtml#mnb-segment-metadata')
+            self.assertFalse(result['accepted'])
+            before = result['before']
+            self.assertEqual(before['dir'], 'rtl' if index and second_style == 'direction: rtl' else 'ltr')
+            self.assertEqual(before['vertical'], bool(index and second_style == 'writing-mode: vertical-rl'))
+            self.assertEqual(result['after'], before)
+            self.assertTrue(page.evaluate('reader.view.next()'))
+            self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'] + 1)
+            self.assertTrue(page.evaluate('reader.view.prev()'))
+            self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'])
+
+    def test_hidden_fragment_preserves_current_chapter_and_history(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+
+        def position():
+            return page.evaluate('''async () => {
+                const {view, navHUD} = reader
+                const metrics = await view.renderer.pageMetrics()
+                return {
+                    displayed: view.renderer.displayedIndex, section: metrics.index, page: metrics.page,
+                    location: view.lastLocation.index, hudSection: navHUD.currentLocationDescriptor.sectionIndex,
+                    hudPage: navHUD.rendererTextPage, back: navHUD.relocateStacks.back.length,
+                    forward: navHUD.relocateStacks.forward.length,
+                }
+            }''')
+
+        origin = position()
+        for chapter in ['one', 'two']:
+            with self.subTest(chapter=chapter):
+                href = f'OPS/{chapter}.xhtml#mnb-segment-metadata'
+                self.assertFalse(page.evaluate('href => manabiGoToReaderHref(href)', href))
+                self.assertEqual(position(), origin)
+        self.assertTrue(page.evaluate('reader.view.next()'))
+        self.assertEqual(position()['page'], origin['page'] + 1)
+        self.assertTrue(page.evaluate('reader.view.prev()'))
+        self.assertEqual(position(), origin)
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(position(), {**origin, 'forward': 1})
+
+    def test_fragment_on_boxless_wrapper_uses_visible_text(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.rendererPageSnapshot?.total > 6')
+        boxes = page.evaluate('''() => {
+            const doc = reader.view.renderer.getContents()[0].doc
+            const target = doc.getElementById('middle')
+            target.style.setProperty('display', 'contents', 'important')
+            return target.getClientRects().length
+        }''')
+        self.assertEqual(boxes, 0)
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), 1)
 
     def test_same_chapter_navigation_resolves_fragments_and_chapter_start(self):
         page = self.open_toc_fixture(long_chapters=True)
@@ -1396,6 +1555,53 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertTrue(page.evaluate('direction => manabiTriggerReaderRelocateJump(direction)', direction))
             wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
             self.assertEqual(position(), expected, direction)
+
+    def open_repaginated_history_fixture(self, *, forward):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.rendererTotal > 5')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(25)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        saved = page.evaluate('reader.navHUD.currentLocationDescriptor')
+        self.assertTrue(page.evaluate('manabiGoToReaderPercent(75)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        if forward:
+            for _ in range(2):
+                self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+                wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        page.set_viewport_size({'width': 844, 'height': 390})
+        wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.rendererTotal > {saved["rendererTotal"]}')
+        return page, saved
+
+    def test_forward_skips_current_destination_after_repagination(self):
+        page, saved = self.open_repaginated_history_fixture(forward=True)
+        # Return to the saved position through a preview, preserving Forward.
+        self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
+        fraction = 0.5 * saved['localSectionIndex'] / (saved['rendererTotal'] - 1)
+        self.assertTrue(page.evaluate('f => manabiScheduleReaderFractionGoTo(f, "owner")', fraction))
+        wait_for_reader(page, f'reader.navHUD.currentLocationDescriptor?.localSectionIndex > {saved["localSectionIndex"]}')
+        self.assertTrue(page.evaluate('f => manabiEndReaderProgressScrub(f, true, "owner")', fraction))
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("forward")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.sectionIndex'), 1)
+        self.assertFalse(page.evaluate('reader.navHUD._relocateButtonEnabled("forward")'))
+
+    def test_back_keeps_distinct_destination_at_old_page_number_after_repagination(self):
+        page, saved = self.open_repaginated_history_fixture(forward=False)
+        # The fixture has two equal chapters. The old page number is now
+        # much closer to the beginning than the saved position.
+        total = page.evaluate('reader.navHUD.currentLocationDescriptor.rendererTotal')
+        fraction = 0.5 * saved['localSectionIndex'] / (total - 1)
+        self.assertTrue(page.evaluate('f => reader.view.goToFraction(f)', fraction))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 0')
+        self.assertEqual(page.evaluate('reader.navHUD.currentLocationDescriptor.localSectionIndex'),
+                         saved['localSectionIndex'])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        current = page.evaluate('reader.navHUD.currentLocationDescriptor')
+        self.assertEqual(current['sectionIndex'], 0)
+        anchor = saved['localSectionIndex'] / (saved['rendererTotal'] - 1)
+        self.assertEqual(current['localSectionIndex'], int(anchor * (current['rendererTotal'] - 1) + 0.5))
 
     def open_forward_history_fixture(self, *, fixed_layout):
         page = self.open_spine_fixture(fixed_layout=fixed_layout, repeat_items=('one', 'two'))

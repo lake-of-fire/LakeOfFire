@@ -12,22 +12,23 @@ export const isPackageMediaURL = value => {
     }
 };
 
-export const hydratePackageMedia = async ({
+const hydrate = async ({
     document: doc = globalThis.document,
     fetch: fetchResource = globalThis.fetch,
     createObjectURL = blob => globalThis.URL.createObjectURL(blob),
     revokeObjectURL = url => globalThis.URL.revokeObjectURL(url),
     addPageHideListener = listener =>
-        globalThis.addEventListener?.('pagehide', listener, { once: true }),
-} = {}) => {
+        (doc?.defaultView ?? globalThis).addEventListener?.('pagehide', listener, { once: true }),
+} = {}, session = {}) => {
     if (!doc?.querySelectorAll || !fetchResource) return [];
 
     const objectURLPromises = new Map();
     const ownedObjectURLs = new Set();
-    let closed = false;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
     addPageHideListener?.(() => {
-        if (closed) return;
-        closed = true;
+        if (session.closed) return;
+        session.closed = true;
+        controller?.abort();
         for (const objectURL of ownedObjectURLs) revokeObjectURL(objectURL);
         ownedObjectURLs.clear();
     });
@@ -38,18 +39,25 @@ export const hydratePackageMedia = async ({
         const resourceURL = url.href;
         let promise = objectURLPromises.get(resourceURL);
         if (!promise) {
-            promise = fetchResource(resourceURL)
+            promise = fetchResource(resourceURL, { signal: controller?.signal })
                 .then(response => {
+                    // A scheme handler can still deliver a response after cancellation.
+                    if (session.closed) return null;
                     if (!response.ok) {
                         throw new Error(`Failed to load ebook media: ${response.status}`);
                     }
                     return response.blob();
                 })
+                .catch(error => {
+                    // Aborting a chapter can reject either the request or the body read.
+                    if (session.closed) return null;
+                    throw error;
+                })
                 .then(blob => {
-                    if (closed) return null;
+                    if (session.closed) return null;
                     const objectURL = createObjectURL(blob);
                     ownedObjectURLs.add(objectURL);
-                    if (closed) {
+                    if (session.closed) {
                         ownedObjectURLs.delete(objectURL);
                         revokeObjectURL(objectURL);
                         return null;
@@ -86,11 +94,11 @@ export const hydratePackageMedia = async ({
 
     const outcomes = await Promise.allSettled(workItems.map(async item => {
         try {
-            if (!isPackageMediaURL(item.sourceURL)) return false;
+            if (session.closed || !isPackageMediaURL(item.sourceURL)) return false;
             const objectURL = await objectURLFor(item.sourceURL);
             // A closed/replaced document or explicitly changed media source does
             // not inherit a late response from its former package capability.
-            if (closed || objectURL === null || !isCurrentElement(item.element)
+            if (session.closed || objectURL === null || !isCurrentElement(item.element)
                 || item.element.src !== item.sourceURL
                 || mediaOwner(item.element) !== item.owningMedia
                 || (item.ownerGroup && (!isCurrentElement(item.owningMedia)
@@ -106,7 +114,7 @@ export const hydratePackageMedia = async ({
                 const group = item.ownerGroup
                 group.remaining--
                 // Confirm that a hydrated source still belongs to the same live owner.
-                if (group.remaining === 0 && !closed
+                if (group.remaining === 0 && !session.closed
                     && isCurrentElement(item.owningMedia)
                     && item.owningMedia.src === group.expectedSource
                     && Array.from(group.published).some(([element, url]) =>
@@ -125,24 +133,28 @@ export const hydratePackageMedia = async ({
     return outcomes.map(outcome => outcome.value);
 };
 
-export const installPackageMediaHydration = ({
+export const hydratePackageMedia = options => hydrate(options);
+
+export const installPackageMediaHydration = async ({
     document: doc = globalThis.document,
     ...options
 } = {}) => {
-    if (doc?.documentElement?.dataset) {
-        doc.documentElement.dataset.mnbPackageMediaState = 'loading';
-    }
-    return hydratePackageMedia({ document: doc, ...options }).then(results => {
-        if (doc?.documentElement?.dataset) {
-            doc.documentElement.dataset.mnbPackageMediaState = 'ready';
+    const root = doc?.documentElement;
+    const session = { closed: false };
+    const publish = state => {
+        if (!session.closed && root?.dataset && root === doc.documentElement) {
+            root.dataset.mnbPackageMediaState = state;
         }
+    };
+    publish('loading');
+    try {
+        const results = await hydrate({ document: doc, ...options }, session);
+        publish('ready');
         return results;
-    }).catch(error => {
-        if (doc?.documentElement?.dataset) {
-            doc.documentElement.dataset.mnbPackageMediaState = 'error';
-        }
+    } catch (error) {
+        publish('error');
         throw error;
-    });
+    }
 };
 
 if (globalThis.document) {

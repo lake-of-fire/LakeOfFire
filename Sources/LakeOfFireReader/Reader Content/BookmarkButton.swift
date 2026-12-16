@@ -34,7 +34,7 @@ let bookmarksQueue = DispatchQueue(label: "BookmarksQueue")
 public final class BookmarkStatusCache: ObservableObject {
     public static let shared = BookmarkStatusCache()
 
-    @Published private var bookmarkedCompoundKeys: Set<String> = []
+    @Published private var bookmarks: Set<ReaderBookmarkIdentity> = []
 
     @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
     private var hasStartedObservation = false
@@ -48,9 +48,8 @@ public final class BookmarkStatusCache: ObservableObject {
             guard let self else { return }
             do {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
-                await self.refresh(from: realm)
                 realm.objects(Bookmark.self)
-                    .collectionPublisher(keyPaths: ["isDeleted", "compoundKey"])
+                    .collectionPublisher(keyPaths: ["compoundKey", "url", "htmlContent", "content", "isDeleted"])
                     .subscribe(on: bookmarksQueue)
                     .map { @Sendable _ in }
                     .debounceLeadingTrailing(for: .seconds(0.2), scheduler: bookmarksQueue)
@@ -63,6 +62,7 @@ public final class BookmarkStatusCache: ObservableObject {
                         }
                     })
                     .store(in: &cancellables)
+                await self.refresh(from: realm)
             } catch {
                 await MainActor.run { [weak self] in
                     self?.hasStartedObservation = false
@@ -74,27 +74,31 @@ public final class BookmarkStatusCache: ObservableObject {
 
     @RealmBackgroundActor
     private func refresh(from realm: Realm) async {
-        let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map(\.compoundKey))
+        // Notifications arrive on bookmarksQueue. Advance the actor's cached
+        // Realm before deriving identities, including edits to a snippet body.
+        if !realm.isInWriteTransaction { realm.refresh() }
+        let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map { ReaderBookmarkIdentity($0) })
         await MainActor.run { [weak self] in
-            guard let self, bookmarkedCompoundKeys != keys else { return }
-            bookmarkedCompoundKeys = keys
+            guard let self, bookmarks != keys else { return }
+            bookmarks = keys
         }
     }
 
     public func isBookmarked(_ readerContent: any ReaderContentProtocol) -> Bool {
         guard !readerContent.isInvalidated else { return false }
-        return bookmarkedCompoundKeys.contains(readerContent.compoundKey)
+        return bookmarks.contains(ReaderBookmarkIdentity(readerContent))
     }
 
     public func setIsBookmarked(_ isBookmarked: Bool, for readerContent: any ReaderContentProtocol) {
         guard !readerContent.isInvalidated else { return }
-        guard bookmarkedCompoundKeys.contains(readerContent.compoundKey) != isBookmarked else {
+        let identity = ReaderBookmarkIdentity(readerContent)
+        guard bookmarks.contains(identity) != isBookmarked else {
             return
         }
         if isBookmarked {
-            bookmarkedCompoundKeys.insert(readerContent.compoundKey)
+            bookmarks.insert(identity)
         } else {
-            bookmarkedCompoundKeys.remove(readerContent.compoundKey)
+            bookmarks.remove(identity)
         }
     }
 }

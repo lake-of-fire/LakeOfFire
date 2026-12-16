@@ -640,6 +640,90 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
         }
     }
 
+    func testReaderOmitsUnresolvableScriptsInPartialSchemas() throws {
+        for type in [UserScript.self, LibraryConfiguration.self] as [Object.Type] {
+            let realm = try Realm(configuration: .init(
+                inMemoryIdentifier: UUID().uuidString, objectTypes: [type]
+            ))
+            XCTAssertTrue(ReaderViewModel.activeUserScripts(in: realm).isEmpty)
+        }
+
+        let realm = try Realm(configuration: .init(
+            inMemoryIdentifier: UUID().uuidString, objectTypes: [UserScript.self, LibraryConfiguration.self]
+        ))
+        let restricted = UserScript()
+        restricted.script = "window.restricted = true;"
+        restricted.allowedDomainIDs.append(UUID())
+        let unrestricted = UserScript()
+        unrestricted.script = "window.unrestricted = true;"
+        let library = LibraryConfiguration()
+        library.userScriptIDs.append(objectsIn: [restricted.id, unrestricted.id])
+        try realm.write {
+            realm.add(restricted)
+            realm.add(unrestricted)
+            realm.add(library)
+        }
+        XCTAssertEqual(ReaderViewModel.activeUserScripts(in: realm).map(\.source), [unrestricted.script])
+    }
+
+    func testReaderObservesDomainEditsWithoutLoadingBaseScriptsUntilNeeded() async throws {
+        let config = configuration()
+        let realm = try await Realm(configuration: config)
+        let domain = UserScriptAllowedDomain()
+        domain.domain = "initial.example"
+        let script = UserScript()
+        script.script = "window.restricted = true;"
+        script.allowedDomainIDs.append(domain.id)
+        let library = LibraryConfiguration()
+        library.userScriptIDs.append(script.id)
+        try realm.write {
+            realm.add(domain)
+            realm.add(script)
+            realm.add(library)
+        }
+
+        var loads = 0
+        let reader = ReaderViewModel(realmConfiguration: config, systemScriptsProvider: {
+            loads += 1
+            return []
+        })
+        let observed = await waitUntil {
+            reader.webViewUserScripts.first?.allowedDomains == ["initial.example"]
+        }
+        XCTAssertTrue(observed)
+        XCTAssertEqual(loads, 0)
+        let source = script.script
+        let installedScript = try XCTUnwrap(reader.allScripts.first { $0.source == source })
+        XCTAssertEqual(installedScript.world?.name, script.id.uuidString)
+
+        let domainID = domain.id
+        realm.autorefresh = false
+        defer { realm.autorefresh = true }
+        try await Task { @RealmBackgroundActor in
+            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: config)
+            try await writer.asyncWrite {
+                let row = try XCTUnwrap(writer.object(ofType: UserScriptAllowedDomain.self, forPrimaryKey: domainID))
+                row.domain = "updated.example"
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }.value
+        let changed = await waitUntil {
+            reader.allScripts.first { $0.source == source }?.allowedDomains == ["updated.example"]
+        }
+        XCTAssertTrue(changed)
+        try await Task { @RealmBackgroundActor in
+            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: config)
+            try await writer.asyncWrite {
+                let row = try XCTUnwrap(writer.object(ofType: UserScriptAllowedDomain.self, forPrimaryKey: domainID))
+                row.isDeleted = true
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }.value
+        let removed = await waitUntil { !reader.allScripts.contains { $0.source == source } }
+        XCTAssertTrue(removed, "A missing domain must disable its restricted script")
+        XCTAssertEqual(loads, 1)
+    }
+
     func testReaderPreviewScriptObservationUsesCapturedConfigurationBeforeAndAfterReplacement() async throws {
         for usesExplicitConfiguration in [true, false] {
             let originalConfiguration = configuration()

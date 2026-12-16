@@ -188,7 +188,7 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
             historyState = .loading
         }
 
-        let historyRealm = try await Realm.open(
+        let historyRealm = try await RealmWriteExecutionProtection.open(
             configuration: ReaderContentLoader.historyRealmConfiguration
         )
         try Task.checkCancellation()
@@ -268,7 +268,7 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
             try await RealmBackgroundActor.shared.prepareStorage(for: config, storageAdmission: storage)
             try Task.checkCancellation()
             try validateStorage()
-            let realm = try await Realm(configuration: config, actor: ReaderContentCellActor.shared)
+            let realm = try await RealmWriteExecutionProtection.openRealm(configuration: config, actor: ReaderContentCellActor.shared)
             try Task.checkCancellation()
             try validateStorage()
             guard let item = realm.object(ofType: C.self, forPrimaryKey: owner.compoundKey),

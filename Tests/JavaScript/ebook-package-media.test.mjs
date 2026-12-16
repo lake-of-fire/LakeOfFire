@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     hydratePackageMedia,
+    installPackageMediaHydration,
     isPackageMediaURL,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-package-media.js';
 
@@ -98,7 +99,7 @@ test('package media does not borrow another native host or credential-bearing UR
 
 test('page hide before a held media response cannot create or publish a leaked blob URL', async () => {
     const audio = makeElement(sessionURL('voice.m4a'));
-    let release, hide, created = 0, loaded = 0;
+    let release, hide, created = 0, loaded = 0, reads = 0;
     audio.load = () => { loaded += 1; };
     const result = hydratePackageMedia({
         document: { querySelectorAll: () => [audio] },
@@ -107,8 +108,9 @@ test('page hide before a held media response cannot create or publish a leaked b
         createObjectURL: () => { created += 1; return 'blob:unexpected'; },
     });
     hide();
-    release({ ok: true, blob: async () => ({}) });
+    release({ ok: true, blob: async () => { reads += 1; return {}; } });
     assert.deepEqual(await result, [false]);
+    assert.equal(reads, 0);
     assert.equal(created, 0);
     assert.equal(loaded, 0);
     assert.equal(audio.src, sessionURL('voice.m4a'));
@@ -409,3 +411,68 @@ test('independent media failures retain both causes in source order', async () =
         return true;
     });
 });
+
+test('closing the chapter aborts shared body work without publishing late readiness or failure', async () => {
+    const first = makeElement(sessionURL('voice.m4a#t=1'));
+    const second = makeElement(sessionURL('voice.m4a#t=2'));
+    const root = { dataset: {} };
+    const chapter = new EventTarget();
+    const document = { documentElement: root, defaultView: chapter, querySelectorAll: () => [first, second] };
+    let started, rejectBody, requestSignal, requests = 0;
+    const reading = new Promise(resolve => { started = resolve; });
+    const hydration = installPackageMediaHydration({
+        document,
+        fetch: async (_url, { signal } = {}) => {
+            requests += 1;
+            requestSignal = signal;
+            return { ok: true, blob: () => new Promise((_, reject) => {
+                rejectBody = reject;
+                started();
+            }) };
+        },
+    });
+    await reading;
+    assert.equal(root.dataset.mnbPackageMediaState, 'loading');
+    chapter.dispatchEvent(new Event('pagehide'));
+    root.dataset.mnbPackageMediaState = 'retired';
+    rejectBody(new Error('chapter body cancelled'));
+    assert.deepEqual(await hydration, [false, false]);
+    assert.equal(requests, 1);
+    assert.equal(requestSignal.aborted, true);
+    assert.equal(root.dataset.mnbPackageMediaState, 'retired');
+    assert.equal(first.src, sessionURL('voice.m4a#t=1'));
+    assert.equal(second.src, sessionURL('voice.m4a#t=2'));
+});
+
+for (const fails of [false, true]) {
+    test(`live chapter reports media ${fails ? 'failure' : 'readiness'}`, async () => {
+        const audio = makeElement(packageURL('voice.m4a'));
+        const root = { dataset: {} };
+        const hydration = installPackageMediaHydration({
+            document: { documentElement: root, querySelectorAll: () => [audio] },
+            fetch: async () => ({ ok: !fails, status: 404, blob: async () => ({}) }),
+            createObjectURL: () => 'blob:playing',
+        });
+        assert.equal(root.dataset.mnbPackageMediaState, 'loading');
+        if (fails) await assert.rejects(hydration, /Failed to load ebook media: 404/);
+        else assert.deepEqual(await hydration, [true]);
+        assert.equal(root.dataset.mnbPackageMediaState, fails ? 'error' : 'ready');
+    });
+
+    test(`media ${fails ? 'failure' : 'completion'} cannot update a replacement chapter root`, async () => {
+        const audio = makeElement(packageURL('voice.m4a'));
+        const doc = { documentElement: { dataset: {} }, querySelectorAll: () => [audio] };
+        let release;
+        const hydration = installPackageMediaHydration({
+            document: doc,
+            fetch: () => new Promise(resolve => { release = resolve; }),
+            createObjectURL: () => 'blob:outgoing',
+        });
+        doc.documentElement = { dataset: { mnbPackageMediaState: 'successor' } };
+        audio.isConnected = false;
+        release({ ok: !fails, status: 404, blob: async () => ({}) });
+        if (fails) await assert.rejects(hydration, /Failed to load ebook media: 404/);
+        else assert.deepEqual(await hydration, [false]);
+        assert.equal(doc.documentElement.dataset.mnbPackageMediaState, 'successor');
+    });
+}
