@@ -1849,22 +1849,22 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         packageDocumentPath: String?
     ) -> [String: String] {
         let maxPreloadedEntryBytes = 262_144
-        var entrySizes = [String: Int](minimumCapacity: source.entries.count)
+        var entrySizes = [Data: Int](minimumCapacity: source.entries.count)
         for entry in source.entries {
-            entrySizes[entry.path] = entry.size
+            entrySizes[Data(entry.path.utf8)] = entry.size
         }
         var preloaded = [String: String]()
         preloaded.reserveCapacity(4)
         func preloadIfEligible(_ subpath: String) -> String? {
-            guard let knownSize = entrySizes[subpath],
+            guard !Task.isCancelled, let knownSize = entrySizes[Data(subpath.utf8)],
                   knownSize >= 0,
                   knownSize <= maxPreloadedEntryBytes,
                   let data = try? source.readEntry(subpath: subpath),
-                  data.count <= maxPreloadedEntryBytes else {
+                  data.count == knownSize else {
                 return nil
             }
-            if let metadata = try? source.mimeType(subpath: subpath, data: data),
-               let encodingName = metadata.textEncodingName?.lowercased(),
+            guard let metadata = try? source.mimeType(subpath: subpath, data: data) else { return nil }
+            if let encodingName = metadata.textEncodingName?.lowercased(),
                encodingName != "utf-8" && encodingName != "utf8" {
                 return nil
             }
@@ -1880,6 +1880,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let text = String(data: payload, encoding: .utf8) else {
                 return nil
             }
+            // Swift String keys can compare equal for byte-distinct ZIP paths.
+            // Never return the second document under the first one's spelling.
+            guard preloaded[subpath] == nil else { return nil }
             preloaded[subpath] = text
             return text
         }
@@ -1906,99 +1909,44 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         return preloaded
     }
 
+    // This is an optional optimization. If the package is malformed or
+    // contains a DTD, leave discovery to the existing viewer loader.
     nonisolated static func parseOPFNavigationDocumentHrefs(
         _ opf: String
     ) -> (navHref: String?, ncxHref: String?) {
-        var manifestHrefByID = [String: String]()
-        var navHref: String?
-        var ncxMediaTypeHref: String?
-        var spineTOCID: String?
-        var inManifest = false
-        let bytes = Array(opf.utf8)
-        let count = bytes.count
-        return bytes.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return (nil, nil) }
-            var i = 0
-            while i < count {
-                guard base[i] == 0x3C else { i &+= 1; continue }
-                switch UTF8MarkupScanner.skipXMLComment(in: base, count: count, from: i) {
-                case .skipped(let next):
-                    i = next
-                    continue
-                case .unterminated:
-                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
-                case .notPresent:
-                    break
-                }
-                switch UTF8MarkupScanner.skipCDATA(in: base, count: count, from: i) {
-                case .skipped(let next):
-                    i = next
-                    continue
-                case .unterminated:
-                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
-                case .notPresent:
-                    break
-                }
-                switch UTF8MarkupScanner.skipProcessingInstruction(in: base, count: count, from: i) {
-                case .skipped(let next):
-                    i = next
-                    continue
-                case .unterminated:
-                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
-                case .notPresent:
-                    break
-                }
-                guard let tagEnd = UTF8MarkupScanner.scanTagEnd(
-                    in: base, count: count, from: i &+ 1, failOnUnquotedLessThan: false
-                ) else { break }
-                var nameStart = i &+ 1
-                let isClosing = nameStart < tagEnd && base[nameStart] == 0x2F
-                if isClosing { nameStart &+= 1 }
-                let isSelfClosing = !isClosing && tagEnd > nameStart && base[tagEnd &- 1] == 0x2F
-                var nameEnd = nameStart
-                while nameEnd < tagEnd {
-                    let b = base[nameEnd]
-                    if UTF8MarkupScanner.isHTMLWhitespace(b) || b == 0x2F { break }
-                    nameEnd &+= 1
-                }
-                var localNameStart = nameStart
-                var scan = nameStart
-                while scan < nameEnd {
-                    if base[scan] == 0x3A { localNameStart = scan &+ 1 }
-                    scan &+= 1
-                }
-                let tagName = String(decoding: bytes[localNameStart..<nameEnd], as: UTF8.self).lowercased()
-                if tagName == "manifest" {
-                    if !isSelfClosing {
-                        inManifest = !isClosing
-                    }
-                } else if !isClosing && tagName == "spine" {
-                    if let toc = extractXMLAttribute("toc", in: bytes, from: nameEnd, to: tagEnd),
-                       !toc.isEmpty {
-                        spineTOCID = toc
-                    }
-                    break
-                } else if !isClosing && inManifest && tagName == "item" {
-                    if let href = extractXMLAttribute("href", in: bytes, from: nameEnd, to: tagEnd) {
-                        if let id = extractXMLAttribute("id", in: bytes, from: nameEnd, to: tagEnd) {
-                            manifestHrefByID[id] = href
-                        }
-                        if navHref == nil,
-                           let props = extractXMLAttribute("properties", in: bytes, from: nameEnd, to: tagEnd),
-                           props.split(whereSeparator: { $0.isWhitespace }).contains("nav") {
-                            navHref = href
-                        }
-                        if ncxMediaTypeHref == nil,
-                           let mediaType = extractXMLAttribute("media-type", in: bytes, from: nameEnd, to: tagEnd),
-                           mediaType.lowercased() == "application/x-dtbncx+xml" {
-                            ncxMediaTypeHref = href
-                        }
-                    }
-                }
-                i = tagEnd &+ 1
+        guard !opf.contains("<!DOCTYPE") else { return (nil, nil) }
+        let parser = XMLParser(data: Data(opf.utf8))
+        let index = NavigationManifest()
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = index
+        guard parser.parse() else { return (nil, nil) }
+        return (index.nav, index.toc.flatMap { index.hrefs[$0] } ?? index.ncx)
+    }
+
+    private final class NavigationManifest: NSObject, XMLParserDelegate {
+        var hrefs = [String: String]()
+        var nav: String?
+        var ncx: String?
+        var toc: String?
+        private var elements = [String]()
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String,
+                    namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
+            defer { elements.append(elementName) }
+            if elementName == "spine", elements == ["package"] { toc = attributes["toc"] }
+            guard elements == ["package", "manifest"], elementName == "item",
+                  let href = attributes["href"] else { return }
+            if let id = attributes["id"] { hrefs[id] = href }
+            if nav == nil, attributes["properties"]?.split(whereSeparator: { $0.isWhitespace }).contains("nav") == true {
+                nav = href
             }
-            let resolvedNCXHref = spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref
-            return (navHref, resolvedNCXHref)
+            if ncx == nil, attributes["media-type"] == "application/x-dtbncx+xml" { ncx = href }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement elementName: String,
+                    namespaceURI: String?, qualifiedName: String?) {
+            _ = elements.popLast()
         }
     }
 

@@ -3518,6 +3518,18 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         }
     }
 
+    func testNavigationPreloadIgnoresCommentsAndRejectsIncompleteOrDTDMarkup() {
+        let manifest = """
+        <package><manifest>
+          <!-- <item properties="nav" href="comment.xhtml"/> -->
+          <item properties="nav" href="actual.xhtml"/>
+        </manifest></package>
+        """
+        XCTAssertEqual(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(manifest).navHref, "actual.xhtml")
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(String(manifest.dropLast(10))).navHref)
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs("<!DOCTYPE package>" + manifest).navHref)
+    }
+
     func testParseOPFNavigationDocumentHrefsExtractsNavAndNCX() {
         let epub3OPF = """
         <?xml version="1.0" encoding="utf-8"?>
