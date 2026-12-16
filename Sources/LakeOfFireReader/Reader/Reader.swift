@@ -1225,9 +1225,11 @@ public extension WebViewNavigator {
                 return
             }
             // No presentation effect may precede the stale-navigation check.
-            if let readerModeViewModel,
-               url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
-                readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
+            if let readerModeViewModel {
+                if url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
+                    readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
+                }
+                readerModeViewModel.onWillLoadReaderContentURL?(url)
             }
             willDispatchLoad()
             load(URLRequest(url: url))
