@@ -2852,6 +2852,12 @@ extension EbookURLSchemeHandlerTests {
         let sessions = ReaderEBookServingSessionStore()
         let lease = try sessions.install(package)
         let leaseGeneration = lease.generationID
+        let preload = EbookURLSchemeHandler.preloadedBootstrapTextEntries(
+            in: .bound(lease), packageDocumentPath: "OPS/book.opf")
+        XCTAssertEqual(Set(preload.keys), ["META-INF/container.xml", "META-INF/encryption.xml", "OPS/book.opf"])
+        for (path, text) in preload {
+            XCTAssertEqual(Data(text.utf8), try lease.readEntry(subpath: path))
+        }
         let raw = try lease.readEntry(subpath: "OPS/fonts/idpf.otf")
         XCTAssertNotEqual(raw, first.idpf)
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"), first.idpf)
@@ -2876,6 +2882,8 @@ extension EbookURLSchemeHandlerTests {
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/chapter.xhtml"), Data("<html>original</html>".utf8))
         XCTAssertEqual(lease.generationID, leaseGeneration)
         sessions.withdraw(lease)
+        XCTAssertTrue(EbookURLSchemeHandler.preloadedBootstrapTextEntries(
+            in: .bound(lease), packageDocumentPath: "OPS/book.opf").isEmpty)
         XCTAssertThrowsError(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"))
         XCTAssertEqual(try replacement.readNativeResource(subpath: "OPS/fonts/idpf.otf"), second.idpf)
     }
@@ -2904,5 +2912,93 @@ extension EbookURLSchemeHandlerTests {
         XCTAssertTrue(wasCancelled)
         XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/idpf.otf"), fixture.idpf)
         XCTAssertEqual(try Data(contentsOf: fileURL), fixture.archive)
+    }
+
+    func testNavigationPreloadIgnoresCommentsAndRejectsIncompleteOrDTDMarkup() {
+        let manifest = """
+        <package><manifest>
+          <!-- <item properties="nav" href="comment.xhtml"/> -->
+          <item properties="nav" href="actual.xhtml"/>
+        </manifest></package>
+        """
+        XCTAssertEqual(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(manifest).navHref, "actual.xhtml")
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(String(manifest.dropLast(10))).navHref)
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs("<!DOCTYPE package>" + manifest).navHref)
+    }
+
+    func testParseOPFNavigationDocumentHrefsExtractsNavAndNCX() {
+        let epub3OPF = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+          <manifest>
+            <item id="toc" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+            <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine toc="ncx"><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let epub3Result = EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(epub3OPF)
+        XCTAssertEqual(epub3Result.navHref, "nav.xhtml")
+        XCTAssertEqual(epub3Result.ncxHref, "toc.ncx")
+
+        let epub2OPF = """
+        <opf:package xmlns:opf="http://www.idpf.org/2007/opf" version="2.0">
+          <opf:manifest>
+            <opf:item id="ncx-main" href="OEBPS/toc.ncx" media-type="application/x-dtbncx+xml"/>
+          </opf:manifest>
+          <opf:spine toc="ncx-main"><opf:itemref idref="ch1"/></opf:spine>
+        </opf:package>
+        """
+        let epub2Result = EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(epub2OPF)
+        XCTAssertNil(epub2Result.navHref)
+        XCTAssertEqual(epub2Result.ncxHref, "OEBPS/toc.ncx")
+
+        let entityOPF = """
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+          <manifest>
+            <item id="toc" href="nav/a%20&amp;%20b.xhtml#toc" media-type="application/xhtml+xml" properties="nav"/>
+          </manifest>
+          <spine/>
+        </package>
+        """
+        let entityResult = EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(entityOPF)
+        XCTAssertEqual(entityResult.navHref, "nav/a%20&%20b.xhtml#toc")
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref(
+                entityResult.navHref!,
+                relativeTo: "OEBPS/content.opf"
+            ),
+            "OEBPS/nav/a & b.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref(
+                "../nav/%E7%9B%AE%E6%AC%A1.xhtml?v=1#top",
+                relativeTo: "OEBPS/sub/content.opf"
+            ),
+            "OEBPS/nav/目次.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref(
+                "/nav.xhtml",
+                relativeTo: "OEBPS/content.opf"
+            ),
+            "nav.xhtml"
+        )
+        // Percent-encoded slashes and dot segments must not alter path traversal.
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref(
+                "%2Fnav.xhtml",
+                relativeTo: "OEBPS/content.opf"
+            ),
+            "OEBPS//nav.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref(
+                "%2E%2E/nav.xhtml",
+                relativeTo: "OEBPS/sub/content.opf"
+            ),
+            "OEBPS/sub/../nav.xhtml"
+        )
     }
 }

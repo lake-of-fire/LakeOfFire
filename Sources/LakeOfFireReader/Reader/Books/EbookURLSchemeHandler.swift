@@ -620,6 +620,7 @@ fileprivate actor EBookLoadingActor {
 fileprivate struct EBookEntriesResponse: Codable, Sendable {
     let entries: [ReaderPackageEntryMetadata]
     let packageDocumentPath: String?
+    let preloadedTextEntries: [String: String]?
 }
 
 @globalActor
@@ -721,7 +722,7 @@ private struct EbookCapturedPackageRead: Sendable {
     }
 }
 
-private enum EbookResolvedPackageSource: Sendable {
+enum EbookResolvedPackageSource: Sendable {
     case legacy(ReaderPackageEntrySourceCache.CachedSource)
     case bound(ReaderEBookServingLease)
 
@@ -1130,8 +1131,16 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 do {
                     guard let capturedRead = packageRead else { throw CustomSchemeHandlerError.fileNotFound }
                     let cachedSource = try await capturedRead.source(readerFileManager: readerFileManager)
-                    let responseBody = EBookEntriesResponse(entries: cachedSource.entries,
-                        packageDocumentPath: packageRead?.lease?.package.fingerprint.packageDocumentPath)
+                    let packageDocumentPath = packageRead?.lease?.package.fingerprint.packageDocumentPath
+                    let preloadedTextEntries = Self.preloadedBootstrapTextEntries(
+                        in: cachedSource,
+                        packageDocumentPath: packageDocumentPath
+                    )
+                    let responseBody = EBookEntriesResponse(
+                        entries: cachedSource.entries,
+                        packageDocumentPath: packageDocumentPath,
+                        preloadedTextEntries: preloadedTextEntries.isEmpty ? nil : preloadedTextEntries
+                    )
                     let data = try JSONEncoder().encode(responseBody)
                     let response = ebookHTTPResponse(
                         url: url,
@@ -1393,6 +1402,149 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         )
     }
     
+    /// Reads the small EPUB bootstrap XML/XHTML documents (`container.xml`, OPF,
+    /// `encryption.xml`, and TOC nav/ncx) straight from the already-open package
+    /// source so `epub.js` `book.init()` avoids 3-4 sequential WebKit `/entry`
+    /// IPC round-trips on cold open.
+    nonisolated static func preloadedBootstrapTextEntries(
+        in source: EbookResolvedPackageSource,
+        packageDocumentPath: String?
+    ) -> [String: String] {
+        let maxPreloadedEntryBytes = 262_144
+        var entrySizes = [Data: Int](minimumCapacity: source.entries.count)
+        for entry in source.entries {
+            entrySizes[Data(entry.path.utf8)] = entry.size
+        }
+        var preloaded = [String: String]()
+        preloaded.reserveCapacity(4)
+        func preloadIfEligible(_ subpath: String) -> String? {
+            guard !Task.isCancelled, let knownSize = entrySizes[Data(subpath.utf8)],
+                  knownSize >= 0,
+                  knownSize <= maxPreloadedEntryBytes,
+                  let data = try? source.readEntry(subpath: subpath),
+                  data.count == knownSize else {
+                return nil
+            }
+            guard let metadata = try? source.mimeType(subpath: subpath, data: data) else { return nil }
+            if let encodingName = metadata.textEncodingName?.lowercased(),
+               encodingName != "utf-8" && encodingName != "utf8" {
+                return nil
+            }
+            let payload: Data
+            if data.count >= 3
+                && data[data.startIndex] == 0xEF
+                && data[data.index(after: data.startIndex)] == 0xBB
+                && data[data.index(data.startIndex, offsetBy: 2)] == 0xBF {
+                payload = data.dropFirst(3)
+            } else {
+                payload = data
+            }
+            guard let text = String(data: payload, encoding: .utf8) else {
+                return nil
+            }
+            // Swift String keys can compare equal for byte-distinct ZIP paths.
+            // Never return the second document under the first one's spelling.
+            guard preloaded[subpath] == nil else { return nil }
+            preloaded[subpath] = text
+            return text
+        }
+        _ = preloadIfEligible("META-INF/container.xml")
+        _ = preloadIfEligible("META-INF/encryption.xml")
+        if let packageDocumentPath,
+           !packageDocumentPath.isEmpty,
+           let opfText = preloadIfEligible(packageDocumentPath) {
+            let (navHref, ncxHref) = parseOPFNavigationDocumentHrefs(opfText)
+            var preloadedNav = false
+            if let navHref, !navHref.isEmpty {
+                let resolvedNav = resolveOPFRelativeHref(navHref, relativeTo: packageDocumentPath)
+                if !resolvedNav.isEmpty, preloadIfEligible(resolvedNav) != nil {
+                    preloadedNav = true
+                }
+            }
+            if !preloadedNav, let ncxHref, !ncxHref.isEmpty {
+                let resolvedNCX = resolveOPFRelativeHref(ncxHref, relativeTo: packageDocumentPath)
+                if !resolvedNCX.isEmpty {
+                    _ = preloadIfEligible(resolvedNCX)
+                }
+            }
+        }
+        return preloaded
+    }
+
+    // This is an optional optimization. If the package is malformed or
+    // contains a DTD, leave discovery to the existing viewer loader.
+    nonisolated static func parseOPFNavigationDocumentHrefs(
+        _ opf: String
+    ) -> (navHref: String?, ncxHref: String?) {
+        guard !opf.contains("<!DOCTYPE") else { return (nil, nil) }
+        let parser = XMLParser(data: Data(opf.utf8))
+        let index = NavigationManifest()
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = index
+        guard parser.parse() else { return (nil, nil) }
+        return (index.nav, index.toc.flatMap { index.hrefs[$0] } ?? index.ncx)
+    }
+
+    private final class NavigationManifest: NSObject, XMLParserDelegate {
+        var hrefs = [String: String]()
+        var nav: String?
+        var ncx: String?
+        var toc: String?
+        private var elements = [String]()
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String,
+                    namespaceURI: String?, qualifiedName: String?, attributes: [String: String] = [:]) {
+            defer { elements.append(elementName) }
+            if elementName == "spine", elements == ["package"] { toc = attributes["toc"] }
+            guard elements == ["package", "manifest"], elementName == "item",
+                  let href = attributes["href"] else { return }
+            if let id = attributes["id"] { hrefs[id] = href }
+            if nav == nil, attributes["properties"]?.split(whereSeparator: { $0.isWhitespace }).contains("nav") == true {
+                nav = href
+            }
+            if ncx == nil, attributes["media-type"] == "application/x-dtbncx+xml" { ncx = href }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement elementName: String,
+                    namespaceURI: String?, qualifiedName: String?) {
+            _ = elements.popLast()
+        }
+    }
+
+    nonisolated static func resolveOPFRelativeHref(
+        _ rawHref: String,
+        relativeTo packageDocumentPath: String
+    ) -> String {
+        let strippedFragment = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawHref
+        let strippedQuery = strippedFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? strippedFragment
+        // Resolve path structure (leading '/', '.', '..') BEFORE percent-decoding
+        // so percent-encoded slashes ('%2F') or dots ('%2E%2E') do not alter
+        // directory traversal, matching RFC 3986 and epub.js path resolution.
+        var parts = [String]()
+        if !strippedQuery.hasPrefix("/"),
+           let lastSlash = packageDocumentPath.lastIndex(of: "/") {
+            for baseComponent in packageDocumentPath[..<lastSlash].split(separator: "/", omittingEmptySubsequences: true) {
+                if baseComponent == "." { continue }
+                if baseComponent == ".." {
+                    if !parts.isEmpty { parts.removeLast() }
+                } else {
+                    parts.append(String(baseComponent))
+                }
+            }
+        }
+        for rawComponent in strippedQuery.split(separator: "/", omittingEmptySubsequences: true) {
+            if rawComponent == "." { continue }
+            if rawComponent == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+            } else {
+                let rawString = String(rawComponent)
+                parts.append(rawString.removingPercentEncoding ?? rawString)
+            }
+        }
+        return parts.joined(separator: "/")
+    }
+
     nonisolated private static func mimeType(ofFileAtUrl url: URL) -> String? {
         return UTType(filenameExtension: url.lakePathExtension)?.preferredMIMEType ?? "application/octet-stream"
     }
