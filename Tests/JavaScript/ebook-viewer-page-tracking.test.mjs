@@ -29,6 +29,36 @@ function evaluateViewerDeclarations(context, ...boundaries) {
     }
 }
 
+test('native bootstrap text is single-use and stays bound to the active package', async () => {
+    const reads = []
+    const context = vm.createContext({
+        fetchNativeEntries: async () => ({
+            entries: [{ path: 'book.opf' }, { path: 'toc.xhtml' }],
+            packageDocumentPath: 'book.opf',
+            preloadedTextEntries: { 'book.opf': 'package', 'toc.xhtml': 'toc', other: 'unlisted' },
+        }),
+        fetchNativeEntryResponse: async (_, name) => { reads.push(name); return 'fallback' },
+        readNativeEntryText: async response => response,
+        makeReplaceText: () => ({}),
+        makeReplaceURL: () => ({}),
+    })
+    evaluateViewerDeclarations(context, ['const makeNativeEpubLoader =', 'const closeZipReader ='])
+    const makeLoader = vm.runInContext('makeNativeEpubLoader', context)
+    let current = true
+    const loader = await makeLoader({ url: 'book', packageSessionID: 'session' }, { isCurrent: () => current })
+    assert.equal(await loader.loadText('other'), null)
+    assert.equal(await loader.loadText('book.opf', { signal: AbortSignal.abort() }), null)
+    assert.equal(await loader.loadText('book.opf'), 'package')
+    assert.deepEqual(reads, [])
+    assert.equal(await loader.loadText('book.opf'), 'fallback')
+    current = false
+    assert.equal(await loader.loadText('toc.xhtml'), null)
+    current = true
+    loader.destroy()
+    assert.equal(await loader.loadText('toc.xhtml'), null)
+    assert.deepEqual(reads, ['book.opf'])
+})
+
 test('status hydration follows appearance, visibility and subscription changes on an unchanged page', () => {
     let hydrations = 0
     const { context, doc } = fixture()

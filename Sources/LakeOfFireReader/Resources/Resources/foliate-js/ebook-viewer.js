@@ -5288,11 +5288,23 @@ const readNativeEntryBlob = async (response) => {
 const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => {
     const url = source.url
     if (!isCurrent()) throw readerOpenSupersededError()
-    const { entries: rawEntries = [], packageDocumentPath = null } = await fetchNativeEntries(source)
+    const {
+        entries: rawEntries = [],
+        packageDocumentPath = null,
+        preloadedTextEntries: rawPreloadedTextEntries = null,
+    } = await fetchNativeEntries(source)
     if (source.packageSessionID != null && (typeof packageDocumentPath !== 'string' || !packageDocumentPath)) {
         throw new Error('Missing native EPUB rendition')
     }
     if (!isCurrent()) throw readerOpenSupersededError()
+    const preloadedTextEntries = new Map()
+    if (rawPreloadedTextEntries && typeof rawPreloadedTextEntries === 'object') {
+        for (const [key, value] of Object.entries(rawPreloadedTextEntries)) {
+            if (typeof value === 'string') {
+                preloadedTextEntries.set(key, value)
+            }
+        }
+    }
     const entries = rawEntries.map(function(entry) {
         return {
             filename: entry.path,
@@ -5311,6 +5323,11 @@ const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => 
     const loadText = async (name, { signal = null } = {}) => {
         if (signal?.aborted || !isActive() || !entryNames.has(name)) {
             return null
+        }
+        if (preloadedTextEntries.has(name)) {
+            const text = preloadedTextEntries.get(name)
+            preloadedTextEntries.delete(name)
+            return isActive() ? text : null
         }
         const response = await fetchNativeEntryResponse(source, name, signal)
         if (!isActive()) return null
@@ -5340,6 +5357,7 @@ const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => 
             destroyed = true
             replaceText.destroy?.()
             replaceURL.destroy?.()
+            preloadedTextEntries.clear()
             entryNames.clear()
             sizeMap.clear()
             entries.length = 0
