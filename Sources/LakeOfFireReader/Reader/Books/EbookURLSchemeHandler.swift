@@ -1425,7 +1425,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                   data.count == knownSize else {
                 return nil
             }
-            guard let metadata = try? source.mimeType(subpath: subpath, data: data) else { return nil }
+            guard let metadata = try? source.mimeType(subpath: subpath, data: data, nativeResource: false) else { return nil }
             if let encodingName = metadata.textEncodingName?.lowercased(),
                encodingName != "utf-8" && encodingName != "utf8" {
                 return nil
