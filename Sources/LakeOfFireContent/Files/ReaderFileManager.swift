@@ -1243,6 +1243,71 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
+    /// Resolve a stored EPUB targeted by a Reader load. A true result means
+    /// the exact mapped file has a live index row, possibly from a concurrent
+    /// inventory refresh. Specialized enrichment remains inventory work.
+    @MainActor
+    public func indexMissingContentFile(
+        forReaderFileURL readerFileURL: URL,
+        admission: ReaderContentLoadAdmission
+    ) async throws -> Bool {
+        try admission.checkActive()
+        guard readerFileURL.isEBookURL,
+              let backingURL = canonicalReaderBackingURL(for: readerFileURL) else { return false }
+        let selection = try metadataRefreshSelection(realmConfiguration: resolvedHistoryRealmConfiguration)
+        let (drive, relativePath) = try extractCloudDrivePath(fromReaderFileURL: backingURL)
+        let fileURL = try relativePath.fileURL(forRoot: drive.rootDirectory)
+        guard !Self.shouldSkipDiscoveredRelativePath(relativePath.path),
+              !Self.shouldSkipDiscoveredFile(at: fileURL),
+              let mappedURL = try await self.readerFileURL(for: fileURL, drive: drive),
+              mappedURL.isEBookURL,
+              canonicalReaderBackingURL(for: mappedURL) == backingURL else { return false }
+
+        try admission.checkActive()
+        try validateMetadataRefreshSelection(selection)
+        return try await { @RealmBackgroundActor in
+            let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                for: selection.realmConfiguration, storageAdmission: selection.storageAdmission
+            )
+            return try await realm.asyncWriteWithExecutionCheckpoints { checkExecution in
+                try admission.checkActive()
+                try validateMetadataRefreshSelection(selection)
+                guard drive.isConnected else { return false }
+                let currentFileURL = try Self.validateContainedPath(relativePath, within: drive.rootDirectory)
+                let type = try Self.fileSystemAttributes(at: currentFileURL)?[.type] as? FileAttributeType
+                guard type == .typeRegular || type == .typeDirectory else { return false }
+
+                let rows = realm.objects(ContentFile.self)
+                let sameURL = rows.filter(NSPredicate(format: "url == %@", mappedURL.absoluteString))
+                if !sameURL.isEmpty { return sameURL.contains { !$0.isDeleted } }
+                guard rows.filter(NSPredicate(format: "url == %@", backingURL.absoluteString)).isEmpty else {
+                    return false
+                }
+
+                let contentFile = ContentFile()
+                contentFile.url = mappedURL
+                contentFile.updateCompoundKey()
+                guard realm.object(ofType: ContentFile.self, forPrimaryKey: contentFile.compoundKey) == nil else {
+                    return false
+                }
+                let timestamp = Date()
+                guard try setMetadata(fileURL: mappedURL, contentFile: contentFile, drive: drive, at: timestamp) else {
+                    return false
+                }
+                contentFile.isReaderModeByDefault = ReaderContentLoader.supportsReaderContent(
+                    mimeType: contentFile.mimeType, pathExtension: mappedURL.lakePathExtension
+                )
+                realm.add(contentFile)
+                try contentFile.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+                try admission.commit(in: realm) {
+                    try checkExecution()
+                    try validateMetadataRefreshSelection(selection)
+                }
+                return true
+            }
+        }()
+    }
+
     @MainActor
     private func refreshAllFilesMetadata(
         force: Bool,

@@ -301,6 +301,83 @@ final class ReaderFileInventoryAdmissionTests: XCTestCase {
         try await assertSingleFileStartupIndexPublishesInventory(mappedToEbook: true)
     }
 
+    func testAdmittedEbookIndexCreatesOnlyRequestedFileAndPreservesTombstone() async throws {
+        let directories = InventoryDirectoryRecorder()
+        try await withFixture(directoryContentsProvider: { url in
+            await directories.record(url.path)
+            return []
+        }) { f in
+            try Data("startup fixture".utf8).write(to: f.library.appendingPathComponent("startup.epub"))
+            try self.write("sibling", named: "sibling", in: f)
+            ReaderFileManager.readerFileURLProcessors = [{ _, path in
+                URL(string: "ebook://ebook/load/" + path)
+            }]
+            ReaderFileManager.fileEnrichmentProcessors["epub"] = { _ in
+                XCTFail("A deep-link index must leave enrichment to inventory refresh")
+                return []
+            }
+            let target = try XCTUnwrap(URL(string: "ebook://ebook/load/local/startup.epub"))
+
+            let indexed = try await f.manager.indexMissingContentFile(
+                forReaderFileURL: target, admission: ReaderContentLoadAdmission()
+            )
+            XCTAssertTrue(indexed)
+            f.realm.refresh()
+            let rows = f.realm.objects(ContentFile.self)
+            XCTAssertEqual(rows.map(\.url), [target])
+            let book = try XCTUnwrap(rows.first)
+            XCTAssertEqual(book.title, "startup")
+            XCTAssertFalse(book.isDeleted)
+            let indexedJournal = self.journals(f)
+            XCTAssertEqual(indexedJournal.count, 1)
+
+            let alreadyIndexed = try await f.manager.indexMissingContentFile(
+                forReaderFileURL: target, admission: ReaderContentLoadAdmission()
+            )
+            XCTAssertTrue(alreadyIndexed)
+            XCTAssertEqual(self.journals(f), indexedJournal)
+
+            try f.realm.write {
+                book.isDeleted = true
+                try book.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            let deletionJournal = self.journals(f)
+            let indexedAfterDeletion = try await f.manager.indexMissingContentFile(
+                forReaderFileURL: target, admission: ReaderContentLoadAdmission()
+            )
+            XCTAssertFalse(indexedAfterDeletion)
+            XCTAssertTrue(book.isDeleted)
+            XCTAssertEqual(self.journals(f), deletionJournal)
+            let scannedDirectories = await directories.snapshot()
+            XCTAssertTrue(scannedDirectories.isEmpty)
+        }
+    }
+
+#if DEBUG
+    func testAdmittedEbookIndexRetiredAtWriterAdmissionLeavesNoRowOrJournal() async throws {
+        try await withFixture { f in
+            let payload = f.library.appendingPathComponent("retired.epub")
+            try Data("startup fixture".utf8).write(to: payload)
+            ReaderFileManager.readerFileURLProcessors = [{ _, path in
+                URL(string: "ebook://ebook/load/" + path)
+            }]
+            let target = try XCTUnwrap(URL(string: "ebook://ebook/load/local/retired.epub"))
+            let admission = ReaderContentLoadAdmission()
+
+            do {
+                _ = try await RealmWriteLifecycleObservation.$didStartBody.withValue({ admission.retire() }) {
+                    try await f.manager.indexMissingContentFile(forReaderFileURL: target, admission: admission)
+                }
+                XCTFail("A retired load must roll back its index write")
+            } catch is CancellationError { }
+
+            XCTAssertTrue(self.journals(f).isEmpty)
+            XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: payload.path))
+        }
+    }
+#endif
+
     private func assertSingleFileStartupIndexPublishesInventory(mappedToEbook: Bool) async throws {
         let directories = InventoryDirectoryRecorder()
         try await withFixture(directoryContentsProvider: { url in
