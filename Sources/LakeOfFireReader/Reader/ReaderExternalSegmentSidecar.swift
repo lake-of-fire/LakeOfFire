@@ -1810,6 +1810,172 @@ internal func fastInspectProcessedDocumentHTMLDidMatchForTesting(
 }
 
 private func readerDocumentHTMLByInstallingOwnershipMarker(
+    fast: FastReaderDocumentInspection,
+    documentHTML: Data,
+    segmentSidecar: Data,
+    expectedSourceVisibleTextDigest: String?,
+    sidecarGroup: DispatchGroup? = nil,
+    sidecarBox: PrevalidatedSidecarBox? = nil,
+    coldTrace: Bool = false,
+    t0: CFAbsoluteTime = 0,
+    tInspect: CFAbsoluteTime = 0
+) -> Data? {
+    guard fast.hasCompleteJapaneseCoverage else {
+#if DEBUG
+        if coldTrace { print("[COLD-PERF] proofFast.fallback reason=japaneseCoverage") }
+#endif
+        return nil
+    }
+    if let expectedSourceVisibleTextDigest,
+       fast.sourceVisibleTextDigest != expectedSourceVisibleTextDigest {
+#if DEBUG
+        if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sourceVisibleTextDigest") }
+#endif
+        return nil
+    }
+    guard fast.sentenceOwnershipValid else {
+#if DEBUG
+        if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sentenceOwnership") }
+#endif
+        return nil
+    }
+    if segmentSidecar.isEmpty {
+        guard fast.segmentIdentifiers.isEmpty else { return nil }
+        let marker = readerPretransformedEbookOwnershipMarker(
+            segmentSidecar: segmentSidecar,
+            segmentCount: 0,
+            sentenceCount: fast.sentenceCount,
+            coverageDigest: fast.coverageDigest
+        )
+        let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
+        var markedDocumentHTML = Data()
+        markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
+        markedDocumentHTML.append(documentHTML[..<insertionIndex])
+        markedDocumentHTML.append(marker)
+        markedDocumentHTML.append(documentHTML[insertionIndex...])
+        let markedBodyStart = markedDocumentHTML.index(
+            markedDocumentHTML.startIndex,
+            offsetBy: fast.bodyTagStartOffset + marker.count
+        )
+        if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
+           let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
+           markedHeadDoc.body()?.childNodeSize() == 0,
+           (try? markedHeadDoc.select("m-m, m-s, script#mnb-segment-metadata").isEmpty()) == true {
+            let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
+            if headMarkers.count == 1,
+               let installedMarker = headMarkers.first,
+               (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
+               (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
+               (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
+               (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
+               (try? installedMarker.attr("data-mnb-sidecar-revision")) == String(stableHash(data: Data()), radix: 16, uppercase: true),
+               (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == "0",
+               (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
+                return markedDocumentHTML
+            }
+        }
+        return nil
+    }
+    let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
+    if let sidecarGroup, let sidecarBox {
+        sidecarGroup.wait()
+        if let prevalidated = sidecarBox.result,
+           prevalidated.projections.count == fast.segmentIdentifiers.count,
+           prevalidated.projections.elementsEqual(fast.segmentIdentifiers, by: { $0.runtimeIdentifier == $1 }) {
+            resolvedProjections = prevalidated.projections
+        } else {
+            resolvedProjections = nil
+        }
+    } else {
+        resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
+            segmentSidecar,
+            generatedSegmentIdentifiers: fast.segmentIdentifiers
+        )
+    }
+    guard !fast.segmentIdentifiers.isEmpty,
+          fast.sentenceCount > 0,
+          let projections = resolvedProjections,
+          fast.segmentRecords.count == projections.count else {
+#if DEBUG
+        if coldTrace { print("[COLD-PERF] proofFast.fallback reason=projectionsCount") }
+#endif
+        return nil
+    }
+    for i in 0..<projections.count {
+        let record = fast.segmentRecords[i]
+        let projection = projections[i]
+        if record.runtimeIdentifier != projection.runtimeIdentifier
+            || record.sentenceIdentifier != projection.sentenceIdentifier
+            || !record.sentenceOwned
+            || record.paragraphIdentifier != projection.paragraphIdentifier
+            || record.surfaceText != projection.surfaceText {
+#if DEBUG
+            if coldTrace {
+                print("[COLD-PERF] proofFast.fallback reason=projectionMismatch idx=\(i) id=\(record.runtimeIdentifier) fastSurf=\(record.surfaceText.prefix(20)) sidecarSurf=\(projection.surfaceText.prefix(20)) fastPID=\(record.paragraphIdentifier ?? "nil") sidecarPID=\(projection.paragraphIdentifier)")
+            }
+#endif
+            return nil
+        }
+    }
+    let sidecarRevisionHex = sidecarBox?.revisionHex.isEmpty == false
+        ? sidecarBox!.revisionHex
+        : String(fastStableHash(data: segmentSidecar), radix: 16, uppercase: true)
+    let marker = readerPretransformedEbookOwnershipMarker(
+        segmentSidecar: segmentSidecar,
+        segmentCount: projections.count,
+        sentenceCount: fast.sentenceCount,
+        coverageDigest: fast.coverageDigest,
+        precomputedRevisionHex: sidecarRevisionHex
+    )
+#if DEBUG
+    let tBeforeInsert = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
+    let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
+    var markedDocumentHTML = Data()
+    markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
+    markedDocumentHTML.append(documentHTML[..<insertionIndex])
+    markedDocumentHTML.append(marker)
+    markedDocumentHTML.append(documentHTML[insertionIndex...])
+    let markedBodyStart = markedDocumentHTML.index(
+        markedDocumentHTML.startIndex,
+        offsetBy: fast.bodyTagStartOffset + marker.count
+    )
+    if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
+       let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
+       markedHeadDoc.body()?.childNodeSize() == 0,
+       !readerDocumentContainsForbiddenHeadElements(markedHeadDoc) {
+        let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
+        if headMarkers.count == 1,
+           let installedMarker = headMarkers.first,
+           (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
+           (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
+           (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
+           (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
+           (try? installedMarker.attr("data-mnb-sidecar-revision")) == sidecarRevisionHex,
+           (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == String(projections.count),
+           (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
+#if DEBUG
+            if coldTrace {
+                let tEnd = CFAbsoluteTimeGetCurrent()
+                let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                print("[COLD-PERF] proofComplete fast=true parse=0ms inspect=\(ms(tInspect - t0))ms sidecar=\(ms(tBeforeInsert - tInspect))ms insert=\(ms(tEnd - tBeforeInsert))ms total=\(ms(tEnd - t0))ms")
+            }
+#endif
+            return markedDocumentHTML
+        }
+    }
+#if DEBUG
+    if coldTrace { print("[COLD-PERF] proofFast.fallback reason=headVerify") }
+#endif
+    return nil
+}
+
+private final class PrevalidatedSidecarBox: @unchecked Sendable {
+    var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
+    var revisionHex: String = ""
+}
+
+private func readerDocumentHTMLByInstallingOwnershipMarker(
     _ documentHTML: Data,
     segmentSidecar: Data,
     expectedSourceVisibleTextDigest: String
@@ -1817,13 +1983,12 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
 #if DEBUG
     let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
     let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#else
+    let coldTrace = false
+    let t0: CFAbsoluteTime = 0
 #endif
     // Overlap JSON sidecar decoding + structural validation + sidecar revision hash
     // with HTML inspection.
-    final class PrevalidatedSidecarBox: @unchecked Sendable {
-        var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
-        var revisionHex: String = ""
-    }
     let sidecarGroup: DispatchGroup?
     let sidecarBox: PrevalidatedSidecarBox?
     if !segmentSidecar.isEmpty && documentHTML.count >= 4096 {
@@ -1849,157 +2014,20 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     if let fast = fastInspectProcessedDocumentHTML(documentHTML) {
 #if DEBUG
         let tInspect = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#else
+        let tInspect: CFAbsoluteTime = 0
 #endif
-        let fastMarked: Data? = {
-            guard fast.hasCompleteJapaneseCoverage else {
-#if DEBUG
-                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=japaneseCoverage") }
-#endif
-                return nil
-            }
-            guard fast.sourceVisibleTextDigest == expectedSourceVisibleTextDigest else {
-#if DEBUG
-                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sourceVisibleTextDigest") }
-#endif
-                return nil
-            }
-            guard fast.sentenceOwnershipValid else {
-#if DEBUG
-                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=sentenceOwnership") }
-#endif
-                return nil
-            }
-            if segmentSidecar.isEmpty {
-                guard fast.segmentIdentifiers.isEmpty else { return nil }
-                let marker = readerPretransformedEbookOwnershipMarker(
-                    segmentSidecar: segmentSidecar,
-                    segmentCount: 0,
-                    sentenceCount: fast.sentenceCount,
-                    coverageDigest: fast.coverageDigest
-                )
-                let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
-                var markedDocumentHTML = Data()
-                markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
-                markedDocumentHTML.append(documentHTML[..<insertionIndex])
-                markedDocumentHTML.append(marker)
-                markedDocumentHTML.append(documentHTML[insertionIndex...])
-                let markedBodyStart = markedDocumentHTML.index(
-                    markedDocumentHTML.startIndex,
-                    offsetBy: fast.bodyTagStartOffset + marker.count
-                )
-                if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
-                   let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
-                   markedHeadDoc.body()?.childNodeSize() == 0,
-                   (try? markedHeadDoc.select("m-m, m-s, script#mnb-segment-metadata").isEmpty()) == true {
-                    let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
-                    if headMarkers.count == 1,
-                       let installedMarker = headMarkers.first,
-                       (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
-                       (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
-                       (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
-                       (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
-                       (try? installedMarker.attr("data-mnb-sidecar-revision")) == String(stableHash(data: Data()), radix: 16, uppercase: true),
-                       (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == "0",
-                       (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
-                        return markedDocumentHTML
-                    }
-                }
-                return nil
-            }
-            let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
-            if let sidecarGroup, let sidecarBox {
-                sidecarGroup.wait()
-                if let prevalidated = sidecarBox.result,
-                   prevalidated.projections.count == fast.segmentIdentifiers.count,
-                   prevalidated.projections.elementsEqual(fast.segmentIdentifiers, by: { $0.runtimeIdentifier == $1 }) {
-                    resolvedProjections = prevalidated.projections
-                } else {
-                    resolvedProjections = nil
-                }
-            } else {
-                resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
-                    segmentSidecar,
-                    generatedSegmentIdentifiers: fast.segmentIdentifiers
-                )
-            }
-            guard !fast.segmentIdentifiers.isEmpty,
-                  fast.sentenceCount > 0,
-                  let projections = resolvedProjections,
-                  fast.segmentRecords.count == projections.count else {
-#if DEBUG
-                if coldTrace { print("[COLD-PERF] proofFast.fallback reason=projectionsCount") }
-#endif
-                return nil
-            }
-            for i in 0..<projections.count {
-                let record = fast.segmentRecords[i]
-                let projection = projections[i]
-                if record.runtimeIdentifier != projection.runtimeIdentifier
-                    || record.sentenceIdentifier != projection.sentenceIdentifier
-                    || !record.sentenceOwned
-                    || record.paragraphIdentifier != projection.paragraphIdentifier
-                    || record.surfaceText != projection.surfaceText {
-#if DEBUG
-                    if coldTrace {
-                        print("[COLD-PERF] proofFast.fallback reason=projectionMismatch idx=\(i) id=\(record.runtimeIdentifier) fastSurf=\(record.surfaceText.prefix(20)) sidecarSurf=\(projection.surfaceText.prefix(20)) fastPID=\(record.paragraphIdentifier ?? "nil") sidecarPID=\(projection.paragraphIdentifier)")
-                    }
-#endif
-                    return nil
-                }
-            }
-            let sidecarRevisionHex = sidecarBox?.revisionHex.isEmpty == false
-                ? sidecarBox!.revisionHex
-                : String(fastStableHash(data: segmentSidecar), radix: 16, uppercase: true)
-            let marker = readerPretransformedEbookOwnershipMarker(
-                segmentSidecar: segmentSidecar,
-                segmentCount: projections.count,
-                sentenceCount: fast.sentenceCount,
-                coverageDigest: fast.coverageDigest,
-                precomputedRevisionHex: sidecarRevisionHex
-            )
-#if DEBUG
-            let tBeforeInsert = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
-#endif
-            let insertionIndex = documentHTML.index(documentHTML.startIndex, offsetBy: fast.headTagEndOffset)
-            var markedDocumentHTML = Data()
-            markedDocumentHTML.reserveCapacity(documentHTML.count + marker.count)
-            markedDocumentHTML.append(documentHTML[..<insertionIndex])
-            markedDocumentHTML.append(marker)
-            markedDocumentHTML.append(documentHTML[insertionIndex...])
-            let markedBodyStart = markedDocumentHTML.index(
-                markedDocumentHTML.startIndex,
-                offsetBy: fast.bodyTagStartOffset + marker.count
-            )
-            if let markedHeadHTML = String(data: markedDocumentHTML[..<markedBodyStart], encoding: .utf8),
-               let markedHeadDoc = try? SwiftSoup.parse(markedHeadHTML + "<body></body></html>"),
-               markedHeadDoc.body()?.childNodeSize() == 0,
-               !readerDocumentContainsForbiddenHeadElements(markedHeadDoc) {
-                let headMarkers = readerPretransformedEbookTransportMarkers(in: markedHeadDoc)
-                if headMarkers.count == 1,
-                   let installedMarker = headMarkers.first,
-                   (try? installedMarker.attr("data-mnb-pretransformed-ebook")) == "true",
-                   (try? installedMarker.attr("data-mnb-sidecar-schema-version")) == String(ReaderCompactSegmentSidecarSchema.currentVersion),
-                   (try? installedMarker.attr("data-mnb-sidecar-contract-version")) == String(ReaderPretransformedEbookSidecarContract.contractVersion),
-                   (try? installedMarker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)) == fast.coverageDigest,
-                   (try? installedMarker.attr("data-mnb-sidecar-revision")) == sidecarRevisionHex,
-                   (try? installedMarker.attr("data-mnb-sidecar-segment-count")) == String(projections.count),
-                   (try? installedMarker.attr("data-mnb-sidecar-sentence-count")) == String(fast.sentenceCount) {
-#if DEBUG
-                    if coldTrace {
-                        let tEnd = CFAbsoluteTimeGetCurrent()
-                        let ms = { (d: Double) in Int((d * 1000).rounded()) }
-                        print("[COLD-PERF] proofComplete fast=true parse=0ms inspect=\(ms(tInspect - t0))ms sidecar=\(ms(tBeforeInsert - tInspect))ms insert=\(ms(tEnd - tBeforeInsert))ms total=\(ms(tEnd - t0))ms")
-                    }
-#endif
-                    return markedDocumentHTML
-                }
-            }
-#if DEBUG
-            if coldTrace { print("[COLD-PERF] proofFast.fallback reason=headVerify") }
-#endif
-            return nil
-        }()
-        if let fastMarked {
+        if let fastMarked = readerDocumentHTMLByInstallingOwnershipMarker(
+            fast: fast,
+            documentHTML: documentHTML,
+            segmentSidecar: segmentSidecar,
+            expectedSourceVisibleTextDigest: expectedSourceVisibleTextDigest,
+            sidecarGroup: sidecarGroup,
+            sidecarBox: sidecarBox,
+            coldTrace: coldTrace,
+            t0: t0,
+            tInspect: tInspect
+        ) {
             return fastMarked
         }
     }
@@ -4466,15 +4494,69 @@ func externalizingCanonicalReaderSegmentSidecar(
     scheme: ReaderExternalSegmentSidecarScheme,
     store: ReaderExternalSegmentSidecarStore = .shared
 ) -> ReaderExternalizedSegmentSidecarHTML {
-    guard let sourceHTML = String(bytes: htmlBytes, encoding: .utf8),
-          let sourceDocument = try? SwiftSoup.parse(sourceHTML),
-          let completionProof = EbookReaderProcessingCompletionProof(
-            sourceDocument: sourceDocument
-          ),
-          let payload = splitCanonicalReaderSegmentSidecar(
-            from: htmlBytes,
-            completionProof: completionProof
-          ) else {
+    // Fast single-pass UTF-8 externalization avoids a full SwiftSoup.parse of
+    // the already-processed HTML + inline JSON sidecar on clean documents.
+    // On any ambiguity or mismatch, fall through to the SwiftSoup oracle below.
+    let payload: EbookProcessedSectionPayload
+    if let split = splitCanonicalReaderSegmentSidecar(from: htmlBytes) {
+        let fastPayload: EbookProcessedSectionPayload? = {
+            let sidecarGroup: DispatchGroup?
+            let sidecarBox: PrevalidatedSidecarBox?
+            if !split.segmentSidecar.isEmpty && split.documentHTML.count >= 4096 {
+                let group = DispatchGroup()
+                let box = PrevalidatedSidecarBox()
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    box.revisionHex = String(fastStableHash(data: split.segmentSidecar), radix: 16, uppercase: true)
+                    box.result = prevalidatedReaderSegmentSidecarIdentityProjections(split.segmentSidecar)
+                    group.leave()
+                }
+                sidecarGroup = group
+                sidecarBox = box
+            } else {
+                sidecarGroup = nil
+                sidecarBox = nil
+            }
+            defer { sidecarGroup?.wait() }
+            guard let fast = fastInspectProcessedDocumentHTML(
+                split.documentHTML,
+                includeSourceVisibleTextDigest: false
+            ),
+            let markedDocumentHTML = readerDocumentHTMLByInstallingOwnershipMarker(
+                fast: fast,
+                documentHTML: split.documentHTML,
+                segmentSidecar: split.segmentSidecar,
+                expectedSourceVisibleTextDigest: nil,
+                sidecarGroup: sidecarGroup,
+                sidecarBox: sidecarBox
+            ) else {
+                return nil
+            }
+            return EbookProcessedSectionPayload(
+                validatedDocumentHTML: markedDocumentHTML,
+                segmentSidecar: split.segmentSidecar
+            )
+        }()
+        if let fastPayload {
+            payload = fastPayload
+        } else if let sourceHTML = String(bytes: htmlBytes, encoding: .utf8),
+                  let sourceDocument = try? SwiftSoup.parse(sourceHTML),
+                  let completionProof = EbookReaderProcessingCompletionProof(
+                    sourceDocument: sourceDocument
+                  ) {
+            payload = completionProof.complete(
+                documentHTML: split.documentHTML,
+                segmentSidecar: split.segmentSidecar
+            )
+        } else {
+            return ReaderExternalizedSegmentSidecarHTML(
+                documentHTML: Data(htmlBytes),
+                canonicalSidecarByteCount: 0,
+                signature: nil,
+                endpointURL: nil
+            )
+        }
+    } else {
         return ReaderExternalizedSegmentSidecarHTML(
             documentHTML: Data(htmlBytes),
             canonicalSidecarByteCount: 0,

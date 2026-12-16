@@ -18,6 +18,14 @@ import Perception
 import BigSyncKit
 import os.signpost
 
+/// Opt-in task-local context enabling zero-reparse `DataNode` storage for
+/// injected `<m-s>`/`<m-m>`/`<ruby>` markup during production WebView rendering
+/// of non-ebook Reader Mode articles. Direct callers and unit tests that inspect
+/// the returned `SwiftSoup.Document` with DOM selectors keep full `Element` trees.
+public enum ReaderModeRawHTMLDataNodeContext {
+    @TaskLocal public static var allowsRawDataNodes: Bool = false
+}
+
 private func stripTemplateTagsForSanitize(_ html: String) -> String {
     guard html.range(of: "<template", options: .caseInsensitive) != nil else {
         return html
@@ -1703,6 +1711,11 @@ public class ReaderModeViewModel: ObservableObject {
     /// `EbookURLSchemeHandler`'s shared `EBookSectionProcessingDeduper`.
     @MainActor
     public var ebookInitialSectionPrewarmer: ((URL, String, ReaderContentEbookInitialRestore?) -> Task<Void, Never>?)? = nil
+    /// Non-blocking host hook invoked as soon as a reader content URL is about
+    /// to load or enter local Swift readability extraction so dictionary/MeCab/
+    /// EPUB prewarming overlaps WebKit and Readability work.
+    @MainActor
+    public var onWillLoadReaderContentURL: ((URL) -> Void)? = nil
     public var processReadabilityContent: ((String, URL, URL?, Bool, Bool, String?, ((SwiftSoup.Document) async -> SwiftSoup.Document)) async throws -> SwiftSoup.Document)? = nil {
         willSet { processingDependencyWillChange() }
     }
@@ -3495,6 +3508,7 @@ public class ReaderModeViewModel: ObservableObject {
             }
             resolvedContentIsCurrent = ownsContent
             guard ownsContent() else { return }
+            onWillLoadReaderContentURL?(resolvedContentURL)
             let activeReaderFileManager = readerFileManager ?? .shared
             let html: String
             if let prefetchedLocalHTML {
@@ -3764,12 +3778,13 @@ public class ReaderModeViewModel: ObservableObject {
         }
 
         let injectEntryImageIntoHeader = content.injectEntryImageIntoHeader
-        ReaderArticleRenderTrace.record("Reader Image Lookup Start", url: url, generation: renderGeneration)
-        let imageURLToDisplay = try await content.imageURLToDisplay()
-        ReaderArticleRenderTrace.record("Reader Image Lookup End", url: url, generation: renderGeneration)
-        guard ownsContent() else {
-            return
+        let imageURLTask = Task { @MainActor () throws -> URL? in
+            guard !Task.isCancelled, !content.isInvalidated else { return nil }
+            ReaderArticleRenderTrace.record("Reader Image Lookup Start", url: url, generation: renderGeneration)
+            defer { ReaderArticleRenderTrace.record("Reader Image Lookup End", url: url, generation: renderGeneration) }
+            return try await content.imageURLToDisplay()
         }
+        defer { imageURLTask.cancel() }
         let processReadabilityContent = processReadabilityContent
         let processHTMLBytes = processHTMLBytes
         let processHTML = processHTML
@@ -3791,26 +3806,28 @@ public class ReaderModeViewModel: ObservableObject {
             var doc: SwiftSoup.Document?
             ReaderArticleRenderTrace.record("Reader HTML Processor Start", url: url, generation: renderGeneration)
             if let processReadabilityContent, !prefersDirectSnippetReadabilityParse {
-                doc = try await processReadabilityContent(
-                    readabilityContent,
-                    url,
-                    nil,
-                    false,
-                    tracksReadingProgress,
-                    nil,
-                    { doc in
-                        do {
-                            return try await preprocessWebContentForReaderMode(
-                                doc: doc,
-                                url: url,
-                                fallbackTitle: titleForDisplay
-                            )
-                        } catch {
-                            print(error)
-                            return doc
+                doc = try await ReaderModeRawHTMLDataNodeContext.$allowsRawDataNodes.withValue(processHTMLBytes != nil) {
+                    try await processReadabilityContent(
+                        readabilityContent,
+                        url,
+                        nil,
+                        false,
+                        tracksReadingProgress,
+                        nil,
+                        { doc in
+                            do {
+                                return try await preprocessWebContentForReaderMode(
+                                    doc: doc,
+                                    url: url,
+                                    fallbackTitle: titleForDisplay
+                                )
+                            } catch {
+                                print(error)
+                                return doc
+                            }
                         }
-                    }
-                )
+                    )
+                }
             } else {
                 let isXML = readabilityContent.hasPrefix("<?xml") || readabilityContent.hasPrefix("<?XML") // TODO: Case insensitive
                 let parser = isXML ? SwiftSoup.Parser.xmlParser() : SwiftSoup.Parser.htmlParser()
@@ -3839,31 +3856,37 @@ public class ReaderModeViewModel: ObservableObject {
             ReaderArticleRenderTrace.record("Reader HTML Processor Complete", url: url, generation: renderGeneration)
             ReaderSnippetFinalDocumentDiagnostics.record("readability-returned", contentURL: requestedURL, generation: renderGeneration)
             if prefersDirectSnippetReadabilityParse {
-                doc = try await processPersistedSnippetWithCurrentReadabilityProcessor(
-                    document: doc,
-                    readabilityContent: readabilityContent,
-                    url: url,
-                    tracksReadingProgress: tracksReadingProgress,
-                    processReadabilityContent: processReadabilityContent,
-                    republishReaderModeRuntimeAuthority: republishReaderModeRuntimeAuthority,
-                    preprocessDoc: { doc in
-                        do {
-                            return try await preprocessWebContentForReaderMode(
-                                doc: doc,
-                                url: url,
-                                fallbackTitle: titleForDisplay
-                            )
-                        } catch {
-                            print(error)
-                            return doc
+                doc = try await ReaderModeRawHTMLDataNodeContext.$allowsRawDataNodes.withValue(processHTMLBytes != nil) {
+                    try await processPersistedSnippetWithCurrentReadabilityProcessor(
+                        document: doc,
+                        readabilityContent: readabilityContent,
+                        url: url,
+                        tracksReadingProgress: tracksReadingProgress,
+                        processReadabilityContent: processReadabilityContent,
+                        republishReaderModeRuntimeAuthority: republishReaderModeRuntimeAuthority,
+                        preprocessDoc: { doc in
+                            do {
+                                return try await preprocessWebContentForReaderMode(
+                                    doc: doc,
+                                    url: url,
+                                    fallbackTitle: titleForDisplay
+                                )
+                            } catch {
+                                print(error)
+                                return doc
+                            }
                         }
-                    }
-                )
+                    )
+                }
                 guard await ownsContent() else {
                     return
                 }
             }
             let derivedTitle = url.isSnippetURL ? nil : titleFromReadabilityDocument(doc)
+            let imageURLToDisplay = try await imageURLTask.value
+            guard await ownsContent() else {
+                return
+            }
             try await processForReaderMode(
                 doc: doc,
                 url: url,
@@ -3943,7 +3966,7 @@ public class ReaderModeViewModel: ObservableObject {
                     return (name, value)
                 }
             )
-            let serializedHTMLBytes = try doc.outerHtmlUTF8()
+            let serializedHTMLBytes = try doc.outerHtmlUTF8ReusingSourceOutsideBody()
 
             var transformedHTMLBytes = serializedHTMLBytes
             var transformedHTMLString: String?

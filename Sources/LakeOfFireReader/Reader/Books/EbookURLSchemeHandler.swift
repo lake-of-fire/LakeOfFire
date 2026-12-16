@@ -673,6 +673,7 @@ fileprivate actor EBookLoadingActor {
 fileprivate struct EBookEntriesResponse: Codable, Sendable {
     let entries: [ReaderPackageEntryMetadata]
     let packageDocumentPath: String?
+    let preloadedTextEntries: [String: String]?
 }
 
 @globalActor
@@ -1221,8 +1222,16 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 #endif
                     guard let capturedRead = packageRead else { throw CustomSchemeHandlerError.fileNotFound }
                     let cachedSource = try await capturedRead.source(readerFileManager: readerFileManager)
-                    let responseBody = EBookEntriesResponse(entries: cachedSource.entries,
-                        packageDocumentPath: packageRead?.lease?.package.fingerprint.packageDocumentPath)
+                    let packageDocumentPath = packageRead?.lease?.package.fingerprint.packageDocumentPath
+                    let preloadedTextEntries = Self.preloadedBootstrapTextEntries(
+                        in: cachedSource,
+                        packageDocumentPath: packageDocumentPath
+                    )
+                    let responseBody = EBookEntriesResponse(
+                        entries: cachedSource.entries,
+                        packageDocumentPath: packageDocumentPath,
+                        preloadedTextEntries: preloadedTextEntries.isEmpty ? nil : preloadedTextEntries
+                    )
                     let data = try JSONEncoder().encode(responseBody)
 #if DEBUG
                     if coldTraceEntries {
@@ -1831,6 +1840,168 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    /// Reads the small EPUB bootstrap XML/XHTML documents (`container.xml`, OPF,
+    /// `encryption.xml`, and TOC nav/ncx) straight from the already-open package
+    /// source so `epub.js` `book.init()` avoids 3-4 sequential WebKit `/entry`
+    /// IPC round-trips on cold open.
+    nonisolated private static func preloadedBootstrapTextEntries(
+        in source: EbookResolvedPackageSource,
+        packageDocumentPath: String?
+    ) -> [String: String] {
+        let maxPreloadedEntryBytes = 262_144
+        var entrySizes = [String: Int](minimumCapacity: source.entries.count)
+        for entry in source.entries {
+            entrySizes[entry.path] = entry.size
+        }
+        var preloaded = [String: String]()
+        preloaded.reserveCapacity(4)
+        func preloadIfEligible(_ subpath: String) -> String? {
+            guard let knownSize = entrySizes[subpath],
+                  knownSize >= 0,
+                  knownSize <= maxPreloadedEntryBytes,
+                  let data = try? source.readEntry(subpath: subpath),
+                  data.count <= maxPreloadedEntryBytes else {
+                return nil
+            }
+            if let metadata = try? source.mimeType(subpath: subpath, data: data),
+               let encodingName = metadata.textEncodingName?.lowercased(),
+               encodingName != "utf-8" && encodingName != "utf8" {
+                return nil
+            }
+            let payload: Data
+            if data.count >= 3
+                && data[data.startIndex] == 0xEF
+                && data[data.index(after: data.startIndex)] == 0xBB
+                && data[data.index(data.startIndex, offsetBy: 2)] == 0xBF {
+                payload = data.dropFirst(3)
+            } else {
+                payload = data
+            }
+            guard let text = String(data: payload, encoding: .utf8) else {
+                return nil
+            }
+            preloaded[subpath] = text
+            return text
+        }
+        _ = preloadIfEligible("META-INF/container.xml")
+        _ = preloadIfEligible("META-INF/encryption.xml")
+        if let packageDocumentPath,
+           !packageDocumentPath.isEmpty,
+           let opfText = preloadIfEligible(packageDocumentPath) {
+            let (navHref, ncxHref) = parseOPFNavigationDocumentHrefs(opfText)
+            var preloadedNav = false
+            if let navHref, !navHref.isEmpty {
+                let resolvedNav = resolveOPFRelativeHref(navHref, relativeTo: packageDocumentPath)
+                if !resolvedNav.isEmpty, preloadIfEligible(resolvedNav) != nil {
+                    preloadedNav = true
+                }
+            }
+            if !preloadedNav, let ncxHref, !ncxHref.isEmpty {
+                let resolvedNCX = resolveOPFRelativeHref(ncxHref, relativeTo: packageDocumentPath)
+                if !resolvedNCX.isEmpty {
+                    _ = preloadIfEligible(resolvedNCX)
+                }
+            }
+        }
+        return preloaded
+    }
+
+    nonisolated static func parseOPFNavigationDocumentHrefs(
+        _ opf: String
+    ) -> (navHref: String?, ncxHref: String?) {
+        var manifestHrefByID = [String: String]()
+        var navHref: String?
+        var ncxMediaTypeHref: String?
+        var spineTOCID: String?
+        var inManifest = false
+        let bytes = Array(opf.utf8)
+        let count = bytes.count
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return (nil, nil) }
+            var i = 0
+            while i < count {
+                guard base[i] == 0x3C else { i &+= 1; continue }
+                switch UTF8MarkupScanner.skipXMLComment(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
+                case .notPresent:
+                    break
+                }
+                switch UTF8MarkupScanner.skipCDATA(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
+                case .notPresent:
+                    break
+                }
+                switch UTF8MarkupScanner.skipProcessingInstruction(in: base, count: count, from: i) {
+                case .skipped(let next):
+                    i = next
+                    continue
+                case .unterminated:
+                    return (navHref, spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref)
+                case .notPresent:
+                    break
+                }
+                guard let tagEnd = UTF8MarkupScanner.scanTagEnd(
+                    in: base, count: count, from: i &+ 1, failOnUnquotedLessThan: false
+                ) else { break }
+                var nameStart = i &+ 1
+                let isClosing = nameStart < tagEnd && base[nameStart] == 0x2F
+                if isClosing { nameStart &+= 1 }
+                let isSelfClosing = !isClosing && tagEnd > nameStart && base[tagEnd &- 1] == 0x2F
+                var nameEnd = nameStart
+                while nameEnd < tagEnd {
+                    let b = base[nameEnd]
+                    if UTF8MarkupScanner.isHTMLWhitespace(b) || b == 0x2F { break }
+                    nameEnd &+= 1
+                }
+                var localNameStart = nameStart
+                var scan = nameStart
+                while scan < nameEnd {
+                    if base[scan] == 0x3A { localNameStart = scan &+ 1 }
+                    scan &+= 1
+                }
+                let tagName = String(decoding: bytes[localNameStart..<nameEnd], as: UTF8.self).lowercased()
+                if tagName == "manifest" {
+                    if !isSelfClosing {
+                        inManifest = !isClosing
+                    }
+                } else if !isClosing && tagName == "spine" {
+                    if let toc = extractXMLAttribute("toc", in: bytes, from: nameEnd, to: tagEnd),
+                       !toc.isEmpty {
+                        spineTOCID = toc
+                    }
+                    break
+                } else if !isClosing && inManifest && tagName == "item" {
+                    if let href = extractXMLAttribute("href", in: bytes, from: nameEnd, to: tagEnd) {
+                        if let id = extractXMLAttribute("id", in: bytes, from: nameEnd, to: tagEnd) {
+                            manifestHrefByID[id] = href
+                        }
+                        if navHref == nil,
+                           let props = extractXMLAttribute("properties", in: bytes, from: nameEnd, to: tagEnd),
+                           props.split(whereSeparator: { $0.isWhitespace }).contains("nav") {
+                            navHref = href
+                        }
+                        if ncxMediaTypeHref == nil,
+                           let mediaType = extractXMLAttribute("media-type", in: bytes, from: nameEnd, to: tagEnd),
+                           mediaType.lowercased() == "application/x-dtbncx+xml" {
+                            ncxMediaTypeHref = href
+                        }
+                    }
+                }
+                i = tagEnd &+ 1
+            }
+            let resolvedNCXHref = spineTOCID.flatMap { manifestHrefByID[$0] } ?? ncxMediaTypeHref
+            return (navHref, resolvedNCXHref)
+        }
+    }
+
     nonisolated private static func extractXMLAttribute(
         _ name: String,
         in bytes: [UInt8],
@@ -1912,26 +2083,34 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         return String(decoding: output, as: UTF8.self)
     }
 
-    nonisolated private static func resolveOPFRelativeHref(
+    nonisolated static func resolveOPFRelativeHref(
         _ rawHref: String,
         relativeTo packageDocumentPath: String
     ) -> String {
         let strippedFragment = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawHref
-        let decoded = strippedFragment.removingPercentEncoding ?? strippedFragment
-        let baseDir: String
-        if let lastSlash = packageDocumentPath.lastIndex(of: "/") {
-            baseDir = String(packageDocumentPath[...lastSlash])
-        } else {
-            baseDir = ""
+        let strippedQuery = strippedFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? strippedFragment
+        // Resolve path structure (leading '/', '.', '..') BEFORE percent-decoding
+        // so percent-encoded slashes ('%2F') or dots ('%2E%2E') do not alter
+        // directory traversal, matching RFC 3986 and epub.js path resolution.
+        var parts = [String]()
+        if !strippedQuery.hasPrefix("/"),
+           let lastSlash = packageDocumentPath.lastIndex(of: "/") {
+            for baseComponent in packageDocumentPath[..<lastSlash].split(separator: "/", omittingEmptySubsequences: true) {
+                if baseComponent == "." { continue }
+                if baseComponent == ".." {
+                    if !parts.isEmpty { parts.removeLast() }
+                } else {
+                    parts.append(String(baseComponent))
+                }
+            }
         }
-        let combined = baseDir.isEmpty ? decoded : baseDir + decoded
-        var parts = [Substring]()
-        for component in combined.split(separator: "/", omittingEmptySubsequences: true) {
-            if component == "." { continue }
-            if component == ".." {
+        for rawComponent in strippedQuery.split(separator: "/", omittingEmptySubsequences: true) {
+            if rawComponent == "." { continue }
+            if rawComponent == ".." {
                 if !parts.isEmpty { parts.removeLast() }
             } else {
-                parts.append(component)
+                let rawString = String(rawComponent)
+                parts.append(rawString.removingPercentEncoding ?? rawString)
             }
         }
         return parts.joined(separator: "/")
