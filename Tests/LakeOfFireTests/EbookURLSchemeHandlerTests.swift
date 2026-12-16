@@ -2677,6 +2677,12 @@ extension EbookURLSchemeHandlerTests {
         let sessions = ReaderEBookServingSessionStore()
         let lease = try sessions.install(package)
         let leaseGeneration = lease.generationID
+        let preload = EbookURLSchemeHandler.preloadedBootstrapTextEntries(
+            in: .bound(lease), packageDocumentPath: "OPS/book.opf")
+        XCTAssertEqual(Set(preload.keys), ["META-INF/container.xml", "META-INF/encryption.xml", "OPS/book.opf"])
+        for (path, text) in preload {
+            XCTAssertEqual(Data(text.utf8), try lease.readEntry(subpath: path))
+        }
         let raw = try lease.readEntry(subpath: "OPS/fonts/idpf.otf")
         XCTAssertNotEqual(raw, first.idpf)
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"), first.idpf)
@@ -2701,6 +2707,8 @@ extension EbookURLSchemeHandlerTests {
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/chapter.xhtml"), Data("<html>original</html>".utf8))
         XCTAssertEqual(lease.generationID, leaseGeneration)
         sessions.withdraw(lease)
+        XCTAssertTrue(EbookURLSchemeHandler.preloadedBootstrapTextEntries(
+            in: .bound(lease), packageDocumentPath: "OPS/book.opf").isEmpty)
         XCTAssertThrowsError(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"))
         XCTAssertEqual(try replacement.readNativeResource(subpath: "OPS/fonts/idpf.otf"), second.idpf)
     }

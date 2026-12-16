@@ -722,7 +722,7 @@ private struct EbookCapturedPackageRead: Sendable {
     }
 }
 
-private enum EbookResolvedPackageSource: Sendable {
+enum EbookResolvedPackageSource: Sendable {
     case legacy(ReaderPackageEntrySourceCache.CachedSource)
     case bound(ReaderEBookServingLease)
 
@@ -1401,7 +1401,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     /// `encryption.xml`, and TOC nav/ncx) straight from the already-open package
     /// source so `epub.js` `book.init()` avoids 3-4 sequential WebKit `/entry`
     /// IPC round-trips on cold open.
-    nonisolated private static func preloadedBootstrapTextEntries(
+    nonisolated static func preloadedBootstrapTextEntries(
         in source: EbookResolvedPackageSource,
         packageDocumentPath: String?
     ) -> [String: String] {
@@ -1437,6 +1437,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let text = String(data: payload, encoding: .utf8) else {
                 return nil
             }
+            // Swift String keys can compare equal for byte-distinct ZIP paths.
+            // Never return the second document under the first one's spelling.
+            guard preloaded[subpath] == nil else { return nil }
             preloaded[subpath] = text
             return text
         }
@@ -1462,7 +1465,6 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         return preloaded
     }
-
 
     // This is an optional optimization. If the package is malformed or
     // contains a DTD, leave discovery to the existing viewer loader.
