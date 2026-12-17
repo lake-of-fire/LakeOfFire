@@ -2343,12 +2343,12 @@ export class Paginator extends HTMLElement {
                     || this.#index !== index || this.#view?.document !== doc) return
                 const progress = this.#scrolledRelocationProgress(metrics)
                 const destination = this.#publishedScrollDestination
-                this.#publishedScrollDestination = null
                 // WebKit can echo a programmatic scroll after navigation has
                 // already published the destination. A second, range-less
                 // relocation would retire the pending chapter admission.
                 if (destination && destination.document === this.#view?.document
                     && destination.index === index && destination.fraction === progress.fraction) return
+                this.#publishedScrollDestination = null
                 // Just enough detail for the slider.
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {

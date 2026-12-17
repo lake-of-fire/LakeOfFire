@@ -285,7 +285,16 @@ test('the scroll echo of chapter navigation preserves the destination receipt', 
         container.dispatchEvent(new Event('scroll'))
         await new Promise(resolve => setImmediate(resolve))
         assert.equal(relocations.length, count)
+        container.dispatchEvent(new Event('scroll'))
+        await new Promise(resolve => setTimeout(resolve, 500))
+        assert.equal(relocations.length, count)
+    })
+})
 
+test('a real scroll immediately after chapter navigation still publishes', { timeout: 5000 }, async () => {
+    const doc = makeLayoutDocument()
+    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container) => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
         const moved = new Promise(resolve => {
             paginator.addEventListener('relocate', ({ detail }) => {
                 if (detail.reason === 'live-scroll') resolve(detail)
