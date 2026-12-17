@@ -2123,6 +2123,7 @@ export class Paginator extends HTMLElement {
     #lastGeometryVisibleSentinelDiagnostics = null
     #pageMetricsCache = null
     #lastRelocateDispatchSignature = null
+    #publishedScrollDestination = null
     #elementVisibilityObserver = null
     #elementMutationObserver = null
     #mediaVisualDiagnosticsToken = 0
@@ -2336,14 +2337,24 @@ export class Paginator extends HTMLElement {
             if (this.#destroyed || this.bookEndcap?.visible || !this.#view || this.#view.isLoading) return;
             if (this.scrolled && !this.#isCacheWarmer) {
                 const index = this.#index
+                const doc = this.#view.document
                 const metrics = await this.pageMetrics()
-                if (this.#destroyed || this.bookEndcap?.visible || !this.scrolled || this.#index !== index) return
+                if (this.#destroyed || this.bookEndcap?.visible || !this.scrolled
+                    || this.#index !== index || this.#view?.document !== doc) return
+                const progress = this.#scrolledRelocationProgress(metrics)
+                const destination = this.#publishedScrollDestination
+                this.#publishedScrollDestination = null
+                // WebKit can echo a programmatic scroll after navigation has
+                // already published the destination. A second, range-less
+                // relocation would retire the pending chapter admission.
+                if (destination && destination.document === this.#view?.document
+                    && destination.index === index && destination.fraction === progress.fraction) return
                 // Just enough detail for the slider.
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
                         reason: 'live-scroll',
                         index,
-                        ...this.#scrolledRelocationProgress(metrics),
+                        ...progress,
                     }
                 }))
             }
@@ -2596,6 +2607,9 @@ export class Paginator extends HTMLElement {
             }
             return false
         }
+        this.#publishedScrollDestination = this.scrolled && detail.reason === 'navigation'
+            && this.#view?.document && Number.isFinite(detail.fraction)
+            ? { document: this.#view.document, index: detail.index, fraction: detail.fraction } : null
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
         return true
     }
@@ -5536,6 +5550,7 @@ export class Paginator extends HTMLElement {
         requireCurrent()
         this.#index = index
         this.#lastRelocateDispatchSignature = null
+        this.#publishedScrollDestination = null
         const hasFocus = this.#view?.document?.hasFocus?.()
         let hiddenOldViewForSectionSwap = false
         let previousViewForSectionSwap = null
@@ -7125,6 +7140,7 @@ export class Paginator extends HTMLElement {
         if (this.#destroyed) return
         const lifecycleGeneration = this.#lifecycleGeneration
         this.#destroyed = true
+        this.#publishedScrollDestination = null
         this.#lifecycleGeneration += 1
         this.#cancelLifecycleNavigation(lifecycleGeneration, 'rendererDestroyed')
         const directNavigationOwner = this.#directNavigationOwner

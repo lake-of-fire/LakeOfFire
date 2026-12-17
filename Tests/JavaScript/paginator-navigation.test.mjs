@@ -273,6 +273,30 @@ test('paginator preserves a measured image-only section as one logical page', { 
     })
 })
 
+test('the scroll echo of chapter navigation preserves the destination receipt', { timeout: 5000 }, async () => {
+    const doc = makeLayoutDocument()
+    doc.documentElement.getBoundingClientRect = () => ({ width: 800, height: 1600, left: 0, top: 0 })
+    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container) => {
+        const relocations = []
+        paginator.addEventListener('relocate', event => relocations.push(event.detail))
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        assert.equal(relocations.at(-1).reason, 'navigation')
+        const count = relocations.length
+        container.dispatchEvent(new Event('scroll'))
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(relocations.length, count)
+
+        const moved = new Promise(resolve => {
+            paginator.addEventListener('relocate', ({ detail }) => {
+                if (detail.reason === 'live-scroll') resolve(detail)
+            })
+        })
+        container.scrollTop = 400
+        container.dispatchEvent(new Event('scroll'))
+        assert.equal((await moved).fraction, 400 / container.clientHeight)
+    })
+})
+
 test('scrolled paginator keeps invalid measurements out of navigation and live progress', { timeout: 5000 }, async () => {
     let height = NaN
     const doc = makeLayoutDocument()
