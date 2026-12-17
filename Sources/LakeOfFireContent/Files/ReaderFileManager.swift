@@ -2663,7 +2663,7 @@ private extension ReaderFileManager {
     }
     
 #if DEBUG
-    private static var isolatedEBookFixture: Bool {
+    public static var isolatedEBookFixture: Bool {
         let arguments = ProcessInfo.processInfo.arguments
         return arguments.contains("--ui-test-ebook-identity-fixture")
             && arguments.contains("--ui-test-isolated-data-root")
@@ -2671,16 +2671,18 @@ private extension ReaderFileManager {
     }
 
     // The seed writer and local drive must agree across app relaunches.
-    public static var fixtureDocumentsDirectory: URL {
-        getDocumentsDirectory()
+    public static var fixtureDocumentsDirectory: URL? {
+        try? getDocumentsDirectory()
     }
 #endif
 
-    static func getDocumentsDirectory() -> URL {
+    static func getDocumentsDirectory() throws -> URL {
 #if DEBUG
         if isolatedEBookFixture {
-            let runID = ProcessInfo.processInfo.environment["MANABI_UI_TEST_DATA_ROOT_RUN_ID"]
-                .flatMap { UUID(uuidString: $0) } ?? UUID()
+            guard let value = ProcessInfo.processInfo.environment["MANABI_UI_TEST_DATA_ROOT_RUN_ID"],
+                  let runID = UUID(uuidString: value), runID.uuidString.lowercased() == value else {
+                throw ReaderFileManagerError.invalidFileURL
+            }
             return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("ReaderEBookFixtures", isDirectory: true)
                 .appendingPathComponent(runID.uuidString, isDirectory: true)
