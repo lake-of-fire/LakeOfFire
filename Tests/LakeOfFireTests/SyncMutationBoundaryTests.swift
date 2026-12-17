@@ -790,11 +790,13 @@ final class SyncMutationBoundaryTests: XCTestCase {
         }
         await fulfillment(of: [submitted], timeout: 5)
         toggle.cancel()
+        // A protected write retains its execution lease until the cancelled
+        // native ticket acquires the writer and rolls back. Let it settle.
+        barrier.release()
         do {
             _ = try await toggle.value
             XCTFail("A cancelled waiter must not mutate the bookmark")
         } catch is CancellationError { }
-        barrier.release()
         try await owner.value
         try await realm.asyncRefresh()
         XCTAssertTrue(realm.objects(Bookmark.self).isEmpty)
