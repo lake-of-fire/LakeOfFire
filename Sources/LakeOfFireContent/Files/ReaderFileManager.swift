@@ -362,7 +362,10 @@ public class ReaderFileManager: ObservableObject {
         directoryContentsProvider = nil
         metadataRefreshDidCoalesce = nil
         cloudDriveFactory = { identifier in
-            try await CloudDrive(
+#if DEBUG
+            if Self.isolatedEBookFixture { throw ReaderFileManagerError.driveMissing }
+#endif
+            return try await CloudDrive(
                 ubiquityContainerIdentifier: identifier,
                 relativePathToRootInContainer: "Documents"
             )
@@ -2659,7 +2662,30 @@ private extension ReaderFileManager {
         }
     }
     
+#if DEBUG
+    private static var isolatedEBookFixture: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--ui-test-ebook-identity-fixture")
+            && arguments.contains("--ui-test-isolated-data-root")
+            && arguments.contains("--ui-test-disable-cloudkit-sync")
+    }
+
+    // The seed writer and local drive must agree across app relaunches.
+    public static var fixtureDocumentsDirectory: URL {
+        getDocumentsDirectory()
+    }
+#endif
+
     static func getDocumentsDirectory() -> URL {
+#if DEBUG
+        if isolatedEBookFixture {
+            let runID = ProcessInfo.processInfo.environment["MANABI_UI_TEST_DATA_ROOT_RUN_ID"]
+                .flatMap { UUID(uuidString: $0) } ?? UUID()
+            return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("ReaderEBookFixtures", isDirectory: true)
+                .appendingPathComponent(runID.uuidString, isDirectory: true)
+        }
+#endif
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 }
