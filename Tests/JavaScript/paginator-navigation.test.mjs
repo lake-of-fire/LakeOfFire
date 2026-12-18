@@ -513,12 +513,35 @@ const touchAt = (target, identifier, x) => ({
 const sendTouch = (surface, type, changedTouches, touches = changedTouches) => {
     const event = new Event(type, { cancelable: true })
     Object.defineProperties(event, {
+        composedPath: { value: () => [changedTouches[0]?.target, surface].filter(Boolean) },
         changedTouches: { value: changedTouches },
         touches: { value: touches },
     })
     surface.dispatchEvent(event)
     return event.defaultPrevented
 }
+
+test('nested scrolling owns the entire contact even after reaching the edge', async () => {
+    const doc = makeLayoutDocument()
+    const box = { ownerDocument: doc, nodeType: 1, scrollLeft: 0, scrollWidth: 400, clientWidth: 200 }
+    doc.defaultView.getComputedStyle = element => element === box
+        ? { writingMode: 'horizontal-tb', direction: 'ltr', display: 'block', overflowX: 'auto' }
+        : globalThis.getComputedStyle(element)
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        let turns = 0
+        paginator.next = async () => { turns += 1 }
+        sendTouch(doc, 'touchstart', [touchAt(box, 1, 100)])
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 1, 50)]), false)
+        box.scrollLeft = 200
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 1, 10)]), false)
+        sendTouch(doc, 'touchend', [touchAt(box, 1, 10)], [])
+        assert.equal(turns, 0)
+        sendTouch(doc, 'touchstart', [touchAt(box, 2, 100)])
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 2, 40)]), true)
+        assert.equal(turns, 1)
+    })
+})
 
 test('paginator swipe ignores another touch release and clears the owning chevron', async () => {
     const doc = makeLayoutDocument()

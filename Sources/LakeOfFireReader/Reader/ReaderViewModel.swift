@@ -18,10 +18,63 @@ let readerViewModelQueue = DispatchQueue(label: "ReaderViewModelQueue")
 @MainActor
 public class ReaderViewModel: NSObject, ObservableObject {
     private static var inFlightContentTasks: [String: Task<(any ReaderContentProtocol)?, Error>] = [:]
+    private final class CurrentDocumentStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pageURL: URL = WebViewState.empty.pageURL
+        private var mainFrameHTTPStatusCode: Int?
+
+        func update(pageURL: URL, mainFrameHTTPStatusCode: Int?) {
+            lock.lock()
+            self.pageURL = pageURL
+            self.mainFrameHTTPStatusCode = mainFrameHTTPStatusCode
+            lock.unlock()
+        }
+
+        func snapshot() -> (pageURL: URL, mainFrameHTTPStatusCode: Int?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (pageURL, mainFrameHTTPStatusCode)
+        }
+    }
+
+    private let currentDocumentStateBox = CurrentDocumentStateBox()
+    private struct PageMetadataTarget: Sendable {
+        let typeName: String
+        let key: String
+        let url: URL
+        let createdAt: Date
+        let title: String
+        let author: String
+
+        init(_ row: any ReaderContentProtocol) {
+            typeName = row.objectSchema.className
+            key = row.compoundKey
+            url = row.url
+            createdAt = row.createdAt
+            title = row.title
+            author = row.author
+        }
+
+        func identifies(_ row: any ReaderContentProtocol) -> Bool {
+            typeName == row.objectSchema.className && key.utf8.elementsEqual(row.compoundKey.utf8)
+                && url == row.url && createdAt == row.createdAt
+        }
+
+        func matches(_ row: any ReaderContentProtocol) -> Bool {
+            identifies(row) && title.utf8.elementsEqual(row.title.utf8)
+                && author.utf8.elementsEqual(row.author.utf8)
+        }
+    }
+
+    private var pageMetadataHandoff: (url: URL, binding: WebViewScriptCaller.JavaScriptBindingToken?,
+                                      targets: [PageMetadataTarget])?
+    private var updatingPageMetadata = false
+    private var pageMetadataWaiters: [CheckedContinuation<Void, Never>] = []
 
     public var navigator: WebViewNavigator?
     @Published public var state: WebViewState = .empty {
         didSet {
+            currentDocumentStateBox.update(pageURL: state.pageURL, mainFrameHTTPStatusCode: state.mainFrameHTTPStatusCode)
             if state.pageURL != oldValue.pageURL {
                 setEbookViewerLoadedProbeSummary(nil)
             }
@@ -388,7 +441,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
                     guard let content = realm.resolve(historyRef),
                           !content.isDeleted, content.url == historyURL else { return }
                     content.lastVisitedAt = Date()
-                    content.refreshChangeMetadata(explicitlyModified: true)
+                    try content.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }()
         }
@@ -466,7 +519,8 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public func pageMetadataUpdated(
         title: String?,
         author: String? = nil,
-        expectedDocumentURL: URL? = nil
+        expectedDocumentURL: URL? = nil,
+        permitsCommit: (@Sendable () -> Bool)? = nil
     ) async throws {
         let sanitizedIncomingTitle = title?
             .replacingOccurrences(of: String("\u{fffc}").trimmingCharacters(in: .whitespacesAndNewlines), with: "")
@@ -478,43 +532,94 @@ public class ReaderViewModel: NSObject, ObservableObject {
             return
         }
         let targetURL = expectedDocumentURL ?? state.pageURL
-        guard !targetURL.isNativeReaderView, let title = title?.replacingOccurrences(of: String("\u{fffc}").trimmingCharacters(in: .whitespacesAndNewlines), with: ""), !title.isEmpty else { return }
+        let documentStateBox = currentDocumentStateBox
+        let binding = scriptCaller.currentJavaScriptBindingToken
+        let bindingIsCurrent = binding.flatMap { scriptCaller.makeJavaScriptBindingCommitFence(requiring: $0) }
+        let documentIsStillCurrent: @Sendable () -> Bool = {
+            guard !Task.isCancelled, permitsCommit?() != false,
+                  binding == nil || bindingIsCurrent?() == true else { return false }
+            let snapshot = documentStateBox.snapshot()
+            guard !ReaderHTTPErrorRecoveryPolicy.isHTTPErrorStatus(snapshot.mainFrameHTTPStatusCode) else {
+                return false
+            }
+            return urlsMatchWithoutHash(targetURL, snapshot.pageURL)
+        }
+        guard !targetURL.isNativeReaderView,
+              let sanitizedTitle = title?
+                  .replacingOccurrences(of: "\u{fffc}", with: "")
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !sanitizedTitle.isEmpty else { return }
         let newTitle: String
         if targetURL.isEBookURL {
-            newTitle = title
+            newTitle = sanitizedTitle
         } else {
-            newTitle = fixAnnoyingTitlesWithPipes(title: title, url: targetURL)
+            newTitle = fixAnnoyingTitlesWithPipes(title: sanitizedTitle, url: targetURL)
         }
-        let contentRefs = try await { @RealmBackgroundActor in
-            let contents = try await ReaderContentLoader.loadAll(url: targetURL)
-            return contents.compactMap { ReaderContentLoader.ContentReference(content: $0) }
+        // The web title observer and EPUB metadata callback can arrive
+        // together. Discover the next update after the previous write, so a
+        // title-only callback cannot cause the author's update to be dropped.
+        if updatingPageMetadata {
+            await withCheckedContinuation { pageMetadataWaiters.append($0) }
+        }
+        updatingPageMetadata = true
+        defer {
+            if pageMetadataWaiters.isEmpty {
+                updatingPageMetadata = false
+                pageMetadataHandoff = nil
+            } else {
+                pageMetadataWaiters.removeFirst().resume()
+            }
+        }
+        guard documentIsStillCurrent() else { return }
+        // Reuse only expected values from this document's preceding callback.
+        // A queued callback must not adopt an intervening user edit as its baseline.
+        let prior = pageMetadataHandoff.flatMap { handoff in
+            handoff.url == targetURL && handoff.binding == binding ? handoff.targets : nil
+        }
+        let (contentRefs, targets) = try await { @RealmBackgroundActor in
+            var refreshed = [ReaderContentLoader.ContentReference]()
+            var expected = [PageMetadataTarget]()
+            func changedTitle(for content: any ReaderContentProtocol) -> String? {
+                let finalTitle = newTitle.removingClipboardIndicatorIfNeeded(content.isFromClipboard || content.url.isSnippetURL)
+                guard !finalTitle.isEmpty else { return nil }
+                let existingTitle = content.title
+                    .replacingOccurrences(of: "\u{fffc}", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !existingTitle.utf8.elementsEqual(finalTitle.utf8)
+                        || author.map({ !content.author.utf8.elementsEqual($0.utf8) }) == true else { return nil }
+                return finalTitle
+            }
+            try await ReaderContentLoader.updateContent(
+                url: targetURL, permitsCommit: documentIsStillCurrent,
+                shouldVisit: { content in
+                    guard prior?.contains(where: { $0.matches(content) }) != false else { return false }
+                    expected.append(PageMetadataTarget(content))
+                    return changedTitle(for: content) != nil
+                },
+                matchesSnapshot: { previous, current in
+                    previous.title.utf8.elementsEqual(current.title.utf8)
+                        && (author == nil || previous.author.utf8.elementsEqual(current.author.utf8))
+                }
+            ) { content in
+                guard let finalTitle = changedTitle(for: content) else { return false }
+                content.title = finalTitle
+                if let author { content.author = author }
+                if let index = expected.firstIndex(where: { $0.identifies(content) }) {
+                    expected[index] = PageMetadataTarget(content)
+                }
+                if !content.url.isEBookURL, let ref = ReaderContentLoader.ContentReference(content: content) {
+                    refreshed.append(ref)
+                }
+                return true
+            }
+            return (refreshed, expected)
         }()
-        for contentRef in contentRefs {
-            if let expectedDocumentURL,
-               !urlsMatchWithoutHash(expectedDocumentURL, state.pageURL) {
-                return
-            }
-            guard let content = try await contentRef.resolveOnMainActor() else { continue }
-            let shouldStripClipboardIndicator = content.isFromClipboard || content.url.isSnippetURL
-            let finalTitle = newTitle.removingClipboardIndicatorIfNeeded(shouldStripClipboardIndicator)
-            let existingTitle = content.title
-                .replacingOccurrences(of: String("\u{fffc}"), with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !finalTitle.isEmpty, existingTitle != finalTitle || content.author != author ?? "" {
-                if let expectedDocumentURL,
-                   !urlsMatchWithoutHash(expectedDocumentURL, state.pageURL) {
-                    return
-                }
-                try await content.asyncWrite { _, content in
-                    guard !Task.isCancelled else { return }
-                    content.title = finalTitle
-                    content.author = author ?? ""
-                    content.refreshChangeMetadata(explicitlyModified: true)
-                }
-                try await refreshTitleInWebView(content: content)
-            } else if targetURL.isEBookURL {
-                try await refreshTitleInWebView(content: content)
-            }
+        pageMetadataHandoff = (targetURL, binding, targets)
+        for ref in contentRefs {
+            guard documentIsStillCurrent(), scriptCaller.currentJavaScriptBindingToken == binding else { return }
+            guard let content = try await ref.resolveOnMainActor(), !content.isInvalidated, !content.isDeleted,
+                  documentIsStillCurrent(), scriptCaller.currentJavaScriptBindingToken == binding else { continue }
+            try await refreshTitleInWebView(content: content, requiring: binding)
         }
     }
     

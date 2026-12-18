@@ -27,28 +27,64 @@ private func currentWindowTopSafeAreaInset() -> CGFloat {
 }
 #endif
 
-private enum EBookViewportStabilityCoordinator {
+enum EBookViewportStabilityCoordinator {
     static let suspiciousTopSafeAreaChangeThreshold: CGFloat = 32
 
     static func acceptedSampledTopInset(
         current: CGFloat,
         previous: CGFloat?,
-        preservesPreviousWhenDecreasing: Bool = false
+        isLandscapePhone: Bool,
+        wasLandscapePhone: Bool,
+        preservesPreviousWhenDecreasing: Bool = false,
+        windowTopSafeAreaInset: CGFloat = 0
     ) -> CGFloat {
         let clampedCurrent = min(max(0, current), 88)
-        guard let previous, previous > 0 else { return clampedCurrent }
-        if clampedCurrent <= 0 {
-            return previous
+        let clampedWindowTopInset = min(max(0, windowTopSafeAreaInset), 88)
+        if isLandscapePhone != wasLandscapePhone {
+            if !isLandscapePhone, clampedWindowTopInset > clampedCurrent {
+                return clampedWindowTopInset
+            }
+            if isLandscapePhone, clampedWindowTopInset < clampedCurrent {
+                return clampedWindowTopInset
+            }
+            return clampedCurrent
+        }
+        guard let previous, previous > 0 else {
+            if isLandscapePhone,
+               let previous,
+               previous == 0,
+               clampedCurrent > clampedWindowTopInset,
+               clampedCurrent > suspiciousTopSafeAreaChangeThreshold {
+                return previous
+            }
+            return clampedCurrent
         }
         if preservesPreviousWhenDecreasing,
            clampedCurrent < previous {
             return previous
+        }
+        if isLandscapePhone,
+           clampedCurrent <= clampedWindowTopInset {
+            return clampedCurrent
+        }
+        if clampedCurrent <= 0 {
+            return previous
+        }
+        if !isLandscapePhone,
+           clampedCurrent > previous,
+           clampedCurrent <= clampedWindowTopInset {
+            return clampedCurrent
         }
         if abs(clampedCurrent - previous) > suspiciousTopSafeAreaChangeThreshold {
             return previous
         }
         return clampedCurrent
     }
+}
+
+private struct ReaderObscuredGeometry: Equatable {
+    let safeAreaInsets: EdgeInsets
+    let isLandscapePhone: Bool
 }
 
 private struct ReaderStatusBarFadeOverlay: ViewModifier {
@@ -742,6 +778,15 @@ fileprivate struct PageMetadataModifier: ViewModifier {
     @EnvironmentObject var readerContent: ReaderContent
     @EnvironmentObject var readerViewModel: ReaderViewModel
     
+    @MainActor
+    private func metadataCommitFence() -> @Sendable () -> Bool {
+        let selection = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
+        let caller = readerViewModel.scriptCaller
+        guard let binding = caller.currentJavaScriptBindingToken else { return selection }
+        guard let current = caller.makeJavaScriptBindingCommitFence(requiring: binding) else { return { false } }
+        return { selection() && current() }
+    }
+
     func body(content: Content) -> some View {
         content
             .onChange(of: readerViewModel.state.pageImageURL) { pageImageURL in
@@ -751,19 +796,26 @@ fileprivate struct PageMetadataModifier: ViewModifier {
                       contentItem.realm != nil else { return }
                 let contentURL = contentItem.url
                 guard contentURL == readerViewModel.state.pageURL else { return }
+                let permitsCommit = metadataCommitFence()
                 Task { @RealmBackgroundActor in
-                    let contents = try await ReaderContentLoader.loadAll(url: contentURL)
-                    for content in contents where content.imageUrl == nil {
-                        try await content.realm?.asyncWritePreservingOwnership {
-                            content.imageUrl = imageURL
-                            content.refreshChangeMetadata(explicitlyModified: true)
-                        }
+                    guard permitsCommit() else { return }
+                    try await ReaderContentLoader.updateContent(
+                        url: contentURL, permitsCommit: permitsCommit, shouldVisit: { $0.imageUrl == nil }
+                    ) { item in
+                        guard item.imageUrl == nil else { return false }
+                        item.imageUrl = imageURL
+                        return true
                     }
                 }
             }
             .onChange(of: readerViewModel.state.pageTitle) { pageTitle in
+                let viewModel = readerViewModel
+                let expectedURL = viewModel.state.pageURL
+                let permitsCommit = metadataCommitFence()
                 Task { @MainActor in
-                    try await readerViewModel.pageMetadataUpdated(title: pageTitle)
+                    guard permitsCommit(), viewModel.state.pageTitle == pageTitle else { return }
+                    try await viewModel.pageMetadataUpdated(title: pageTitle, expectedDocumentURL: expectedURL,
+                                                            permitsCommit: permitsCommit)
                 }
             }
     }
@@ -1232,7 +1284,7 @@ public struct Reader: View {
     @StateObject private var titleSynchronization = ReaderTitleSynchronization()
     @State private var titleProjectionEventRevision: UInt64 = 0
     @State private var obscuredInsets: EdgeInsets? = nil
-    @State private var obscuredGeometrySize: CGSize? = nil
+    @State private var obscuredGeometryWasLandscapePhone = false
     
     public init(
         persistentWebViewID: String? = nil,
@@ -1409,7 +1461,14 @@ public struct Reader: View {
         .background {
             GeometryReader { geometry in
                 WithPerceptionTracking {
-                    let geometrySize = geometry.size
+#if os(iOS)
+                    let isLandscapePhone = UIDevice.current.userInterfaceIdiom == .phone && geometry.size.width > geometry.size.height
+                    let windowInset = currentWindowTopSafeAreaInset()
+#else
+                    let isLandscapePhone = false
+                    let windowInset: CGFloat = 0
+#endif
+                    let obscuredGeometry = ReaderObscuredGeometry(safeAreaInsets: geometry.safeAreaInsets, isLandscapePhone: isLandscapePhone)
                     let geometrySafeAreaInsets = geometry.safeAreaInsets
                     let currentPageURL = pageURL
                     let currentObscuredInsets = obscuredInsets
@@ -1435,16 +1494,20 @@ public struct Reader: View {
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: currentObscuredInsets?.top,
-                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
+                                    isLandscapePhone: isLandscapePhone,
+                                    wasLandscapePhone: obscuredGeometryWasLandscapePhone,
+                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
+                                    windowTopSafeAreaInset: windowInset
                                 )
                             } else if explicitTopInset > 0,
                                       sampledInsets.top > explicitTopInset {
                                 sampledInsets.top = explicitTopInset
                             }
-                            obscuredGeometrySize = geometrySize
+                            obscuredGeometryWasLandscapePhone = isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
-                        .onChange(of: geometry.safeAreaInsets) { safeAreaInsets in
+                        .onChange(of: obscuredGeometry) { sample in
+                            let safeAreaInsets = sample.safeAreaInsets
                             var sampledInsets = EdgeInsets(
                                 top: max(0, safeAreaInsets.top),
                                 leading: max(0, safeAreaInsets.leading),
@@ -1456,7 +1519,10 @@ public struct Reader: View {
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: previousInsets?.top,
-                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll
+                                    isLandscapePhone: isLandscapePhone,
+                                    wasLandscapePhone: obscuredGeometryWasLandscapePhone,
+                                    preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
+                                    windowTopSafeAreaInset: windowInset
                                 )
                             } else {
                                 if explicitTopInset > 0,
@@ -1469,7 +1535,7 @@ public struct Reader: View {
                                     sampledInsets.top = previousInsets.top
                                 }
                             }
-                            obscuredGeometrySize = geometrySize
+                            obscuredGeometryWasLandscapePhone = isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
                 }

@@ -4513,11 +4513,19 @@ export class Paginator extends HTMLElement {
             return;
         }
         const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier);
-        if (!touch || state.adjustingSelection) return;
-        e.preventDefault();
-        if (state.triggered) return;
+        if (!touch || state.adjustingSelection || this.scrolled) return;
+        if (state.triggered) { e.preventDefault(); return; }
         const dx = touch.screenX - state.startX;
         const dy = touch.screenY - state.startY;
+        if (!dx && !dy) return;
+        // Leave the entire contact with the chapter, even after direction changes.
+        if (e.defaultPrevented || (state.surface !== this && wheelTargetOwnsScroll({
+            deltaX: -dx, deltaY: -dy, composedPath: () => e.composedPath(),
+        }, state.surface))) {
+            this.#finishTouch();
+            return;
+        }
+        e.preventDefault();
         const minSwipe = 36; // px threshold
 
         state.showedChevron = true;

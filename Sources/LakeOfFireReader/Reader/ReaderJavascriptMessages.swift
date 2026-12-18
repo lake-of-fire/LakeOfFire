@@ -464,12 +464,15 @@ public struct PageMetadataUpdatedMessage {
     init?(body rawBody: Any?) {
         guard let body = rawBody as? [String: Any],
               let title = body["title"] as? String,
-              let author = body["author"] as? String,
-              let urlString = body["url"] as? String
+              body["author"] == nil || body["author"] is String,
+              let urlString = body["url"] as? String,
+              let page = URL(string: urlString), page.scheme != nil
         else { return nil }
         self.title = title
-        self.author = author
-        url = URL(string: urlString)
+        // The web title observer omits author. The EPUB viewer sends an
+        // empty string when the book has no author metadata.
+        self.author = body["author"] as? String ?? ""
+        url = page
     }
 }
 
@@ -479,12 +482,15 @@ public struct ImageUpdatedMessage {
     
     public init?(fromMessage message: WebViewMessage) {
         guard let body = message.body as? [String: Any] else { return nil }
-        if let raw = body["newImageURL"] as? String, let url = URL(string: raw) {
-            newImageURL = url
-        }
-        if let rawPage = body["mainDocumentURL"] as? String, let pageURL = URL(string: rawPage) {
-            mainDocumentURL = pageURL
-        }
+        guard let rawPage = body["mainDocumentURL"] as? String,
+              let pageURL = URL(string: rawPage), pageURL.scheme != nil else { return nil }
+        mainDocumentURL = pageURL
+        // Only an explicit null requests a clear. Missing or malformed
+        // metadata must not erase an existing synchronized image.
+        if body["newImageURL"] is NSNull { return }
+        guard let raw = body["newImageURL"] as? String,
+              let url = URL(string: raw), url.scheme != nil else { return nil }
+        newImageURL = url
     }
 }
 
@@ -627,14 +633,29 @@ public struct OpenReaderGoToSheetMessage {
 }
 
 public struct RSSURLsMessage {
-    public let rssURLs: [[String]]
+    let feeds: [(url: URL, title: String)]
+    public var rssURLs: [[String]] { feeds.map { [$0.url.absoluteString, $0.title] } }
     public var windowURL: URL?
     
     public init?(fromMessage message: WebViewMessage) {
         guard let body = message.body as? [String: Any] else { return nil }
-        rssURLs = body["rssURLs"] as? [[String]] ?? []
-        if let windowURLRaw = body["windowURL"] as? String {
-            windowURL = URL(string: windowURLRaw)
+        guard let rawPage = body["windowURL"] as? String,
+              let page = URL(string: rawPage), page.scheme != nil,
+              let entries = body["rssURLs"] as? [Any] else { return nil }
+        // getAttribute("title") yields JavaScript null for an untitled
+        // feed. Decode each row independently so it cannot drop its siblings.
+        var pairs = [(url: URL, title: String)]()
+        var seen = Set<URL>()
+        for entry in entries {
+            guard let pair = entry as? [Any], let raw = pair.first as? String,
+                  let url = URL(string: raw), url.scheme != nil,
+                  seen.insert(url).inserted else { continue }
+            let title = pair.count > 1 ? pair[1] as? String : nil
+            pairs.append((url, title.flatMap { $0.isEmpty ? nil : $0 } ?? raw))
+            if pairs.count == 10 { break }
         }
+        guard entries.isEmpty || !pairs.isEmpty else { return nil }
+        feeds = pairs
+        windowURL = page
     }
 }
