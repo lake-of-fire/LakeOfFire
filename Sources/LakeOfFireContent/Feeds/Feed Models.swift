@@ -534,8 +534,8 @@ public extension Feed {
         isFollowed: Bool,
         in realm: Realm,
         now: Date = Date()
-    ) {
-        setFollowingStatusForFeedGroup(
+    ) throws {
+        try setFollowingStatusForFeedGroup(
             canonicalFeedURLKey: feed.canonicalFollowingFeedURLKey,
             isFollowed: isFollowed,
             in: realm,
@@ -548,7 +548,7 @@ public extension Feed {
         isFollowed: Bool,
         in realm: Realm,
         now: Date = Date()
-    ) {
+    ) throws {
         let feeds = Array(realm.objects(Feed.self)
             .where { !$0.isDeleted }
         )
@@ -576,7 +576,7 @@ public extension Feed {
             if let ordinal = plan.followingOrdinal {
                 feed.followingOrdinal = ordinal
             }
-            feed.refreshChangeMetadata(
+            try feed.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: now
             )
@@ -588,7 +588,7 @@ public extension Feed {
         forCategoryID categoryID: UUID,
         in realm: Realm,
         now: Date = Date()
-    ) {
+    ) throws {
         let visibleFeeds = realm.objects(Feed.self)
             .where {
                 $0.categoryID == categoryID
@@ -598,7 +598,7 @@ public extension Feed {
             }
         for feed in visibleFeeds {
             feed.showsUnseenBadge = showsUnseenBadge
-            feed.refreshChangeMetadata(
+            try feed.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: now
             )
@@ -1500,7 +1500,7 @@ fileprivate func isFeedUnchanged(
 
 fileprivate func isSuccessfulFeedRefreshStatus(_ statusCode: Int) -> Bool {
     // An unsolicited partial response cannot validate the cached feed.
-    statusCode != 206 && (200..<400).contains(statusCode)
+    statusCode == 304 || ((200..<300).contains(statusCode) && statusCode != 206)
 }
 
 fileprivate func getRssData(
@@ -1530,6 +1530,11 @@ fileprivate func getRssData(
         throw FeedError.downloadFailed
     }
 
+    // A range validator does not describe the whole feed even if the
+    // server accidentally reports 200 or 304.
+    guard headHTTPResponse.value(forHTTPHeaderField: "Content-Range") == nil else {
+        throw FeedError.downloadFailed
+    }
     // An unsupported HEAD describes an error representation, not the feed.
     let headMetadata = isSuccessfulFeedRefreshStatus(headHTTPResponse.statusCode)
         ? feedFetchMetadata(from: headHTTPResponse)
@@ -1584,6 +1589,9 @@ fileprivate func getRssData(
         throw FeedError.downloadFailed
     }
 
+    guard getHTTPResponse.value(forHTTPHeaderField: "Content-Range") == nil else {
+        throw FeedError.downloadFailed
+    }
     let getMetadata = feedFetchMetadata(from: getHTTPResponse)
     if shouldLogNiponica {
         logNiponica(
@@ -1642,6 +1650,12 @@ fileprivate func collapseRubyTags(doc: SwiftSoup.Document, restrictToReaderConte
     }
 }
 
+private func isUsableFeedArticleURL(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased() else { return false }
+    if scheme == "http" || scheme == "https" { return url.host?.isEmpty == false }
+    return true
+}
+
 fileprivate let entryImageExtensions = ["jpg", "jpeg", "png", "webp", "gif"]
 
 /// Fences asynchronous feed refreshes against an A -> B -> A URL edit. URL
@@ -1661,10 +1675,12 @@ fileprivate struct FeedFetchOwner: Sendable {
     let storageAdmission: RealmStorageAdmission
     let feedID: UUID
     let feedRowKey: UInt64
+    let discoveryStorage: ReaderContentLoader.DiscoveryStorage
     let expectedRSSURL: URL
     let refreshLease: FeedRefreshLease
 
     func validateStorage() throws {
+        try discoveryStorage.validate()
         guard storageAdmission.matchesCurrentStorageIdentity({
             RealmBackgroundActor.shared.realmCacheKey(for: configuration)
         }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
@@ -1752,20 +1768,20 @@ public extension Feed {
         documentURL: URL,
         owner: FeedFetchOwner,
         deleteOrphans: Bool
-    ) async throws {
+    ) async throws -> Bool {
         let feedID = owner.feedID
         let iconUrl = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
-        try await { @RealmBackgroundActor in
+        return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(
                 for: owner.configuration, storageAdmission: owner.storageAdmission
             )
             await realm.asyncRefresh()
             try checkFeedRefreshIsCurrent(in: realm, owner: owner)
             let feedEntries: [FeedEntry] = rssItems.reversed().compactMap { item -> FeedEntry? in
-                guard let url = resolveRSSItemURL(item.link, documentURL: documentURL, allowLegacyEscaping: true)
-                else { return nil }
+                guard let url = resolveRSSItemURL(item.link, documentURL: documentURL, allowLegacyEscaping: true),
+                      isUsableFeedArticleURL(url) else { return nil }
                 var imageUrl: URL? = nil
                 if let enclosureAttribs = item.enclosure?.attributes, enclosureAttribs.type?.hasPrefix("image/") ?? false {
                     if let imageUrlRaw = enclosureAttribs.url {
@@ -1811,8 +1827,10 @@ public extension Feed {
                 feedEntry.audioSubtitlesRoleRawValue = audioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil
                 return feedEntry
             }
+            guard rssItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }
+            let isComplete = feedEntries.count == rssItems.count
             let batch = FeedEntryRefreshBatch(entries: feedEntries, feedID: feedID,
-                                              deleteOrphans: deleteOrphans, in: realm)
+                                              deleteOrphans: deleteOrphans && isComplete, in: realm)
             await realm.asyncRefresh()
             let payloads = try await realm.asyncWritePreservingOwnership {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
@@ -1827,6 +1845,7 @@ public extension Feed {
                 await realm.asyncRefresh()
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
             }
+            return isComplete
         }()
     }
     
@@ -1836,12 +1855,12 @@ public extension Feed {
         collections: [ParsedFeedEntryCollection],
         owner: FeedFetchOwner,
         deleteOrphans: Bool
-    ) async throws {
+    ) async throws -> Bool {
         let feedID = owner.feedID
         let sourceIconURL = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
-        try await { @RealmBackgroundActor in
+        return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(
                 for: owner.configuration, storageAdmission: owner.storageAdmission
             )
@@ -1865,12 +1884,7 @@ public extension Feed {
             for collection in collectionObjects {
                 collectionsBySchemeAndTerm["\(collection.scheme)\n\(collection.term)"] = collection
             }
-            let incomingCollectionKeys = collectionObjects.map(\.compoundKey)
-            let existingCollectionKeys = Array(
-                realm.objects(FeedEntryCollection.self)
-                    .where { $0.feedID == feedID && !$0.isDeleted }
-                    .map(\.compoundKey)
-            )
+            let collectionBatch = FeedCollectionRefreshBatch(feedID: feedID, in: realm)
             let feedEntries: [FeedEntry] = atomItems.reversed().compactMap { (item) -> FeedEntry? in
                 var url: URL?
                 var htmlURL: URL?
@@ -1882,6 +1896,7 @@ public extension Feed {
                     else { return }
                     
                     if (link.attributes?.rel ?? "alternate") == "alternate" {
+                        guard isUsableFeedArticleURL(linkURL) else { return }
                         url = linkURL
                         let mediaType = link.attributes?.type?
                             .split(separator: ";", maxSplits: 1).first?
@@ -1991,26 +2006,15 @@ public extension Feed {
                 feedEntry.redditTranslationsTitle = redditTranslationsTitle
                 return feedEntry
             }
+            guard atomItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }
+            let isComplete = feedEntries.count == atomItems.count
             let batch = FeedEntryRefreshBatch(entries: feedEntries, feedID: feedID,
-                                              deleteOrphans: deleteOrphans, in: realm)
+                                              deleteOrphans: deleteOrphans && isComplete, in: realm)
             await realm.asyncRefresh()
             let payloads = try await realm.asyncWritePreservingOwnership {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
                 try retireFeedFetchValidators(in: realm, feedID: feedID)
-                for collection in collectionObjects {
-                    if let existing = realm.object(ofType: FeedEntryCollection.self, forPrimaryKey: collection.compoundKey) {
-                        collection.createdAt = existing.createdAt
-                    }
-                }
-                realm.add(collectionObjects, update: .modified)
-                if deleteOrphans {
-                    let collectionOrphans = realm.objects(FeedEntryCollection.self)
-                        .where { !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
-                    for orphan in collectionOrphans {
-                        orphan.isDeleted = true
-                        try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
-                    }
-                }
+                try collectionBatch.persist(collectionObjects, deleteOrphans: deleteOrphans && isComplete, in: realm)
                 let payloads = try batch.persist(in: realm, containsFullContent: containsFullContent)
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
                 return payloads
@@ -2021,6 +2025,7 @@ public extension Feed {
                 await realm.asyncRefresh()
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
             }
+            return isComplete
         }()
     }
     
@@ -2054,6 +2059,7 @@ public extension Feed {
         let owner = FeedFetchOwner(
             configuration: realmConfiguration, storageAdmission: admittedStorage,
             feedID: diagnosticFeedID, feedRowKey: feedRefreshRowKey(self),
+            discoveryStorage: ReaderContentLoader.DiscoveryStorage(feedConfiguration: realmConfiguration),
             expectedRSSURL: requestedRSSURL, refreshLease: refreshLease
         )
         func checkRequestIsCurrent() throws {
@@ -2157,6 +2163,7 @@ public extension Feed {
             try checkRequestIsCurrent()
             var feedType = "unknown"
             var itemCount = 0
+            let isComplete: Bool
             do {
                 switch parsedFeed {
                 case .rss(let rssFeed):
@@ -2167,7 +2174,7 @@ public extension Feed {
                     feedType = "rss"
                     itemCount = items.count
                     if shouldLogNiponica { logNiponica("stage=feed.fetch.parsed feedID=\(diagnosticFeedID.uuidString) title=\(diagnosticTitle) rssURL=\(requestedRSSURL.absoluteString) feedType=rss items=\(items.count)") }
-                    try await persist(
+                    isComplete = try await persist(
                         rssItems: items, documentURL: documentURL, owner: owner,
                         deleteOrphans: deleteOrphans
                     )
@@ -2180,7 +2187,7 @@ public extension Feed {
                     feedType = "atom"
                     itemCount = items.count
                     if shouldLogNiponica { logNiponica("stage=feed.fetch.parsed feedID=\(diagnosticFeedID.uuidString) title=\(diagnosticTitle) rssURL=\(requestedRSSURL.absoluteString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)") }
-                    try await persist(
+                    isComplete = try await persist(
                         atomItems: items, collections: atomCollections,
                         owner: owner, deleteOrphans: deleteOrphans
                     )
@@ -2189,9 +2196,11 @@ public extension Feed {
                     throw FeedError.parserFailed
                 }
                 try checkRequestIsCurrent()
-                try await persistFetchMetadata(
-                    metadata, replacesValidators: true, owner: owner
-                )
+                if isComplete {
+                    try await persistFetchMetadata(
+                        metadata, replacesValidators: true, owner: owner
+                    )
+                }
                 if shouldLogNiponica { logNiponica("stage=feed.fetch.persisted feedID=\(diagnosticFeedID.uuidString) title=\(diagnosticTitle) rssURL=\(requestedRSSURL.absoluteString) feedType=\(feedType) items=\(itemCount) collections=\(atomCollections.count)") }
             } catch {
                 if shouldLogNiponica { logNiponica("stage=feed.fetch.error feedID=\(diagnosticFeedID.uuidString) title=\(diagnosticTitle) rssURL=\(requestedRSSURL.absoluteString) phase=persist feedType=\(feedType) error=\(String(describing: error)) localized=\(error.localizedDescription)") }
@@ -2223,10 +2232,68 @@ fileprivate func retireFeedFetchValidators(in realm: Realm, feedID: UUID) throws
 
 /// Parse and hash outside the writer. Both RSS and Atom resolve *physical*
 /// keys after admission, including rows added or changed while waiting.
+/// A feed refresh may wait for another writer. Require the same row and
+/// revision before replacing or retiring entries and collections.
+struct FeedRefreshRowVersion: Equatable, Sendable {
+    let rowKey: UInt64
+    let modifiedAt: Date
+    let isDeleted: Bool
+    let address: [UInt8]?
+
+    init<T: ObjectKeyIdentifiable & ChangeMetadataRecordable>(_ row: T, url: URL?) {
+        rowKey = feedRefreshRowKey(row)
+        modifiedAt = row.modifiedAt
+        isDeleted = row.isDeleted
+        address = url.map { Array($0.absoluteString.utf8) }
+    }
+}
+
+struct FeedCollectionRefreshBatch {
+    private let feedID: UUID
+    private let originals: [String: FeedRefreshRowVersion]
+
+    init(feedID: UUID, in realm: Realm) {
+        self.feedID = feedID
+        originals = Dictionary(uniqueKeysWithValues:
+            realm.objects(FeedEntryCollection.self).where { $0.feedID == feedID }
+                .map { ($0.compoundKey, FeedRefreshRowVersion($0, url: $0.url)) })
+    }
+
+    func persist(_ incoming: [FeedEntryCollection], deleteOrphans: Bool, in realm: Realm) throws {
+        precondition(realm.isInWriteTransaction)
+        var remaining = originals
+        for collection in incoming {
+            try Task.checkCancellation()
+            remaining.removeValue(forKey: collection.compoundKey)
+            if let existing = realm.object(ofType: FeedEntryCollection.self, forPrimaryKey: collection.compoundKey) {
+                guard existing.feedID == feedID,
+                      existing.scheme.utf8.elementsEqual(collection.scheme.utf8),
+                      existing.term.utf8.elementsEqual(collection.term.utf8),
+                      originals[collection.compoundKey] == FeedRefreshRowVersion(existing, url: existing.url) else { continue }
+                collection.createdAt = existing.createdAt
+                collection.explicitlyModifiedAt = existing.explicitlyModifiedAt
+            } else if originals[collection.compoundKey] != nil {
+                continue
+            }
+            realm.add(collection, update: .modified)
+        }
+        guard deleteOrphans else { return }
+        let now = Date()
+        for (key, prior) in remaining where !prior.isDeleted {
+            try Task.checkCancellation()
+            guard let orphan = realm.object(ofType: FeedEntryCollection.self, forPrimaryKey: key),
+                  orphan.feedID == feedID, FeedRefreshRowVersion(orphan, url: orphan.url) == prior else { continue }
+            orphan.isDeleted = true
+            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true, at: now)
+        }
+    }
+}
+
 struct FeedEntryRefreshBatch {
     private let feedID: UUID
     private let incoming: [(entry: FeedEntry, key: String, legacy: String)]
-    private let orphanCandidates: [String: (row: UInt64, address: String, modifiedAt: Date)]
+    private let orphanCandidates: [String: FeedRefreshRowVersion]
+    private let incomingVersions: [String: FeedRefreshRowVersion]
 
     init(entries: [FeedEntry], feedID: UUID, deleteOrphans: Bool, in realm: Realm) {
         self.feedID = feedID
@@ -2237,9 +2304,32 @@ struct FeedEntryRefreshBatch {
             return (entry, makeReaderContentCompoundKey(url: entry.url, html: body)!,
                     legacyReaderContentCompoundKey(url: entry.url, html: body)!)
         }
-        orphanCandidates = deleteOrphans ? Dictionary(uniqueKeysWithValues:
-            realm.objects(FeedEntry.self).where { $0.feedID == feedID && !$0.isDeleted }
-                .map { ($0.compoundKey, (feedRefreshRowKey($0), $0.url.absoluteString, $0.modifiedAt)) }) : [:]
+        orphanCandidates = deleteOrphans ? Self.orphanCandidates(for: feedID, in: realm) : [:]
+        let candidateKeys = Array(Set(incoming.flatMap {
+            [$0.key, $0.legacy, FeedEntry.scopedRefreshKey($0.key, feedID: feedID)]
+        }))
+        incomingVersions = candidateKeys.isEmpty ? [:] : Dictionary(uniqueKeysWithValues:
+            realm.objects(FeedEntry.self)
+                .where { $0.feedID == feedID && $0.compoundKey.in(candidateKeys) }
+                .map { ($0.compoundKey, FeedRefreshRowVersion($0, url: $0.url)) })
+    }
+
+    static func orphanCandidates(for feedID: UUID, in realm: Realm) -> [String: FeedRefreshRowVersion] {
+        Dictionary(uniqueKeysWithValues: realm.objects(FeedEntry.self)
+            .where { $0.feedID == feedID && !$0.isDeleted }
+            .map { ($0.compoundKey, FeedRefreshRowVersion($0, url: $0.url)) })
+    }
+
+    static func pruneOrphans<S: Sequence>(
+        _ candidates: S, for feedID: UUID, in realm: Realm, at timestamp: Date
+    ) throws where S.Element == (key: String, value: FeedRefreshRowVersion) {
+        for (key, prior) in candidates {
+            try Task.checkCancellation()
+            guard let orphan = realm.object(ofType: FeedEntry.self, forPrimaryKey: key),
+                  orphan.feedID == feedID, FeedRefreshRowVersion(orphan, url: orphan.url) == prior else { continue }
+            orphan.isDeleted = true
+            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+        }
     }
 
     func persist(in realm: Realm, containsFullContent: Bool) throws -> [FeedEntryPayload] {
@@ -2250,20 +2340,24 @@ struct FeedEntryRefreshBatch {
         var existing = [String: FeedEntry]()
         for (entry, key, legacy) in incoming {
             try Task.checkCancellation()
-            let primary = realm.object(ofType: FeedEntry.self, forPrimaryKey: key)
-            let previous = realm.object(ofType: FeedEntry.self, forPrimaryKey: legacy)
-            // A short key alone authorizes neither overwriting nor retiring a row.
+            // A colliding legacy key, even when unverified, cannot authorize
+            // retiring the occupant from a refresh of this URL.
             orphans.removeValue(forKey: legacy)
-            if let primary, !entry.matchesFeedIdentity(primary) {
-                throw ReaderContentIdentityError.conflictingURL
-            }
-            let incumbent = primary ?? previous.flatMap { entry.matchesFeedIdentity($0) ? $0 : nil }
-            entry.compoundKey = incumbent?.compoundKey ?? key
+            let incumbent = try entry.resolveRefreshIdentity(in: realm, key: key, legacyKey: legacy)
             orphans.removeValue(forKey: entry.compoundKey)
             if let incumbent {
-                entry.createdAt = incumbent.createdAt
-                entry.retainedLegacyReaderModeOfferHidden = incumbent.retainedLegacyReaderModeOfferHidden
+                if let original = incomingVersions[entry.compoundKey] {
+                    guard original == FeedRefreshRowVersion(incumbent, url: incumbent.url) else { continue }
+                } else {
+                    // A legacy cache row can have just arrived from a
+                    // concurrent import. Keep that key only after proving
+                    // identity and that it carries no explicit edits.
+                    guard entry.compoundKey == legacy, incumbent.explicitlyModifiedAt == nil else { continue }
+                }
+                entry.preserveReaderState(from: incumbent)
                 existing[entry.compoundKey] = incumbent
+            } else if incomingVersions[entry.compoundKey] != nil {
+                continue
             }
             if let index = indices[entry.compoundKey] {
                 guard entry.matchesFeedIdentity(resolved[index]) else {
@@ -2275,15 +2369,8 @@ struct FeedEntryRefreshBatch {
                 resolved.append(entry)
             }
         }
-        for (key, prior) in orphans {
-            try Task.checkCancellation()
-            guard let orphan = realm.object(ofType: FeedEntry.self, forPrimaryKey: key),
-                  feedRefreshRowKey(orphan) == prior.row, orphan.feedID == feedID, !orphan.isDeleted,
-                  orphan.modifiedAt == prior.modifiedAt,
-                  orphan.url.absoluteString.utf8.elementsEqual(prior.address.utf8) else { continue }
-            orphan.isDeleted = true
-            try orphan.refreshChangeMetadataThrowing(explicitlyModified: true)
-        }
+        try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
         let changes = filterEntriesToPersist(realm: realm, entries: resolved, existingEntriesDict: existing)
         realm.add(changes, update: .modified)
         // A prior attempt may have committed this body but failed to mirror it.
@@ -2291,12 +2378,59 @@ struct FeedEntryRefreshBatch {
             guard let stored = realm.object(ofType: FeedEntry.self, forPrimaryKey: entry.compoundKey) else {
                 throw CancellationError()
             }
-            return FeedEntryPayload(entry: stored, containsFullContent: containsFullContent)
+            return FeedEntryPayload(
+                entry: stored, containsFullContent: containsFullContent,
+                previous: mirrorMetadata[entry.compoundKey] ?? FeedMirrorMetadata(entry: nil)
+            )
         }
     }
 }
 
 private extension FeedEntry {
+    static func scopedRefreshKey(_ key: String, feedID: UUID) -> String {
+        "\(feedID.uuidString)|\(key)"
+    }
+
+    func resolveRefreshIdentity(in realm: Realm, key: String, legacyKey: String) throws -> FeedEntry? {
+        precondition(self.realm == nil)
+        guard let feedID else { throw ReaderContentIdentityError.conflictingURL }
+        let scopedKey = Self.scopedRefreshKey(key, feedID: feedID)
+        if let scoped = realm.object(ofType: FeedEntry.self, forPrimaryKey: scopedKey) {
+            guard scoped.feedID == feedID, matchesFeedIdentity(scoped) else {
+                throw ReaderContentIdentityError.conflictingURL
+            }
+            compoundKey = scopedKey
+            return scoped
+        }
+        let primary = realm.object(ofType: FeedEntry.self, forPrimaryKey: key)
+        if let primary, primary.feedID == feedID {
+            guard matchesFeedIdentity(primary) else { throw ReaderContentIdentityError.conflictingURL }
+            compoundKey = key
+            return primary
+        }
+        if let legacy = realm.object(ofType: FeedEntry.self, forPrimaryKey: legacyKey),
+           legacy.feedID == feedID, matchesFeedIdentity(legacy) {
+            compoundKey = legacyKey
+            return legacy
+        }
+        compoundKey = primary == nil ? key : scopedKey
+        return nil
+    }
+
+    func preserveReaderState(from incumbent: FeedEntry) {
+        createdAt = incumbent.createdAt
+        explicitlyModifiedAt = incumbent.explicitlyModifiedAt
+        if content == nil { content = incumbent.content }
+        retainedLegacyReaderModeOfferHidden = incumbent.retainedLegacyReaderModeOfferHidden
+        isTitlePrefixOfContent = incumbent.isTitlePrefixOfContent
+        primaryMediaIdentity = incumbent.primaryMediaIdentity
+        primaryMediaSourceURL = incumbent.primaryMediaSourceURL
+        primaryMediaKindRawValue = incumbent.primaryMediaKindRawValue
+        primaryMediaDuration = incumbent.primaryMediaDuration
+        primaryMediaLastPlaybackTime = incumbent.primaryMediaLastPlaybackTime
+        offlineMediaID = incumbent.offlineMediaID
+    }
+
     func matchesFeedIdentity(_ row: FeedEntry) -> Bool {
         guard url.absoluteString.utf8.elementsEqual(row.url.absoluteString.utf8) else { return false }
         guard url.canUseHTMLForReaderContentKey, content != row.content else { return true }
@@ -2356,8 +2490,21 @@ private func filterEntriesToPersist(realm: Realm, entries: [FeedEntry],
     return differentEntries
 }
 
-struct FeedEntryPayload {
-    private let sourceKey: String
+struct FeedMirrorMetadata: Sendable {
+    let title: String
+    let author: String
+    let imageURL: URL?
+
+    init(entry: FeedEntry?) {
+        title = entry?.title ?? ""
+        author = entry?.author ?? ""
+        imageURL = entry?.imageUrl
+    }
+}
+
+struct FeedEntryPayload: Sendable {
+    let sourceKey: String
+    var previous: FeedMirrorMetadata
     private let sourceRow: UInt64?
     private let sourceModifiedAt: Date
     let url: URL
@@ -2390,7 +2537,8 @@ struct FeedEntryPayload {
             && entry.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8)
     }
 
-    init(entry: FeedEntry, containsFullContent: Bool) {
+    init(entry: FeedEntry, containsFullContent: Bool, previous: FeedMirrorMetadata = FeedMirrorMetadata(entry: nil)) {
+        self.previous = previous
         sourceKey = entry.compoundKey
         sourceRow = entry.realm == nil ? nil : feedRefreshRowKey(entry)
         sourceModifiedAt = entry.modifiedAt
@@ -2445,18 +2593,25 @@ func applyFeedBody(
 }
 
 @discardableResult
-func applyPayload(_ payload: FeedEntryPayload, to content: any ReaderContentProtocol) -> Bool {
+func applyPayload(
+    _ payload: FeedEntryPayload,
+    to content: any ReaderContentProtocol,
+    previous: FeedMirrorMetadata? = nil
+) -> Bool {
     var didChange = false
-    if content.title != payload.title {
+    let canRefreshTitle = previous.map { content.title.utf8.elementsEqual($0.title.utf8) } ?? true
+    if content.title != payload.title, !payload.title.isEmpty, content.title.isEmpty || canRefreshTitle {
         content.title = payload.title
         didChange = true
     }
-    if content.author != payload.author {
+    let canRefreshAuthor = previous.map { content.author.utf8.elementsEqual($0.author.utf8) } ?? true
+    if content.author != payload.author, !payload.author.isEmpty, content.author.isEmpty || canRefreshAuthor {
         content.author = payload.author
         didChange = true
     }
-    if content.imageUrl != payload.imageUrl {
-        content.imageUrl = payload.imageUrl
+    if let imageURL = payload.imageUrl, content.imageUrl != imageURL,
+       previous == nil || content.imageUrl == nil || content.imageUrl == previous?.imageURL {
+        content.imageUrl = imageURL
         didChange = true
     }
     if content.sourceIconURL != payload.sourceIconURL {
@@ -2528,12 +2683,14 @@ fileprivate func syncRelatedReaderContent(
     with payload: FeedEntryPayload, sourceRealm: Realm,
     owner: FeedFetchOwner
 ) async throws {
-    let mirrors = try await ReaderContentLoader.loadAll(url: payload.url, skipFeedEntries: true)
+    let mirrors = try await ReaderContentLoader.loadAll(
+        url: payload.url, skipContentFiles: false, skipFeedEntries: true, storage: owner.discoveryStorage
+    )
     await sourceRealm.asyncRefresh()
     try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
     let timestamp = Date()
     for case let object as (Object & ReaderContentProtocol) in mirrors {
-        guard let reference = ReaderContentLoader.ContentReference(content: object),
+        guard let reference = owner.discoveryStorage.reference(for: object),
               let realm = object.realm else { continue }
         try await realm.asyncWritePreservingOwnership {
             // The mirror may live in a different Realm, and acquiring its write
@@ -2545,7 +2702,7 @@ fileprivate func syncRelatedReaderContent(
             guard !object.isInvalidated, !object.isDeleted,
                   object.url.absoluteString.utf8.elementsEqual(payload.url.absoluteString.utf8),
                   !payload.url.canUseHTMLForReaderContentKey || object.content == payload.content else { return }
-            if applyPayload(payload, to: object) {
+            if applyPayload(payload, to: object, previous: payload.previous) {
                 try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
