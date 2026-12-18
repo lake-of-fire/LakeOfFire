@@ -1648,11 +1648,12 @@ public class LibraryDataManager: NSObject {
     }
 
     static func decodedScriptDomains(from entry: OPMLEntry) throws -> [String] {
-        try (entry.attributeStringValue("allowedDomains")?.split(separator: ",") ?? []).map {
+        var seen = Set<String>()
+        return try (entry.attributeStringValue("allowedDomains")?.split(separator: ",") ?? []).compactMap {
             guard let domain = $0.removingPercentEncoding else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            return domain
+            return seen.insert(domain).inserted ? domain : nil
         }
     }
 

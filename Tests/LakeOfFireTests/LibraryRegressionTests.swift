@@ -877,7 +877,7 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         let realm = try XCTUnwrap(library.realm)
         let id = UUID()
         let policies: [(String?, Set<String>)] = [
-            ("example%2Ecom,other.example", ["example.com", "other.example"]),
+            ("example%2Ecom,other.example,example.com,other%2Eexample", ["example.com", "other.example"]),
             ("", []), (nil, []),
         ]
         for (encoded, expected) in policies {
@@ -886,6 +886,8 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
             try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
             let script = try XCTUnwrap(realm.object(ofType: UserScript.self, forPrimaryKey: id))
             await assertScriptAdmission(script, domains: expected)
+            XCTAssertEqual(script.allowedDomainIDs.count, expected.count)
+            XCTAssertEqual(realm.objects(UserScriptAllowedDomain.self).filter("isDeleted == false").count, expected.count)
             let generations = Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
                 .map { ($0.recordName, $0.generation) })
             try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)

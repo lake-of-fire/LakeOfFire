@@ -265,16 +265,16 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         return true
     }
 
-    private struct ReadabilityReceipt {
+    private struct DocumentMutationReceipt {
         let caller: WebViewScriptCaller
         let binding: WebViewScriptCaller.JavaScriptBindingToken
         let permitsMutation: @Sendable () -> Bool
         let isCurrent: @MainActor () -> Bool
     }
 
-    private func captureReadabilityReceipt(
+    private func captureDocumentMutationReceipt(
         binding: WebViewScriptCaller.JavaScriptBindingToken?, expectedURL: URL
-    ) -> ReadabilityReceipt? {
+    ) -> DocumentMutationReceipt? {
         let ownerLifetime = readabilityOwnerLifetime
         let caller = scriptCaller
         let contentOwner = readerContent
@@ -299,15 +299,35 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 && self.documentIsStillCurrent(expectedURL)
         }
         guard isCurrent() else { return nil }
-        return ReadabilityReceipt(caller: caller, binding: binding,
+        return DocumentMutationReceipt(caller: caller, binding: binding,
                                   permitsMutation: permitsMutation, isCurrent: isCurrent)
+    }
+
+    nonisolated static func updateReaderModeAvailability(
+        of content: any ReaderContentProtocol,
+        available: Bool,
+        hideOffer: Bool = false
+    ) -> Bool {
+        // FeedEntry derives these flags from its feed and has no persisted setters.
+        guard let bookmark = content as? Bookmark else { return false }
+        let availabilityChanged = content.isReaderModeAvailable != available
+        if availabilityChanged {
+            content.isReaderModeAvailable = available
+        }
+        let offerChanged = hideOffer && !content.isReaderModeOfferHidden
+        if offerChanged {
+            content.isReaderModeOfferHidden = true
+        }
+        // Bookmark's sync policy keeps availability local for some URL types.
+        return offerChanged || (availabilityChanged
+            && bookmark.skipSyncingProperties()?.contains("isReaderModeAvailable") != true)
     }
 
     private func scheduleAutomaticReadability(
         reason: String, windowURL: URL?, frameInfo: WKFrameInfo,
         receiptBinding: WebViewScriptCaller.JavaScriptBindingToken?
     ) {
-        guard let receipt = captureReadabilityReceipt(
+        guard let receipt = captureDocumentMutationReceipt(
             binding: receiptBinding, expectedURL: windowURL ?? readerViewModel.state.pageURL
         ), canRunAutomaticReadability(for: windowURL) else { return }
         automaticReadabilityTask?.cancel()
@@ -726,7 +746,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     return
                 }
                 guard !windowURL.isNativeReaderView,
-                      let receipt = captureReadabilityReceipt(
+                      let receipt = captureDocumentMutationReceipt(
                         binding: message.javaScriptBindingToken, expectedURL: windowURL
                       ), let content = try? await contentForWindowURL(windowURL, source: "readabilityFramePing"),
                       receipt.isCurrent(), !content.isInvalidated,
@@ -753,7 +773,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       url == readerViewModel.state.pageURL else {
                     return
                 }
-                guard let receipt = captureReadabilityReceipt(
+                guard let receipt = captureDocumentMutationReceipt(
                     binding: message.javaScriptBindingToken, expectedURL: url
                 ) else { return }
                 let caller = receipt.caller
@@ -797,18 +817,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         }
                         """, requiring: receiptBinding)
                     guard receiptIsCurrent() else { return }
-                    try? await ReaderContentLoader.updateContent(url: url) { object in
-                        guard permitsMutation() else { return false }
-                        var didChange = false
-                        if !object.isReaderModeAvailable {
-                            object.isReaderModeAvailable = true
-                            didChange = true
-                        }
-                        if !object.isReaderModeOfferHidden {
-                            object.isReaderModeOfferHidden = true
-                            didChange = true
-                        }
-                        return didChange
+                    try? await ReaderContentLoader.updateContent(
+                        url: url, skipFeedEntries: true, permitsCommit: permitsMutation
+                    ) { object in
+                        Self.updateReaderModeAvailability(of: object, available: true, hideOffer: true)
                     }
                     return
                 }
@@ -832,11 +844,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 
                 do {
                     guard receiptIsCurrent() else { return }
-                    try await ReaderContentLoader.updateContent(url: url) { object in
-                        guard permitsMutation() else { return false }
-                        guard object.isReaderModeAvailable else { return false }
-                        object.isReaderModeAvailable = false
-                        return true
+                    try await ReaderContentLoader.updateContent(
+                        url: url, skipFeedEntries: true, permitsCommit: permitsMutation
+                    ) { object in
+                        Self.updateReaderModeAvailability(of: object, available: false)
                     }
                     
                     guard receiptIsCurrent() else { return }
@@ -857,7 +868,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       url == readerViewModel.state.pageURL else {
                     return
                 }
-                guard let receipt = captureReadabilityReceipt(
+                guard let receipt = captureDocumentMutationReceipt(
                     binding: message.javaScriptBindingToken, expectedURL: url
                 ) else { return }
                 let caller = receipt.caller
@@ -894,27 +905,18 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 guard !result.outputHTML.isEmpty else {
                     if content.rssContainsFullContent && !content.isReaderModeByDefault {
                         guard receiptIsCurrent() else { return }
-                        try? await ReaderContentLoader.updateContent(url: url) { object in
-                            guard permitsMutation() else { return false }
-                            var didChange = false
-                            if !object.isReaderModeAvailable {
-                                object.isReaderModeAvailable = true
-                                didChange = true
-                            }
-                            if !object.isReaderModeOfferHidden {
-                                object.isReaderModeOfferHidden = true
-                                didChange = true
-                            }
-                            return didChange
+                        try? await ReaderContentLoader.updateContent(
+                            url: url, skipFeedEntries: true, permitsCommit: permitsMutation
+                        ) { object in
+                            Self.updateReaderModeAvailability(of: object, available: true, hideOffer: true)
                         }
                         return
                     }
                     guard receiptIsCurrent() else { return }
-                    try? await ReaderContentLoader.updateContent(url: url) { object in
-                        guard permitsMutation() else { return false }
-                        guard object.isReaderModeAvailable else { return false }
-                        object.isReaderModeAvailable = false
-                        return true
+                    try? await ReaderContentLoader.updateContent(
+                        url: url, skipFeedEntries: true, permitsCommit: permitsMutation
+                    ) { object in
+                        Self.updateReaderModeAvailability(of: object, available: false)
                     }
                     return
                 }
@@ -973,33 +975,30 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 
                 do {
                     guard receiptIsCurrent() else { return }
-                    try await ReaderContentLoader.updateContent(url: url) { object in
-                        guard permitsMutation() else { return false }
-                        var didChange = false
-                        if !object.isReaderModeAvailable {
-                            object.isReaderModeAvailable = true
-                            didChange = true
-                        }
-                        if shouldPreserveFullContentOriginal && !object.isReaderModeOfferHidden {
-                            object.isReaderModeOfferHidden = true
-                            didChange = true
-                        }
-                        return didChange
+                    try await ReaderContentLoader.updateContent(
+                        url: url, skipFeedEntries: true, permitsCommit: permitsMutation
+                    ) { object in
+                        Self.updateReaderModeAvailability(
+                            of: object, available: true, hideOffer: shouldPreserveFullContentOriginal
+                        )
                     }
                     guard receiptIsCurrent() else { return }
                     await readerContent.validCachedContent?.realm?.asyncRefresh()
                     guard receiptIsCurrent() else { return }
-                    if let observedObject = readerContent.validCachedContent as? (Object & ReaderContentProtocol),
+                    if let observedObject = readerContent.validCachedContent as? Bookmark,
                        observedObject.url.matchesReaderURL(url),
-                        !observedObject.isReaderModeAvailable,
+                       !observedObject.isReaderModeAvailable
+                           || (shouldPreserveFullContentOriginal && !observedObject.isReaderModeOfferHidden),
                        let observedRealm = observedObject.realm {
                         try await observedRealm.asyncWritePreservingOwnership {
-                            guard permitsMutation(), !observedObject.isInvalidated else { return }
-                            observedObject.isReaderModeAvailable = true
-                            if shouldPreserveFullContentOriginal && !observedObject.isReaderModeOfferHidden {
-                                observedObject.isReaderModeOfferHidden = true
+                            guard permitsMutation(), !observedObject.isInvalidated,
+                                  !observedObject.isDeleted, observedObject.url.matchesReaderURL(url) else { return }
+                            if Self.updateReaderModeAvailability(
+                                of: observedObject, available: true, hideOffer: shouldPreserveFullContentOriginal
+                            ) {
+                                try observedObject.refreshChangeMetadataThrowing(explicitlyModified: true)
                             }
-                            try observedObject.refreshChangeMetadataThrowing(explicitlyModified: true)
+                            guard permitsMutation() else { throw CancellationError() }
                         }
                     }
 
@@ -1045,16 +1044,21 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             requiresMainFrame: true,
                             isMainFrame: message.isMainFrame
                           ),
+                          let receipt = captureDocumentMutationReceipt(
+                            binding: message.javaScriptBindingToken, expectedURL: windowURL
+                          ),
                           let _ = try await contentForWindowURL(windowURL, source: "rssURLs"),
-                          documentIsStillCurrent(windowURL) else { return }
+                          receipt.isCurrent() else { return }
                     let validPairs: [(url: URL, title: String)] = result.rssURLs.prefix(10).compactMap { pair in
                         guard let rawURL = pair.first, let url = URL(string: rawURL) else { return nil }
                         return (url: url, title: pair.last ?? rawURL)
                     }
                     let urls = validPairs.map(\.url)
                     let titles = validPairs.map(\.title)
-                    guard documentIsStillCurrent(windowURL) else { return }
-                    try await ReaderContentLoader.updateContent(url: windowURL) { object in
+                    // FeedEntry derives RSS information from its feed and has no writable RSS fields.
+                    try await ReaderContentLoader.updateContent(
+                        url: windowURL, skipFeedEntries: true, permitsCommit: receipt.permitsMutation
+                    ) { object in
                         let existingURLs = Array(object.rssURLs)
                         let existingTitles = Array(object.rssTitles)
                         let isRSSAvailable = !urls.isEmpty
@@ -1107,25 +1111,19 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             currentPageURL: readerViewModel.state.pageURL,
                             requiresMainFrame: false,
                             isMainFrame: message.isMainFrame
+                          ),
+                          let receipt = captureDocumentMutationReceipt(
+                            binding: message.javaScriptBindingToken, expectedURL: url
                           ) else { return }
-                    let contentRefs = try await { @RealmBackgroundActor in
-                        let contents = try await ReaderContentLoader.loadAll(url: url)
-                        return contents.compactMap {
-                            ReaderContentLoader.ContentReference(content: $0)
-                        }
-                    }()
-                    guard documentIsStillCurrent(url) else { return }
-                    for contentRef in contentRefs {
-                        guard documentIsStillCurrent(url),
-                              let content = try await contentRef.resolveOnMainActor() else { return }
-                        guard content.imageUrl != result.newImageURL else { continue }
-                        guard documentIsStillCurrent(url) else { return }
-                        try await content.asyncWrite { _, content in
-                            guard !Task.isCancelled else { return }
-                            content.imageUrl = result.newImageURL
-                            try content.refreshChangeMetadataThrowing(explicitlyModified: true)
-                        }
+                    try await ReaderContentLoader.updateContent(url: url, permitsCommit: receipt.permitsMutation) { content in
+                        guard content.imageUrl != result.newImageURL else { return false }
+                        content.imageUrl = result.newImageURL
+                        return true
                     }
+                    guard receipt.isCurrent() else { return }
+                    await readerContent.validCachedContent?.realm?.asyncRefresh()
+                } catch is CancellationError {
+                    return
                 } catch {
                     print(error)
                 }
@@ -1460,6 +1458,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         try requireCurrentAction()
         try await ReaderContentLoader.updateContent(
             url: contentURL,
+            skipFeedEntries: true,
             account: processingAccount.map { (access: $0.access, snapshot: $0.snapshot) },
             permitsCommit: permitsCommit
         ) { object in
@@ -1472,10 +1471,17 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 hasCapturedReadabilityContent: hasCapturedReadabilityContent,
                 hasStoredFullContent: object.rssContainsFullContent
             )
-            object.isReaderModeByDefault = update.flags.isReaderModeByDefault
-            object.isReaderModeAvailable = update.flags.isReaderModeAvailable
-            object.isReaderModeOfferHidden = update.flags.isReaderModeOfferHidden
-            return update.didChange
+            guard update.didChange else { return false }
+            let previousDefault = object.isReaderModeByDefault
+            if previousDefault != update.flags.isReaderModeByDefault {
+                object.isReaderModeByDefault = update.flags.isReaderModeByDefault
+            }
+            let availabilityNeedsSync = Self.updateReaderModeAvailability(
+                of: object,
+                available: update.flags.isReaderModeAvailable,
+                hideOffer: update.flags.isReaderModeOfferHidden
+            )
+            return object.isReaderModeByDefault != previousDefault || availabilityNeedsSync
         }
         try requireCurrentAction()
         await contentRealm?.asyncRefresh()

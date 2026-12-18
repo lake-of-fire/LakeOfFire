@@ -691,7 +691,7 @@ public struct ReaderContentLoader {
         }
     }
 
-    /// Update all reader-content objects that share the given URL. The updater returns true if it mutated the object.
+    /// Update all reader-content objects that share the given URL. The updater returns true when its changes need a sync journal entry.
     @RealmBackgroundActor
     public static func updateContent(
         url: URL,

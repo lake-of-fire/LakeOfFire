@@ -495,6 +495,166 @@ extension ReaderDocumentMutationAdmissionTests {
 
 
     @MainActor
+    func testQueuedImageUpdateRechecksDocumentAndImageAtWriteAdmission() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/queued-image-write")!
+        let image = URL(string: "https://example.invalid/updated.jpg")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+
+        var configuredRealm = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+        configuredRealm.objectTypes = [Bookmark.self, ContentFile.self, HistoryRecord.self, FeedEntry.self]
+        configureLakeOfFireMutationTrackingForTesting(&configuredRealm)
+        let configuration = configuredRealm
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeed
+        }
+        addTeardownBlock {
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let row = Bookmark()
+        row.url = url
+        row.updateCompoundKey()
+        try realm.write {
+            realm.add(row)
+            try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let journalID = row.objectSchema.className + "." + row.compoundKey
+        let journal = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID))
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["imageUpdated"])
+        func imageMessage() -> WebViewMessage {
+            WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "imageUpdated",
+                body: ["mainDocumentURL": url.absoluteString, "newImageURL": image.absoluteString],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+        }
+
+        for scenario in ["replacement", "sameImage", "current"] {
+            try realm.write { row.imageUrl = nil }
+            let initialGeneration = journal.generation
+            let gate = ReadabilityReceiptGate()
+            let entered = expectation(description: "Image use reaches write admission: " + scenario)
+            let message = imageMessage()
+            let task = Task {
+                await RealmWriteExecutionProtection.$acquire.withValue({
+                    entered.fulfill()
+                    await gate.wait()
+                    return RealmWriteExecutionLease(
+                        checkpoint: {}, installInterruptionHandler: { _ in }, release: {}
+                    )
+                }) {
+                    await handler(message)
+                }
+            }
+            await fulfillment(of: [entered], timeout: 5)
+            if scenario == "replacement" {
+                installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            } else if scenario == "sameImage" {
+                try realm.write { row.imageUrl = image }
+            }
+            await gate.release()
+            await task.value
+            await realm.asyncRefresh()
+            XCTAssertEqual(row.imageUrl, scenario == "replacement" ? nil : image, scenario)
+            XCTAssertEqual(journal.generation == initialGeneration, scenario != "current", scenario)
+        }
+
+        let rssHandler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["rssURLs"])
+        let rssURL = URL(string: "https://example.invalid/feed.xml")!
+        func rssMessage() -> WebViewMessage {
+            WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "rssURLs",
+                body: ["windowURL": url.absoluteString, "rssURLs": [[rssURL.absoluteString, "Example"]]] as [String: Any],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+        }
+        let staleMessage = rssMessage()
+        let imageGeneration = journal.generation
+        installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+        await rssHandler(staleMessage)
+        await realm.asyncRefresh()
+        XCTAssertTrue(row.rssURLs.isEmpty)
+        XCTAssertEqual(journal.generation, imageGeneration)
+        await rssHandler(rssMessage())
+        await realm.asyncRefresh()
+        XCTAssertEqual(Array(row.rssURLs), [rssURL])
+        XCTAssertEqual(Array(row.rssTitles), ["Example"])
+        XCTAssertTrue(row.isRSSAvailable)
+        XCTAssertNotEqual(journal.generation, imageGeneration)
+        let rssGeneration = journal.generation
+        await rssHandler(rssMessage())
+        await realm.asyncRefresh()
+        XCTAssertEqual(journal.generation, rssGeneration)
+    }
+
+    @MainActor
+    func testLocalReaderModeAvailabilityDoesNotJournalButHidingOfferDoes() async throws {
+        var configuredRealm = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+        configuredRealm.objectTypes = [Bookmark.self, ContentFile.self, HistoryRecord.self, FeedEntry.self]
+        configureLakeOfFireMutationTrackingForTesting(&configuredRealm)
+        let configuration = configuredRealm
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+        }
+        addTeardownBlock {
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let row = Bookmark()
+        let url = URL(string: "https://example.invalid/article")!
+        row.url = url
+        row.updateCompoundKey()
+        try realm.write {
+            realm.add(row)
+            try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        let journalID = row.objectSchema.className + "." + row.compoundKey
+        let journal = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID))
+        let initialGeneration = journal.generation
+        let initialExplicitEdit = row.explicitlyModifiedAt
+
+        try await ReaderContentLoader.updateContent(url: url, skipFeedEntries: true) { content in
+            ReaderMessageHandlers.updateReaderModeAvailability(of: content, available: true)
+        }
+        await realm.asyncRefresh()
+        XCTAssertTrue(row.isReaderModeAvailable)
+        XCTAssertEqual(journal.generation, initialGeneration)
+        XCTAssertEqual(row.explicitlyModifiedAt, initialExplicitEdit)
+
+        try await ReaderContentLoader.updateContent(url: url, skipFeedEntries: true) { content in
+            ReaderMessageHandlers.updateReaderModeAvailability(of: content, available: false, hideOffer: true)
+        }
+        await realm.asyncRefresh()
+        XCTAssertFalse(row.isReaderModeAvailable)
+        XCTAssertTrue(row.isReaderModeOfferHidden)
+        XCTAssertNotEqual(journal.generation, initialGeneration)
+        let hiddenOfferGeneration = journal.generation
+
+        try await ReaderContentLoader.updateContent(url: url, skipFeedEntries: true) { content in
+            ReaderMessageHandlers.updateReaderModeAvailability(of: content, available: false, hideOffer: true)
+        }
+        await realm.asyncRefresh()
+        XCTAssertEqual(journal.generation, hiddenOfferGeneration)
+    }
+
+    @MainActor
     func testSuspendedFramePingCannotRegisterIntoSameURLReplacementBinding() async throws {
         let url = URL(string: "receipt-fixture://example.invalid/frame-ping-receipt")!
         let (webView, frame) = try await capturedFrame(for: url)

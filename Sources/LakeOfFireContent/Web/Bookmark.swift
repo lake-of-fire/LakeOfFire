@@ -503,6 +503,58 @@ public extension Bookmark {
         }
     }
 
+    /// Save the limited metadata carried by an external web link.
+    @RealmBackgroundActor
+    static func saveWebLink(
+        url: URL,
+        title: String?,
+        realmConfiguration: Realm.Configuration
+    ) async throws {
+        guard url.isHTTP, let host = url.host, !host.isEmpty else {
+            throw URLError(.unsupportedURL)
+        }
+        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration, storageAdmission: admission)
+        let key = Bookmark.makePrimaryKey(url: url)
+        let suppliedTitle = title.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+
+        func validateAdmission() throws {
+            try Task.checkCancellation()
+            guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
+                throw RealmBackgroundActorError.realmFileChangedDuringOpen
+            }
+        }
+        try await realm.asyncWritePreservingOwnership {
+            try validateAdmission()
+            if let bookmark = try Bookmark.existingContent(forKey: key, url: url, in: realm) {
+                let canFillTitle = bookmark.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || bookmark.title == bookmark.url.absoluteString
+                let updatedTitle = canFillTitle ? suppliedTitle : nil
+                let titleChanged = updatedTitle.map { $0 != bookmark.title } ?? false
+                guard bookmark.isDeleted || titleChanged else { return }
+                if let updatedTitle, titleChanged {
+                    bookmark.title = updatedTitle
+                }
+                bookmark.isDeleted = false
+                try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
+                try validateAdmission()
+                return
+            }
+
+            _ = try Bookmark.add(
+                url: url,
+                title: suppliedTitle ?? url.absoluteString,
+                isFromClipboard: false,
+                rssContainsFullContent: false,
+                isReaderModeByDefault: false,
+                isReaderModeAvailable: false,
+                isReaderModeOfferHidden: false,
+                realm: realm
+            )
+            try validateAdmission()
+        }
+    }
+
     /// Reuses the add/resurrection mutation inside an already-owned transaction.
     @RealmBackgroundActor
     internal static func add(
