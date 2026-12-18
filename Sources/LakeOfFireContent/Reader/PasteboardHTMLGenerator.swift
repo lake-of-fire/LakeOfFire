@@ -64,12 +64,8 @@ public enum PasteboardHTMLGenerator {
                 html.append("<blockquote>\n\(renderBlocks(quoteLines, depth: depth + 1))</blockquote>\n")
                 continue
             }
-            if unorderedListItem(line) != nil {
-                html.append(renderList(lines, index: &i, tag: "ul", parseItem: unorderedListItem))
-                continue
-            }
-            if orderedListItem(line) != nil {
-                html.append(renderList(lines, index: &i, tag: "ol", parseItem: orderedListItem))
+            if let first = listItem(line) {
+                html.append(renderList(lines, index: &i, first: first))
                 continue
             }
 
@@ -89,18 +85,25 @@ public enum PasteboardHTMLGenerator {
         return html
     }
 
-    private static func renderList(
-        _ lines: [String],
-        index: inout Int,
-        tag: String,
-        parseItem: (String) -> String?
-    ) -> String {
-        var items: [String] = []
-        while index < lines.count, let item = parseItem(lines[index]) {
-            items.append("<li>\(renderInline(item, depth: 0))</li>")
+    private struct ListItem {
+        let number: Int?
+        let text: Substring
+        var tag: String { number == nil ? "ul" : "ol" }
+    }
+
+    private static func renderList(_ lines: [String], index: inout Int, first: ListItem) -> String {
+        var html = "<\(first.tag)"
+        if let number = first.number, number != 1 { html += " start=\"\(number)\"" }
+        html += ">\n"
+        var item = first
+        while true {
+            html += "<li>\(renderInline(String(item.text), depth: 0))</li>\n"
             index += 1
+            guard index < lines.count, let next = listItem(lines[index]), next.tag == first.tag,
+                  !isHorizontalRule(lines[index].trimmingCharacters(in: .whitespaces)) else { break }
+            item = next
         }
-        return "<\(tag)>\n\(items.joined(separator: "\n"))\n</\(tag)>\n"
+        return html + "</\(first.tag)>\n"
     }
 
     private static func startsNewBlock(_ line: String, trimmed: String, depth: Int) -> Bool {
@@ -108,8 +111,7 @@ public enum PasteboardHTMLGenerator {
             || parseHeading(trimmed) != nil
             || isHorizontalRule(trimmed)
             || (depth < maxBlockDepth && trimmed.hasPrefix(">"))
-            || unorderedListItem(line) != nil
-            || orderedListItem(line) != nil
+            || listItem(line) != nil
     }
 
     private static func renderParagraphLines(_ lines: [String]) -> String {
@@ -182,27 +184,19 @@ public enum PasteboardHTMLGenerator {
         return stripped.allSatisfy { $0 == first }
     }
 
-    private static func unorderedListItem(_ line: String) -> String? {
+    private static func listItem(_ line: String) -> ListItem? {
         let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
-        guard trimmed.count >= 2 else { return nil }
-        let first = trimmed.first!
-        let second = trimmed[trimmed.index(after: trimmed.startIndex)]
-        guard (first == "-" || first == "*" || first == "+") && second == " " else { return nil }
-        return String(trimmed.dropFirst(2))
-    }
-
-    private static func orderedListItem(_ line: String) -> String? {
-        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
-        var idx = trimmed.startIndex
-        var digits = 0
-        while idx < trimmed.endIndex && trimmed[idx].isASCII && trimmed[idx].isNumber {
-            digits += 1
-            idx = trimmed.index(after: idx)
+        guard let marker = trimmed.first else { return nil }
+        if marker == "-" || marker == "*" || marker == "+" {
+            guard trimmed.dropFirst().first == " " else { return nil }
+            return ListItem(number: nil, text: trimmed.dropFirst(2))
         }
-        guard digits > 0, idx < trimmed.endIndex, trimmed[idx] == "." else { return nil }
-        let afterDot = trimmed.index(after: idx)
-        guard afterDot < trimmed.endIndex, trimmed[afterDot] == " " else { return nil }
-        return String(trimmed[trimmed.index(after: afterDot)...])
+        // CommonMark permits one to nine ASCII digits. Longer identifiers
+        // followed by a period belong to the paragraph.
+        let digits = trimmed.prefix(9).prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty, trimmed[digits.endIndex...].hasPrefix(". "),
+              let number = Int(digits) else { return nil }
+        return ListItem(number: number, text: trimmed[digits.endIndex...].dropFirst(2))
     }
 
     // MARK: - Inline Rendering
@@ -212,7 +206,38 @@ public enum PasteboardHTMLGenerator {
         let length: Int
     }
 
+    private struct CodeSpan {
+        let content: Range<Int>
+        let end: Int
+    }
+
+    // Index matching runs once. Searching the remaining line separately for
+    // each distinct length is expensive on text with many unmatched runs.
+    private static func codeSpans(in chars: [Character]) -> [Int: CodeSpan] {
+        var spans: [Int: CodeSpan] = [:]
+        var nextRun: [Int: Int] = [:]
+        var start = chars.count
+        while start > 0 {
+            let end = start
+            start -= 1
+            guard chars[start] == "`" else { continue }
+            while start > 0 && chars[start - 1] == "`" { start -= 1 }
+            let length = end - start
+            if let close = nextRun[length] {
+                spans[start] = CodeSpan(content: end..<close, end: close + length)
+            }
+            // An escape can consume the first tick of an opening run. Inside
+            // code, a backslash is literal and never shortens a closing run.
+            if length > 1, start > 0, chars[start - 1] == "\\", let close = nextRun[length - 1] {
+                spans[start + 1] = CodeSpan(content: end..<close, end: close + length - 1)
+            }
+            nextRun[length] = start
+        }
+        return spans
+    }
+
     private struct InlineScanState {
+        let codeSpans: [Int: CodeSpan]
         // Earliest start index where scanning to the end of `chars` found no closing run
         // for a given (delimiter, length) pair; prevents O(N^2) rescans on unclosed runs.
         var earliestFailedClosingStart: [DelimiterScanKey: Int] = [:]
@@ -221,12 +246,16 @@ public enum PasteboardHTMLGenerator {
         private var bracketMatches: [Int: Int]?
         private var parenMatches: [Int: Int]?
 
+        init(_ chars: [Character]) {
+            codeSpans = PasteboardHTMLGenerator.codeSpans(in: chars)
+        }
+
         mutating func closingBracket(in chars: [Character], for openBracket: Int) -> Int? {
             if bracketMatches == nil {
                 bracketMatches = PasteboardHTMLGenerator.computeBalancedDelimiterMatches(
                     in: chars,
                     open: "[",
-                    close: "]"
+                    close: "]", codeSpans: codeSpans
                 )
             }
             return bracketMatches?[openBracket]
@@ -237,7 +266,9 @@ public enum PasteboardHTMLGenerator {
                 parenMatches = PasteboardHTMLGenerator.computeBalancedDelimiterMatches(
                     in: chars,
                     open: "(",
-                    close: ")"
+                    // Destinations and titles are literal, even when a
+                    // backtick in the title has a matching run in later text.
+                    close: ")", codeSpans: [:]
                 )
             }
             return parenMatches?[openParen]
@@ -250,7 +281,7 @@ public enum PasteboardHTMLGenerator {
         out.reserveCapacity(text.count)
         let chars = Array(text)
         let count = chars.count
-        var scanState = InlineScanState()
+        var scanState = InlineScanState(chars)
         var i = 0
         while i < count {
             let c = chars[i]
@@ -260,25 +291,20 @@ public enum PasteboardHTMLGenerator {
                 continue
             }
             if c == "`" {
-                var tickCount = 0
-                while i + tickCount < count && chars[i + tickCount] == "`" { tickCount += 1 }
-                let searchStart = i + tickCount
-                let key = DelimiterScanKey(char: "`", length: tickCount)
-                let knownFailed = scanState.earliestFailedClosingStart[key].map { searchStart >= $0 } ?? false
-                if !knownFailed, let end = findClosingBackticks(chars, from: searchStart, count: tickCount) {
-                    var code = String(chars[searchStart..<end])
+                if let span = scanState.codeSpans[i] {
+                    var code = String(chars[span.content])
                     if code.count >= 2 && code.first == " " && code.last == " " && code.contains(where: { $0 != " " }) {
                         code.removeFirst()
                         code.removeLast()
                     }
                     out.append("<code>\(escapeHTML(code))</code>")
-                    i = end + tickCount
-                    continue
-                } else if !knownFailed {
-                    scanState.earliestFailedClosingStart[key] = searchStart
+                    i = span.end
+                } else {
+                    repeat {
+                        out.append("`")
+                        i += 1
+                    } while i < count && chars[i] == "`"
                 }
-                out.append(String(repeating: "`", count: tickCount))
-                i += tickCount
                 continue
             }
             if c == "!" && i + 1 < count && chars[i + 1] == "[" {
@@ -345,27 +371,11 @@ public enum PasteboardHTMLGenerator {
         if let failedStart = scanState.earliestFailedClosingStart[key], searchStart >= failedStart {
             return nil
         }
-        guard let end = findClosingRun(chars, from: searchStart, char: char, length: length) else {
+        guard let end = findClosingRun(chars, from: searchStart, char: char, length: length, codeSpans: scanState.codeSpans) else {
             scanState.earliestFailedClosingStart[key] = searchStart
             return nil
         }
         return (String(chars[searchStart..<end]), end + length)
-    }
-
-    private static func findClosingBackticks(_ chars: [Character], from start: Int, count: Int) -> Int? {
-        var i = start
-        let total = chars.count
-        while i < total {
-            if chars[i] == "`" {
-                var run = 0
-                while i + run < total && chars[i + run] == "`" { run += 1 }
-                if run == count { return i }
-                i += run
-                continue
-            }
-            i += 1
-        }
-        return nil
     }
 
     private static func isWordChar(_ c: Character) -> Bool {
@@ -389,10 +399,16 @@ public enum PasteboardHTMLGenerator {
         return true
     }
 
-    private static func findClosingRun(_ chars: [Character], from start: Int, char: Character, length: Int) -> Int? {
+    private static func findClosingRun(
+        _ chars: [Character], from start: Int, char: Character, length: Int, codeSpans: [Int: CodeSpan]
+    ) -> Int? {
         var i = start
         let total = chars.count
         while i + length <= total {
+            if chars[i] == "`", let span = codeSpans[i] {
+                i = span.end
+                continue
+            }
             if chars[i] == "\\" && i + 1 < total {
                 i += 2
                 continue
@@ -414,13 +430,18 @@ public enum PasteboardHTMLGenerator {
     private static func computeBalancedDelimiterMatches(
         in chars: [Character],
         open: Character,
-        close: Character
+        close: Character,
+        codeSpans: [Int: CodeSpan]
     ) -> [Int: Int] {
         var stack: [Int] = []
         var matches: [Int: Int] = [:]
         let total = chars.count
         var i = 0
         while i < total {
+            if chars[i] == "`", let span = codeSpans[i] {
+                i = span.end
+                continue
+            }
             if chars[i] == "\\" && i + 1 < total {
                 i += 2
                 continue
