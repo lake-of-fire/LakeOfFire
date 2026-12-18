@@ -1,4 +1,5 @@
 import BigSyncKit
+import Foundation
 import RealmSwift
 import RealmSwiftGaps
 import XCTest
@@ -66,6 +67,46 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
         realm.refresh()
         XCTAssertEqual(feed.rssUrl.absoluteString, "https://example.com/original.xml")
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+    }
+
+    func testFailedFeedURLEditPreservesValidatorsAndRetriesTheDraft() async throws {
+        var config = configuration()
+        let realm = try await Realm(configuration: config)
+        let feed = try installFeed(id: UUID(), categoryID: UUID(), title: "Original", in: realm)
+        let originalURL = feed.rssUrl
+        let updatedURL = try XCTUnwrap(URL(string: "https://example.com/updated.xml"))
+        let fetchedAt = Date(timeIntervalSinceReferenceDate: 1_000)
+        try realm.write {
+            feed.lastFetchedRSSURL = originalURL
+            feed.lastFetchedETag = "original-etag"
+            feed.lastRefreshedEntriesAt = fetchedAt
+        }
+        let model = LibraryFeedFormSectionsViewModel(feed: feed, observesRealm: false)
+        BigSyncMutationTracking.install(
+            configurations: [config], excludedClassNames: [],
+            mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable }
+        )
+
+        do {
+            try await model.pasteRSSURL(strings: [updatedURL.absoluteString]).value
+            XCTFail("A feed URL change without a journal identity must roll back")
+        } catch BigSyncMutationIdentityError.unavailable {}
+        realm.refresh()
+
+        XCTAssertEqual(feed.rssUrl, originalURL)
+        XCTAssertEqual(feed.lastFetchedRSSURL, originalURL)
+        XCTAssertEqual(feed.lastFetchedETag, "original-etag")
+        XCTAssertEqual(feed.lastRefreshedEntriesAt, fetchedAt)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        configureLakeOfFireMutationTrackingForTesting(&config)
+        try await model.finishEditing().value
+        realm.refresh()
+        XCTAssertEqual(feed.rssUrl, updatedURL)
+        XCTAssertNil(feed.lastFetchedRSSURL)
+        XCTAssertNil(feed.lastFetchedETag)
+        XCTAssertNil(feed.lastRefreshedEntriesAt)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
     }
 
     func testFeedHydrationAndNoOpPasteLeaveJournalGenerationStable() async throws {
@@ -810,6 +851,43 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
                 XCTAssertNil(try model.previewEntries())
             }
         }
+    }
+
+    func testFeedFetchFailureLetsIconAndOpenGraphRefreshFinish() async {
+        let iconStarted = FeedEditorWriteGate()
+        let openGraphStarted = FeedEditorWriteGate()
+        let feedFailed = expectation(description: "Feed request reached its failure")
+        let iconFinished = expectation(description: "Icon refresh completed")
+        let openGraphFinished = expectation(description: "Open Graph refresh completed")
+        let allowIconToFinish = FeedEditorWriteGate()
+        let allowOpenGraphToFinish = FeedEditorWriteGate()
+        let refresh = Task {
+            await LibraryFeedFormSectionsViewModel.refreshMetadata(
+                fetchFeed: {
+                    await iconStarted.wait()
+                    await openGraphStarted.wait()
+                    feedFailed.fulfill()
+                    throw URLError(.cannotConnectToHost)
+                },
+                fetchIcon: {
+                    await iconStarted.release()
+                    await allowIconToFinish.wait()
+                    XCTAssertFalse(Task.isCancelled)
+                    iconFinished.fulfill()
+                },
+                fetchOpenGraph: {
+                    await openGraphStarted.release()
+                    await allowOpenGraphToFinish.wait()
+                    XCTAssertFalse(Task.isCancelled)
+                    openGraphFinished.fulfill()
+                }
+            )
+        }
+        await fulfillment(of: [feedFailed], timeout: 5)
+        await allowIconToFinish.release()
+        await allowOpenGraphToFinish.release()
+        await refresh.value
+        await fulfillment(of: [iconFinished, openGraphFinished], timeout: 5)
     }
 
     func testRSSPasteCompletionPreservesOtherPublishedFieldDrafts() async throws {

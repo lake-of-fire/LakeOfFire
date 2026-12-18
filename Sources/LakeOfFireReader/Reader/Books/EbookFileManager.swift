@@ -196,7 +196,7 @@ public struct EbookFileManager {
                     file.imageUrl = update.desired.imageURL
                     file.publicationDate = update.desired.publicationDate
                     file.isPhysicalMedia = update.desired.isPhysicalMedia
-                    file.refreshChangeMetadata(explicitlyModified: true, at: date)
+                    try file.refreshChangeMetadataThrowing(explicitlyModified: true, at: date)
                 }
                 // A cancellation arriving during a large batch must roll back
                 // its metadata and journal writes together.

@@ -17,6 +17,14 @@ enum LibraryConfigurationConsolidationError: Error {
     case configurationChangedDuringImport
 }
 
+enum LibraryFeedCreationError: LocalizedError {
+    case categoryUnavailable
+
+    var errorDescription: String? {
+        "The selected library category is no longer available."
+    }
+}
+
 private struct LibraryAdmissionKey: Comparable, Sendable {
     let createdAt: Date
     let resolutionRank: Int
@@ -188,7 +196,7 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     /// Reconciles current script membership while the caller owns this Realm's
     /// writer. Replacing the value list avoids index invalidation when synced
     /// duplicate references all point at one deleted script.
-    func reconcileUserScriptIDs() {
+    func reconcileUserScriptIDs(at timestamp: Date = Date()) throws {
         guard let realm, !isDeleted else { return }
         precondition(realm.isInWriteTransaction)
         let currentIDs = Array(userScriptIDs)
@@ -206,7 +214,7 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
         guard finalIDs != currentIDs else { return }
         userScriptIDs.removeAll()
         userScriptIDs.append(objectsIn: finalIDs)
-        refreshChangeMetadata(explicitlyModified: true)
+        try refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
     }
 
 //    @available(macOS 13.0, iOS 16.1, *)
@@ -273,235 +281,7 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
             for: realmConfiguration
         )
         let resolvedPrimaryID = try await realm.asyncWritePreservingOwnership {
-            // Selection and consolidation share the same owned transaction.
-            // A queued caller must not choose a provisional primary, miss a
-            // predecessor's committed configuration, or return an unmanaged
-            // fallback after a foreign transaction rolls back.
-            let configurations = Array(
-                realm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
-            ).sorted { lhs, rhs in
-                if lhs.createdAt != rhs.createdAt {
-                    return lhs.createdAt < rhs.createdAt
-                }
-                return lhs.id.uuidString < rhs.id.uuidString
-            }
-            let timestamp = Date()
-            guard let primary = configurations.first else {
-                let configuration = LibraryConfiguration()
-                realm.add(configuration)
-                configuration.refreshChangeMetadata(
-                    explicitlyModified: true,
-                    at: timestamp
-                )
-                return configuration.id
-            }
-            let duplicateIDs = configurations.dropFirst().map(\.id)
-            if !repairingMembership, duplicateIDs.isEmpty {
-                return primary.id
-            }
-
-            func normalizedExistingCategories() -> [UUID] {
-                orderedUniqueIdentifiers(Array(primary.categoryIDs)).filter { id in
-                    guard let category = realm.object(
-                        ofType: FeedCategory.self,
-                        forPrimaryKey: id
-                    ) else {
-                        // Preserve unresolved current relationships across bounded
-                        // CloudKit delivery; absence is not a deletion decision.
-                        return true
-                    }
-                    return !category.isDeleted && (!repairingMembership || !category.isArchived)
-                }
-            }
-
-            func normalizedExistingScripts() -> [UUID] {
-                // Disabled scripts remain library members so they can be
-                // re-enabled and exported. Execution filters them separately.
-                orderedUniqueIdentifiers(Array(primary.userScriptIDs)).filter { id in
-                    guard let script = realm.object(
-                        ofType: UserScript.self,
-                        forPrimaryKey: id
-                    ) else {
-                        return true
-                    }
-                    return !script.isDeleted
-                }
-            }
-
-            var finalCategoryIDs = normalizedExistingCategories()
-            var finalScriptIDs = normalizedExistingScripts()
-            let existingCategoryIDs = Set(finalCategoryIDs)
-            let existingScriptIDs = Set(finalScriptIDs)
-            var categoryCandidates: [UUID: LibraryAdmissionCandidate] = [:]
-            var scriptCandidates: [UUID: LibraryAdmissionCandidate] = [:]
-
-            func register(
-                id: UUID,
-                key: LibraryAdmissionKey,
-                in candidates: inout [UUID: LibraryAdmissionCandidate]
-            ) {
-                if let existing = candidates[id], existing.key <= key {
-                    return
-                }
-                candidates[id] = LibraryAdmissionCandidate(id: id, key: key)
-            }
-
-            for duplicateID in duplicateIDs {
-                guard let configuration = realm.object(
-                    ofType: LibraryConfiguration.self,
-                    forPrimaryKey: duplicateID
-                ), !configuration.isDeleted else {
-                    continue
-                }
-
-                for (ordinal, id) in configuration.categoryIDs.enumerated()
-                    where !existingCategoryIDs.contains(id) {
-                    if let category = realm.object(
-                        ofType: FeedCategory.self,
-                        forPrimaryKey: id
-                    ) {
-                        guard !category.isDeleted, (!repairingMembership || !category.isArchived) else { continue }
-                        register(
-                            id: id,
-                            key: LibraryAdmissionKey(
-                                createdAt: category.createdAt,
-                                resolutionRank: 0,
-                                sourceConfigurationID: "",
-                                sourceOrdinal: 0,
-                                targetID: id.uuidString
-                            ),
-                            in: &categoryCandidates
-                        )
-                    } else {
-                        register(
-                            id: id,
-                            key: LibraryAdmissionKey(
-                                createdAt: configuration.createdAt,
-                                resolutionRank: 1,
-                                sourceConfigurationID: configuration.id.uuidString,
-                                sourceOrdinal: ordinal,
-                                targetID: id.uuidString
-                            ),
-                            in: &categoryCandidates
-                        )
-                    }
-                }
-
-                for (ordinal, id) in configuration.userScriptIDs.enumerated()
-                    where !existingScriptIDs.contains(id) {
-                    if let script = realm.object(
-                        ofType: UserScript.self,
-                        forPrimaryKey: id
-                    ) {
-                        guard !script.isDeleted else { continue }
-                        register(
-                            id: id,
-                            key: LibraryAdmissionKey(
-                                createdAt: script.createdAt,
-                                resolutionRank: 0,
-                                sourceConfigurationID: "",
-                                sourceOrdinal: 0,
-                                targetID: id.uuidString
-                            ),
-                            in: &scriptCandidates
-                        )
-                    } else {
-                        register(
-                            id: id,
-                            key: LibraryAdmissionKey(
-                                createdAt: configuration.createdAt,
-                                resolutionRank: 1,
-                                sourceConfigurationID: configuration.id.uuidString,
-                                sourceOrdinal: ordinal,
-                                targetID: id.uuidString
-                            ),
-                            in: &scriptCandidates
-                        )
-                    }
-                }
-            }
-
-            // Orphan eligibility is evaluated inside the final transaction. Only
-            // stable IDs cross suspension; stale managed objects and pre-await
-            // archive/deletion decisions are never reused.
-            for category in realm.objects(FeedCategory.self).where({
-                !$0.isDeleted && !$0.isArchived
-            }) where repairingMembership && !existingCategoryIDs.contains(category.id) {
-                register(
-                    id: category.id,
-                    key: LibraryAdmissionKey(
-                        createdAt: category.createdAt,
-                        resolutionRank: 0,
-                        sourceConfigurationID: "",
-                        sourceOrdinal: 0,
-                        targetID: category.id.uuidString
-                    ),
-                    in: &categoryCandidates
-                )
-            }
-            for script in realm.objects(UserScript.self).where({
-                !$0.isDeleted
-            }) where repairingMembership && !existingScriptIDs.contains(script.id) {
-                register(
-                    id: script.id,
-                    key: LibraryAdmissionKey(
-                        createdAt: script.createdAt,
-                        resolutionRank: 0,
-                        sourceConfigurationID: "",
-                        sourceOrdinal: 0,
-                        targetID: script.id.uuidString
-                    ),
-                    in: &scriptCandidates
-                )
-            }
-
-            finalCategoryIDs.append(
-                contentsOf: categoryCandidates.values.sorted {
-                    $0.key < $1.key
-                }.map(\.id)
-            )
-            finalScriptIDs.append(
-                contentsOf: scriptCandidates.values.sorted {
-                    $0.key < $1.key
-                }.map(\.id)
-            )
-            finalCategoryIDs = orderedUniqueIdentifiers(finalCategoryIDs)
-            finalScriptIDs = orderedUniqueIdentifiers(finalScriptIDs)
-
-            let currentCategoryIDs = Array(primary.categoryIDs)
-            let currentScriptIDs = Array(primary.userScriptIDs)
-            var primaryChanged = false
-            if finalCategoryIDs != currentCategoryIDs {
-                primary.categoryIDs.removeAll()
-                primary.categoryIDs.append(objectsIn: finalCategoryIDs)
-                primaryChanged = true
-            }
-            if finalScriptIDs != currentScriptIDs {
-                primary.userScriptIDs.removeAll()
-                primary.userScriptIDs.append(objectsIn: finalScriptIDs)
-                primaryChanged = true
-            }
-            if primaryChanged {
-                primary.refreshChangeMetadata(
-                    explicitlyModified: true,
-                    at: timestamp
-                )
-            }
-
-            for duplicateID in duplicateIDs {
-                guard let duplicate = realm.object(
-                    ofType: LibraryConfiguration.self,
-                    forPrimaryKey: duplicateID
-                ), !duplicate.isDeleted else {
-                    continue
-                }
-                duplicate.isDeleted = true
-                duplicate.refreshChangeMetadata(
-                    explicitlyModified: true,
-                    at: timestamp
-                )
-            }
-            return primary.id
+            try consolidateOrCreate(in: realm, repairingMembership: repairingMembership, at: Date()).id
         }
 
         if let primary = realm.object(
@@ -522,6 +302,249 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
         }
         throw LibraryConfigurationConsolidationError
             .missingPrimaryAfterConsolidation
+    }
+
+    /// Selects and repairs the primary inside the caller's owned write. Newly
+    /// inserted members participate in ordinary repair. Supply their IDs to
+    /// initialize membership when there is no configuration to repair.
+    @RealmBackgroundActor
+    fileprivate static func consolidateOrCreate(
+        in realm: Realm,
+        repairingMembership: Bool = true,
+        newCategoryID: UUID? = nil,
+        newScriptID: UUID? = nil,
+        at timestamp: Date
+    ) throws -> LibraryConfiguration {
+        // Selection and consolidation share the same owned transaction.
+        // A queued caller must not choose a provisional primary, miss a
+        // predecessor's committed configuration, or return an unmanaged
+        // fallback after a foreign transaction rolls back.
+        let configurations = Array(
+            realm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
+        ).sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt < rhs.createdAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        guard let primary = configurations.first else {
+            let configuration = LibraryConfiguration()
+            if let newCategoryID { configuration.categoryIDs.append(newCategoryID) }
+            if let newScriptID { configuration.userScriptIDs.append(newScriptID) }
+            realm.add(configuration)
+            try configuration.refreshChangeMetadataThrowing(
+                explicitlyModified: true,
+                at: timestamp
+            )
+            return configuration
+        }
+        let duplicateIDs = configurations.dropFirst().map(\.id)
+        if !repairingMembership, duplicateIDs.isEmpty {
+            return primary
+        }
+
+        func normalizedExistingCategories() -> [UUID] {
+            orderedUniqueIdentifiers(Array(primary.categoryIDs)).filter { id in
+                guard let category = realm.object(
+                    ofType: FeedCategory.self,
+                    forPrimaryKey: id
+                ) else {
+                    // Preserve unresolved current relationships across bounded
+                    // CloudKit delivery; absence is not a deletion decision.
+                    return true
+                }
+                return !category.isDeleted && (!repairingMembership || !category.isArchived)
+            }
+        }
+
+        func normalizedExistingScripts() -> [UUID] {
+            // Disabled scripts remain library members so they can be
+            // re-enabled and exported. Execution filters them separately.
+            orderedUniqueIdentifiers(Array(primary.userScriptIDs)).filter { id in
+                guard let script = realm.object(
+                    ofType: UserScript.self,
+                    forPrimaryKey: id
+                ) else {
+                    return true
+                }
+                return !script.isDeleted
+            }
+        }
+
+        var finalCategoryIDs = normalizedExistingCategories()
+        var finalScriptIDs = normalizedExistingScripts()
+        let existingCategoryIDs = Set(finalCategoryIDs)
+        let existingScriptIDs = Set(finalScriptIDs)
+        var categoryCandidates: [UUID: LibraryAdmissionCandidate] = [:]
+        var scriptCandidates: [UUID: LibraryAdmissionCandidate] = [:]
+
+        func register(
+            id: UUID,
+            key: LibraryAdmissionKey,
+            in candidates: inout [UUID: LibraryAdmissionCandidate]
+        ) {
+            if let existing = candidates[id], existing.key <= key {
+                return
+            }
+            candidates[id] = LibraryAdmissionCandidate(id: id, key: key)
+        }
+
+        for duplicateID in duplicateIDs {
+            guard let configuration = realm.object(
+                ofType: LibraryConfiguration.self,
+                forPrimaryKey: duplicateID
+            ), !configuration.isDeleted else {
+                continue
+            }
+
+            for (ordinal, id) in configuration.categoryIDs.enumerated()
+                where !existingCategoryIDs.contains(id) {
+                if let category = realm.object(
+                    ofType: FeedCategory.self,
+                    forPrimaryKey: id
+                ) {
+                    guard !category.isDeleted, (!repairingMembership || !category.isArchived) else { continue }
+                    register(
+                        id: id,
+                        key: LibraryAdmissionKey(
+                            createdAt: category.createdAt,
+                            resolutionRank: 0,
+                            sourceConfigurationID: "",
+                            sourceOrdinal: 0,
+                            targetID: id.uuidString
+                        ),
+                        in: &categoryCandidates
+                    )
+                } else {
+                    register(
+                        id: id,
+                        key: LibraryAdmissionKey(
+                            createdAt: configuration.createdAt,
+                            resolutionRank: 1,
+                            sourceConfigurationID: configuration.id.uuidString,
+                            sourceOrdinal: ordinal,
+                            targetID: id.uuidString
+                        ),
+                        in: &categoryCandidates
+                    )
+                }
+            }
+
+            for (ordinal, id) in configuration.userScriptIDs.enumerated()
+                where !existingScriptIDs.contains(id) {
+                if let script = realm.object(
+                    ofType: UserScript.self,
+                    forPrimaryKey: id
+                ) {
+                    guard !script.isDeleted else { continue }
+                    register(
+                        id: id,
+                        key: LibraryAdmissionKey(
+                            createdAt: script.createdAt,
+                            resolutionRank: 0,
+                            sourceConfigurationID: "",
+                            sourceOrdinal: 0,
+                            targetID: id.uuidString
+                        ),
+                        in: &scriptCandidates
+                    )
+                } else {
+                    register(
+                        id: id,
+                        key: LibraryAdmissionKey(
+                            createdAt: configuration.createdAt,
+                            resolutionRank: 1,
+                            sourceConfigurationID: configuration.id.uuidString,
+                            sourceOrdinal: ordinal,
+                            targetID: id.uuidString
+                        ),
+                        in: &scriptCandidates
+                    )
+                }
+            }
+        }
+
+        // Orphan eligibility is evaluated inside the final transaction. Only
+        // stable IDs cross suspension; stale managed objects and pre-await
+        // archive/deletion decisions are never reused.
+        for category in realm.objects(FeedCategory.self).where({
+            !$0.isDeleted && !$0.isArchived
+        }) where repairingMembership && !existingCategoryIDs.contains(category.id) {
+            register(
+                id: category.id,
+                key: LibraryAdmissionKey(
+                    createdAt: category.createdAt,
+                    resolutionRank: 0,
+                    sourceConfigurationID: "",
+                    sourceOrdinal: 0,
+                    targetID: category.id.uuidString
+                ),
+                in: &categoryCandidates
+            )
+        }
+        for script in realm.objects(UserScript.self).where({
+            !$0.isDeleted
+        }) where repairingMembership && !existingScriptIDs.contains(script.id) {
+            register(
+                id: script.id,
+                key: LibraryAdmissionKey(
+                    createdAt: script.createdAt,
+                    resolutionRank: 0,
+                    sourceConfigurationID: "",
+                    sourceOrdinal: 0,
+                    targetID: script.id.uuidString
+                ),
+                in: &scriptCandidates
+            )
+        }
+
+        finalCategoryIDs.append(
+            contentsOf: categoryCandidates.values.sorted {
+                $0.key < $1.key
+            }.map(\.id)
+        )
+        finalScriptIDs.append(
+            contentsOf: scriptCandidates.values.sorted {
+                $0.key < $1.key
+            }.map(\.id)
+        )
+        finalCategoryIDs = orderedUniqueIdentifiers(finalCategoryIDs)
+        finalScriptIDs = orderedUniqueIdentifiers(finalScriptIDs)
+
+        let currentCategoryIDs = Array(primary.categoryIDs)
+        let currentScriptIDs = Array(primary.userScriptIDs)
+        var primaryChanged = false
+        if finalCategoryIDs != currentCategoryIDs {
+            primary.categoryIDs.removeAll()
+            primary.categoryIDs.append(objectsIn: finalCategoryIDs)
+            primaryChanged = true
+        }
+        if finalScriptIDs != currentScriptIDs {
+            primary.userScriptIDs.removeAll()
+            primary.userScriptIDs.append(objectsIn: finalScriptIDs)
+            primaryChanged = true
+        }
+        if primaryChanged {
+            try primary.refreshChangeMetadataThrowing(
+                explicitlyModified: true,
+                at: timestamp
+            )
+        }
+
+        for duplicateID in duplicateIDs {
+            guard let duplicate = realm.object(
+                ofType: LibraryConfiguration.self,
+                forPrimaryKey: duplicateID
+            ), !duplicate.isDeleted else {
+                continue
+            }
+            duplicate.isDeleted = true
+            try duplicate.refreshChangeMetadataThrowing(
+                explicitlyModified: true,
+                at: timestamp
+            )
+        }
+        return primary
     }
 
     public override init() {
@@ -630,8 +653,10 @@ public class LibraryDataManager: NSObject {
                             if download.finishedLoadingDuringCurrentLaunchAt == nil || (download.finishedDownloadingDuringCurrentLaunchAt ?? .distantPast) > (download.finishedLoadingDuringCurrentLaunchAt ?? .distantPast) {
                                 do {
                                     try await self?.importOPML(download: download)
+                                } catch is CancellationError {
+                                    throw CancellationError()
                                 } catch {
-                                    _ = error
+                                    print("Failed to import downloaded library OPML: \(error)")
                                 }
                             }
                         }
@@ -683,7 +708,11 @@ public class LibraryDataManager: NSObject {
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @RealmBackgroundActor [weak self] in
                         guard let self = self else { return }
-                        try await refreshScripts(realmConfiguration: realmConfiguration)
+                        do {
+                            try await refreshScripts(realmConfiguration: realmConfiguration)
+                        } catch {
+                            print("Failed to reconcile library scripts: \(error)")
+                        }
                     }
                 })
                 .store(in: &realmCancellables)
@@ -696,7 +725,11 @@ public class LibraryDataManager: NSObject {
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @RealmBackgroundActor [weak self] in
                         guard let self = self else { return }
-                        try await refreshScripts(realmConfiguration: realmConfiguration)
+                        do {
+                            try await refreshScripts(realmConfiguration: realmConfiguration)
+                        } catch {
+                            print("Failed to reconcile library scripts: \(error)")
+                        }
                     }
                 })
                 .store(in: &realmCancellables)
@@ -723,68 +756,122 @@ public class LibraryDataManager: NSObject {
         guard hasCommittedLibraryData else {
             return
         }
-        try await Realm.asyncWrite(
-            ThreadSafeReference(to: LibraryConfiguration.getConsolidatedOrCreate(
-                realmConfiguration: realmConfiguration
-            )),
-            configuration: realmConfiguration
-        ) { _, configuration in
-            configuration.reconcileUserScriptIDs()
+        try await realm.asyncWritePreservingOwnership {
+            let timestamp = Date()
+            let configuration = try LibraryConfiguration.consolidateOrCreate(in: realm, at: timestamp)
+            try configuration.reconcileUserScriptIDs(at: timestamp)
         }
     }
-    
+
     @RealmBackgroundActor
     public func createEmptyCategory(
         addToLibrary: Bool,
         realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration
     ) async throws -> UUID {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-        let category = FeedCategory()
-        let categoryID = category.id
-//        await realm.asyncRefresh()
-        try await realm.asyncWritePreservingOwnership {
-            realm.add(category, update: .modified)
-            category.refreshChangeMetadata(explicitlyModified: true)
+        return try await realm.asyncWritePreservingOwnership {
+            try createCategory(in: realm, addToLibrary: addToLibrary, at: Date()).id
         }
-        if addToLibrary {
-            let configuration = try await LibraryConfiguration.getConsolidatedOrCreate(
-                realmConfiguration: realmConfiguration
-            )
-            let configurationID = configuration.id
-//            await realm.asyncRefresh()
-            try await realm.asyncWritePreservingOwnership {
-                guard let currentConfiguration = realm.object(
-                    ofType: LibraryConfiguration.self, forPrimaryKey: configurationID
-                ), !currentConfiguration.isDeleted,
-                   let currentCategory = realm.object(
-                    ofType: FeedCategory.self, forPrimaryKey: categoryID
-                ), !currentCategory.isDeleted,
-                   !currentConfiguration.categoryIDs.contains(categoryID) else { return }
-                currentConfiguration.categoryIDs.append(categoryID)
-                currentConfiguration.refreshChangeMetadata(explicitlyModified: true)
-            }
-        }
-        return categoryID
     }
-    
+
+    @RealmBackgroundActor
+    private func createCategory(
+        in realm: Realm,
+        addToLibrary: Bool,
+        title: String? = nil,
+        at timestamp: Date
+    ) throws -> FeedCategory {
+        let category = FeedCategory()
+        if let title { category.title = title }
+        realm.add(category, update: .modified)
+        try category.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+        if addToLibrary {
+            _ = try LibraryConfiguration.consolidateOrCreate(in: realm, newCategoryID: category.id, at: timestamp)
+        }
+        return category
+    }
+
     @RealmBackgroundActor
     public func createEmptyFeed(
         inCategory category: ThreadSafeReference<FeedCategory>,
         realmConfiguration: Realm.Configuration = ReaderContentLoader.feedEntryRealmConfiguration
     ) async throws -> UUID? {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+        try await waitForReferenceResolution(in: realm)
         guard let category = realm.resolve(category) else { return nil }
-        let feed = Feed()
-        feed.categoryID = category.id
-        feed.meaningfulContentMinLength = 0
-//        await realm.asyncRefresh()
-        try await realm.asyncWritePreservingOwnership {
-            realm.add(feed, update: .modified)
-            feed.refreshChangeMetadata(explicitlyModified: true)
+        return try await realm.asyncWritePreservingOwnership {
+            guard !category.isInvalidated, !category.isDeleted else { return nil }
+            return try createFeed(in: realm, categoryID: category.id, at: Date())
         }
+    }
+
+    /// Realm forbids resolving a ThreadSafeReference in a write. If a
+    /// suspended writer owns the cached handle, queue behind it before
+    /// resolving once, then recheck the resolved row in the actual write.
+    @RealmBackgroundActor
+    private func waitForReferenceResolution(in realm: Realm) async throws {
+        while realm.isInWriteTransaction {
+            try Task.checkCancellation()
+            try await realm.asyncWritePreservingOwnership {}
+        }
+    }
+
+    @RealmBackgroundActor
+    public func addRSSFeed(
+        rssURL: URL,
+        title: String?,
+        toCategory category: ThreadSafeReference<FeedCategory>?,
+        realmConfiguration: Realm.Configuration
+    ) async throws -> (feedID: UUID, categoryID: UUID) {
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+        let selectedCategory: FeedCategory?
+        if let category {
+            try await waitForReferenceResolution(in: realm)
+            guard let resolved = realm.resolve(category) else {
+                throw LibraryFeedCreationError.categoryUnavailable
+            }
+            selectedCategory = resolved
+        } else {
+            selectedCategory = nil
+        }
+        return try await realm.asyncWritePreservingOwnership {
+            let timestamp = Date()
+            let categoryID: UUID
+            if let existing = selectedCategory {
+                guard !existing.isInvalidated, !existing.isDeleted else {
+                    throw LibraryFeedCreationError.categoryUnavailable
+                }
+                categoryID = existing.id
+            } else {
+                categoryID = try createCategory(
+                    in: realm, addToLibrary: true, title: "My Library", at: timestamp
+                ).id
+            }
+            let feedID = try createFeed(
+                in: realm, categoryID: categoryID, rssURL: rssURL, title: title, at: timestamp
+            )
+            return (feedID, categoryID)
+        }
+    }
+
+    @RealmBackgroundActor
+    private func createFeed(
+        in realm: Realm,
+        categoryID: UUID,
+        rssURL: URL? = nil,
+        title: String? = nil,
+        at timestamp: Date
+    ) throws -> UUID {
+        let feed = Feed()
+        feed.categoryID = categoryID
+        feed.meaningfulContentMinLength = 0
+        if let rssURL { feed.rssUrl = rssURL }
+        if let title { feed.title = title }
+        realm.add(feed, update: .modified)
+        try feed.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
         return feed.id
     }
-    
+
     @RealmBackgroundActor
     public func getOrCreateAppFeed(
         rssURL: URL,
@@ -821,11 +908,11 @@ public class LibraryDataManager: NSObject {
                     feed.rssContainsFullContent = rssContainsFullContent
                     if let title { feed.title = title }
                     if let iconURL { feed.iconUrl = iconURL }
-                    feed.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try feed.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
                 for duplicate in existingAppFeeds.dropFirst() {
                     duplicate.isDeleted = true
-                    duplicate.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try duplicate.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             } else {
                 feed = Feed()
@@ -837,7 +924,7 @@ public class LibraryDataManager: NSObject {
                 feed.isReaderModeByDefault = isReaderModeByDefault
                 feed.rssContainsFullContent = rssContainsFullContent
                 realm.add(feed, update: .modified)
-                feed.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try feed.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
             return feed.id
         }
@@ -854,6 +941,7 @@ public class LibraryDataManager: NSObject {
         realmConfiguration: Realm.Configuration = ReaderContentLoader.feedEntryRealmConfiguration
     ) async throws -> UUID? {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+        try await waitForReferenceResolution(in: realm)
         guard let category = realm.resolve(category), let feed = realm.resolve(feed) else { return nil }
         return try await realm.asyncWritePreservingOwnership {
             guard !category.isInvalidated, !category.isDeleted, !feed.isInvalidated, !feed.isDeleted else { return nil }
@@ -878,33 +966,14 @@ public class LibraryDataManager: NSObject {
     ) async throws -> UUID {
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
         let script = UserScript()
-        let scriptID = script.id
         script.title = ""
-        if addToLibrary {
-//            await realm.asyncRefresh()
-            try await realm.asyncWritePreservingOwnership {
-                realm.add(script, update: .modified)
-                script.refreshChangeMetadata(explicitlyModified: true)
-            }
-            let configuration = try await LibraryConfiguration.getConsolidatedOrCreate(
-                realmConfiguration: realmConfiguration
-            )
-            let configurationID = configuration.id
-//            await realm.asyncRefresh()
-            try await realm.asyncWritePreservingOwnership {
-                guard let currentConfiguration = realm.object(
-                    ofType: LibraryConfiguration.self,
-                    forPrimaryKey: configurationID
-                ), !currentConfiguration.isDeleted,
-                   let currentScript = realm.object(
-                    ofType: UserScript.self,
-                    forPrimaryKey: scriptID
-                ), !currentScript.isDeleted,
-                   !currentConfiguration.userScriptIDs.contains(scriptID) else {
-                    return
-                }
-                currentConfiguration.userScriptIDs.append(scriptID)
-                currentConfiguration.refreshChangeMetadata(explicitlyModified: true)
+        let scriptID = script.id
+        try await realm.asyncWritePreservingOwnership {
+            let timestamp = Date()
+            realm.add(script, update: .modified)
+            try script.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            if addToLibrary {
+                _ = try LibraryConfiguration.consolidateOrCreate(in: realm, newScriptID: scriptID, at: timestamp)
             }
         }
         return scriptID
@@ -1031,7 +1100,7 @@ public class LibraryDataManager: NSObject {
                         continue
                     }
                     category.isDeleted = true
-                    category.refreshChangeMetadata(
+                    try category.refreshChangeMetadataThrowing(
                         explicitlyModified: true,
                         at: timestamp
                     )
@@ -1060,7 +1129,7 @@ public class LibraryDataManager: NSObject {
                         continue
                     }
                     feed.isDeleted = true
-                    feed.refreshChangeMetadata(
+                    try feed.refreshChangeMetadataThrowing(
                         explicitlyModified: true,
                         at: timestamp
                     )
@@ -1089,7 +1158,7 @@ public class LibraryDataManager: NSObject {
                         continue
                     }
                     directory.isDeleted = true
-                    directory.refreshChangeMetadata(
+                    try directory.refreshChangeMetadataThrowing(
                         explicitlyModified: true,
                         at: timestamp
                     )
@@ -1204,7 +1273,7 @@ public class LibraryDataManager: NSObject {
                 configuration.userScriptIDs.removeAll()
                 configuration.userScriptIDs.append(objectsIn: finalScriptIDs)
             }
-            configuration.refreshChangeMetadata(explicitlyModified: true)
+            try configuration.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 
@@ -1213,17 +1282,17 @@ public class LibraryDataManager: NSObject {
         let realmConfiguration = LibraryDataManager.realmConfiguration
         try Task.checkCancellation()
         try await importOPML(fileURL: download.localDestination, fromDownload: download, realmConfiguration: realmConfiguration)
-        await { @MainActor in
-            download.finishedLoadingDuringCurrentLaunchAt = Date()
-        }()
-        let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
-        if let realm = libraryConfiguration.realm {
-//            await realm.asyncRefresh()
-            try await realm.asyncWritePreservingOwnership {
-                libraryConfiguration.opmlLastImportedAt = Date()
-                libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
-            }
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
+        let importedAt = try await realm.asyncWritePreservingOwnership {
+            let timestamp = Date()
+            let configuration = try LibraryConfiguration.consolidateOrCreate(in: realm, at: timestamp)
+            configuration.opmlLastImportedAt = timestamp
+            try configuration.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            return timestamp
         }
+        await { @MainActor in
+            download.finishedLoadingDuringCurrentLaunchAt = importedAt
+        }()
     }
 
 
@@ -1277,7 +1346,7 @@ public class LibraryDataManager: NSObject {
                         created.title = title
                     }
                     realm.add(created)
-                    created.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                    try created.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                     selectedCategory = created
                 }
             }
@@ -1294,7 +1363,7 @@ public class LibraryDataManager: NSObject {
                                          categoryID: selectedCategory.id, directoryID: directory?.id,
                                          ordinal: ordinal)
                 realm.add(created)
-                created.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+                try created.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 return (selectedCategory, directory, created)
             }
             guard category != nil else { return (selectedCategory, nil, nil) }
@@ -1311,7 +1380,7 @@ public class LibraryDataManager: NSObject {
                                      categoryID: selectedCategory.id, parentDirectoryID: directory?.id,
                                      ordinal: ordinal, downloadURL: nil)
             realm.add(created)
-            created.refreshChangeMetadata(explicitlyModified: true, at: timestamp)
+            try created.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             return (selectedCategory, created, nil)
         }
     }
@@ -1408,7 +1477,7 @@ public class LibraryDataManager: NSObject {
                     try await realm.asyncWritePreservingOwnership {
                         try Self.applyAttributes(opml: opml, opmlEntry: opmlEntry, feed: feed, categoryID: categoryID, directoryID: directoryID, ordinal: ordinal)
                         realm.add(feed, update: .modified)
-                        feed.refreshChangeMetadata(explicitlyModified: true)
+                        try feed.refreshChangeMetadataThrowing(explicitlyModified: true)
                     }
                     importedFeeds.append(feed)
                 }
@@ -1441,7 +1510,7 @@ public class LibraryDataManager: NSObject {
 //                        await realm.asyncRefresh()
                         try await realm.asyncWritePreservingOwnership {
                             realm.add(category, update: .modified)
-                            category.refreshChangeMetadata(explicitlyModified: true)
+                            try category.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                         importedCategories.append(category)
                     }
@@ -1497,7 +1566,7 @@ public class LibraryDataManager: NSObject {
                         )
                         try await realm.asyncWritePreservingOwnership {
                             realm.add(directory, update: .modified)
-                            directory.refreshChangeMetadata(explicitlyModified: true)
+                            try directory.refreshChangeMetadataThrowing(explicitlyModified: true)
                         }
                         importedDirectories.append(directory)
                     }
@@ -1551,7 +1620,7 @@ public class LibraryDataManager: NSObject {
     static func applyScriptDomains(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) throws {
         guard let realm = script.realm else { return }
         let domains = try Self.decodedScriptDomains(from: opmlEntry)
-//        script.allowedDomains.removeAll()
+        let timestamp = Date()
         func removeAllowedDomainID(_ domainID: UUID) {
             while let index = script.allowedDomainIDs.firstIndex(of: domainID) {
                 script.allowedDomainIDs.remove(at: index)
@@ -1571,13 +1640,13 @@ public class LibraryDataManager: NSObject {
             if !domains.contains(existingDomain.domain) {
                 if !existingDomain.isDeleted {
                     existingDomain.isDeleted = true
-                    existingDomain.refreshChangeMetadata(explicitlyModified: true)
+                    try existingDomain.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
                 removeAllowedDomainID(existingDomainID)
                 didChangeScript = true
             } else if existingDomain.isDeleted {
                 existingDomain.isDeleted = false
-                existingDomain.refreshChangeMetadata(explicitlyModified: true)
+                try existingDomain.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
         let existingDomains = script.getAllowedDomains()?.map { $0.domain } ?? []
@@ -1586,15 +1655,14 @@ public class LibraryDataManager: NSObject {
                 let newDomain = UserScriptAllowedDomain()
                 newDomain.domain = domain
                 realm.add(newDomain, update: .modified)
-                newDomain.refreshChangeMetadata(explicitlyModified: true)
+                try newDomain.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 script.allowedDomainIDs.append(newDomain.id)
                 didChangeScript = true
             }
         }
         if didChangeScript {
-            script.refreshChangeMetadata(explicitlyModified: true)
+            try script.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
         }
-        // TODO: Clean up orphan domain objects that appear due to some bug...
     }
     
     static func hasChanges(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) -> Bool {
@@ -1688,7 +1756,7 @@ public class LibraryDataManager: NSObject {
             didChange = true
         }
         if didChange {
-            script.refreshChangeMetadata(explicitlyModified: true)
+            try script.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
     
@@ -1764,7 +1832,7 @@ public class LibraryDataManager: NSObject {
         }
         
         if didChange {
-            category.refreshChangeMetadata(explicitlyModified: true)
+            try category.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 
@@ -1890,7 +1958,7 @@ public class LibraryDataManager: NSObject {
         }
 
         if didChange {
-            directory.refreshChangeMetadata(explicitlyModified: true)
+            try directory.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
     
@@ -2056,7 +2124,7 @@ public class LibraryDataManager: NSObject {
         }
         
         if didChange {
-            feed.refreshChangeMetadata(explicitlyModified: true)
+            try feed.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
     

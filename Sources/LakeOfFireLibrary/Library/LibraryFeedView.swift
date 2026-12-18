@@ -201,11 +201,13 @@ private final class LibraryFeedMetadataAdmission: @unchecked Sendable {
         return isCurrent(request, field: field)
     }
 
-    func withAdmission(_ request: LibraryFeedMetadataRequest, field: LibraryFeedEditorField, apply: () -> Void) {
+    func withAdmission(
+        _ request: LibraryFeedMetadataRequest, field: LibraryFeedEditorField, apply: () throws -> Void
+    ) rethrows {
         lock.lock()
         defer { lock.unlock() }
         guard isCurrent(request, field: field) else { return }
-        apply()
+        try apply()
     }
 
     private func isCurrent(_ request: LibraryFeedMetadataRequest, field: LibraryFeedEditorField) -> Bool {
@@ -300,24 +302,24 @@ private struct LibraryFeedFieldCommand: Sendable {
                 // remains pending; automatic metadata is a disposable attempt.
                 return metadataRequest == nil ? .retryWhenEditable : .settled
             }
-            let applyChange = {
+            let applyChange = { () throws -> Void in
                 guard writeOrdering.admits(recordID: feedID, field: field.rawValue, sequence: sequence) else { return }
                 let previousRSSURL = feed.rssUrl
                 guard apply(feed) else { return }
                 if feed.rssUrl != previousRSSURL {
                     feed.retireFetchMetadata()
                 }
-                feed.refreshChangeMetadata(explicitlyModified: true)
+                try feed.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
             if let metadataRequest, let metadataAdmission {
-                writeOrdering.humanInputAdmission.withMetadataAdmission(
+                try writeOrdering.humanInputAdmission.withMetadataAdmission(
                     recordID: feedID, field: field.rawValue, sourceField: LibraryFeedEditorField.url.rawValue,
                     expected: metadataRequest.sharedIntents
                 ) {
-                    metadataAdmission.withAdmission(metadataRequest, field: field, apply: applyChange)
+                    try metadataAdmission.withAdmission(metadataRequest, field: field, apply: applyChange)
                 }
             } else {
-                writeOrdering.humanInputAdmission.withAdmission(
+                try writeOrdering.humanInputAdmission.withAdmission(
                     recordID: feedID, field: field.rawValue, sequence: sequence, apply: applyChange
                 )
             }
@@ -747,14 +749,17 @@ class LibraryFeedFormSectionsViewModel: ObservableObject {
                     await performRefresh()
                     return
                 }
-                async let feedRefresh: Void = refreshFeed(expectedRSSURL: expectedRSSURL)
-                async let iconRefresh: Void = refreshIcon(
-                    expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration
+                await Self.refreshMetadata(
+                    fetchFeed: { try await self.refreshFeed(expectedRSSURL: expectedRSSURL) },
+                    fetchIcon: {
+                        await self.refreshIcon(expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration)
+                    },
+                    fetchOpenGraph: {
+                        await self.refreshFromOpenGraph(
+                            expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration
+                        )
+                    }
                 )
-                async let metadataRefresh: Void = refreshFromOpenGraph(
-                    expectedRSSURL: expectedRSSURL, expectedGeneration: expectedGeneration
-                )
-                _ = await (feedRefresh, iconRefresh, metadataRefresh)
             } catch is CancellationError {
                 return
             } catch {
@@ -765,9 +770,27 @@ class LibraryFeedFormSectionsViewModel: ObservableObject {
         }
     }
 
-    private func refreshFeed(expectedRSSURL: URL) async {
+    static func refreshMetadata(
+        fetchFeed: @escaping @MainActor @Sendable () async throws -> Void,
+        fetchIcon: @escaping @MainActor @Sendable () async -> Void,
+        fetchOpenGraph: @escaping @MainActor @Sendable () async -> Void
+    ) async {
+        async let feedRefresh: Void = fetchFeed()
+        async let iconRefresh: Void = fetchIcon()
+        async let openGraphRefresh: Void = fetchOpenGraph()
+        do {
+            try await feedRefresh
+        } catch is CancellationError {
+            // The sibling lookups also observe the captured metadata request.
+        } catch {
+            print("Failed to refresh feed entries:", error)
+        }
+        _ = await (iconRefresh, openGraphRefresh)
+    }
+
+    private func refreshFeed(expectedRSSURL: URL) async throws {
         guard currentRSSURL == expectedRSSURL, let physicalOwner else { return }
-        try? await feed.fetch(
+        try await feed.fetch(
             realmConfiguration: realmConfiguration,
             storageAdmission: physicalOwner.storageAdmission
         )

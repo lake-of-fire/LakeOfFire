@@ -16,6 +16,24 @@ import OpenGraph
 import RealmSwiftGaps
 import SwiftUtilities
 
+@MainActor
+@discardableResult
+func libraryWriteTask(
+    _ failureMessage: String,
+    operation: @escaping @MainActor () async throws -> Void
+) -> Task<Void, Error> {
+    Task {
+        do {
+            try await operation()
+        } catch {
+            if !(error is CancellationError) {
+                print("\(failureMessage): \(error)")
+            }
+            throw error
+        }
+    }
+}
+
 // SwiftUI state belongs to the originating storage and record, including when two
 // Realms contain the same UUIDs.
 // Synchronous form publication must be visible to background writers before
@@ -36,16 +54,16 @@ final class LibraryEditorHumanInputAdmission: @unchecked Sendable {
         return newest[recordID] ?? [:]
     }
 
-    func withAdmission(recordID: UUID, field: Int, sequence: UInt64, apply: () -> Void) {
+    func withAdmission(recordID: UUID, field: Int, sequence: UInt64, apply: () throws -> Void) rethrows {
         lock.lock()
         defer { lock.unlock() }
         guard newest[recordID]?[field] == sequence else { return }
-        apply()
+        try apply()
     }
 
     func withMetadataAdmission(
-        recordID: UUID, field: Int, sourceField: Int, expected: [Int: UInt64], apply: () -> Void
-    ) {
+        recordID: UUID, field: Int, sourceField: Int, expected: [Int: UInt64], apply: () throws -> Void
+    ) rethrows {
         lock.lock()
         defer { lock.unlock() }
         // Human input owns its target field for this participating editor /
@@ -53,7 +71,7 @@ final class LibraryEditorHumanInputAdmission: @unchecked Sendable {
         // A later metadata BEGIN must not overtake an already pending command.
         guard newest[recordID]?[field] == nil, expected[field] == nil,
               newest[recordID]?[sourceField] == expected[sourceField] else { return }
-        apply()
+        try apply()
     }
 }
 
@@ -178,7 +196,7 @@ struct UserScriptAllowedDomainEditor {
                   let domain = realm.object(ofType: UserScriptAllowedDomain.self, forPrimaryKey: domainID),
                   !domain.isDeleted, domain.domain != text else { return }
             domain.domain = text
-            domain.refreshChangeMetadata(explicitlyModified: true)
+            try domain.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
     }
 }
@@ -202,7 +220,7 @@ struct UserScriptAllowedDomainCell: View {
             .onChange(of: domainText, debounceTime: 0.3) { text in
                 guard hasLoadedDomain else { return }
                 let editor = editor
-                Task { @RealmBackgroundActor in
+                libraryWriteTask("Failed to update script domain") {
                     try await editor.write(text)
                 }
             }

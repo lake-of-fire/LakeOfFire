@@ -37,17 +37,18 @@ public extension LibraryDataManager {
                   let libraryConfiguration = realm.object(
                     ofType: LibraryConfiguration.self, forPrimaryKey: configurationID
                   ), !libraryConfiguration.isDeleted else { return }
+            let timestamp = Date()
             if let idx = libraryConfiguration.categoryIDs.firstIndex(of: category.id) {
                 libraryConfiguration.categoryIDs.remove(at: idx)
-                libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
+                try libraryConfiguration.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
             
             if category.isArchived && !LibraryConfiguration.opmlURLs.map({ $0 }).contains(category.opmlURL) {
                 category.isDeleted = true
-                category.refreshChangeMetadata(explicitlyModified: true)
+                try category.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             } else if !category.isArchived {
                 category.isArchived = true
-                category.refreshChangeMetadata(explicitlyModified: true)
+                try category.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
     }
@@ -79,14 +80,15 @@ public extension LibraryDataManager {
                   let libraryConfiguration = realm.object(
                     ofType: LibraryConfiguration.self, forPrimaryKey: configurationID
                   ), !libraryConfiguration.isDeleted else { return }
+            let timestamp = Date()
             if category.isArchived || category.isDeleted {
                 category.isArchived = false
                 category.isDeleted = false
-                category.refreshChangeMetadata(explicitlyModified: true)
+                try category.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
             if !libraryConfiguration.categoryIDs.contains(category.id) {
                 libraryConfiguration.categoryIDs.append(category.id)
-                libraryConfiguration.refreshChangeMetadata(explicitlyModified: true)
+                try libraryConfiguration.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
     }
