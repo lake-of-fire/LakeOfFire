@@ -1626,7 +1626,7 @@ fileprivate func getRssData(
 fileprivate func resolveRSSItemURL(
     _ reference: String?, documentURL: URL, allowLegacyEscaping: Bool = false
 ) -> URL? {
-    guard let reference, !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    guard let reference = reference?.trimmingCharacters(in: .whitespacesAndNewlines), !reference.isEmpty else { return nil }
     // Resolve the original reference first so signed queries, existing escapes
     // and fragments survive. The channel's website is not the feed document base.
     if let url = URL(string: reference, relativeTo: documentURL) { return url.absoluteURL }
@@ -1657,6 +1657,42 @@ private func isUsableFeedArticleURL(_ url: URL) -> Bool {
 }
 
 fileprivate let entryImageExtensions = ["jpg", "jpeg", "png", "webp", "gif"]
+
+private func rssImageURL(for item: RSSFeedItem, documentURL: URL) -> URL? {
+    func webURL(_ reference: String?) -> URL? {
+        guard let url = resolveRSSItemURL(reference, documentURL: documentURL),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
+    var legacyEnclosure: URL?
+    if let enclosure = item.enclosure?.attributes, enclosure.type?.lowercased().hasPrefix("image/") == true {
+        if let url = webURL(enclosure.url) { return url }
+        if let url = resolveRSSItemURL(enclosure.url, documentURL: documentURL),
+           url.scheme?.lowercased() == "ftp", url.host?.isEmpty == false {
+            legacyEnclosure = url
+        }
+    }
+    let contents = item.media?.mediaContents ?? []
+    for content in contents {
+        guard let attributes = content.attributes, let url = webURL(attributes.url) else { continue }
+        if attributes.type?.lowercased().hasPrefix("image/") == true
+            || attributes.medium?.lowercased() == "image"
+            || entryImageExtensions.contains(url.pathExtension.lowercased()) {
+            return url
+        }
+    }
+    for thumbnail in item.media?.mediaThumbnails ?? [] {
+        if let url = webURL(thumbnail.attributes?.url) { return url }
+    }
+    for content in contents {
+        for thumbnail in content.mediaThumbnails ?? [] {
+            if let url = webURL(thumbnail.attributes?.url) { return url }
+        }
+    }
+    return legacyEnclosure
+}
 
 /// Fences asynchronous feed refreshes against an A -> B -> A URL edit. URL
 /// equality alone cannot distinguish the first A request from the later one.
@@ -1782,26 +1818,12 @@ public extension Feed {
             let feedEntries: [FeedEntry] = rssItems.reversed().compactMap { item -> FeedEntry? in
                 guard let url = resolveRSSItemURL(item.link, documentURL: documentURL, allowLegacyEscaping: true),
                       isUsableFeedArticleURL(url) else { return nil }
-                var imageUrl: URL? = nil
-                if let enclosureAttribs = item.enclosure?.attributes, enclosureAttribs.type?.hasPrefix("image/") ?? false {
-                    if let imageUrlRaw = enclosureAttribs.url {
-                        imageUrl = resolveRSSItemURL(imageUrlRaw, documentURL: documentURL)
-                    }
-//                } else if let rawImageURL = item.media?.contents?
-//                    .lazy.compactMap({ $0.attributes?.url })
-//                    .first(where: { entryImageExtensions.contains(($0 as NSString).pathExtension.lowercased()) })
-                } else if let mediaImageURL = item.media?.mediaContents?
-                    .lazy.compactMap({ $0.attributes?.url })
-                    .compactMap({ resolveRSSItemURL($0, documentURL: documentURL) })
-                    .first(where: { entryImageExtensions.contains($0.pathExtension.lowercased()) })
-                {
-                    imageUrl = mediaImageURL
-                }
+                let imageUrl = rssImageURL(for: item, documentURL: documentURL)
                 let content = item.content?.contentEncoded ?? item.description
-                let rawSubtitleHref = item.media?.mediaSubTitle?.attributes?.href?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let audioSubtitlesURL = resolveRSSItemURL(rawSubtitleHref, documentURL: documentURL, allowLegacyEscaping: true)
-                
+                let audioSubtitlesURL = resolveRSSItemURL(
+                    item.media?.mediaSubTitle?.attributes?.href, documentURL: documentURL, allowLegacyEscaping: true
+                )
+
                 var title = item.title
                 do {
                     if let feedItemTitle = item.title?.unescapeHTML(), feedItemTitle.contains("<") {
@@ -1832,15 +1854,9 @@ public extension Feed {
             let batch = FeedEntryRefreshBatch(entries: feedEntries, feedID: feedID,
                                               deleteOrphans: deleteOrphans && isComplete, in: realm)
             await realm.asyncRefresh()
-            let payloads = try await realm.asyncWritePreservingOwnership {
-                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
-                let allowsPruning = try retireFeedFetchValidators(in: realm, feedID: feedID)
-                let payloads = try batch.persist(
-                    in: realm, containsFullContent: containsFullContent, allowsPruning: allowsPruning
-                )
-                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
-                return payloads
-            }
+            let payloads = try await batch.persistRSS(
+                in: realm, owner: owner, containsFullContent: containsFullContent
+            )
             for payload in payloads {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
                 try await syncRelatedReaderContent(with: payload, sourceRealm: realm, owner: owner)
@@ -2296,6 +2312,9 @@ struct FeedCollectionRefreshBatch {
     }
 }
 
+@RealmBackgroundActor
+var rssFeedPersistBatchGateForTesting: (@RealmBackgroundActor (Realm, Int) throws -> Void)?
+
 struct FeedEntryRefreshBatch {
     private let feedID: UUID
     private struct Incoming {
@@ -2364,11 +2383,91 @@ struct FeedEntryRefreshBatch {
         }
     }
 
+    @RealmBackgroundActor
+    fileprivate func persistRSS(
+        in realm: Realm, owner: FeedFetchOwner, containsFullContent: Bool
+    ) async throws -> [FeedEntryPayload] {
+        let limit = 128
+        if incoming.count + orphanCandidates.count <= limit {
+            return try await realm.asyncWritePreservingOwnership {
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+                let allowsPruning = try retireFeedFetchValidators(in: realm, feedID: feedID)
+                let result = try persist(in: realm, containsFullContent: containsFullContent, allowsPruning: allowsPruning)
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+                return result
+            }
+        }
+
+        // Keep the original row snapshots across all writer waits. Collapse
+        // duplicates first so an earlier chunk cannot shadow a later revision.
+        var unique = [Incoming]()
+        var indices = [String: Int]()
+        for item in incoming {
+            try Task.checkCancellation()
+            if let index = indices[item.key] {
+                guard item.entry.matchesFeedIdentity(unique[index].entry) else {
+                    throw ReaderContentIdentityError.conflictingURL
+                }
+                unique[index] = item
+            } else {
+                indices[item.key] = unique.count
+                unique.append(item)
+            }
+        }
+        var payloads = [FeedEntryPayload]()
+        // Even an empty feed must retire validators before touching orphans.
+        for start in stride(from: 0, to: max(1, unique.count), by: limit) {
+            let end = min(start + limit, unique.count)
+            let chunk = unique[start..<end]
+            let result = try await realm.asyncWritePreservingOwnership {
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+                if start == 0 { _ = try retireFeedFetchValidators(in: realm, feedID: feedID) }
+                let result = try persistEntries(chunk, in: realm, containsFullContent: containsFullContent)
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+                return result
+            }
+            payloads.append(contentsOf: result)
+            if end < unique.count {
+                try rssFeedPersistBatchGateForTesting?(realm, end)
+                await Task.yield()
+            }
+        }
+
+        // Only a complete body reaches pruning. Respect intervening edits
+        // to both the feed preference and each candidate row.
+        var orphans = orphanCandidates
+        removeRetainedKeys(from: &orphans)
+        let remaining = Array(orphans)
+        let timestamp = Date()
+        for start in stride(from: 0, to: remaining.count, by: limit) {
+            let chunk = remaining[start..<min(start + limit, remaining.count)]
+            try await realm.asyncWritePreservingOwnership {
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+                guard realm.object(ofType: Feed.self, forPrimaryKey: feedID)?.deleteOrphans == true else { return }
+                try Self.pruneOrphans(chunk, for: feedID, in: realm, at: timestamp)
+                try checkFeedRefreshIsCurrent(in: realm, owner: owner)
+            }
+            await Task.yield()
+        }
+        return payloads
+    }
+
     func persist(
         in realm: Realm, containsFullContent: Bool, allowsPruning: Bool = true
     ) throws -> [FeedEntryPayload] {
+        let payloads = try persistEntries(incoming[...], in: realm, containsFullContent: containsFullContent)
+        if allowsPruning && !orphanCandidates.isEmpty {
+            var orphans = orphanCandidates
+            removeRetainedKeys(from: &orphans)
+            try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        }
+        return payloads
+    }
+
+    private func persistEntries(
+        _ incoming: ArraySlice<Incoming>, in realm: Realm, containsFullContent: Bool
+    ) throws -> [FeedEntryPayload] {
         precondition(realm.isInWriteTransaction)
-        var orphans = orphanCandidates
         var resolved = [FeedEntry]()
         var indices = [String: Int]()
         var existing = [String: FeedEntry]()
@@ -2398,10 +2497,6 @@ struct FeedEntryRefreshBatch {
                 indices[entry.compoundKey] = resolved.count
                 resolved.append(entry)
             }
-        }
-        if allowsPruning && !orphans.isEmpty {
-            removeRetainedKeys(from: &orphans)
-            try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
         }
         let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
         let changes = filterEntriesToPersist(entries: resolved, existingEntriesDict: existing)
