@@ -1881,7 +1881,7 @@ public extension Feed {
                 // Use resolved keys, including skipped rows whose newer state
                 // survived the writer wait.
                 if deleteOrphans {
-                    for entry in entries { orphanCandidates.removeValue(forKey: entry.compoundKey) }
+                    batch.removeRetainedKeys(from: &orphanCandidates)
                 }
                 didCommitAnyBatch = true
                 if end < snapshots.count {
@@ -2445,27 +2445,52 @@ struct FeedCollectionRefreshBatch {
 
 struct FeedEntryRefreshBatch {
     private let feedID: UUID
-    private let incoming: [(entry: FeedEntry, key: String, legacy: String)]
+    private struct Incoming {
+        let entry: FeedEntry
+        let key: String
+        let legacy: String
+        let original: (key: String, version: FeedRefreshRowVersion)?
+    }
+
+    private let incoming: [Incoming]
     private let orphanCandidates: [String: FeedRefreshRowVersion]
-    private let incomingVersions: [String: FeedRefreshRowVersion]
 
     init(entries: [FeedEntry], feedID: UUID, deleteOrphans: Bool, in realm: Realm) {
         self.feedID = feedID
-        incoming = entries.map { entry in
+        let parsed = entries.map { entry in
             precondition(entry.realm == nil && entry.feedID == feedID)
             let body = entry.url.canUseHTMLForReaderContentKey ? entry.html : nil
             // Both helpers always return a key for a non-optional URL.
-            return (entry, makeReaderContentCompoundKey(url: entry.url, html: body)!,
-                    legacyReaderContentCompoundKey(url: entry.url, html: body)!)
+            let key = makeReaderContentCompoundKey(url: entry.url, html: body)!
+            let legacy = legacyReaderContentCompoundKey(url: entry.url, html: body)!
+            return (entry: entry, key: key, legacy: legacy, scoped: FeedEntry.scopedRefreshKey(key, feedID: feedID))
         }
         orphanCandidates = deleteOrphans ? Self.orphanCandidates(for: feedID, in: realm) : [:]
-        let candidateKeys = Array(Set(incoming.flatMap {
-            [$0.key, $0.legacy, FeedEntry.scopedRefreshKey($0.key, feedID: feedID)]
-        }))
-        incomingVersions = candidateKeys.isEmpty ? [:] : Dictionary(uniqueKeysWithValues:
+        let candidateKeys = Array(Set(parsed.flatMap { [$0.key, $0.legacy, $0.scoped] }))
+        let rows: [String: FeedEntry] = candidateKeys.isEmpty ? [:] : Dictionary(uniqueKeysWithValues:
             realm.objects(FeedEntry.self)
                 .where { $0.feedID == feedID && $0.compoundKey.in(candidateKeys) }
-                .map { ($0.compoundKey, FeedRefreshRowVersion($0, url: $0.url)) })
+                .map { ($0.compoundKey, $0) })
+        incoming = parsed.map { item in
+            // Match the writer's precedence. A legacy hash alone is not proof
+            // that a row belongs to this URL or HTML body.
+            let prior = rows[item.scoped] ?? rows[item.key] ?? rows[item.legacy].flatMap {
+                item.entry.matchesFeedIdentity($0) ? $0 : nil
+            }
+            return Incoming(entry: item.entry, key: item.key, legacy: item.legacy,
+                            original: prior.map { ($0.compoundKey, FeedRefreshRowVersion($0, url: $0.url)) })
+        }
+    }
+
+    fileprivate func removeRetainedKeys(from candidates: inout [String: FeedRefreshRowVersion]) {
+        for item in incoming {
+            // A colliding legacy hash cannot authorize deleting its occupant.
+            candidates.removeValue(forKey: item.legacy)
+            // A committed entry may already be invalidated after a batch
+            // write suspends. Only use keys captured before the write.
+            candidates.removeValue(forKey: item.key)
+            if let original = item.original { candidates.removeValue(forKey: original.key) }
+        }
     }
 
     static func orphanCandidates(for feedID: UUID, in realm: Realm) -> [String: FeedRefreshRowVersion] {
@@ -2494,26 +2519,22 @@ struct FeedEntryRefreshBatch {
         var resolved = [FeedEntry]()
         var indices = [String: Int]()
         var existing = [String: FeedEntry]()
-        for (entry, key, legacy) in incoming {
+        for item in incoming {
             try Task.checkCancellation()
-            // A colliding legacy key, even when unverified, cannot authorize
-            // retiring the occupant from a refresh of this URL.
-            orphans.removeValue(forKey: legacy)
-            let incumbent = try entry.resolveRefreshIdentity(in: realm, key: key, legacyKey: legacy)
-            orphans.removeValue(forKey: entry.compoundKey)
+            let entry = item.entry
+            let incumbent = try entry.resolveRefreshIdentity(in: realm, key: item.key, legacyKey: item.legacy)
+            if let original = item.original {
+                // A deletion or competing membership can change which key
+                // resolves. Never recreate the old row through another alias.
+                guard entry.compoundKey == original.key, let incumbent,
+                      original.version == FeedRefreshRowVersion(incumbent, url: incumbent.url) else { continue }
+            } else if let incumbent {
+                // Only accept a newly arrived compatible, unedited legacy cache row.
+                guard entry.compoundKey == item.legacy, incumbent.explicitlyModifiedAt == nil else { continue }
+            }
             if let incumbent {
-                if let original = incomingVersions[entry.compoundKey] {
-                    guard original == FeedRefreshRowVersion(incumbent, url: incumbent.url) else { continue }
-                } else {
-                    // A legacy cache row can have just arrived from a
-                    // concurrent import. Keep that key only after proving
-                    // identity and that it carries no explicit edits.
-                    guard entry.compoundKey == legacy, incumbent.explicitlyModifiedAt == nil else { continue }
-                }
                 entry.preserveReaderState(from: incumbent)
                 existing[entry.compoundKey] = incumbent
-            } else if incomingVersions[entry.compoundKey] != nil {
-                continue
             }
             if let index = indices[entry.compoundKey] {
                 guard entry.matchesFeedIdentity(resolved[index]) else {
@@ -2525,11 +2546,12 @@ struct FeedEntryRefreshBatch {
                 resolved.append(entry)
             }
         }
-        if allowsPruning {
+        if allowsPruning && !orphans.isEmpty {
+            removeRetainedKeys(from: &orphans)
             try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
         }
         let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
-        let changes = filterEntriesToPersist(realm: realm, entries: resolved, existingEntriesDict: existing)
+        let changes = filterEntriesToPersist(entries: resolved, existingEntriesDict: existing)
         realm.add(changes, update: .modified)
         // A prior attempt may have committed this body but failed to mirror it.
         return try resolved.map { entry in
@@ -2581,6 +2603,8 @@ private extension FeedEntry {
         if content == nil { content = incumbent.content }
         retainedLegacyReaderModeOfferHidden = incumbent.retainedLegacyReaderModeOfferHidden
         isTitlePrefixOfContent = incumbent.isTitlePrefixOfContent
+        isPhysicalMedia = incumbent.isPhysicalMedia
+        autoOpenMediaPlayer = incumbent.autoOpenMediaPlayer
         primaryMediaIdentity = incumbent.primaryMediaIdentity
         primaryMediaSourceURL = incumbent.primaryMediaSourceURL
         primaryMediaKindRawValue = incumbent.primaryMediaKindRawValue
@@ -2598,54 +2622,22 @@ private extension FeedEntry {
     }
 }
 
-private func filterEntriesToPersist(realm: Realm, entries: [FeedEntry],
-                                    existingEntriesDict: [String: FeedEntry]) -> [FeedEntry] {
-    var differentEntries: [FeedEntry] = []
-    for entry in entries {
-        if let existingEntry = existingEntriesDict[entry.compoundKey] {
-            let schema = entry.objectSchema
-            for property in schema.properties where property.name != "createdAt" && property.name != "modifiedAt" {
-                let propertyName = property.name
-                if property.type == .object, let objectType = property.objectClassName {
-                    let primaryKey = realm.schema[objectType]?.primaryKeyProperty?.name ?? ""
-                    if let entryValue = entry[propertyName] as? Object,
-                       let existingValue = existingEntry[propertyName] as? Object {
-                        if entryValue[primaryKey] as? String != existingValue[primaryKey] as? String {
-                            differentEntries.append(entry)
-                            break
-                        }
-                    }
-                } else if property.isArray {
-                    switch property.type {
-                    case .string:
-                        if let entryList = entry[propertyName] as? List<String>,
-                           let existingList = existingEntry[propertyName] as? List<String>,
-                           entryList != existingList {
-                            differentEntries.append(entry)
-                            break
-                        }
-                        if let entryList = entry[propertyName] as? List<URL>,
-                           let existingList = existingEntry[propertyName] as? List<URL>,
-                           entryList.map(\.absoluteString) != existingList.map(\.absoluteString) {
-                            differentEntries.append(entry)
-                            break
-                        }
-                    default:
-                        ()
-                        differentEntries.append(entry)
-                        break
-                    }
-                } else if entry[propertyName] as? NSObject != existingEntry[propertyName] as? NSObject {
-                    differentEntries.append(entry)
-                    break
+private func filterEntriesToPersist(entries: [FeedEntry], existingEntriesDict: [String: FeedEntry]) -> [FeedEntry] {
+    entries.filter { entry in
+        guard let existing = existingEntriesDict[entry.compoundKey] else { return true }
+        return entry.objectSchema.properties.contains { property in
+            switch property.name {
+            case "createdAt", "modifiedAt":
+                return false
+            case "voiceAudioURLs":
+                return !entry.voiceAudioURLs.elementsEqual(existing.voiceAudioURLs) {
+                    $0.absoluteString.utf8.elementsEqual($1.absoluteString.utf8)
                 }
+            default:
+                return entry[property.name] as? NSObject != existing[property.name] as? NSObject
             }
-        } else {
-            differentEntries.append(entry)
         }
     }
-    
-    return differentEntries
 }
 
 struct FeedMirrorMetadata: Sendable {
@@ -2736,7 +2728,7 @@ func filterEntriesToPersist(realm: Realm, entries: [FeedEntry]) async throws -> 
             existing[entry.compoundKey] = incumbent
         }
     }
-    return filterEntriesToPersist(realm: realm, entries: entries, existingEntriesDict: existing)
+    return filterEntriesToPersist(entries: entries, existingEntriesDict: existing)
 }
 
 /// Feed metadata can change independently of a captured reader body. Missing

@@ -239,9 +239,11 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
             let changed = FeedEntry()
             changed.feedID = feedID
             changed.url = entryURL
-            changed.title = "Updated title"
-            changed.voiceAudioURL = audioB
+            changed.title = existing.title
+            changed.voiceAudioURL = audioA
+            changed.voiceAudioURLs.append(audioA)
             changed.voiceAudioURLs.append(audioB)
+            changed.audioSubtitlesURL = URL(string: "https://example.com/transcript.vtt")
             changed.updateCompoundKey()
 
             let changedDiff = try await filterEntriesToPersist(realm: realm, entries: [changed])

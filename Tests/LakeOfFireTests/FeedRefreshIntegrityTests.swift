@@ -13,6 +13,8 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         article.feedID = firstID
         article.url = try XCTUnwrap(URL(string: "https://example.com/shared-article"))
         article.title = "First feed"
+        article.autoOpenMediaPlayer = true
+        article.isPhysicalMedia = true
         article.primaryMediaIdentity = "selected-audio"
         article.primaryMediaSourceURL = try XCTUnwrap(URL(string: "https://example.com/audio.mp3"))
         article.primaryMediaLastPlaybackTime = 42
@@ -43,6 +45,8 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         XCTAssertEqual(article.compoundKey, issuedKey)
         XCTAssertEqual(article.feedID, firstID)
         XCTAssertEqual(article.title, "First feed updated")
+        XCTAssertTrue(article.autoOpenMediaPlayer)
+        XCTAssertTrue(article.isPhysicalMedia)
         XCTAssertEqual(article.primaryMediaIdentity, "selected-audio")
         XCTAssertEqual(article.primaryMediaSourceURL?.absoluteString, "https://example.com/audio.mp3")
         XCTAssertEqual(article.primaryMediaLastPlaybackTime, 42)
@@ -52,6 +56,55 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         XCTAssertFalse(secondStored.isDeleted)
         XCTAssertEqual(secondStored.feedID, secondID)
         XCTAssertEqual(secondStored.title, "Second feed")
+    }
+
+    func testDeletedLegacyEntryCannotReturnUnderCanonicalKeyWhileWaitingForWriter() throws {
+        let realm = try Realm(configuration: configuration())
+        let feedID = UUID()
+        let url = try XCTUnwrap(URL(string: "https://example.com/deleted"))
+        let prior = FeedEntry()
+        prior.feedID = feedID
+        prior.url = url
+        prior.compoundKey = try XCTUnwrap(legacyReaderContentCompoundKey(url: url, html: nil))
+        try realm.write { realm.add(prior) }
+
+        let incoming = FeedEntry()
+        incoming.feedID = feedID
+        incoming.url = url
+        incoming.updateCompoundKey()
+        XCTAssertNotEqual(prior.compoundKey, incoming.compoundKey)
+        let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feedID, deleteOrphans: true, in: realm)
+        try realm.write { realm.delete(prior) }
+
+        let payloads = try realm.write { try batch.persist(in: realm, containsFullContent: false) }
+        XCTAssertTrue(payloads.isEmpty)
+        XCTAssertTrue(realm.objects(FeedEntry.self).isEmpty)
+    }
+
+    func testDeletedScopedMembershipCannotReclaimVacatedPrimaryKey() throws {
+        let realm = try Realm(configuration: configuration())
+        let feedID = UUID()
+        let url = try XCTUnwrap(URL(string: "https://example.com/shared"))
+        let primary = FeedEntry()
+        primary.feedID = UUID()
+        primary.url = url
+        primary.updateCompoundKey()
+        try realm.write { realm.add(primary) }
+
+        func makeBatch() -> FeedEntryRefreshBatch {
+            let entry = FeedEntry()
+            entry.feedID = feedID
+            entry.url = url
+            return FeedEntryRefreshBatch(entries: [entry], feedID: feedID, deleteOrphans: false, in: realm)
+        }
+        let first = makeBatch()
+        _ = try realm.write { try first.persist(in: realm, containsFullContent: false) }
+        XCTAssertEqual(realm.objects(FeedEntry.self).count, 2)
+        let pending = makeBatch()
+        try realm.write { realm.delete(realm.objects(FeedEntry.self)) }
+        let payloads = try realm.write { try pending.persist(in: realm, containsFullContent: false) }
+        XCTAssertTrue(payloads.isEmpty)
+        XCTAssertTrue(realm.objects(FeedEntry.self).isEmpty)
     }
 
     func testRefreshPreservesEditAdmittedAfterParsing() throws {
