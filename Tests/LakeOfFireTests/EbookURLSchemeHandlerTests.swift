@@ -342,6 +342,47 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(result.endpointURL)
     }
 
+    func testExternalSidecarDescriptorSkipsTagTextInHeadAttributesAndRawText() throws {
+        let canonicalJSON = #"{"v":\#(ReaderCompactSegmentSidecarSchema.currentVersion),"t":{"j":[],"n":[],"s":[],"ns":[],"p":[],"h":["h"],"x":["本文"],"sid":["s"],"pid":["p"]},"s":[["!m",0,null,null,null,null,null,null,0,0,0]]}"#
+        let description = "About the <body> element and </head>"
+        let html = """
+        <!DOCTYPE html><html><head><!-- </head><body> -->
+        <title>Tags like <body> and </head></title>
+        <style>/* </head><body> */</style>
+        <meta name="description" content="\(description)">
+        </head><body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c>
+        <script id="mnb-segment-metadata" type="application/json">\(canonicalJSON)</script>
+        </body></html>
+        """
+
+        let result = externalizingCanonicalReaderSegmentSidecar(in: Array(html.utf8), scheme: .ebook)
+        let document = try SwiftSoup.parse(String(decoding: result.documentHTML, as: UTF8.self))
+        let head = try XCTUnwrap(document.head())
+        let descriptionMeta = try XCTUnwrap(try head.select("meta[name=description]").first())
+        XCTAssertEqual(try descriptionMeta.attr("content"), description)
+        let descriptor = try XCTUnwrap(try head.select("meta[name=mnb-segment-sidecar]").first())
+        let endpoint = try XCTUnwrap(URL(string: try descriptor.attr("content")))
+        let served = try XCTUnwrap(readerExternalSegmentSidecarResponse(for: endpoint, scheme: .ebook))
+        XCTAssertEqual(served.data, Data(canonicalJSON.utf8))
+        XCTAssertNil(try document.getElementById("mnb-segment-metadata"))
+    }
+
+    func testExternalSidecarRetainsInlineMetadataWhenHeadTagIsMalformed() throws {
+        let canonicalJSON = #"{"v":\#(ReaderCompactSegmentSidecarSchema.currentVersion),"t":{"j":[],"n":[],"s":[],"ns":[],"p":[],"h":["h"],"x":["本文"],"sid":["s"],"pid":["p"]},"s":[["!m",0,null,null,null,null,null,null,0,0,0]]}"#
+        let html = """
+        <html><head><meta name="description" content=about<body></head>
+        <body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c>
+        <script id="mnb-segment-metadata" type="application/json">\(canonicalJSON)</script>
+        </body></html>
+        """
+
+        let result = externalizingCanonicalReaderSegmentSidecar(in: Array(html.utf8), scheme: .ebook)
+        XCTAssertEqual(result.documentHTML, Data(html.utf8))
+        XCTAssertNil(result.endpointURL)
+        let document = try SwiftSoup.parse(String(decoding: result.documentHTML, as: UTF8.self))
+        XCTAssertNotNil(try document.getElementById("mnb-segment-metadata"))
+    }
+
     func testExternalSidecarIdentityIsDeterministicAndCacheable() throws {
         let payload = EbookProcessedSectionPayload.successfulReaderProcessing(
             documentHTML: Data("<html><head></head><body><m-c pid=\"p\"><m-s sid=\"s\" o=\"true\"><m-m id=\"m\">本文</m-m></m-s></m-c></body></html>".utf8),
