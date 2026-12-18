@@ -55,7 +55,7 @@ final class LibraryJournalIdentityTests: XCTestCase, @unchecked Sendable {
             category.isDeleted = true
             try category.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
-        let baseline = realm.objects(BigSyncPendingMutation.self).map(\.generation)
+        let baseline = Array(realm.objects(BigSyncPendingMutation.self).map(\.generation))
         let rssURL = try XCTUnwrap(URL(string: "https://example.test/feed.xml"))
 
         do {
