@@ -671,6 +671,9 @@ fileprivate struct ReaderWebViewInternal: View {
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.readerWebViewConfigurationTransform) private var readerWebViewConfigurationTransform
+    @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
+    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
+    @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
     @Environment(\.readerWebViewMessageHandlersTransform) private var readerWebViewMessageHandlersTransform
     @Environment(\.webViewMessageHandlers) private var webViewMessageHandlers
 
@@ -730,6 +733,7 @@ fileprivate struct ReaderWebViewInternal: View {
             hasReaderRenderReady: state.hasReaderRenderReady
         )
         let readerAppearance: DarkModeSetting = colorScheme == .dark ? .darkModeOverride : .alwaysLightMode
+        let resolvedWebsiteDataStore = readerWebViewDataStore ?? WKWebsiteDataStore.default()
         WebView(
             config: readerWebViewConfigurationTransform(WebViewConfig(
                 dataDetectorsEnabled: false,
@@ -775,6 +779,15 @@ fileprivate struct ReaderWebViewInternal: View {
             onURLChanged: { state in
                 callbackRelay.handler?.onURLChanged(state: state)
             },
+            onNavigationAction: { action in
+                if let readerNavigationActionContextHandler,
+                   let policy = await readerNavigationActionContextHandler(
+                       ReaderNavigationActionContext(action: action, websiteDataStore: resolvedWebsiteDataStore)
+                   ) {
+                    return policy
+                }
+                return await readerNavigationActionHandler?(action)
+            },
             onScrollBottomStateChanged: onScrollBottomStateChanged,
             shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
             buildMenu: { builder in
@@ -782,6 +795,7 @@ fileprivate struct ReaderWebViewInternal: View {
             },
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection,
+            websiteDataStore: resolvedWebsiteDataStore,
             webViewPrewarmer: webViewPrewarmer
         )
         .background(usesThemedCanvas ? readerThemeBackgroundColor : .clear)
