@@ -172,7 +172,12 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
             rssFeedPersistBatchGateForTesting = { _ in await gate.pause() }
         }()
         let interruptedFetch = Task { try await feed.freeze().fetch(realmConfiguration: configuration) }
-        await gate.waitUntilPaused()
+        guard await gate.waitUntilPaused() else {
+            interruptedFetch.cancel()
+            await gate.release()
+            _ = await interruptedFetch.result
+            return XCTFail("First RSS commit did not reach the batch boundary")
+        }
 
         try await realm.asyncWrite { feed.isDeleted = true }
         await gate.release()
@@ -188,11 +193,30 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
         XCTAssertNil(feed.lastFetchedRSSURL)
         XCTAssertNil(feed.lastFetchedETag)
 
-        try await realm.asyncWrite { feed.isDeleted = false }
-        await { @RealmBackgroundActor in rssFeedPersistBatchGateForTesting = nil }()
-        try await feed.freeze().fetch(realmConfiguration: configuration)
+        let pending = FeedEntry()
+        pending.feedID = feed.id
+        pending.url = URL(string: "https://example.com/article-1")!
+        pending.updateCompoundKey()
+        let pendingKey = pending.compoundKey
+        try await realm.asyncWrite {
+            feed.isDeleted = false
+            realm.add(pending)
+        }
+        let retryGate = RSSPersistenceBatchPause()
+        await { @RealmBackgroundActor in rssFeedPersistBatchGateForTesting = { _ in await retryGate.pause() } }()
+        let retry = Task { try await feed.freeze().fetch(realmConfiguration: configuration) }
+        guard await retryGate.waitUntilPaused() else {
+            retry.cancel()
+            await retryGate.release()
+            _ = await retry.result
+            return XCTFail("Retry did not reach the batch boundary")
+        }
+        try await realm.asyncWrite { realm.delete(pending) }
+        await retryGate.release()
+        try await retry.value
         await realm.asyncRefresh()
-        XCTAssertEqual(realm.objects(FeedEntry.self).filter { $0.feedID == feed.id && !$0.isDeleted }.count, 130)
+        XCTAssertNil(realm.object(ofType: FeedEntry.self, forPrimaryKey: pendingKey))
+        XCTAssertEqual(realm.objects(FeedEntry.self).filter { $0.feedID == feed.id && !$0.isDeleted }.count, 129)
         XCTAssertTrue(orphan.isDeleted)
         XCTAssertFalse(legacy.isDeleted)
         XCTAssertEqual(legacy.title, "Article 90")
@@ -377,14 +401,10 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
 private actor RSSPersistenceBatchPause {
     private var paused = false
     private var released = false
-    private var arrivalWaiters = [CheckedContinuation<Void, Never>]()
     private var releaseWaiter: CheckedContinuation<Void, Never>?
 
     func pause() async {
         paused = true
-        let waiters = arrivalWaiters
-        arrivalWaiters.removeAll()
-        waiters.forEach { $0.resume() }
         await withCheckedContinuation { continuation in
             if released {
                 continuation.resume()
@@ -394,9 +414,12 @@ private actor RSSPersistenceBatchPause {
         }
     }
 
-    func waitUntilPaused() async {
-        if paused { return }
-        await withCheckedContinuation { arrivalWaiters.append($0) }
+    func waitUntilPaused() async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !paused, !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return paused
     }
 
     func release() {

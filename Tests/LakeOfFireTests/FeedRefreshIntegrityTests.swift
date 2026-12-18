@@ -197,7 +197,9 @@ final class FeedRefreshIntegrityTests: XCTestCase {
     }
 
     @MainActor
-    func testPartialRSSAndAtomDoNotPruneOrInstallValidators() async throws {
+    private func withFeed(
+        _ run: @MainActor (Realm.Configuration, Realm, Feed, FeedEntry) async throws -> Void
+    ) async throws {
         let config = configuration()
         let savedEntries = ReaderContentLoader.feedEntryRealmConfiguration
         let savedBookmarks = ReaderContentLoader.bookmarkRealmConfiguration
@@ -222,7 +224,7 @@ final class FeedRefreshIntegrityTests: XCTestCase {
 
         let realm = try await Realm(configuration: config, actor: MainActor.shared)
         let feed = Feed()
-        feed.rssUrl = try XCTUnwrap(URL(string: "https://example.com/feed.xml"))
+        feed.rssUrl = try XCTUnwrap(URL(string: "https://example.com/news/feed.xml"))
         feed.deleteOrphans = true
         let cached = FeedEntry()
         cached.feedID = feed.id
@@ -233,38 +235,83 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             realm.add(cached)
         }
 
-        let rss = """
-        <rss version="2.0"><channel><title>Feed</title>
-        <item><title>Kept</title><link>https://example.com/kept</link></item>
-        <item><title>Invalid</title></item></channel></rss>
-        """
-        let atom = """
-        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
-        <entry><id>urn:feed:kept</id><title>Kept</title><link href="https://example.com/kept"/></entry>
-        <entry><id>urn:feed:invalid</id><title>Invalid</title></entry></feed>
-        """
-        for body in [rss, atom] {
-            RefreshIntegrityURLProtocol.response = (
-                body: Data(body.utf8),
-                headers: ["ETag": "\"incomplete\"", "Content-Type": "application/xml"]
-            )
+        try await run(config, realm, feed, cached)
+    }
+
+    @MainActor
+    func testRSSMediaResolvesAgainstDocumentAndPrefersFullWebImages() async throws {
+        try await withFeed { config, realm, feed, _ in
+            let rss = """
+            <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>Feed</title>
+            <item><title>Full</title><link>one</link>
+              <enclosure type="image/png" url="ftp://example.com/legacy.png" length="20"/>
+              <media:thumbnail url="small.jpg"/>
+              <media:content type="IMAGE/PNG" url="images/cover?x=a%2Fb&amp;y=2"/>
+              <media:subTitle type="text/vtt" lang="en" href="captions/one.vtt"/>
+            </item>
+            <item><title>Nested</title><link>two</link>
+              <media:content medium="video" url="movie.mp4"><media:thumbnail url="../cover.jpg"/></media:content>
+            </item>
+            <item><title>Thumbnail</title><link>three</link>
+              <media:thumbnail url="file:///invalid.png"/><media:thumbnail url="//cdn.example.com/small.png"/>
+            </item>
+            <item><title>Medium</title><link>four</link><media:content medium="image" url="cover"/></item>
+            <item><title>Enclosure</title><link>five</link><enclosure type="image/jpeg" url="art.jpg" length="20"/></item>
+            </channel></rss>
+            """
+            RefreshIntegrityURLProtocol.response = (Data(rss.utf8), ["Content-Type": "application/rss+xml"])
             try await feed.freeze().fetch(realmConfiguration: config)
+            await realm.asyncRefresh()
+            let entries = realm.objects(FeedEntry.self)
+            func image(_ title: String) -> String? {
+                entries.first { $0.title == title }?.imageUrl?.absoluteString
+            }
+            XCTAssertEqual(image("Full"), "https://example.com/news/images/cover?x=a%2Fb&y=2")
+            XCTAssertEqual(entries.first { $0.title == "Full" }?.audioSubtitlesURL?.absoluteString,
+                           "https://example.com/news/captions/one.vtt")
+            XCTAssertEqual(image("Nested"), "https://example.com/cover.jpg")
+            XCTAssertEqual(image("Thumbnail"), "https://cdn.example.com/small.png")
+            XCTAssertEqual(image("Medium"), "https://example.com/news/cover")
+            XCTAssertEqual(image("Enclosure"), "https://example.com/news/art.jpg")
+        }
+    }
+
+    @MainActor
+    func testPartialRSSAndAtomDoNotPruneOrInstallValidators() async throws {
+        try await withFeed { config, realm, feed, cached in
+            let rss = """
+            <rss version="2.0"><channel><title>Feed</title>
+            <item><title>Kept</title><link>https://example.com/kept</link></item>
+            <item><title>Invalid</title></item></channel></rss>
+            """
+            let atom = """
+            <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+            <entry><id>urn:feed:kept</id><title>Kept</title><link href="https://example.com/kept"/></entry>
+            <entry><id>urn:feed:invalid</id><title>Invalid</title></entry></feed>
+            """
+            for body in [rss, atom] {
+                RefreshIntegrityURLProtocol.response = (
+                    body: Data(body.utf8),
+                    headers: ["ETag": "\"incomplete\"", "Content-Type": "application/xml"]
+                )
+                try await feed.freeze().fetch(realmConfiguration: config)
+                await realm.asyncRefresh()
+                XCTAssertFalse(cached.isDeleted)
+                XCTAssertNil(feed.lastFetchedETag)
+                XCTAssertNil(feed.lastRefreshedEntriesAt)
+            }
+            RefreshIntegrityURLProtocol.response = (
+                body: Data(rss.utf8),
+                headers: ["ETag": "\"range\"", "Content-Range": "bytes 0-20/99"]
+            )
+            do {
+                try await feed.freeze().fetch(realmConfiguration: config)
+                XCTFail("A range-bearing response cannot refresh a feed")
+            } catch FeedError.downloadFailed { }
             await realm.asyncRefresh()
             XCTAssertFalse(cached.isDeleted)
             XCTAssertNil(feed.lastFetchedETag)
-            XCTAssertNil(feed.lastRefreshedEntriesAt)
         }
-        RefreshIntegrityURLProtocol.response = (
-            body: Data(rss.utf8),
-            headers: ["ETag": "\"range\"", "Content-Range": "bytes 0-20/99"]
-        )
-        do {
-            try await feed.freeze().fetch(realmConfiguration: config)
-            XCTFail("A range-bearing response cannot refresh a feed")
-        } catch FeedError.downloadFailed { }
-        await realm.asyncRefresh()
-        XCTAssertFalse(cached.isDeleted)
-        XCTAssertNil(feed.lastFetchedETag)
     }
 
     private func configuration() -> Realm.Configuration {
