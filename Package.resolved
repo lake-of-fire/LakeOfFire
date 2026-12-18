@@ -323,15 +323,6 @@
       }
     },
     {
-      "identity" : "swift-markdownkit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/objecthub/swift-markdownkit.git",
-      "state" : {
-        "branch" : "master",
-        "revision" : "c6e580ceebfaaa942250b19fe2e91048ee2baf55"
-      }
-    },
-    {
       "identity" : "swift-numerics",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-numerics.git",

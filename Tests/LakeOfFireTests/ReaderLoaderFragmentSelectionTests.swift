@@ -4,6 +4,139 @@ import XCTest
 
 @MainActor
 final class ReaderLoaderFragmentSelectionTests: XCTestCase {
+    func testPasteboardHTMLGeneratorPreservesJapaneseIndentBreaksAndMarkdown() {
+        let input = """
+        # Title & <Tag>
+
+        First line
+        　Indented Japanese paragraph with **bold**, *italic*, and `code`.
+
+        - Item [link](https://example.com)
+        - Second item
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertTrue(html.contains("<h1>Title &amp; &lt;Tag&gt;</h1>"))
+        XCTAssertTrue(html.contains("First line<br/><br/>　Indented Japanese paragraph"))
+        XCTAssertTrue(html.contains("<strong>bold</strong>"))
+        XCTAssertTrue(html.contains("<em>italic</em>"))
+        XCTAssertTrue(html.contains("<code>code</code>"))
+        XCTAssertTrue(html.contains("<ul>"))
+        XCTAssertTrue(html.contains("<a href=\"https://example.com\">link</a>"))
+    }
+
+    func testPasteboardHTMLGeneratorRejectsUnsafeURLSchemes() {
+        let input = """
+        [js](javascript:alert(1))
+        [JS](JaVaScRiPt:alert(1))
+        [tab](java\tscript:alert(1))
+        [vb](vbscript:msgbox(1))
+        [data](data:text/html,<script>alert(1)</script>)
+        ![badimg](javascript:alert(1))
+        ![dataimg](data:image/svg+xml,<svg onload=alert(1)>)
+        ![mailtoimg](mailto:user@example.com)
+        [ok-mail](mailto:user@example.com)
+        [ok-rel](/articles/kanji:1)
+        [ok-wiki](https://en.wikipedia.org/wiki/Kanji_(disambiguation) "Wiki")
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertFalse(html.contains("href=\"javascript:"))
+        XCTAssertFalse(html.contains("href=\"JaVaScRiPt:"))
+        XCTAssertFalse(html.contains("href=\"vbscript:"))
+        XCTAssertFalse(html.contains("href=\"data:"))
+        XCTAssertFalse(html.contains("<img"))
+        XCTAssertTrue(html.contains("<a href=\"mailto:user@example.com\">ok-mail</a>"))
+        XCTAssertTrue(html.contains("<a href=\"/articles/kanji:1\">ok-rel</a>"))
+        XCTAssertTrue(html.contains("<a href=\"https://en.wikipedia.org/wiki/Kanji_(disambiguation)\">ok-wiki</a>"))
+    }
+
+    func testPasteboardPreservesLiteralBackslashesAtLineAndParagraphEnds() {
+        let html = PasteboardHTMLGenerator.generateHTML(from: "one\\\\\ntwo\\\nthree\\\n\nfour\\")
+        XCTAssertEqual(html, "<p>one\\\ntwo<br/>three\\</p>\n<p>four\\</p>\n")
+    }
+
+    func testPasteboardEscapesHTMLDelimitersWithCombiningMarks() {
+        let mark = "\u{0301}"
+        let html = PasteboardHTMLGenerator.generateHTML(
+            from: "<\(mark)&\(mark) ![冠\"\(mark)](https://example.org) [text](custom:\(mark)name)"
+        )
+        XCTAssertTrue(html.contains("&lt;\(mark)&amp;\(mark)"))
+        XCTAssertTrue(html.contains("alt=\"冠&quot;\(mark)\""))
+        XCTAssertFalse(html.contains("<a "))
+    }
+
+    func testPasteboardHTMLGeneratorInlineAndBlockEdgeCases() {
+        let input = """
+        ## Heading Two
+
+        snake_case_identifier and foo__bar__baz and 2 * 3 * 4 and ***both*** and \\*literal\\* and *unclosed
+            Four-space indented line
+        Hard break line\u{20}\u{20}
+        Backslash break\\
+        Next line with ``code ` tick``
+
+        > Quoted line
+        >
+        > Second quoted paragraph
+
+        1. First
+        2. Second
+
+        ---
+
+        ````
+        ```
+        <raw>&"code"
+        ```
+        ````
+        """
+        let html = PasteboardHTMLGenerator.generateHTML(from: input)
+        XCTAssertTrue(html.contains("<h2>Heading Two</h2>"))
+        XCTAssertTrue(html.contains("snake_case_identifier"))
+        XCTAssertFalse(html.contains("<em>case</em>"))
+        XCTAssertTrue(html.contains("foo__bar__baz"))
+        XCTAssertFalse(html.contains("<strong>bar</strong>"))
+        XCTAssertTrue(html.contains("2 * 3 * 4"))
+        XCTAssertTrue(html.contains("<strong><em>both</em></strong>"))
+        XCTAssertTrue(html.contains("*literal*"))
+        XCTAssertTrue(html.contains("*unclosed<br/><br/>    Four-space indented line"))
+        XCTAssertTrue(html.contains("Hard break line<br/>Backslash break<br/>Next line with <code>code ` tick</code>"))
+        XCTAssertTrue(html.contains("<blockquote>"))
+        XCTAssertTrue(html.contains("<ol>"))
+        XCTAssertTrue(html.contains("<hr/>"))
+        XCTAssertTrue(html.contains("<pre><code>```\n&lt;raw&gt;&amp;\"code\"\n```</code></pre>"))
+    }
+
+    func testPasteboardHTMLGeneratorHandlesManyUnclosedDelimitersWithoutQuadraticBlowup() {
+        // Inner valid link after an unclosed outer `[` must still resolve.
+        let nested = "[[inner](https://example.com)"
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: nested),
+            "<p>[<a href=\"https://example.com\">inner</a></p>\n"
+        )
+
+        // Repeated unclosed emphasis, strike, backticks, and brackets must finish quickly.
+        let unclosedEmphasis = String(repeating: "*a ", count: 10_000)
+        let unclosedBrackets = String(repeating: "[", count: 10_000)
+        let unclosedLinkParens = String(repeating: "[a](", count: 5_000)
+        let unclosedStrikethrough = String(repeating: "~~a ", count: 5_000)
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedEmphasis),
+            "<p>\(unclosedEmphasis)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedBrackets),
+            "<p>\(unclosedBrackets)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedLinkParens),
+            "<p>\(unclosedLinkParens)</p>\n"
+        )
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: unclosedStrikethrough),
+            "<p>\(unclosedStrikethrough)</p>\n"
+        )
+    }
+
     func testLoaderAnchorChangeKeepsSelectionAndUpdatesPublishedPageURL() async throws {
         let original = try XCTUnwrap(URL(string: "https://example.com/article"))
         let loader = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: original))

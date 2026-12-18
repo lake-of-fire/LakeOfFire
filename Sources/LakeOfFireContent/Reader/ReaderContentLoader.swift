@@ -3,7 +3,6 @@ import LakeOfFireCore
 import struct LakeKit.AccountSessionAccess
 import struct LakeKit.AccountSessionSnapshot
 import RealmSwift
-import MarkdownKit
 import SwiftSoup
 #if os(macOS)
 import AppKit
@@ -110,13 +109,13 @@ public struct ReaderContentLoader {
     /// Immutable Realm routing for one reader discovery operation. Capture this
     /// before an actor hop: account replacement may otherwise make one query
     /// read one store and a later write land in another.
-    fileprivate struct DiscoveryStorageIdentity: Hashable, Sendable {
+    struct DiscoveryStorageIdentity: Hashable, Sendable {
         let bookmark: String
         let history: String
         let feed: String
     }
 
-    fileprivate struct DiscoveryStorage: @unchecked Sendable {
+    struct DiscoveryStorage: @unchecked Sendable {
         let bookmarkConfiguration: Realm.Configuration
         let historyConfiguration: Realm.Configuration
         let feedConfiguration: Realm.Configuration
@@ -244,9 +243,17 @@ public struct ReaderContentLoader {
         private let lock = NSLock()
         private var configuration: Realm.Configuration = .defaultConfiguration
 
+        private var revision: UInt64 = 0
+        var generation: UInt64 { lock.withLock { revision } }
+
         var value: Realm.Configuration {
             get { lock.withLock { configuration } }
-            set { lock.withLock { configuration = newValue } }
+            set {
+                lock.withLock {
+                    configuration = newValue
+                    revision &+= 1
+                }
+            }
         }
     }
 
@@ -254,10 +261,12 @@ public struct ReaderContentLoader {
     private static let historyConfigurationStorage = RealmConfigurationStorage()
     private static let feedEntryConfigurationStorage = RealmConfigurationStorage()
 
+    public static var bookmarkRealmConfigurationGeneration: UInt64 { bookmarkConfigurationStorage.generation }
     public static var bookmarkRealmConfiguration: Realm.Configuration {
         get { bookmarkConfigurationStorage.value }
         set { bookmarkConfigurationStorage.value = newValue }
     }
+    public static var historyRealmConfigurationGeneration: UInt64 { historyConfigurationStorage.generation }
     public static var historyRealmConfiguration: Realm.Configuration {
         get { historyConfigurationStorage.value }
         set { historyConfigurationStorage.value = newValue }
@@ -606,7 +615,7 @@ public struct ReaderContentLoader {
     }
 
     @RealmBackgroundActor
-    private static func loadAll(
+    static func loadAll(
         url: URL,
         skipContentFiles: Bool,
         skipFeedEntries: Bool,
@@ -668,26 +677,30 @@ public struct ReaderContentLoader {
         storage: DiscoveryStorage,
         capture: (any ReaderContentProtocol) -> Value?
     ) async throws -> [Value] {
-        let historyRealm = try await RealmBackgroundActor.shared.cachedRealm(
+        let liveHistory = try await RealmBackgroundActor.shared.cachedRealm(
             for: storage.historyConfiguration, storageAdmission: storage.historyAdmission
         )
-        let bookmarkRealm = try await RealmBackgroundActor.shared.cachedRealm(
+        let liveBookmarks = try await RealmBackgroundActor.shared.cachedRealm(
             for: storage.bookmarkConfiguration, storageAdmission: storage.bookmarkAdmission
         )
-        await historyRealm.asyncRefresh()
-        await bookmarkRealm.asyncRefresh()
+        if !liveHistory.isInWriteTransaction { await liveHistory.asyncRefresh() }
+        if !liveBookmarks.isInWriteTransaction { await liveBookmarks.asyncRefresh() }
 
         let feedRealm: Realm?
         if skipFeedEntries {
             feedRealm = nil
         } else {
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: storage.feedConfiguration, storageAdmission: storage.feedAdmission)
-            await realm.asyncRefresh()
-            feedRealm = realm
+            if !realm.isInWriteTransaction { await realm.asyncRefresh() }
+            feedRealm = realm.isInWriteTransaction ? realm.freeze() : realm
         }
         try Task.checkCancellation()
 
         try storage.validate(includeFeed: !skipFeedEntries)
+        // Another task on this actor may own an open writer. Select and
+        // compare committed rows even when provisional values look identical.
+        let historyRealm = liveHistory.isInWriteTransaction ? liveHistory.freeze() : liveHistory
+        let bookmarkRealm = liveBookmarks.isInWriteTransaction ? liveBookmarks.freeze() : liveBookmarks
         var contentFile: ContentFile?
         if !skipContentFiles {
             contentFile = historyRealm.objects(ContentFile.self)
@@ -961,13 +974,16 @@ public struct ReaderContentLoader {
         account: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)? = nil,
         permitsCommit: (@Sendable () -> Bool)? = nil,
         publicationFence: ReaderContentPublicationFence? = nil,
+        shouldVisit: ((any ReaderContentProtocol) -> Bool)? = nil,
+        matchesSnapshot: ((any ReaderContentProtocol, any ReaderContentProtocol) -> Bool)? = nil,
         mutate: (Object & ReaderContentProtocol) -> Bool
     ) async throws {
         let result = await performContentMutation(
             url: url, skipContentFiles: skipContentFiles, skipFeedEntries: skipFeedEntries,
             storage: MutationStorage(account: account), account: nil, permitsCommit: permitsCommit,
             publicationFence: publicationFence,
-            allowsTombstone: account == nil && permitsCommit == nil && publicationFence == nil,
+            shouldVisit: shouldVisit, matchesSnapshot: matchesSnapshot,
+            allowsTombstone: shouldVisit == nil && matchesSnapshot == nil && account == nil && permitsCommit == nil && publicationFence == nil,
             validateAuthority: {}, mutate: mutate)
         if let error = result.error { throw error }
     }
@@ -1015,6 +1031,8 @@ public struct ReaderContentLoader {
         account suppliedAccount: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)?,
         permitsCommit: (@Sendable () -> Bool)?,
         publicationFence: ReaderContentPublicationFence?,
+        shouldVisit: ((any ReaderContentProtocol) -> Bool)? = nil,
+        matchesSnapshot: ((any ReaderContentProtocol, any ReaderContentProtocol) -> Bool)? = nil,
         allowsTombstone: Bool = false,
         createsHistoryIfMissing: Bool = false,
         validateAuthority: @Sendable () throws -> Void,
@@ -1072,7 +1090,10 @@ public struct ReaderContentLoader {
             // suspension. A same-primary-key successor never inherits this work.
             let rows = try await discoverCapturedContent(
                 url: url, skipContentFiles: skipContentFiles, skipFeedEntries: skipFeedEntries,
-                storage: storage, capture: { CapturedReaderPropagationRow(content: $0, storage: storage) })
+                storage: storage, capture: { content -> CapturedReaderPropagationRow? in
+                    guard shouldVisit?(content) != false else { return nil }
+                    return CapturedReaderPropagationRow(content: content, storage: storage)
+                })
             matched = rows.count
 #if DEBUG
             await contentWriteGateForTesting?(.contentMutation)
@@ -1094,7 +1115,7 @@ public struct ReaderContentLoader {
                     let record = existing ?? newRecord
                     if existing == nil { realm.add(record) }
                     let changed = mutate(record) || existing == nil
-                    if changed { record.refreshChangeMetadata(explicitlyModified: true, at: timestamp) }
+                    if changed { try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
                     try validateLifetime()
                     try settle(realm) {
                         try Task.checkCancellation()
@@ -1125,9 +1146,13 @@ public struct ReaderContentLoader {
                         if allowsTombstone { return nil }
                         throw CancellationError()
                     }
+                    guard matchesSnapshot?(capturedRow.row, object) != false else { return nil }
                     let changed = mutate(object)
                     guard !object.isInvalidated else { throw CancellationError() }
-                    if changed { try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp) }
+                    if changed {
+                        let date = max(timestamp, object.modifiedAt, object.explicitlyModifiedAt ?? .distantPast)
+                        try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: date)
+                    }
                     try validateLifetime()
                     func validateStorageAndRow() throws {
                         try Task.checkCancellation()
@@ -2386,42 +2411,6 @@ This snippet loads when the pasteboard is empty in a debug build.
         try existingBody?.append(appendedBodyHTML)
         return try baseDoc.outerHtml()
     }
-}
-
-/// Forked from: https://github.com/objecthub/swift-markdownkit/issues/6
-open class PasteboardHTMLGenerator: HtmlGenerator {
-    override open func generate(text: MarkdownKit.Text) -> String {
-        var res = ""
-        for (idx, fragment) in text.enumerated() {
-            if (idx + 1) < text.count {
-                let next = text[idx + 1]
-                switch (fragment as TextFragment, next as TextFragment) {
-                case (.softLineBreak, .text(let text)):
-                    if text.hasPrefix("　") || text.hasPrefix("    ") {
-                        res += "<br/><br/>" // TODO: Morph to paragraph
-                        continue
-                    }
-                case (.softLineBreak, .softLineBreak):
-                    res += "<br/><br/>" // TODO: Morph to paragraph
-                    continue
-                default:
-                    break
-                }
-            }
-            
-            res += generate(textFragment: fragment)
-        }
-        return res
-    }
-    
-//    override open func generate(textFragment fragment: TextFragment) -> String {
-//        switch fragment {
-//        case .softLineBreak:
-//            return "<br/>"
-//        default:
-//            return super.generate(textFragment: fragment)
-//        }
-//    }
 }
 
 fileprivate extension URL {

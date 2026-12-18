@@ -1,6 +1,5 @@
 import Foundation
 import LakeOfFireCore
-import MarkdownKit
 import SwiftSoup
 import UniformTypeIdentifiers
 
@@ -181,10 +180,7 @@ extension ReaderContentLoader {
     }
 
     private static func markdownToHTML(_ text: String) -> String {
-        let parser = MarkdownParser()
-        let generator = PasteboardHTMLGenerator()
-        let parsed = parser.parse(text)
-        let htmlBody = generator.generate(doc: parsed)
+        let htmlBody = PasteboardHTMLGenerator.generateHTML(from: text)
         return "<html><body>\(htmlBody)</body></html>"
     }
 }
