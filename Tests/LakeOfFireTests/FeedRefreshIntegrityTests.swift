@@ -1,0 +1,208 @@
+import Foundation
+import RealmSwift
+import RealmSwiftGaps
+import XCTest
+@testable import LakeOfFireContent
+
+final class FeedRefreshIntegrityTests: XCTestCase {
+    func testSharedArticleKeepsIndependentFeedMembershipAndReaderState() throws {
+        let realm = try Realm(configuration: configuration())
+        let firstID = UUID()
+        let secondID = UUID()
+        let article = FeedEntry()
+        article.feedID = firstID
+        article.url = try XCTUnwrap(URL(string: "https://example.com/shared-article"))
+        article.title = "First feed"
+        article.primaryMediaIdentity = "selected-audio"
+        article.primaryMediaSourceURL = try XCTUnwrap(URL(string: "https://example.com/audio.mp3"))
+        article.primaryMediaLastPlaybackTime = 42
+        article.primaryMediaDuration = 96
+        article.offlineMediaID = "downloaded-audio"
+        article.updateCompoundKey()
+        let issuedKey = article.compoundKey
+        try realm.write { realm.add(article) }
+
+        let second = FeedEntry()
+        second.feedID = secondID
+        second.url = article.url
+        second.title = "Second feed"
+        let secondBatch = FeedEntryRefreshBatch(entries: [second], feedID: secondID, deleteOrphans: true, in: realm)
+        let secondKey = try XCTUnwrap(realm.write {
+            try secondBatch.persist(in: realm, containsFullContent: false).first
+        }).sourceKey
+        XCTAssertNotEqual(issuedKey, secondKey)
+
+        let refresh = FeedEntry()
+        refresh.feedID = firstID
+        refresh.url = article.url
+        refresh.title = "First feed updated"
+        let firstBatch = FeedEntryRefreshBatch(entries: [refresh], feedID: firstID, deleteOrphans: true, in: realm)
+        _ = try realm.write { try firstBatch.persist(in: realm, containsFullContent: false) }
+
+        XCTAssertFalse(article.isDeleted)
+        XCTAssertEqual(article.compoundKey, issuedKey)
+        XCTAssertEqual(article.feedID, firstID)
+        XCTAssertEqual(article.title, "First feed updated")
+        XCTAssertEqual(article.primaryMediaIdentity, "selected-audio")
+        XCTAssertEqual(article.primaryMediaSourceURL?.absoluteString, "https://example.com/audio.mp3")
+        XCTAssertEqual(article.primaryMediaLastPlaybackTime, 42)
+        XCTAssertEqual(article.primaryMediaDuration, 96)
+        XCTAssertEqual(article.offlineMediaID, "downloaded-audio")
+        let secondStored = try XCTUnwrap(realm.object(ofType: FeedEntry.self, forPrimaryKey: secondKey))
+        XCTAssertFalse(secondStored.isDeleted)
+        XCTAssertEqual(secondStored.feedID, secondID)
+        XCTAssertEqual(secondStored.title, "Second feed")
+    }
+
+    func testRefreshPreservesEditAdmittedAfterParsing() throws {
+        let realm = try Realm(configuration: configuration())
+        let original = FeedEntry()
+        let feedID = UUID()
+        original.feedID = feedID
+        original.url = try XCTUnwrap(URL(string: "https://example.com/item"))
+        original.updateCompoundKey()
+        try realm.write { realm.add(original) }
+
+        let incoming = FeedEntry()
+        incoming.feedID = feedID
+        incoming.url = original.url
+        incoming.title = "Parsed title"
+        let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feedID, deleteOrphans: true, in: realm)
+        try realm.write {
+            original.title = "Newer edit"
+            original.modifiedAt = original.modifiedAt.addingTimeInterval(1)
+        }
+        let payloads = try realm.write { try batch.persist(in: realm, containsFullContent: false) }
+        XCTAssertTrue(payloads.isEmpty)
+        XCTAssertFalse(original.isDeleted)
+        XCTAssertEqual(original.title, "Newer edit")
+    }
+
+    func testFeedProjectionPreservesManualMetadataAndRefreshesFeedOwnedFields() throws {
+        let prior = FeedEntry()
+        prior.title = "Original title"
+        prior.author = "Original author"
+        prior.imageUrl = try XCTUnwrap(URL(string: "https://example.com/original.png"))
+        let incoming = FeedEntry()
+        incoming.title = "Updated title"
+        incoming.author = "Updated author"
+        incoming.imageUrl = try XCTUnwrap(URL(string: "https://example.com/updated.png"))
+        let customImage = try XCTUnwrap(URL(string: "https://example.com/custom.png"))
+        let bookmark = Bookmark()
+        bookmark.title = "My title"
+        bookmark.author = prior.author
+        bookmark.imageUrl = customImage
+
+        XCTAssertTrue(applyPayload(
+            FeedEntryPayload(entry: incoming, containsFullContent: false),
+            to: bookmark, previous: FeedMirrorMetadata(entry: prior)
+        ))
+        XCTAssertEqual(bookmark.title, "My title")
+        XCTAssertEqual(bookmark.author, "Updated author")
+        XCTAssertEqual(bookmark.imageUrl, customImage)
+    }
+
+    @MainActor
+    func testPartialRSSAndAtomDoNotPruneOrInstallValidators() async throws {
+        let config = configuration()
+        let savedEntries = ReaderContentLoader.feedEntryRealmConfiguration
+        let savedBookmarks = ReaderContentLoader.bookmarkRealmConfiguration
+        let savedHistory = ReaderContentLoader.historyRealmConfiguration
+        let savedOverride = makeFeedSessionOverrideForTesting
+        defer {
+            ReaderContentLoader.feedEntryRealmConfiguration = savedEntries
+            ReaderContentLoader.bookmarkRealmConfiguration = savedBookmarks
+            ReaderContentLoader.historyRealmConfiguration = savedHistory
+            makeFeedSessionOverrideForTesting = savedOverride
+            RefreshIntegrityURLProtocol.response = nil
+        }
+        ReaderContentLoader.feedEntryRealmConfiguration = config
+        ReaderContentLoader.bookmarkRealmConfiguration = config
+        ReaderContentLoader.historyRealmConfiguration = config
+        addTeardownBlock { await ReaderContentLoader.resetTransientCachesForTesting() }
+        makeFeedSessionOverrideForTesting = {
+            let session = URLSessionConfiguration.ephemeral
+            session.protocolClasses = [RefreshIntegrityURLProtocol.self]
+            return URLSession(configuration: session)
+        }
+
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
+        let feed = Feed()
+        feed.rssUrl = try XCTUnwrap(URL(string: "https://example.com/feed.xml"))
+        feed.deleteOrphans = true
+        let cached = FeedEntry()
+        cached.feedID = feed.id
+        cached.url = try XCTUnwrap(URL(string: "https://example.com/older"))
+        cached.updateCompoundKey()
+        try realm.write {
+            realm.add(feed)
+            realm.add(cached)
+        }
+
+        let rss = """
+        <rss version="2.0"><channel><title>Feed</title>
+        <item><title>Kept</title><link>https://example.com/kept</link></item>
+        <item><title>Invalid</title></item></channel></rss>
+        """
+        let atom = """
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>
+        <entry><id>urn:feed:kept</id><title>Kept</title><link href="https://example.com/kept"/></entry>
+        <entry><id>urn:feed:invalid</id><title>Invalid</title></entry></feed>
+        """
+        for body in [rss, atom] {
+            RefreshIntegrityURLProtocol.response = (
+                body: Data(body.utf8),
+                headers: ["ETag": "\"incomplete\"", "Content-Type": "application/xml"]
+            )
+            try await feed.freeze().fetch(realmConfiguration: config)
+            await realm.asyncRefresh()
+            XCTAssertFalse(cached.isDeleted)
+            XCTAssertNil(feed.lastFetchedETag)
+            XCTAssertNil(feed.lastRefreshedEntriesAt)
+        }
+        RefreshIntegrityURLProtocol.response = (
+            body: Data(rss.utf8),
+            headers: ["ETag": "\"range\"", "Content-Range": "bytes 0-20/99"]
+        )
+        do {
+            try await feed.freeze().fetch(realmConfiguration: config)
+            XCTFail("A range-bearing response cannot refresh a feed")
+        } catch FeedError.downloadFailed { }
+        await realm.asyncRefresh()
+        XCTAssertFalse(cached.isDeleted)
+        XCTAssertNil(feed.lastFetchedETag)
+    }
+
+    private func configuration() -> Realm.Configuration {
+        var config = DefaultRealmConfiguration.configuration
+        config.fileURL = nil
+        config.inMemoryIdentifier = UUID().uuidString
+        config.objectTypes = (config.objectTypes ?? []) + [
+            Feed.self, FeedEntry.self, FeedEntryCollection.self, Bookmark.self, ContentFile.self,
+            ContentPackageFile.self, HistoryRecord.self
+        ]
+        configureLakeOfFireMutationTrackingForTesting(&config)
+        return config
+    }
+}
+
+private final class RefreshIntegrityURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var response: (body: Data, headers: [String: String])?
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "example.com" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let reply = Self.response,
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                             headerFields: request.httpMethod == "HEAD" ? nil : reply.headers) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if request.httpMethod != "HEAD" { client?.urlProtocol(self, didLoad: reply.body) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
