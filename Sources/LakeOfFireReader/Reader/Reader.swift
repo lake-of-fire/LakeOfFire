@@ -860,6 +860,15 @@ fileprivate struct PageMetadataModifier: ViewModifier {
     @EnvironmentObject var readerContent: ReaderContent
     @EnvironmentObject var readerViewModel: ReaderViewModel
     
+    @MainActor
+    private func metadataCommitFence() -> @Sendable () -> Bool {
+        let selection = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
+        let caller = readerViewModel.scriptCaller
+        guard let binding = caller.currentJavaScriptBindingToken else { return selection }
+        guard let current = caller.makeJavaScriptBindingCommitFence(requiring: binding) else { return { false } }
+        return { selection() && current() }
+    }
+
     func body(content: Content) -> some View {
         content
             .onChange(of: readerViewModel.state.pageImageURL) { pageImageURL in
@@ -869,22 +878,26 @@ fileprivate struct PageMetadataModifier: ViewModifier {
                       contentItem.realm != nil else { return }
                 let contentURL = contentItem.url
                 guard contentURL == readerViewModel.state.pageURL else { return }
+                let permitsCommit = metadataCommitFence()
                 Task { @RealmBackgroundActor in
-                    let contents = try await ReaderContentLoader.loadAll(url: contentURL)
-                    for content in contents where !content.isInvalidated && !content.isDeleted && content.imageUrl == nil {
-                        try await content.realm?.asyncWritePreservingOwnership {
-                            guard !content.isInvalidated, !content.isDeleted, content.imageUrl == nil else {
-                                return
-                            }
-                            content.imageUrl = imageURL
-                            try content.refreshChangeMetadataThrowing(explicitlyModified: true)
-                        }
+                    guard permitsCommit() else { return }
+                    try await ReaderContentLoader.updateContent(
+                        url: contentURL, permitsCommit: permitsCommit, shouldVisit: { $0.imageUrl == nil }
+                    ) { item in
+                        guard item.imageUrl == nil else { return false }
+                        item.imageUrl = imageURL
+                        return true
                     }
                 }
             }
             .onChange(of: readerViewModel.state.pageTitle) { pageTitle in
+                let viewModel = readerViewModel
+                let expectedURL = viewModel.state.pageURL
+                let permitsCommit = metadataCommitFence()
                 Task { @MainActor in
-                    try await readerViewModel.pageMetadataUpdated(title: pageTitle)
+                    guard permitsCommit(), viewModel.state.pageTitle == pageTitle else { return }
+                    try await viewModel.pageMetadataUpdated(title: pageTitle, expectedDocumentURL: expectedURL,
+                                                            permitsCommit: permitsCommit)
                 }
             }
     }

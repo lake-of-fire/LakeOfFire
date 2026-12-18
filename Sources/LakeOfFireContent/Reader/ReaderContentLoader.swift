@@ -419,26 +419,30 @@ public struct ReaderContentLoader {
         storage: DiscoveryStorage,
         capture: (any ReaderContentProtocol) -> Value?
     ) async throws -> [Value] {
-        let historyRealm = try await RealmBackgroundActor.shared.cachedRealm(
+        let liveHistory = try await RealmBackgroundActor.shared.cachedRealm(
             for: storage.historyConfiguration, storageAdmission: storage.historyAdmission
         )
-        let bookmarkRealm = try await RealmBackgroundActor.shared.cachedRealm(
+        let liveBookmarks = try await RealmBackgroundActor.shared.cachedRealm(
             for: storage.bookmarkConfiguration, storageAdmission: storage.bookmarkAdmission
         )
-        await historyRealm.asyncRefresh()
-        await bookmarkRealm.asyncRefresh()
+        if !liveHistory.isInWriteTransaction { await liveHistory.asyncRefresh() }
+        if !liveBookmarks.isInWriteTransaction { await liveBookmarks.asyncRefresh() }
 
         let feedRealm: Realm?
         if skipFeedEntries {
             feedRealm = nil
         } else {
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: storage.feedConfiguration, storageAdmission: storage.feedAdmission)
-            await realm.asyncRefresh()
-            feedRealm = realm
+            if !realm.isInWriteTransaction { await realm.asyncRefresh() }
+            feedRealm = realm.isInWriteTransaction ? realm.freeze() : realm
         }
         try Task.checkCancellation()
 
         try storage.validate(includeFeed: !skipFeedEntries)
+        // Another task on this actor may own an open writer. Select and
+        // compare committed rows even when provisional values look identical.
+        let historyRealm = liveHistory.isInWriteTransaction ? liveHistory.freeze() : liveHistory
+        let bookmarkRealm = liveBookmarks.isInWriteTransaction ? liveBookmarks.freeze() : liveBookmarks
         var contentFile: ContentFile?
         if !skipContentFiles {
             contentFile = historyRealm.objects(ContentFile.self)
@@ -699,10 +703,12 @@ public struct ReaderContentLoader {
         skipFeedEntries: Bool = false,
         account: (access: AccountSessionAccess, snapshot: AccountSessionSnapshot)? = nil,
         permitsCommit: (@Sendable () -> Bool)? = nil,
+        shouldVisit: ((any ReaderContentProtocol) -> Bool)? = nil,
+        matchesSnapshot: ((any ReaderContentProtocol, any ReaderContentProtocol) -> Bool)? = nil,
         mutate: (Object & ReaderContentProtocol) -> Bool
     ) async throws {
         let storage = DiscoveryStorage()
-        let scoped = account != nil || permitsCommit != nil
+        let scoped = account != nil || permitsCommit != nil || shouldVisit != nil || matchesSnapshot != nil
         let captures: [CapturedReaderPropagationRow]
         let references: [ContentReference]
         if scoped {
@@ -711,7 +717,11 @@ public struct ReaderContentLoader {
             await loadAllDiscoveryGateForTesting?()
             captures = try await discoverCapturedContent(
                 url: url, skipContentFiles: skipContentFiles, skipFeedEntries: skipFeedEntries,
-                storage: storage, capture: { CapturedReaderPropagationRow(content: $0, storage: storage) }
+                storage: storage, capture: { content in
+                    // Skip known no-ops before pinning a Realm version or queueing a writer.
+                    guard shouldVisit?(content) != false else { return nil }
+                    return CapturedReaderPropagationRow(content: content, storage: storage)
+                }
             )
             references = captures.map(\.reference)
         } else {
@@ -741,7 +751,7 @@ public struct ReaderContentLoader {
                 guard let object = resolved, !object.isDeleted else { return }
                 // Legacy callers retain their original write boundary. Reader
                 // propagation explicitly supplies its captured selection/account.
-                if account == nil, permitsCommit == nil {
+                if !scoped {
                     if mutate(object) {
                         try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                     }
@@ -750,8 +760,12 @@ public struct ReaderContentLoader {
                 // All arbitrary permission callbacks and mutation preparation run
                 // outside Session's nonrecursive lock. Only durable commit is fenced.
                 guard permitsCommit?() != false, !Task.isCancelled else { throw CancellationError() }
+                if let matchesSnapshot {
+                    guard let captured, matchesSnapshot(captured.row, object) else { return }
+                }
                 if mutate(object) {
-                    try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+                    let writeDate = max(timestamp, object.modifiedAt, object.explicitlyModifiedAt ?? .distantPast)
+                    try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: writeDate)
                 }
                 guard permitsCommit?() != false, !Task.isCancelled else { throw CancellationError() }
                 try reference.validateStorage()

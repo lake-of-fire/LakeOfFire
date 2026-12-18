@@ -1049,29 +1049,27 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                           ),
                           let _ = try await contentForWindowURL(windowURL, source: "rssURLs"),
                           receipt.isCurrent() else { return }
-                    let validPairs: [(url: URL, title: String)] = result.rssURLs.prefix(10).compactMap { pair in
-                        guard let rawURL = pair.first, let url = URL(string: rawURL) else { return nil }
-                        return (url: url, title: pair.last ?? rawURL)
-                    }
-                    let urls = validPairs.map(\.url)
-                    let titles = validPairs.map(\.title)
+                    let urls = result.feeds.map(\.url)
+                    let titles = result.feeds.map(\.title)
                     // FeedEntry derives RSS information from its feed and has no writable RSS fields.
                     try await ReaderContentLoader.updateContent(
-                        url: windowURL, skipFeedEntries: true, permitsCommit: receipt.permitsMutation
-                    ) { object in
-                        let existingURLs = Array(object.rssURLs)
-                        let existingTitles = Array(object.rssTitles)
-                        let isRSSAvailable = !urls.isEmpty
-                        guard existingURLs != urls
-                            || existingTitles != titles
-                            || object.isRSSAvailable != isRSSAvailable else {
-                            return false
+                        url: windowURL, skipFeedEntries: true, permitsCommit: receipt.permitsMutation,
+                        shouldVisit: { content in
+                            content.isRSSAvailable != !urls.isEmpty
+                                || !content.rssURLs.elementsEqual(urls)
+                                || !content.rssTitles.elementsEqual(titles, by: { $0.utf8.elementsEqual($1.utf8) })
+                        },
+                        matchesSnapshot: { previous, current in
+                            previous.rssURLs.elementsEqual(current.rssURLs)
+                                && previous.rssTitles.elementsEqual(current.rssTitles, by: { $0.utf8.elementsEqual($1.utf8) })
+                                && previous.isRSSAvailable == current.isRSSAvailable
                         }
+                    ) { object in
                         object.rssURLs.removeAll()
                         object.rssTitles.removeAll()
                         object.rssURLs.append(objectsIn: urls)
                         object.rssTitles.append(objectsIn: titles)
-                        object.isRSSAvailable = isRSSAvailable
+                        object.isRSSAvailable = !urls.isEmpty
                         return true
                     }
                 } catch {
@@ -1089,12 +1087,18 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         currentPageURL: readerViewModel.state.pageURL,
                         requiresMainFrame: true,
                         isMainFrame: message.isMainFrame
-                    ), let expectedURL = result.url else { return }
+                    ), let expectedURL = result.url,
+                       let receipt = captureDocumentMutationReceipt(
+                           binding: message.javaScriptBindingToken, expectedURL: expectedURL
+                       ) else { return }
                     try await readerViewModel.pageMetadataUpdated(
                         title: result.title,
-                        author: result.author,
-                        expectedDocumentURL: expectedURL
+                        author: result.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : result.author,
+                        expectedDocumentURL: expectedURL,
+                        permitsCommit: receipt.permitsMutation
                     )
+                } catch is CancellationError {
+                    return
                 } catch {
                     print(error)
                 }
@@ -1115,7 +1119,11 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                           let receipt = captureDocumentMutationReceipt(
                             binding: message.javaScriptBindingToken, expectedURL: url
                           ) else { return }
-                    try await ReaderContentLoader.updateContent(url: url, permitsCommit: receipt.permitsMutation) { content in
+                    try await ReaderContentLoader.updateContent(
+                        url: url, permitsCommit: receipt.permitsMutation,
+                        shouldVisit: { $0.imageUrl != result.newImageURL },
+                        matchesSnapshot: { $0.imageUrl == $1.imageUrl }
+                    ) { content in
                         guard content.imageUrl != result.newImageURL else { return false }
                         content.imageUrl = result.newImageURL
                         return true

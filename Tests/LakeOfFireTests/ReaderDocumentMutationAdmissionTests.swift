@@ -495,9 +495,11 @@ extension ReaderDocumentMutationAdmissionTests {
 
 
     @MainActor
-    func testQueuedImageUpdateRechecksDocumentAndImageAtWriteAdmission() async throws {
+    private func withMetadataFixture(
+        _ body: @MainActor (URL, WKFrameInfo, Realm, Bookmark, BigSyncPendingMutation,
+                            ReaderMessageHandlers, ReadabilityReceiptScriptProbe) async throws -> Void
+    ) async throws {
         let url = URL(string: "receipt-fixture://example.invalid/queued-image-write")!
-        let image = URL(string: "https://example.invalid/updated.jpg")!
         let (webView, frame) = try await capturedFrame(for: url)
         defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
 
@@ -531,71 +533,268 @@ extension ReaderDocumentMutationAdmissionTests {
         let journalID = row.objectSchema.className + "." + row.compoundKey
         let journal = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID))
         let (handlers, _, probe) = try receiptFixture(url: url)
-        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["imageUpdated"])
-        func imageMessage() -> WebViewMessage {
-            WebViewMessage(
+        try await body(url, frame, realm, row, journal, handlers, probe)
+    }
+
+    @MainActor
+    func testQueuedImageUpdateRechecksDocumentAndImageAtWriteAdmission() async throws {
+        try await withMetadataFixture { url, frame, realm, row, journal, handlers, probe in
+            let image = URL(string: "https://example.invalid/updated.jpg")!
+            let otherImage = URL(string: "https://example.invalid/manual.jpg")!
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["imageUpdated"])
+            @MainActor func imageMessage() -> WebViewMessage {
+                WebViewMessage(
+                    frameInfo: frame, uuid: UUID(), name: "imageUpdated",
+                    body: ["mainDocumentURL": url.absoluteString, "newImageURL": image.absoluteString],
+                    javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+                )
+            }
+
+            for scenario in ["replacement", "sameImage", "differentImage", "current"] {
+                try realm.write { row.imageUrl = nil }
+                let initialGeneration = journal.generation
+                let gate = ReadabilityReceiptGate()
+                let entered = expectation(description: "Image use reaches write admission: " + scenario)
+                let message = imageMessage()
+                let task = Task {
+                    await RealmWriteExecutionProtection.$acquire.withValue({
+                        entered.fulfill()
+                        await gate.wait()
+                        return RealmWriteExecutionLease(
+                            checkpoint: {}, installInterruptionHandler: { _ in }, release: {}
+                        )
+                    }) {
+                        await handler(message)
+                    }
+                }
+                await fulfillment(of: [entered], timeout: 5)
+                if scenario == "replacement" {
+                    installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+                } else if scenario == "sameImage" {
+                    try realm.write { row.imageUrl = image }
+                } else if scenario == "differentImage" {
+                    try realm.write { row.imageUrl = otherImage }
+                }
+                await gate.release()
+                await task.value
+                await realm.asyncRefresh()
+                let expected = scenario == "differentImage" ? otherImage : image
+                XCTAssertEqual(row.imageUrl, scenario == "replacement" ? nil : expected, scenario)
+                XCTAssertEqual(journal.generation == initialGeneration, scenario != "current", scenario)
+            }
+
+            let generation = journal.generation
+            for value: Any? in [nil, 42, "relative.jpg", NSNull()] {
+                var body: [String: Any] = ["mainDocumentURL": url.absoluteString]
+                body["newImageURL"] = value
+                await handler(WebViewMessage(
+                    frameInfo: frame, uuid: UUID(), name: "imageUpdated", body: body,
+                    javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+                ))
+                await realm.asyncRefresh()
+                let clear = value is NSNull
+                XCTAssertEqual(row.imageUrl, clear ? nil : image)
+                XCTAssertEqual(journal.generation == generation, !clear)
+            }
+        }
+    }
+
+    @MainActor
+    func testRSSMetadataRetainsUntitledFeedsAndRejectsMalformedClears() async throws {
+        try await withMetadataFixture { url, frame, realm, row, journal, handlers, probe in
+            let rssHandler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["rssURLs"])
+            let rssURL = URL(string: "https://example.invalid/feed.xml")!
+            let untitled = URL(string: "https://example.invalid/untitled.xml")!
+            let feeds: [[Any]] = [[rssURL.absoluteString, "Example"], [untitled.absoluteString, NSNull()],
+                                  [rssURL.absoluteString, "Duplicate"]]
+            @MainActor func rssMessage(_ entries: Any?) -> WebViewMessage {
+                var body: [String: Any] = ["windowURL": url.absoluteString]
+                body["rssURLs"] = entries
+                return WebViewMessage(
+                    frameInfo: frame, uuid: UUID(), name: "rssURLs", body: body,
+                    javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+                )
+            }
+            let staleMessage = rssMessage(feeds)
+            let imageGeneration = journal.generation
+            installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            await rssHandler(staleMessage)
+            await realm.asyncRefresh()
+            XCTAssertTrue(row.rssURLs.isEmpty)
+            XCTAssertEqual(journal.generation, imageGeneration)
+            await rssHandler(rssMessage(feeds))
+            await realm.asyncRefresh()
+            XCTAssertEqual(Array(row.rssURLs), [rssURL, untitled])
+            XCTAssertEqual(Array(row.rssTitles), ["Example", untitled.absoluteString])
+            XCTAssertTrue(row.isRSSAvailable)
+            XCTAssertNotEqual(journal.generation, imageGeneration)
+            let rssGeneration = journal.generation
+            for value: Any? in [feeds, nil, "bad", [["relative.xml"]], [NSNull()]] {
+                await rssHandler(rssMessage(value))
+                await realm.asyncRefresh()
+                XCTAssertEqual(journal.generation, rssGeneration)
+                XCTAssertEqual(Array(row.rssURLs), [rssURL, untitled])
+            }
+            await rssHandler(rssMessage([]))
+            await realm.asyncRefresh()
+            XCTAssertTrue(row.rssURLs.isEmpty)
+            XCTAssertTrue(row.rssTitles.isEmpty)
+            XCTAssertFalse(row.isRSSAvailable)
+            XCTAssertNotEqual(journal.generation, rssGeneration)
+        }
+    }
+
+    @MainActor
+    func testPageMetadataRequiresOriginalDocumentAndUneditedFieldsAtWrite() async throws {
+        try await withMetadataFixture { url, frame, realm, row, journal, handlers, probe in
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["pageMetadataUpdated"])
+            @MainActor func metadataMessage() -> WebViewMessage {
+                WebViewMessage(
+                    frameInfo: frame, uuid: UUID(), name: "pageMetadataUpdated",
+                    body: ["url": url.absoluteString, "title": "Article", "author": "Writer"],
+                    javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+                )
+            }
+            let future = Date(timeIntervalSince1970: 4_000_000_000)
+            try realm.write {
+                row.title = "Original"
+                row.author = "Original author"
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true, at: future)
+            }
+            let initialGeneration = journal.generation
+            let stale = metadataMessage()
+            installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            await handler(stale)
+            await realm.asyncRefresh()
+            XCTAssertEqual(journal.generation, initialGeneration)
+            for replaceDocument in [true, false] {
+                let gate = ReadabilityReceiptGate()
+                let entered = expectation(description: "Metadata reaches write admission")
+                let message = metadataMessage()
+                let task = Task {
+                    await RealmWriteExecutionProtection.$acquire.withValue({
+                        entered.fulfill()
+                        await gate.wait()
+                        return RealmWriteExecutionLease(
+                            checkpoint: {}, installInterruptionHandler: { _ in }, release: {}
+                        )
+                    }) { await handler(message) }
+                }
+                await fulfillment(of: [entered], timeout: 5)
+                if replaceDocument {
+                    installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+                } else {
+                    try realm.write { row.title = "Edited" }
+                }
+                await gate.release()
+                await task.value
+                await realm.asyncRefresh()
+                XCTAssertEqual(row.title, replaceDocument ? "Original" : "Edited")
+                XCTAssertEqual(row.author, "Original author")
+                XCTAssertEqual(journal.generation, initialGeneration)
+            }
+            await handler(metadataMessage())
+            await realm.asyncRefresh()
+            XCTAssertEqual(row.title, "Article")
+            XCTAssertEqual(row.author, "Writer")
+            XCTAssertEqual(row.modifiedAt, future)
+            XCTAssertEqual(row.explicitlyModifiedAt, future)
+            XCTAssertNotEqual(journal.generation, initialGeneration)
+            let updatedGeneration = journal.generation
+            await handler(metadataMessage())
+            await realm.asyncRefresh()
+            XCTAssertEqual(journal.generation, updatedGeneration)
+
+            // Match the web title observer and the no-author EPUB payload.
+            for (title, author) in [("Web title", nil as String?), ("Book title", "")] {
+                var body = ["url": url.absoluteString, "title": title]
+                body["author"] = author
+                await handler(WebViewMessage(
+                    frameInfo: frame, uuid: UUID(), name: "pageMetadataUpdated", body: body,
+                    javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+                ))
+                await realm.asyncRefresh()
+                XCTAssertEqual(row.title, title)
+                XCTAssertEqual(row.author, "Writer")
+            }
+        }
+    }
+
+    @MainActor
+    func testOverlappingTitleAndAuthorUpdatesRunInOrder() async throws {
+        try await withMetadataFixture { url, _, realm, row, _, handlers, _ in
+            let viewModel = handlers.readerViewModel
+            let originalAuthor = row.author
+            for edited in [true, false] {
+                let gate = ReadabilityReceiptGate()
+                let entered = expectation(description: "First title is queued")
+                let first = Task {
+                    try await RealmWriteExecutionProtection.$acquire.withValue({
+                        entered.fulfill()
+                        await gate.wait()
+                        return RealmWriteExecutionLease(
+                            checkpoint: {}, installInterruptionHandler: { _ in }, release: {}
+                        )
+                    }) { try await viewModel.pageMetadataUpdated(title: "First", expectedDocumentURL: url) }
+                }
+                await fulfillment(of: [entered], timeout: 5)
+                let started = expectation(description: "Author callback started")
+                let second = Task { @MainActor in
+                    started.fulfill()
+                    try await viewModel.pageMetadataUpdated(title: "First", author: "Writer", expectedDocumentURL: url)
+                }
+                await fulfillment(of: [started], timeout: 5)
+                if edited { try realm.write { row.title = "Manual" } }
+                await gate.release()
+                try await first.value
+                try await second.value
+                await realm.asyncRefresh()
+                XCTAssertEqual(row.title, edited ? "Manual" : "First")
+                XCTAssertEqual(row.author, edited ? originalAuthor : "Writer")
+            }
+            try realm.write {
+                row.isFromClipboard = true
+                row.title = "📎 Article"
+            }
+            try await viewModel.pageMetadataUpdated(title: "📎 Article", expectedDocumentURL: url)
+            await realm.asyncRefresh()
+            XCTAssertEqual(row.title, "Article")
+        }
+    }
+
+    @MainActor
+    func testProvisionalImageMatchDoesNotSuppressUpdateAfterRollback() async throws {
+        try await withMetadataFixture { url, frame, realm, row, _, handlers, _ in
+            let config = realm.configuration
+            let image = URL(string: "https://example.invalid/cover.jpg")!
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["imageUpdated"])
+            let message = WebViewMessage(
                 frameInfo: frame, uuid: UUID(), name: "imageUpdated",
                 body: ["mainDocumentURL": url.absoluteString, "newImageURL": image.absoluteString],
                 javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
             )
-        }
-
-        for scenario in ["replacement", "sameImage", "current"] {
-            try realm.write { row.imageUrl = nil }
-            let initialGeneration = journal.generation
-            let gate = ReadabilityReceiptGate()
-            let entered = expectation(description: "Image use reaches write admission: " + scenario)
-            let message = imageMessage()
+            let key = row.compoundKey
+            try await { @RealmBackgroundActor in
+                let writer = try await RealmBackgroundActor.shared.cachedRealm(for: config)
+                let bookmark = try XCTUnwrap(writer.object(ofType: Bookmark.self, forPrimaryKey: key))
+                writer.beginWrite()
+                bookmark.imageUrl = image
+            }()
+            let submitted = expectation(description: "Committed image still needs the update")
             let task = Task {
-                await RealmWriteExecutionProtection.$acquire.withValue({
-                    entered.fulfill()
-                    await gate.wait()
-                    return RealmWriteExecutionLease(
-                        checkpoint: {}, installInterruptionHandler: { _ in }, release: {}
-                    )
-                }) {
+                await RealmWriteSubmissionObservation.$willSubmit.withValue({ submitted.fulfill() }) {
                     await handler(message)
                 }
             }
-            await fulfillment(of: [entered], timeout: 5)
-            if scenario == "replacement" {
-                installReceiptBinding(on: handlers.scriptCaller, probe: probe)
-            } else if scenario == "sameImage" {
-                try realm.write { row.imageUrl = image }
-            }
-            await gate.release()
+            await fulfillment(of: [submitted], timeout: 5)
+            try await { @RealmBackgroundActor in
+                let writer = try await RealmBackgroundActor.shared.cachedRealm(for: config)
+                if writer.isInWriteTransaction { writer.cancelWrite() }
+            }()
             await task.value
             await realm.asyncRefresh()
-            XCTAssertEqual(row.imageUrl, scenario == "replacement" ? nil : image, scenario)
-            XCTAssertEqual(journal.generation == initialGeneration, scenario != "current", scenario)
+            XCTAssertEqual(row.imageUrl, image)
         }
-
-        let rssHandler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["rssURLs"])
-        let rssURL = URL(string: "https://example.invalid/feed.xml")!
-        func rssMessage() -> WebViewMessage {
-            WebViewMessage(
-                frameInfo: frame, uuid: UUID(), name: "rssURLs",
-                body: ["windowURL": url.absoluteString, "rssURLs": [[rssURL.absoluteString, "Example"]]] as [String: Any],
-                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
-            )
-        }
-        let staleMessage = rssMessage()
-        let imageGeneration = journal.generation
-        installReceiptBinding(on: handlers.scriptCaller, probe: probe)
-        await rssHandler(staleMessage)
-        await realm.asyncRefresh()
-        XCTAssertTrue(row.rssURLs.isEmpty)
-        XCTAssertEqual(journal.generation, imageGeneration)
-        await rssHandler(rssMessage())
-        await realm.asyncRefresh()
-        XCTAssertEqual(Array(row.rssURLs), [rssURL])
-        XCTAssertEqual(Array(row.rssTitles), ["Example"])
-        XCTAssertTrue(row.isRSSAvailable)
-        XCTAssertNotEqual(journal.generation, imageGeneration)
-        let rssGeneration = journal.generation
-        await rssHandler(rssMessage())
-        await realm.asyncRefresh()
-        XCTAssertEqual(journal.generation, rssGeneration)
     }
 
     @MainActor
