@@ -51,6 +51,24 @@ private func resolveReaderReadAloudVoice(
     }
 }
 
+public extension ReaderContentProtocol {
+    /// Keep all authored alternatives in storage, including codecs that the
+    /// current playback backend cannot decode.
+    var playableVoiceAudioURLs: [URL] {
+        resolvedVoiceAudioURLs.filter(ReaderRecordedAudioFormat.isPlaybackCandidate)
+    }
+}
+
+public enum ReaderRecordedAudioFormat {
+    public static func isPlaybackCandidate(_ url: URL) -> Bool {
+        // Extensionless streams still need the player's normal format probing.
+        switch url.pathExtension.lowercased() {
+        case "ogg", "oga": return false
+        default: return true
+        }
+    }
+}
+
 @MainActor
 public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     /// Changes only for transport/presentation commands, never progress ticks.
@@ -347,7 +365,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             initialRestorePresentation = nil
             beginPlaybackContentLoad(contentKey: incomingContentKey, contentURL: content.url)
         }
-        let voiceAudioURLs = content.resolvedVoiceAudioURLs
+        let voiceAudioURLs = content.playableVoiceAudioURLs
         if !beginsNewPlaybackLoad {
             // A transient loader/render can omit metadata. Preserve the active
             // queue and the user's open/closed presentation within this article.
@@ -473,6 +491,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         contentURL: URL,
         audioURLs: [URL]
     ) -> Bool {
+        let audioURLs = audioURLs.filter(ReaderRecordedAudioFormat.isPlaybackCandidate)
         guard !audioURLs.isEmpty,
               currentContentKey == nil || currentContentKey == contentKey,
               !isMediaPlayerPresented || playbackSource == .recordedAudio else {

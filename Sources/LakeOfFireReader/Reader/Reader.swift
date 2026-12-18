@@ -1017,7 +1017,7 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
             contentURL: readerContent.content?.url,
             pageURL: webViewPageURL,
             isReaderModeContent: isReaderModeContent,
-            recordedAudioURLs: readerContent.content?.resolvedVoiceAudioURLs ?? [],
+            recordedAudioURLs: readerContent.content?.playableVoiceAudioURLs ?? [],
             hasLoadedRecordedMedia: readerMediaPlayerViewModel.hasRecordedAudio
         )
         let hasRecordedAudio = availability.hasRecordedAudio
