@@ -78,6 +78,47 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         XCTAssertEqual(original.title, "Newer edit")
     }
 
+    func testPruningChecksCurrentPreferenceAndPreservesNewerCollectionEdits() throws {
+        let realm = try Realm(configuration: configuration())
+        let feedID = UUID()
+        let entry = FeedEntry()
+        entry.feedID = feedID
+        entry.url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        entry.updateCompoundKey()
+
+        let existing = FeedEntryCollection()
+        existing.feedID = feedID
+        existing.scheme = "series"
+        existing.term = "term"
+        existing.title = "Original"
+        existing.updateCompoundKey()
+        try realm.write {
+            realm.add(entry)
+            realm.add(existing)
+        }
+        let batch = FeedEntryRefreshBatch(entries: [], feedID: feedID, deleteOrphans: true, in: realm)
+        let collections = FeedCollectionRefreshBatch(feedID: feedID, in: realm)
+
+        let parsed = FeedEntryCollection()
+        parsed.feedID = feedID
+        parsed.scheme = existing.scheme
+        parsed.term = existing.term
+        parsed.title = "Fetched"
+        parsed.updateCompoundKey()
+        try realm.write {
+            existing.title = "Newer edit"
+            existing.modifiedAt = existing.modifiedAt.addingTimeInterval(1)
+        }
+        try realm.write {
+            _ = try batch.persist(in: realm, containsFullContent: false, allowsPruning: false)
+            try collections.persist([parsed], deleteOrphans: true, in: realm)
+            try collections.persist([], deleteOrphans: true, in: realm)
+        }
+        XCTAssertFalse(entry.isDeleted)
+        XCTAssertFalse(existing.isDeleted)
+        XCTAssertEqual(existing.title, "Newer edit")
+    }
+
     func testFeedProjectionPreservesManualMetadataAndRefreshesFeedOwnedFields() throws {
         let prior = FeedEntry()
         prior.title = "Original title"

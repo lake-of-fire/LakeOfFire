@@ -1834,8 +1834,10 @@ public extension Feed {
             await realm.asyncRefresh()
             let payloads = try await realm.asyncWritePreservingOwnership {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
-                try retireFeedFetchValidators(in: realm, feedID: feedID)
-                let payloads = try batch.persist(in: realm, containsFullContent: containsFullContent)
+                let allowsPruning = try retireFeedFetchValidators(in: realm, feedID: feedID)
+                let payloads = try batch.persist(
+                    in: realm, containsFullContent: containsFullContent, allowsPruning: allowsPruning
+                )
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
                 return payloads
             }
@@ -2013,9 +2015,13 @@ public extension Feed {
             await realm.asyncRefresh()
             let payloads = try await realm.asyncWritePreservingOwnership {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
-                try retireFeedFetchValidators(in: realm, feedID: feedID)
-                try collectionBatch.persist(collectionObjects, deleteOrphans: deleteOrphans && isComplete, in: realm)
-                let payloads = try batch.persist(in: realm, containsFullContent: containsFullContent)
+                let allowsPruning = try retireFeedFetchValidators(in: realm, feedID: feedID)
+                try collectionBatch.persist(
+                    collectionObjects, deleteOrphans: deleteOrphans && isComplete && allowsPruning, in: realm
+                )
+                let payloads = try batch.persist(
+                    in: realm, containsFullContent: containsFullContent, allowsPruning: allowsPruning
+                )
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
                 return payloads
             }
@@ -2225,9 +2231,10 @@ fileprivate func checkFeedRefreshIsCurrent(
 }
 
 @RealmBackgroundActor
-fileprivate func retireFeedFetchValidators(in realm: Realm, feedID: UUID) throws {
+fileprivate func retireFeedFetchValidators(in realm: Realm, feedID: UUID) throws -> Bool {
     guard let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else { throw CancellationError() }
     feed.retireFetchMetadata()
+    return feed.deleteOrphans
 }
 
 /// Parse and hash outside the writer. Both RSS and Atom resolve *physical*
@@ -2332,7 +2339,9 @@ struct FeedEntryRefreshBatch {
         }
     }
 
-    func persist(in realm: Realm, containsFullContent: Bool) throws -> [FeedEntryPayload] {
+    func persist(
+        in realm: Realm, containsFullContent: Bool, allowsPruning: Bool = true
+    ) throws -> [FeedEntryPayload] {
         precondition(realm.isInWriteTransaction)
         var orphans = orphanCandidates
         var resolved = [FeedEntry]()
@@ -2369,7 +2378,9 @@ struct FeedEntryRefreshBatch {
                 resolved.append(entry)
             }
         }
-        try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        if allowsPruning {
+            try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        }
         let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
         let changes = filterEntriesToPersist(realm: realm, entries: resolved, existingEntriesDict: existing)
         realm.add(changes, update: .modified)
