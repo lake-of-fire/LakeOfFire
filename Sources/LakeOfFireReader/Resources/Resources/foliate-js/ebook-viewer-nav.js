@@ -2158,6 +2158,9 @@ export class NavigationHUD {
     }
     
     async _handleRelocateJump(direction) {
+        if (this.destroyed || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
+            return false;
+        }
         const link = this.#linkAwaitingMetrics;
         const current = this.currentLocationDescriptor;
         // A link within a paginated chapter may still be on this page.
@@ -2166,11 +2169,14 @@ export class NavigationHUD {
             && Number.isInteger(current?.localSectionIndex) && link.descriptor.localSectionIndex == null) {
             const sequence = this.relocateSequence;
             await link.metrics;
-            if (this.relocateSequence !== sequence || this.scrubSession) return false;
+            if (this.destroyed || this.hideNavigationDueToScroll || this.pendingRelocateJump
+                || this.relocateSequence !== sequence || this.scrubSession) {
+                return false;
+            }
         }
         this.#finishLinkBeforeNavigation();
         const stack = this.relocateStacks?.[direction];
-        if (this.destroyed || !stack?.length || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
+        if (!stack?.length) {
             return false;
         }
         const targetIndex = this._relocateTargetIndex(direction);

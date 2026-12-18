@@ -101,6 +101,9 @@ fileprivate struct ReaderFileManagerModifier: ViewModifier {
 #endif
                 if isUIFixtureOpen {
                     NSLog("ReaderTestStartup stage=fileManagerInitializeFixtureBegin")
+                } else if let launchRevealGate = ReaderFileManager.waitForStartupLaunchReveal {
+                    await launchRevealGate()
+                    guard !Task.isCancelled else { return }
                 }
                 do {
                     let hasStartupGate = ReaderFileManager.waitForStartupInventoryAdmission != nil

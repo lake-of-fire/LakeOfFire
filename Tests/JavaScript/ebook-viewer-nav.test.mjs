@@ -952,3 +952,52 @@ test('a positionless passive anchor after a link awaiting metrics preserves link
         assert.deepEqual(hud.relocateStacks.back.map(entry => entry.cfi), [origin.cfi])
     }
 })
+
+test('relocate jump rejected by hidden nav or in-flight jump does not consume pending link measurement', async () => {
+    const hud = historyHUD(async () => true)
+    hud.getRenderer = () => ({ scrolled: false })
+    hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 5 }
+    const origin = {
+        sectionIndex: 1,
+        localSectionIndex: 0,
+        rendererTotal: 5,
+        cfi: 'epubcfi(/6/4!/4/2/1:0)',
+        fraction: 0.2,
+        fractionInSection: 0,
+    }
+    hud.currentLocationDescriptor = origin
+    hud.lastRelocateDetail = origin
+    hud.relocateStacks.back = [{
+        sectionIndex: 0,
+        cfi: 'epubcfi(/6/2!/4/2/1:0)',
+        fraction: 0.05,
+        fractionInSection: 0.05,
+    }]
+
+    const destination = {
+        sectionIndex: 1,
+        cfi: 'epubcfi(/6/4!/4/2/1:42)',
+        fraction: 0.55,
+        fractionInSection: 0.35,
+    }
+    const finishLink = startLinkWithDeferredMetrics(hud, destination)
+
+    hud.hideNavigationDueToScroll = true
+    const hiddenResult = await hud._handleRelocateJump('back')
+    assert.equal(hiddenResult, false)
+    assert.equal(hud.relocateStacks.back.length, 1, 'Rejected jump must not consume pending link into back stack')
+
+    hud.hideNavigationDueToScroll = false
+    hud.pendingRelocateJump = { direction: 'back', confirmed: false }
+    const busyResult = await hud._handleRelocateJump('back')
+    assert.equal(busyResult, false)
+    assert.equal(hud.relocateStacks.back.length, 1, 'Busy jump guard must not consume pending link')
+
+    hud.pendingRelocateJump = null
+    await finishLink({ scrolled: false, current: 3, total: 5 })
+    assert.equal(hud.currentLocationDescriptor.cfi, destination.cfi)
+    assert.deepEqual(hud.relocateStacks.back.map(entry => entry.cfi), [
+        'epubcfi(/6/2!/4/2/1:0)',
+        origin.cfi,
+    ])
+})

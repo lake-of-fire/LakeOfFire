@@ -943,6 +943,21 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             failActiveTask(urlSchemeTask, error: CustomSchemeHandlerError.fileNotFound)
             return
         }
+        if let requestedPackageURL = ebookValidatedSourceURL(
+            url,
+            readerFileManager: readerFileManager
+        ) {
+            let mainDocumentPackageURL = request.mainDocumentURL.flatMap {
+                ebookValidatedSourceURL($0, readerFileManager: readerFileManager)
+            }
+            if request.mainDocumentURL == nil
+                || mainDocumentPackageURL == requestedPackageURL {
+                // This handler belongs to one WebView. Update the package binding
+                // synchronously on MainActor before any subresource task starts so
+                // an older book's detached task cannot overwrite a newer navigation.
+                setActivePackageURL(requestedPackageURL)
+            }
+        }
         let packageRead: EbookCapturedPackageRead?
         do { packageRead = try capturePackageRead(request, readerFileManager: readerFileManager) }
         catch {
@@ -967,20 +982,6 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let workTask = Task.detached(priority: ebookURLSchemeTaskPriority(for: url)) { [weak self] in
             guard let self else { return }
             guard !Task.isCancelled else { return }
-            if let requestedPackageURL = ebookValidatedSourceURL(
-                url,
-                readerFileManager: readerFileManager
-            ) {
-                let mainDocumentPackageURL = request.mainDocumentURL.flatMap {
-                    ebookValidatedSourceURL($0, readerFileManager: readerFileManager)
-                }
-                if request.mainDocumentURL == nil
-                    || mainDocumentPackageURL == requestedPackageURL {
-                    // This handler belongs to one WebView. Only a top-level
-                    // package navigation may replace its package binding.
-                    self.setActivePackageURL(requestedPackageURL)
-                }
-            }
             if let packageRead, packageRead.lease == nil,
                self.validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
                 != packageRead.sourceURL {
@@ -1758,6 +1759,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         var spine = [(idref: String, isLinear: Bool)]()
         var inManifest = false
         var inSpine = false
+        var didFinishManifest = false
+        var didFinishSpine = false
         let bytes = Array(opf.utf8)
         let count = bytes.count
         return bytes.withUnsafeBufferPointer { buf in
@@ -1814,15 +1817,21 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 }
                 let tagName = String(decoding: bytes[localNameStart..<nameEnd], as: UTF8.self).lowercased()
                 if tagName == "manifest" {
-                    if !isSelfClosing {
-                        inManifest = !isClosing
+                    if isSelfClosing || isClosing {
+                        inManifest = false
+                        didFinishManifest = true
+                        if didFinishSpine { break }
+                    } else {
+                        inManifest = true
                     }
                 } else if tagName == "spine" {
                     if isSelfClosing || isClosing {
                         inSpine = false
-                        break
+                        didFinishSpine = true
+                        if didFinishManifest { break }
+                    } else {
+                        inSpine = true
                     }
-                    inSpine = true
                 } else if !isClosing && inManifest && tagName == "item" {
                     if let id = extractXMLAttribute("id", in: bytes, from: nameEnd, to: tagEnd),
                        let href = extractXMLAttribute("href", in: bytes, from: nameEnd, to: tagEnd) {

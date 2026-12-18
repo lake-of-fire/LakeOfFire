@@ -720,43 +720,52 @@ export class View extends HTMLElement {
         for (const { doc } of this.renderer?.getContents?.() ?? [])
             doc?.defaultView?.getSelection?.()?.removeAllRanges()
             }
+    async #resolveTargetDocumentRange(target) {
+        const resolved = await this.resolveNavigation(target)
+        if (!resolved) return null
+        const { index, anchor } = resolved
+        const section = this.book?.sections?.[index]
+        if (!section) return null
+        const doc = await section.createDocument()
+        let range = null
+        if (typeof anchor === 'function') {
+            const frag = anchor(doc)
+            if (frag instanceof Range) {
+                range = frag
+            } else if (frag instanceof Node) {
+                range = doc.createRange()
+                try {
+                    range.selectNodeContents(frag)
+                } catch (_error) {
+                    range.selectNode(frag)
+                }
+            }
+        }
+        if (!range) {
+            range = doc.createRange()
+            const root = doc.body ?? doc.documentElement
+            if (root) {
+                range.selectNodeContents(root)
+                range.collapse(true)
+            }
+        }
+        return { index, range }
+    }
     async getTOCItemOf(target) {
         try {
-            const { index, anchor } = await this.resolveNavigation(target)
-            const doc = await this.book.sections[index].createDocument()
-            const frag = anchor(doc)
-            const isRange = frag instanceof Range
-            const range = isRange ? frag : doc.createRange()
-            if (!isRange) range.selectNodeContents(frag)
-                return this.#tocProgress.getProgress(index, range)
-                } catch(e) {
-                    console.error(e)
-                    console.error(`Could not get ${target}`)
-                }
+            const resolved = await this.#resolveTargetDocumentRange(target)
+            if (!resolved) return
+            return this.#tocProgress?.getProgress(resolved.index, resolved.range)
+        } catch(e) {
+            console.error(e)
+            console.error(`Could not get ${target}`)
+        }
     }
     async getNavigationProgressOf(target) {
         try {
-            const { index, anchor } = await this.resolveNavigation(target)
-            const doc = await this.book.sections[index].createDocument()
-            let range = null
-            if (typeof anchor === 'function') {
-                const frag = anchor(doc)
-                if (frag instanceof Range) {
-                    range = frag
-                } else if (frag instanceof Node) {
-                    range = doc.createRange()
-                    try {
-                        range.selectNodeContents(frag)
-                    } catch (_error) {
-                        range.selectNode(frag)
-                    }
-                }
-            }
-            if (!range) {
-                range = doc.createRange()
-                range.selectNodeContents(doc.body ?? doc.documentElement)
-                range.collapse(true)
-            }
+            const resolved = await this.#resolveTargetDocumentRange(target)
+            if (!resolved) return
+            const { index, range } = resolved
             const tocItem = this.#tocProgress?.getProgress(index, range) ?? null
             const pageItem = this.#pageProgress?.getProgress(index, range) ?? null
             const cfi = this.getCFI(index, range)

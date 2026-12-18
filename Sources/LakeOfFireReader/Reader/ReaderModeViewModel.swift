@@ -3280,7 +3280,10 @@ public class ReaderModeViewModel: ObservableObject {
         let initialContent = readerContent.content
         let selectionIsCurrent = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
         let processingAccount = readerAccountSessionAccess.map(ReaderModeProcessingAccount.init(access:))
-        guard processingAccount?.isCurrent != false else { return }
+        guard processingAccount?.isCurrent != false else {
+            readerContent.isRenderingReaderHTML = false
+            return
+        }
         let accountSession = processingAccount?.snapshot
         let accountBoundaryID = processingAccount?.access.boundaryID
         let originatingContentIsCurrent = { @MainActor [weak self, weak readerContent] in

@@ -1,4 +1,8 @@
 import Combine
+import CoreGraphics
+import Foundation
+import ImageIO
+import RealmSwift
 import XCTest
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
@@ -15,6 +19,160 @@ private final class DeleteCommandContent: Bookmark, DeletableReaderContent {
     func delete() async throws {
         deleteCalls += 1
         try await deletion?()
+    }
+}
+
+private actor ProgressCacheFetchProbe {
+    var callsByURL: [URL: Int] = [:]
+    var shouldFailNextForURL: URL?
+    var gateURL: URL?
+    private var gateWaiter: CheckedContinuation<Void, Never>?
+    private var enteredGateContinuation: CheckedContinuation<Void, Never>?
+    private var didEnterGate = false
+
+    func setShouldFailNext(for url: URL?) { shouldFailNextForURL = url }
+    func armGate(for url: URL) {
+        gateURL = url
+        didEnterGate = false
+    }
+    func waitUntilGateEntered() async {
+        if didEnterGate { return }
+        await withCheckedContinuation { enteredGateContinuation = $0 }
+    }
+    func releaseGate() {
+        gateURL = nil
+        gateWaiter?.resume()
+        gateWaiter = nil
+    }
+    func fetch(_ url: URL) async throws -> ReaderContentCellProgressCache.Entry {
+        let count = callsByURL[url, default: 0] + 1
+        callsByURL[url] = count
+        if gateURL == url {
+            didEnterGate = true
+            enteredGateContinuation?.resume()
+            enteredGateContinuation = nil
+            await withCheckedContinuation { gateWaiter = $0 }
+        }
+        if shouldFailNextForURL == url {
+            shouldFailNextForURL = nil
+            throw ProgressCacheTestError.transient
+        }
+        return ReaderContentCellProgressCache.Entry(
+            readingProgress: Float(count) / 10.0,
+            isFullArticleFinished: false,
+            totalWordCount: 100,
+            remainingTime: 60
+        )
+    }
+    func callCount(for url: URL) -> Int { callsByURL[url, default: 0] }
+}
+
+private actor ProgressCacheCancellationProbe {
+    var callsByURL: [URL: Int] = [:]
+    var gateURL: URL?
+    var ignoreCancellation = false
+    private var gateWaiter: CheckedContinuation<Void, Never>?
+    private var enteredGateContinuation: CheckedContinuation<Void, Never>?
+    private var cancelledGateContinuation: CheckedContinuation<Void, Never>?
+    private var finishedGateContinuation: CheckedContinuation<Void, Never>?
+    private var didEnterGate = false
+    private var didCancelGate = false
+    private var didFinishGate = false
+
+    func armGate(for url: URL, ignoreCancellation: Bool = false) {
+        gateURL = url
+        self.ignoreCancellation = ignoreCancellation
+        didEnterGate = false
+        didCancelGate = false
+        didFinishGate = false
+    }
+
+    func waitUntilGateEntered() async {
+        if didEnterGate { return }
+        await withCheckedContinuation { enteredGateContinuation = $0 }
+    }
+
+    func waitUntilGateCancelled() async {
+        if didCancelGate { return }
+        await withCheckedContinuation { cancelledGateContinuation = $0 }
+    }
+
+    func waitUntilGateFinished() async {
+        if didFinishGate { return }
+        await withCheckedContinuation { finishedGateContinuation = $0 }
+    }
+
+    func releaseGate() {
+        gateURL = nil
+        gateWaiter?.resume()
+        gateWaiter = nil
+    }
+
+    private func waitForGate() async {
+        didEnterGate = true
+        enteredGateContinuation?.resume()
+        enteredGateContinuation = nil
+        await withCheckedContinuation { gateWaiter = $0 }
+    }
+
+    private func handleGateCancelled() {
+        didCancelGate = true
+        cancelledGateContinuation?.resume()
+        cancelledGateContinuation = nil
+        if !ignoreCancellation {
+            gateURL = nil
+            gateWaiter?.resume()
+            gateWaiter = nil
+        }
+    }
+
+    func fetch(_ url: URL) async throws -> ReaderContentCellProgressCache.Entry {
+        let count = callsByURL[url, default: 0] + 1
+        callsByURL[url] = count
+        let wasGated = gateURL == url
+        if wasGated {
+            await withTaskCancellationHandler {
+                await self.waitForGate()
+            } onCancel: {
+                Task {
+                    await self.handleGateCancelled()
+                }
+            }
+            if !ignoreCancellation {
+                try Task.checkCancellation()
+            }
+            didFinishGate = true
+            finishedGateContinuation?.resume()
+            finishedGateContinuation = nil
+        }
+        return ReaderContentCellProgressCache.Entry(
+            readingProgress: Float(count) / 10.0,
+            isFullArticleFinished: false,
+            totalWordCount: 100,
+            remainingTime: 60
+        )
+    }
+
+    func callCount(for url: URL) -> Int { callsByURL[url, default: 0] }
+    func wasGateCancelled() -> Bool { didCancelGate }
+}
+
+private enum ProgressCacheTestError: Error {
+    case transient
+}
+
+private final class ProgressCacheStorageKeyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = "store-a"
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+    func set(_ next: String) {
+        lock.lock()
+        value = next
+        lock.unlock()
     }
 }
 
@@ -186,6 +344,352 @@ final class ReaderContentListSnapshotTests: XCTestCase {
                 "ContentFile delete must stay enabled while status is \(allowedStatus)"
             )
         }
+    }
+
+    func testHasIdenticalLiveBackingChecksLiveRealmIdentityFrozenAndInvalidatedStates() throws {
+        var configA = Realm.Configuration()
+        configA.inMemoryIdentifier = UUID().uuidString
+        configA.objectTypes = [ContentFile.self]
+
+        var configB = Realm.Configuration()
+        configB.inMemoryIdentifier = UUID().uuidString
+        configB.objectTypes = [ContentFile.self]
+
+        let realmA = try Realm(configuration: configA)
+        let realmB = try Realm(configuration: configB)
+
+        let fileA1 = contentFile(path: "shared.epub")
+        let fileA2 = contentFile(path: "other.epub")
+        let fileB1 = contentFile(path: "shared.epub")
+
+        try realmA.write {
+            realmA.add([fileA1, fileA2])
+        }
+        try realmB.write {
+            realmB.add(fileB1)
+        }
+
+        let fileA1Alias = try XCTUnwrap(
+            realmA.object(ofType: ContentFile.self, forPrimaryKey: fileA1.compoundKey)
+        )
+        let frozenA1 = fileA1.freeze()
+
+        XCTAssertTrue(ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA1]))
+        XCTAssertTrue(ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA1Alias]))
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA2]),
+            "Distinct managed rows in the same live Realm must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileB1]),
+            "Same compoundKey across different Realms must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [frozenA1]),
+            "Live and frozen instances must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([frozenA1], [frozenA1]),
+            "Frozen instances do not have live backing"
+        )
+
+        try realmA.write {
+            realmA.delete(fileA2)
+        }
+        XCTAssertTrue(fileA2.isInvalidated)
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA2], [fileA2]),
+            "Invalidated Realm objects must never match"
+        )
+    }
+
+    func testViewModelFiltersInvalidatedManagedObjectsOnInitAndLoad() async throws {
+        var config = Realm.Configuration()
+        config.inMemoryIdentifier = UUID().uuidString
+        config.objectTypes = [ContentFile.self]
+
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
+        let kept = contentFile(path: "kept.epub")
+        let deleted = contentFile(path: "deleted.epub")
+        try realm.write {
+            realm.add([kept, deleted])
+        }
+        try realm.write {
+            realm.delete(deleted)
+        }
+        XCTAssertTrue(deleted.isInvalidated)
+
+        let viewModel = ReaderContentListViewModel(
+            initialContents: [kept, deleted],
+            sortOrder: .publicationDate,
+            hasLoadedBefore: true
+        )
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+
+        try await viewModel.load(contents: [deleted, kept], sortOrder: .providedOrder)
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+
+        try await viewModel.load(contents: [deleted, kept], sortOrder: .title)
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+    }
+
+    func testSelectionMatchesReaderURLRetainsCanonicalizedURLsAndRejectsInvalidated() throws {
+        var config = Realm.Configuration()
+        config.inMemoryIdentifier = UUID().uuidString
+        config.objectTypes = [Bookmark.self]
+
+        let realm = try Realm(configuration: config)
+        let article = Bookmark()
+        article.url = URL(string: "https://example.com/article")!
+        article.updateCompoundKey()
+        let doomed = Bookmark()
+        doomed.url = URL(string: "https://example.com/doomed")!
+        doomed.updateCompoundKey()
+        try realm.write {
+            realm.add([article, doomed])
+        }
+
+        let viewModel = ReaderContentListViewModel(initialContents: [article, doomed], hasLoadedBefore: true)
+        let articleID = article.compoundKey
+        let doomedID = doomed.compoundKey
+
+        XCTAssertEqual(
+            viewModel.selectionMatchesReaderURL(
+                articleID,
+                readerPageURL: URL(string: "https://example.com/article#section-2")!
+            ),
+            true,
+            "Fragment-canonicalized URLs that match via matchesReaderURL must retain selection"
+        )
+        XCTAssertEqual(
+            viewModel.selectionMatchesReaderURL(
+                articleID,
+                readerPageURL: URL(string: "https://example.com/different")!
+            ),
+            false
+        )
+        XCTAssertNil(
+            viewModel.selectionMatchesReaderURL(
+                "missing-id",
+                readerPageURL: URL(string: "https://example.com/article")!
+            )
+        )
+
+        try realm.write {
+            realm.delete(doomed)
+        }
+        XCTAssertEqual(
+            viewModel.selectionMatchesReaderURL(
+                doomedID,
+                readerPageURL: URL(string: "https://example.com/doomed")!
+            ),
+            false
+        )
+    }
+
+    func testProgressCacheEpochResetLRUAndInFlightFencing() async throws {
+        let probe = ProgressCacheFetchProbe()
+        let storageBox = ProgressCacheStorageKeyBox()
+        let cache = ReaderContentCellProgressCache(
+            maxEntries: 2,
+            epochProvider: { revision in
+                ReaderContentCellProgressCache.CacheEpoch(
+                    revision: revision,
+                    bookmarkConfigurationGeneration: 1,
+                    storageKey: storageBox.get()
+                )
+            },
+            fetcher: { url in
+                try await probe.fetch(url)
+            }
+        )
+
+        let urlA = URL(string: "https://example.com/a")!
+        let urlB = URL(string: "https://example.com/b")!
+        let urlC = URL(string: "https://example.com/c")!
+        let urlD = URL(string: "https://example.com/d")!
+
+        // 1. Same epoch caches results.
+        let firstA = try await cache.load(url: urlA, revision: 1)
+        let secondA = try await cache.load(url: urlA, revision: 1)
+        XCTAssertEqual(firstA, secondA)
+        let countA1 = await probe.callCount(for: urlA)
+        XCTAssertEqual(countA1, 1)
+
+        // 2. Concurrent loads for the same URL deduplicate to one fetch.
+        await probe.armGate(for: urlB)
+        async let concurrentB1 = cache.load(url: urlB, revision: 1)
+        await probe.waitUntilGateEntered()
+        async let concurrentB2 = cache.load(url: urlB, revision: 1)
+        await Task.yield()
+        await Task.yield()
+        await probe.releaseGate()
+        let (resB1, resB2) = try await (concurrentB1, concurrentB2)
+        XCTAssertEqual(resB1, resB2)
+        let countB1 = await probe.callCount(for: urlB)
+        XCTAssertEqual(countB1, 1)
+
+        // 3. LRU eviction keeps recently accessed urlA and evicts urlB when urlC arrives.
+        _ = try await cache.load(url: urlA, revision: 1)
+        _ = try await cache.load(url: urlC, revision: 1)
+        _ = try await cache.load(url: urlA, revision: 1)
+        let countAAfterLRU = await probe.callCount(for: urlA)
+        XCTAssertEqual(countAAfterLRU, 1, "Recently used entry must survive LRU eviction")
+        _ = try await cache.load(url: urlB, revision: 1)
+        let countBAfterLRU = await probe.callCount(for: urlB)
+        XCTAssertEqual(countBAfterLRU, 2, "Least recently used entry must have been evicted")
+
+        // 4. Storage key change invalidates cached entries even with identical revision.
+        storageBox.set("store-b")
+        _ = try await cache.load(url: urlA, revision: 1)
+        let countAAfterStorageChange = await probe.callCount(for: urlA)
+        XCTAssertEqual(countAAfterStorageChange, 2)
+
+        // 5. Revision 0 bypasses and resets cache so returning to revision 1 refetches.
+        _ = try await cache.load(url: urlA, revision: 0)
+        let countAAfterRevZero = await probe.callCount(for: urlA)
+        XCTAssertEqual(countAAfterRevZero, 3)
+        _ = try await cache.load(url: urlA, revision: 1)
+        let countAAfterReturnToRev1 = await probe.callCount(for: urlA)
+        XCTAssertEqual(countAAfterReturnToRev1, 4)
+
+        // 6. Failed fetch cleans up in-flight state so retry succeeds.
+        await probe.setShouldFailNext(for: urlD)
+        do {
+            _ = try await cache.load(url: urlD, revision: 1)
+            XCTFail("Expected transient fetch error")
+        } catch is ProgressCacheTestError {
+        }
+        let recoveredD = try await cache.load(url: urlD, revision: 1)
+        XCTAssertNotNil(recoveredD.readingProgress)
+        let countD = await probe.callCount(for: urlD)
+        XCTAssertEqual(countD, 2)
+    }
+
+    func testProgressCacheWaiterCancellationIsolationAndPostResetFencing() async throws {
+        let probe = ProgressCacheCancellationProbe()
+        let cache = ReaderContentCellProgressCache(
+            maxEntries: 8,
+            epochProvider: { revision in
+                ReaderContentCellProgressCache.CacheEpoch(
+                    revision: revision,
+                    bookmarkConfigurationGeneration: 1,
+                    storageKey: "store-cancel"
+                )
+            },
+            fetcher: { url in
+                try await probe.fetch(url)
+            }
+        )
+
+        let urlA = URL(string: "https://example.com/waiter-isolation")!
+        let urlB = URL(string: "https://example.com/all-waiters-cancel")!
+        let urlC = URL(string: "https://example.com/reset-fence")!
+        let urlOther = URL(string: "https://example.com/other")!
+
+        // 1. Cancelling waiter 1 wakes waiter 1 immediately without aborting waiter 2.
+        await probe.armGate(for: urlA)
+        let waiter1 = Task { try await cache.load(url: urlA, revision: 1) }
+        await probe.waitUntilGateEntered()
+        let waiter2 = Task { try await cache.load(url: urlA, revision: 1) }
+        while await cache.inFlightWaiterCount(for: urlA) < 2 {
+            await Task.yield()
+        }
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            XCTFail("Expected waiter 1 to throw CancellationError immediately")
+        } catch is CancellationError {
+        }
+        let cancelledWhileWaiter2Active = await probe.wasGateCancelled()
+        XCTAssertFalse(cancelledWhileWaiter2Active, "Cancelling one waiter must not cancel the shared fetch while another waiter remains")
+        await probe.releaseGate()
+        let entry2 = try await waiter2.value
+        XCTAssertEqual(entry2.readingProgress, 0.1)
+        let callsA = await probe.callCount(for: urlA)
+        XCTAssertEqual(callsA, 1)
+
+        // 2. Cancelling the only waiter cancels the shared fetch task and allows clean retry.
+        await probe.armGate(for: urlB)
+        let soleWaiter = Task { try await cache.load(url: urlB, revision: 1) }
+        await probe.waitUntilGateEntered()
+        soleWaiter.cancel()
+        do {
+            _ = try await soleWaiter.value
+            XCTFail("Expected sole waiter to throw CancellationError")
+        } catch is CancellationError {
+        }
+        await probe.waitUntilGateCancelled()
+        let soleCancelled = await probe.wasGateCancelled()
+        XCTAssertTrue(soleCancelled, "Cancelling the last waiter must cancel the shared fetch task")
+        let retriedB = try await cache.load(url: urlB, revision: 1)
+        XCTAssertEqual(retriedB.readingProgress, 0.2)
+        let callsB = await probe.callCount(for: urlB)
+        XCTAssertEqual(callsB, 2)
+
+        // 3. A late-completing fetch from before resetCache() must not poison a recreated same-revision epoch.
+        await probe.armGate(for: urlC, ignoreCancellation: true)
+        let staleWaiter = Task { try await cache.load(url: urlC, revision: 1) }
+        await probe.waitUntilGateEntered()
+        _ = try await cache.load(url: urlOther, revision: 0)
+        do {
+            _ = try await staleWaiter.value
+            XCTFail("Expected stale waiter to be cancelled by resetCache()")
+        } catch is CancellationError {
+        }
+        await probe.releaseGate()
+        await probe.waitUntilGateFinished()
+        let freshC = try await cache.load(url: urlC, revision: 1)
+        XCTAssertEqual(freshC.readingProgress, 0.2, "Late completion from a pre-reset generation must not poison the next epoch")
+        let callsC = await probe.callCount(for: urlC)
+        XCTAssertEqual(callsC, 2)
+    }
+
+    func testBookCoverPixelSizeCacheInvalidatesOnFileOverwrite() async throws {
+        BookCoverImageView.resetCoverPixelSizeCacheForTesting()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookCoverPixelSizeTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let coverURL = tempDir.appendingPathComponent("cover.png")
+        try writeTestPNG(width: 12, height: 24, to: coverURL)
+        let firstSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
+        XCTAssertEqual(firstSize, CGSize(width: 12, height: 24))
+
+        // Overwrite the exact same file path with different dimensions and mtime.
+        try writeTestPNG(width: 48, height: 16, to: coverURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(5)],
+            ofItemAtPath: coverURL.path
+        )
+        let updatedSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
+        XCTAssertEqual(
+            updatedSize,
+            CGSize(width: 48, height: 16),
+            "Overwritten cover image at the same URL must not return stale cached pixel dimensions"
+        )
+    }
+
+    private func writeTestPNG(width: Int, height: Int, to url: URL) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let image = context.makeImage(),
+           let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {
+            throw XCTSkip("Unable to create test PNG")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
     }
 
     private func contentFile(path: String) -> ContentFile {

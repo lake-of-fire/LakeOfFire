@@ -159,7 +159,9 @@ export class Overlayer {
     // one can then apply filters to the entire element, without affecting them;
     // it's a bit silly and probably better to just invert images twice
     // (though the color will be off in that case if you do heu-rotate)
-    static copyImage([rect], options = {}) {
+    static copyImage(rects, options = {}) {
+        const rect = rects?.[0]
+        if (!rect) return createSVGElement('g')
         const { src } = options
         const image = createSVGElement('image')
         const { left, top, height, width } = rect

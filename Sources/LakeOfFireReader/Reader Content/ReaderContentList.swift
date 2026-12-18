@@ -96,6 +96,10 @@ public class ReaderContentListModalsModel: ObservableObject {
     @Published var deleteDialog: ReaderContentListDeleteDialog?
     private(set) var deleteDialogGeneration = UUID()
 
+    public var hasActiveDeleteDialog: Bool {
+        deleteDialog != nil
+    }
+
     public init() { }
 
     public func presentDeleteConfirmation(for items: [any DeletableReaderContent]) {
@@ -380,7 +384,7 @@ private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: Vie
                     )
                 }
             }
-            .onChange(of: viewModel.filteredContents) { _ in
+            .onChange(of: viewModel.filteredContentIDs) { _ in
                 guard shouldSyncToReader else { return }
                 Task { @MainActor in
                     refreshSelection(
@@ -403,40 +407,41 @@ private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: Vie
         isReaderProvisionallyNavigating: Bool,
         oldPageURL: URL? = nil
     ) {
-        let refreshStartedAt = Date()
         viewModel.refreshSelectionTask?.cancel()
         guard !isReaderProvisionallyNavigating else {
             return
         }
+        guard let currentSelection = entrySelection else {
+            return
+        }
 
-        let currentSelection = entrySelection
-        let filteredContentURLs = viewModel.filteredContents.map(\.url)
+        if readerPageURL.isNativeReaderView {
+            if !readerPageURL.absoluteString.hasPrefix("internal://local/load") {
+                entrySelection = nil
+            }
+            return
+        }
+
+        if let matches = viewModel.selectionMatchesReaderURL(currentSelection, readerPageURL: readerPageURL) {
+            if !matches {
+                entrySelection = nil
+            }
+            return
+        }
+
+        let filteredContentURLs = viewModel.filteredContents.compactMap { $0.isInvalidated ? nil : $0.url }
 
         viewModel.refreshSelectionTask = Task.detached {
             try Task.checkCancellation()
             do {
-                if !readerPageURL.isNativeReaderView,
-                   let currentSelection,
-                   let idx = await viewModel.filteredContentIDs.firstIndex(of: currentSelection),
-                   idx < filteredContentURLs.count,
-                   !filteredContentURLs[idx].matchesReaderURL(readerPageURL) {
-                    async let clearTask = { @MainActor in
-                        try Task.checkCancellation()
-                            self.entrySelection = nil
-                        }()
-                        try await clearTask
-                }
-
-                guard !readerPageURL.isNativeReaderView,
-                      filteredContentURLs.contains(readerPageURL)
-                else {
-                    if !readerPageURL.absoluteString.hasPrefix("internal://local/load"),
-                       currentSelection != nil {
-                        async let clearTask = { @MainActor in
+                guard filteredContentURLs.contains(where: { $0.matchesReaderURL(readerPageURL) }) else {
+                    if !readerPageURL.absoluteString.hasPrefix("internal://local/load") {
+                        try await { @MainActor in
                             try Task.checkCancellation()
-                            self.entrySelection = nil
+                            if self.entrySelection == currentSelection {
+                                self.entrySelection = nil
+                            }
                         }()
-                        try await clearTask
                     }
                     return
                 }
@@ -498,12 +503,32 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         )
     }
 
-    public init(initialContents contents: [C], sortOrder: ReaderContentSortOrder? = nil) {
-        let initialContents = Self.initialDisplayContents(from: contents, sortOrder: sortOrder)
-        filteredContentSnapshot = FilteredContentSnapshot(
-            contents: initialContents,
-            ids: initialContents.map(\.compoundKey)
+    public init(
+        initialContents contents: [C],
+        sortOrder: ReaderContentSortOrder? = nil,
+        hasLoadedBefore: Bool = false
+    ) {
+        let validContents = contents.filter { !$0.isInvalidated }
+        let sortedInitial = Self.boundedDisplayContents(
+            Self.sortedContents(validContents, sortOrder: sortOrder)
         )
+        filteredContentSnapshot = FilteredContentSnapshot(
+            contents: sortedInitial,
+            ids: sortedInitial.map(\.compoundKey)
+        )
+        self.hasLoadedBefore = hasLoadedBefore
+    }
+
+    func selectionMatchesReaderURL(_ currentSelection: String, readerPageURL: URL) -> Bool? {
+        guard let idx = filteredContentIDs.firstIndex(of: currentSelection),
+              idx < filteredContents.count else {
+            return nil
+        }
+        let selectedContent = filteredContents[idx]
+        guard !selectedContent.isInvalidated else {
+            return false
+        }
+        return selectedContent.url.matchesReaderURL(readerPageURL)
     }
 
     @Published private var filteredContentSnapshot: FilteredContentSnapshot
@@ -524,14 +549,19 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         !hasLoadedBefore || isLoading
     }
 
-    private static func initialDisplayContents(from contents: [C], sortOrder: ReaderContentSortOrder?) -> [C] {
-        guard let sortOrder else { return contents }
+    nonisolated private static func boundedDisplayContents(_ contents: [C]) -> [C] {
+        contents.count > 10_000 ? Array(contents.prefix(10_000)) : contents
+    }
+
+    nonisolated private static func sortedContents(_ contents: [C], sortOrder: ReaderContentSortOrder?) -> [C] {
+        let validContents = contents.filter { !$0.isInvalidated }
+        guard let sortOrder else { return validContents }
 
         switch sortOrder {
         case .providedOrder:
-            return contents
+            return validContents
         case .publicationDate:
-            return contents.sorted { lhs, rhs in
+            return validContents.sorted { lhs, rhs in
                 switch (lhs.publicationDate, rhs.publicationDate) {
                 case let (l?, r?):
                     if l != r { return l > r }
@@ -545,21 +575,21 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
                 }
             }
         case .createdAt:
-            return contents.sorted(using: [KeyPathComparator(\.createdAt, order: .reverse)])
+            return validContents.sorted(using: [KeyPathComparator(\.createdAt, order: .reverse)])
         case .lastVisitedAt:
-            if let historyRecords = contents as? [HistoryRecord] {
-                return historyRecords.sorted(using: [KeyPathComparator(\.lastVisitedAt, order: .reverse)]) as? [C] ?? contents
+            if let historyRecords = validContents as? [HistoryRecord] {
+                return historyRecords.sorted(using: [KeyPathComparator(\.lastVisitedAt, order: .reverse)]) as? [C] ?? validContents
             }
-            return contents
+            return validContents
         case .title:
-            return contents.sorted { lhs, rhs in
+            return validContents.sorted { lhs, rhs in
                 if lhs.title != rhs.title {
                     return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
                 }
                 return lhs.createdAt > rhs.createdAt
             }
         case .urlAddress:
-            return contents.sorted { lhs, rhs in
+            return validContents.sorted { lhs, rhs in
                 let l = lhs.url.absoluteString
                 let r = rhs.url.absoluteString
                 if l != r {
@@ -570,9 +600,29 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         }
     }
 
+    static func hasIdenticalLiveBacking(_ lhs: [C], _ rhs: [C]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (left, right) in zip(lhs, rhs) {
+            guard !left.isInvalidated, !right.isInvalidated,
+                  !left.isFrozen, !right.isFrozen else { return false }
+            if left === right { continue }
+            guard let leftRealm = left.realm, let rightRealm = right.realm,
+                  leftRealm == rightRealm,
+                  left.compoundKey == right.compoundKey else {
+                return false
+            }
+        }
+        return true
+    }
+
     @MainActor
     private func applyFilteredContents(_ contents: [C], ids: [String]) {
         assert(ids.count == contents.count, "Reader content IDs and values must remain aligned")
+        if hasLoadedBefore,
+           filteredContentSnapshot.ids == ids,
+           Self.hasIdenticalLiveBacking(filteredContentSnapshot.contents, contents) {
+            return
+        }
         let updateState = {
             // SwiftUI can render synchronously from `objectWillChange`.
             // Publish IDs and managed values as one snapshot so no render can
@@ -624,26 +674,31 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         let loadID = UUID()
         currentLoadID = loadID
         loadContentsTask = nil
-        let contentIDs = contents.map(\.compoundKey)
+        let validContents = contents.filter { !$0.isInvalidated }
+        let contentIDs = validContents.map(\.compoundKey)
 
-        if sortOrder == nil && contentFilter == nil && postSortTransform == nil {
+        if (sortOrder == nil || sortOrder == .providedOrder) && contentFilter == nil && postSortTransform == nil {
+            let boundedContents = Self.boundedDisplayContents(validContents)
+            let boundedIDs = boundedContents.count == contentIDs.count ? contentIDs : Array(contentIDs.prefix(10_000))
             applyFilteredContents(
-                contents,
-                ids: contentIDs
+                boundedContents,
+                ids: boundedIDs
             )
             return
         }
 
         if !hasLoadedBefore,
            filteredContents.isEmpty,
-           !contents.isEmpty,
+           !validContents.isEmpty,
            contentFilter == nil,
            postSortTransform == nil {
-            let initialContents = Self.initialDisplayContents(from: contents, sortOrder: sortOrder)
+            let initialContents = Self.boundedDisplayContents(
+                Self.sortedContents(validContents, sortOrder: sortOrder)
+            )
             applyFilteredContents(initialContents, ids: initialContents.map(\.compoundKey))
         }
 
-        let realmConfig = contents.first?.realm?.configuration
+        let realmConfig = validContents.first?.realm?.configuration
         realmConfiguration = realmConfig
         let task = Task { @ReaderContentListActor in
             var filtered: [C] = []
@@ -658,7 +713,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
                     }
                 }
             } else {
-                for (idx, content) in contents.enumerated() {
+                for (idx, content) in validContents.enumerated() {
                     try Task.checkCancellation()
                     if try await contentFilter?(idx, content) ?? true {
                         filtered.append(content)
@@ -667,48 +722,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
             }
 
             if let sortOrder {
-                switch sortOrder {
-                case .providedOrder:
-                    break
-                case .publicationDate:
-                    filtered = filtered.sorted { lhs, rhs in
-                        switch (lhs.publicationDate, rhs.publicationDate) {
-                        case let (l?, r?):
-                            if l != r { return l > r }
-                            return lhs.createdAt > rhs.createdAt
-                        case (nil, nil):
-                            return lhs.createdAt > rhs.createdAt
-                        case (nil, _?):
-                            return false
-                        case (_?, nil):
-                            return true
-                        }
-                    }
-                case .createdAt:
-                    filtered = filtered.sorted(using: [KeyPathComparator(\.createdAt, order: .reverse)])
-                case .lastVisitedAt:
-                    if let filteredHistoryRecords = filtered as? [HistoryRecord] {
-                        filtered = filteredHistoryRecords.sorted(using: [KeyPathComparator(\.lastVisitedAt, order: .reverse)]) as? [C] ?? []
-                    } else {
-                        print("ERROR No sorting for lastVisitedAt unless HistoryRecord")
-                    }
-                case .title:
-                    filtered = filtered.sorted { lhs, rhs in
-                        if lhs.title != rhs.title {
-                            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-                        }
-                        return lhs.createdAt > rhs.createdAt
-                    }
-                case .urlAddress:
-                    filtered = filtered.sorted { lhs, rhs in
-                        let l = lhs.url.absoluteString
-                        let r = rhs.url.absoluteString
-                        if l != r {
-                            return l.localizedCaseInsensitiveCompare(r) == .orderedAscending
-                        }
-                        return lhs.createdAt > rhs.createdAt
-                    }
-                }
+                filtered = Self.sortedContents(filtered, sortOrder: sortOrder)
             }
 
             if let postSortTransform {
@@ -716,7 +730,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
             }
             try Task.checkCancellation()
 
-            let publicationContents = Array(filtered.prefix(10_000))
+            let publicationContents = Self.boundedDisplayContents(filtered)
             let ids = publicationContents.map(\.compoundKey)
             try await { @MainActor [weak self] in
                 guard let self else { return }
@@ -776,6 +790,51 @@ internal func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDri
     }
 }
 
+/// Isolates `CloudDriveSyncStatusModel` and `ReaderFileStatusRefreshModifier`
+/// to `ContentFile` rows only so `HistoryRecord`/`Bookmark`/`FeedEntry` lists
+/// do not allocate per-row status models, tasks, or `NotificationCenter` observers.
+fileprivate struct ReaderContentFileInnerListItem<C: ReaderContentProtocol>: View {
+    let content: C
+    let contentFile: ContentFile
+    @Binding var entrySelection: String?
+    let includeSource: Bool
+    let appearance: ReaderContentListAppearance
+    let isFirst: Bool
+    let isLast: Bool
+    let onRequestDelete: (@MainActor (C) async throws -> Void)?
+    let customMenuOptions: ((C) -> AnyView)?
+    let onContentAppear: ((C) -> Void)?
+
+    @StateObject private var cloudDriveSyncStatusModel = CloudDriveSyncStatusModel()
+
+    private var isDeleteBlockedByStatus: Bool {
+        isReaderContentDeleteBlocked(
+            contentIsFile: true,
+            status: cloudDriveSyncStatusModel.status
+        )
+    }
+
+    var body: some View {
+        ReaderContentInnerListItemContent(
+            content: content,
+            entrySelection: $entrySelection,
+            includeSource: includeSource,
+            appearance: appearance,
+            isFirst: isFirst,
+            isLast: isLast,
+            isDeleteBlockedByStatus: isDeleteBlockedByStatus,
+            onRequestDelete: onRequestDelete,
+            customMenuOptions: customMenuOptions,
+            onContentAppear: onContentAppear
+        )
+        .environmentObject(cloudDriveSyncStatusModel)
+        .modifier(ReaderFileStatusRefreshModifier(
+            item: contentFile,
+            statusModel: cloudDriveSyncStatusModel
+        ))
+    }
+}
+
 fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let content: C
     @Binding var entrySelection: String?
@@ -787,20 +846,56 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let customMenuOptions: ((C) -> AnyView)?
     let onContentAppear: ((C) -> Void)?
 
-    @StateObject private var cloudDriveSyncStatusModel = CloudDriveSyncStatusModel()
+    var body: some View {
+        if let contentFile = content as? ContentFile {
+            ReaderContentFileInnerListItem(
+                content: content,
+                contentFile: contentFile,
+                entrySelection: $entrySelection,
+                includeSource: includeSource,
+                appearance: appearance,
+                isFirst: isFirst,
+                isLast: isLast,
+                onRequestDelete: onRequestDelete,
+                customMenuOptions: customMenuOptions,
+                onContentAppear: onContentAppear
+            )
+        } else {
+            ReaderContentInnerListItemContent(
+                content: content,
+                entrySelection: $entrySelection,
+                includeSource: includeSource,
+                appearance: appearance,
+                isFirst: isFirst,
+                isLast: isLast,
+                isDeleteBlockedByStatus: false,
+                onRequestDelete: onRequestDelete,
+                customMenuOptions: customMenuOptions,
+                onContentAppear: onContentAppear
+            )
+        }
+    }
+}
+
+fileprivate struct ReaderContentInnerListItemContent<C: ReaderContentProtocol>: View {
+    let content: C
+    @Binding var entrySelection: String?
+    let includeSource: Bool
+    let appearance: ReaderContentListAppearance
+    let isFirst: Bool
+    let isLast: Bool
+    let isDeleteBlockedByStatus: Bool
+    let onRequestDelete: (@MainActor (C) async throws -> Void)?
+    let customMenuOptions: ((C) -> AnyView)?
+    let onContentAppear: ((C) -> Void)?
+
     @EnvironmentObject private var readerContentListModalsModel: ReaderContentListModalsModel
 
     @ScaledMetric(relativeTo: .headline) private var maxCellHeight: CGFloat = 120
 
-    private var isDeleteBlockedByStatus: Bool {
-        isReaderContentDeleteBlocked(
-            contentIsFile: content is ContentFile,
-            status: cloudDriveSyncStatusModel.status
-        )
-    }
-
     @MainActor
     private func selectContent() {
+        guard !content.isInvalidated else { return }
         entrySelection = content.compoundKey
     }
 
@@ -956,14 +1051,28 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                 $0
             }
         }
-        .environmentObject(cloudDriveSyncStatusModel)
-        .task { @MainActor in
-            onContentAppear?(content)
+        .modifier(
+            ReaderContentRowOnAppearModifier(
+                content: content,
+                onContentAppear: onContentAppear
+            )
+        )
+    }
+}
+
+private struct ReaderContentRowOnAppearModifier<C: ReaderContentProtocol>: ViewModifier {
+    let content: C
+    let onContentAppear: ((C) -> Void)?
+
+    func body(content view: Content) -> some View {
+        view.background {
+            if let onContentAppear {
+                Color.clear
+                    .task { @MainActor in
+                        onContentAppear(content)
+                    }
+            }
         }
-        .modifier(ReaderFileStatusRefreshModifier(
-            item: content as? ContentFile,
-            statusModel: cloudDriveSyncStatusModel
-        ))
     }
 }
 
@@ -1066,7 +1175,6 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     @State private var deleteEligibilityByContentKey: [String: ReaderFileDeleteEligibility] = [:]
     @State private var deleteEligibilityRefreshTask: Task<Void, Never>?
     @State private var pendingScrollTargetID: String?
-    @State private var lastScrolledTargetID: String?
 
     private var showEmptyState: Bool {
         !viewModel.showLoadingIndicator && viewModel.filteredContents.isEmpty
@@ -1159,6 +1267,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             onContentSelected: onContentSelected,
             onContentAppear: onContentAppear
         )
+        .disablingSelectionSync()
     }
 
     private var onRequestDeleteSingle: (@MainActor (C) async throws -> Void)? {
@@ -1257,7 +1366,9 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             return content as? ContentFile
         }
         guard !selectedContentFiles.isEmpty else {
-            deleteEligibilityByContentKey = [:]
+            if !deleteEligibilityByContentKey.isEmpty {
+                deleteEligibilityByContentKey = [:]
+            }
             return
         }
         deleteEligibilityRefreshTask = Task { @MainActor in
@@ -1365,10 +1476,6 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     @ViewBuilder
     private func listBody(scrollProxy: ScrollViewProxy) -> some View {
         listContainerWithSpacing
-            .onAppear {
-            }
-            .onDisappear {
-            }
             .toolbar {
 #if os(iOS)
                 ToolbarItem(placement: .topBarLeading) {
@@ -1741,7 +1848,17 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
         self.supplementarySections = supplementarySections
         self.headerView = headerView
         self.emptyStateView = emptyStateView
-        _viewModel = StateObject(wrappedValue: ReaderContentListViewModel(initialContents: contents, sortOrder: sortOrder))
+        let startsLoaded = contentFilter == nil
+            && postSortTransform == nil
+            && sortOrder == .providedOrder
+            && !contents.isEmpty
+        _viewModel = StateObject(
+            wrappedValue: ReaderContentListViewModel(
+                initialContents: contents,
+                sortOrder: sortOrder,
+                hasLoadedBefore: startsLoaded
+            )
+        )
     }
 }
 
@@ -1999,6 +2116,7 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
     let customMenuOptions: ((C) -> AnyView)?
     let onContentSelected: ((C) -> Void)?
     let onContentAppear: ((C) -> Void)?
+    fileprivate var syncsSelection = true
 
     public var body: some View {
         ReaderContentInnerListItems(
@@ -2015,16 +2133,24 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
             useDefaultRowInsets: appearance.usesNativeRowInsets,
             zeroHorizontalRowInsets: appearance.clearRowBackground
         )
-        .readerContentSelectionSync(
-            viewModel: viewModel,
-            entrySelection: $entrySelection,
-            enabled: true,
-            onSelection: onContentSelected
-        )
-        .onAppear {
+        .modifier {
+            if syncsSelection {
+                $0.readerContentSelectionSync(
+                    viewModel: viewModel,
+                    entrySelection: $entrySelection,
+                    enabled: true,
+                    onSelection: onContentSelected
+                )
+            } else {
+                $0
+            }
         }
-        .onDisappear {
-        }
+    }
+
+    fileprivate func disablingSelectionSync() -> Self {
+        var copy = self
+        copy.syncsSelection = false
+        return copy
     }
 
     public init(
@@ -2198,8 +2324,12 @@ private extension ReaderContentList {
 
     func refreshGrouping() {
         guard let customGrouping else {
-            groupedSections = []
-            sectionExpanded = [:]
+            if !groupedSections.isEmpty {
+                groupedSections = []
+            }
+            if !sectionExpanded.isEmpty {
+                sectionExpanded = [:]
+            }
             return
         }
         let newGroups = customGrouping(viewModel.filteredContents)

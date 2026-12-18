@@ -797,8 +797,8 @@ class View {
         if (typeof src !== 'string') throw new Error(`${src} is not string`)
         this.prepareForReuse()
         const loadGeneration = this.#expandGeneration
-        const previewIsCurrent = () => !this.#isPreview
-            || (loadGeneration === this.#expandGeneration && this.#iframe.isConnected)
+        const loadIsCurrent = () => loadGeneration === this.#expandGeneration
+            && (!this.#isPreview || this.#iframe.isConnected)
         const loadStartedAt = manabiPerfNow();
         const logReaderLoad = manabiShouldLogPaginatorReaderLoad(this.#isCacheWarmer);
         const basePayload = {
@@ -826,8 +826,19 @@ class View {
         this.#lastExpandSignature = null
         this.#lastExpandedMetrics = null
         return new Promise((resolve, reject) => {
+            let settled = false
+            const finishResolve = value => {
+                if (settled) return
+                settled = true
+                resolve(value)
+            }
+            const finishReject = error => {
+                if (settled) return
+                settled = true
+                reject(error)
+            }
             if (this.#isCacheWarmer) {
-                resolve()
+                finishResolve()
             } else {
                 const onLoad = async () => {
                     clearTimeout(loadTimeout)
@@ -854,7 +865,7 @@ class View {
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.iframeLoad', eventPayload);
                         }
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         const doc = this.document
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.view.nativeProcessing', {
                             ...basePayload,
@@ -915,7 +926,7 @@ class View {
                             });
                         }
 
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         let direction = await manabiRunPaginatorBoundary(
                             'paginator.view.direction.document',
                             {
@@ -965,7 +976,7 @@ class View {
                                 bodyClass: doc?.body?.className ?? null,
                             });
                         }
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         if (!this.#isPreview) {
                             manabiRememberObservedWritingDirection(doc, {
                                 ...direction,
@@ -1033,7 +1044,7 @@ class View {
                             }, 0);
                         }
 
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         this.#contentRange.selectNodeContents(doc.body)
 
                         const layout = await manabiRunPaginatorBoundary(
@@ -1063,7 +1074,7 @@ class View {
                                 rtl: this.#rtl,
                             });
                         }
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         await manabiRunPaginatorBoundary(
                             'paginator.view.render',
                             {
@@ -1099,10 +1110,11 @@ class View {
                             });
                         }
 
-                        if (!previewIsCurrent()) return resolve(false)
+                        if (!loadIsCurrent()) return finishResolve(false)
                         this.#resizeObserver.observe(doc.body)
                         if (doc.fonts?.ready && doc.fonts.status !== 'loaded') {
                             doc.fonts.ready.then(() => {
+                                if (!loadIsCurrent()) return
                                 void manabiRunPaginatorBoundary(
                                     'paginator.view.fontsReadyExpand',
                                     { ...basePayload, href: doc?.location?.href ?? null },
@@ -1137,7 +1149,7 @@ class View {
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.load.finish', finishPayload);
                         }
-                        resolve()
+                        finishResolve()
                     } catch (error) {
                         const errorPayload = {
                             ...basePayload,
@@ -1148,7 +1160,7 @@ class View {
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.load.error', errorPayload);
                         }
-                        reject(error)
+                        finishReject(error)
                     }
                 }
                 const onError = error => {
@@ -1164,7 +1176,7 @@ class View {
                     if (logReaderLoad) {
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.iframeError', errorPayload);
                     }
-                    reject(error);
+                    finishReject(error);
                 }
                 const loadTimeout = setTimeout(() => {
                     onError(new Error('paginatorViewLoadTimeout'))
@@ -1174,6 +1186,7 @@ class View {
                     clearTimeout(loadTimeout)
                     this.#iframe.removeEventListener('load', onLoad)
                     this.#iframe.removeEventListener('error', onError)
+                    finishResolve(false)
                 }
                 this.#iframe.addEventListener('load', onLoad, { once: true })
                 this.#iframe.addEventListener('error', onError, { once: true })
@@ -2294,6 +2307,7 @@ export class Paginator extends HTMLElement {
     #lastTypographyRenderSignature = null
     #renderInFlightTypographySignature = null
     #renderInFlightPromise = null
+    #renderGeneration = 0
     #visibleRangeCache = null
     #visibleRangeInFlight = null
     #visibleRangeCacheVersion = 0
@@ -3849,6 +3863,11 @@ export class Paginator extends HTMLElement {
         //        console.log("trackSentinelVisibilities...")
         await new Promise(r => requestAnimationFrame(r));
 
+        const initialBody = this.#view?.document?.body
+        if (!initialBody) return []
+        const initialElements = initialBody.getElementsByTagName('reader-sentinel')
+        if (!initialElements || initialElements.length === 0) return []
+
         let sentinelVisibilityObserver
 
         return new Promise(resolve => {
@@ -3863,7 +3882,12 @@ export class Paginator extends HTMLElement {
 
                 sentinelVisibilityObserver.disconnect()
 
-                const elements = Array.from(this.#view.document.body.getElementsByTagName('reader-sentinel'))
+                const currentBody = this.#view?.document?.body
+                if (!currentBody) {
+                    resolve?.([])
+                    return
+                }
+                const elements = Array.from(currentBody.getElementsByTagName('reader-sentinel'))
                 let visibleIDSet = new Set(visibleSentinelIDs)
                 let visibleSource = 'observer'
                 if (visibleIDSet.size === 0) {
@@ -3902,9 +3926,8 @@ export class Paginator extends HTMLElement {
                 threshold: [0],
             });
 
-            const elements = this.#view.document.body.getElementsByTagName('reader-sentinel')
-            for (let i = 0; i < elements.length; i++) {
-                sentinelVisibilityObserver.observe(elements[i])
+            for (let i = 0; i < initialElements.length; i++) {
+                sentinelVisibilityObserver.observe(initialElements[i])
             }
         })
     }
@@ -4338,13 +4361,31 @@ export class Paginator extends HTMLElement {
         //        this.#hasResizeObserverTriggered = false
         //        this.#resizeObserver.observe(this.#container);
 
+        const renderGeneration = ++this.#renderGeneration
+        const previousRender = this.#renderInFlightPromise
         const renderWork = (async () => {
+            if (previousRender) {
+                try {
+                    await previousRender
+                } catch {
+                    // Ignore failures from superseded renders; the latest render proceeds cleanly.
+                }
+            }
+            if (this.#view !== view
+                || !this.#isLifecycleCurrent(lifecycleGeneration)
+                || this.#renderGeneration !== renderGeneration) {
+                return
+            }
             const layout = await this.#beforeRender({
                 vertical: this.#vertical,
                 verticalRTL: this.#verticalRTL,
                 rtl: this.#rtl,
             })
-            if (this.#view !== view || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            if (this.#view !== view
+                || !this.#isLifecycleCurrent(lifecycleGeneration)
+                || this.#renderGeneration !== renderGeneration) {
+                return
+            }
             await view.render(layout)
         })()
         this.#renderInFlightTypographySignature = signature
@@ -4352,7 +4393,7 @@ export class Paginator extends HTMLElement {
         try {
             await renderWork
         } finally {
-            if (this.#renderInFlightTypographySignature === signature) {
+            if (this.#renderInFlightPromise === renderWork) {
                 this.#renderInFlightTypographySignature = null
                 this.#renderInFlightPromise = null
             }

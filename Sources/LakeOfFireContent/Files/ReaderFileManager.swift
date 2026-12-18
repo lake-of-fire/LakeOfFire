@@ -492,6 +492,12 @@ public class ReaderFileManager: ObservableObject {
     /// a fresh device (preventing false dataset conflicts from discovered files).
     nonisolated(unsafe) public static var waitForStartupInventoryAdmission: (@Sendable () async -> Void)?
 
+    /// Optional startup gate installed by the host app so background drive
+    /// initialization waits until the initial launch cover finishes revealing
+    /// on Home cold launches. Explicit file/EPUB opens bypass this gate by
+    /// calling `initializeShared` directly.
+    nonisolated(unsafe) public static var waitForStartupLaunchReveal: (@Sendable () async -> Void)?
+
     @MainActor
     public func initializeShared(
         ubiquityContainerIdentifier: String,

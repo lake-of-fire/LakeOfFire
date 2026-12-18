@@ -1791,3 +1791,190 @@ test('setImageSize uses doc.defaultView.getComputedStyle and restores vertical b
         document.createRange = originalCreateRange
     }
 })
+
+test('relocate resolves without hanging when document has zero reader-sentinel elements', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    globalThis.requestAnimationFrame = cb => {
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.setAttribute('flow', 'scrolled')
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'cover.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=cover.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        // First settled scroll clears #justAnchored; second settled scroll runs #afterScroll('scroll')
+        // -> #getVisibleRange() -> #getSentinelVisibilities() on a document with zero sentinels.
+        container.dispatchEvent(new Event('scroll'))
+        await new Promise(r => setTimeout(r, 500))
+        const relocatedPromise = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('relocate hung with zero sentinels')), 1000)
+            paginator.addEventListener('relocate', () => {
+                clearTimeout(timeout)
+                resolve(true)
+            }, { once: true })
+        })
+        container.dispatchEvent(new Event('scroll'))
+        assert.equal(await relocatedPromise, true)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
+})
+
+test('destroying paginator during pending iframe load settles goTo instead of hanging', async () => {
+    const originalCreateElement = document.createElement
+    let assignedIframe = null
+    document.createElement = name => {
+        const node = new FakeNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() { assignedIframe = node },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'pending.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=pending.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        const pendingGoTo = paginator.goTo({ index: 0, anchor: 0 })
+        await new Promise(r => setImmediate(r))
+        assert.ok(assignedIframe)
+        paginator.destroy()
+        const settled = await Promise.race([
+            pendingGoTo.then(() => 'resolved', () => 'rejected'),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('goTo hung after destroy during iframe load')), 500)),
+        ])
+        assert.ok(settled === 'resolved' || settled === 'rejected')
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+    }
+})
+
+test('concurrent paginator.render calls with different signatures serialize and end on the latest layout', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    globalThis.requestAnimationFrame = cb => {
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'resize.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=resize.xhtml',
+            unload() {},
+        }],
+    })
+    const appliedWidths = []
+    const originalSetProperty = doc.documentElement.style.setProperty.bind(doc.documentElement.style)
+    doc.documentElement.style.setProperty = (name, value, priority) => {
+        if (name === 'width') appliedWidths.push(value)
+        return originalSetProperty(name, value, priority)
+    }
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        appliedWidths.length = 0
+        // Trigger two overlapping renders with different container widths via the real resize path.
+        container.clientWidth = 500
+        const firstRender = paginator.renderIfContainerSizeChanged('resize-1')
+        container.clientWidth = 620
+        const secondRender = paginator.renderIfContainerSizeChanged('resize-2')
+        await Promise.all([firstRender, secondRender])
+        assert.equal(appliedWidths.at(-1), '620px')
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
+})

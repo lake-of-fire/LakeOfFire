@@ -127,6 +127,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var cachedReadAloudVoice: AVSpeechSynthesisVoice?
     private var readAloudPreparationID: UUID?
     private var nativeAITTSQueueGeneration = 0
+    private var ttsDelegateProgressRevision: UInt64 = 0
     private var nextAITTSUtteranceIndexToEnqueue = 0
     private var needsReadAloudQueueRebuild = false
     private let aittsQueueWindowSize = 8
@@ -1437,6 +1438,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
     private func handleSpeechSynthesizerDidStart(key: ObjectIdentifier, textLength: Int) {
         guard let index = ttsUtteranceObjectIdentifierToIndex[key],
               readAloudAudioSessionLease != nil else { return }
+        ttsDelegateProgressRevision &+= 1
         ttsCurrentUtteranceIndex = index
         ttsCurrentCharacterRange = nil
         if !isPlaying {
@@ -1456,6 +1458,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
     private func handleSpeechSynthesizerWillSpeakRange(_ characterRange: NSRange, key: ObjectIdentifier) {
         guard let index = ttsUtteranceObjectIdentifierToIndex[key],
               readAloudAudioSessionLease != nil else { return }
+        ttsDelegateProgressRevision &+= 1
         ttsCurrentUtteranceIndex = index
         ttsCurrentCharacterRange = characterRange
         if !isPlaying {
@@ -1496,6 +1499,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
         }
         ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
         if index >= (ttsUtterances.count - 1) {
+            ttsDelegateProgressRevision &+= 1
             shouldResumeAITTSAfterAudioInterruption = false
             ttsCurrentUtteranceIndex = max(ttsUtterances.count - 1, 0)
             ttsCurrentCharacterRange = NSRange(location: utf16Count, length: 0)
@@ -1511,6 +1515,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
         } else {
             let generation = nativeAITTSQueueGeneration
             let revision = playbackInteractionRevision
+            let delegateProgressRevision = ttsDelegateProgressRevision
             fillAITTSQueueWindow()
             guard ownsReadAloudPlayback(lease, revision: revision) else {
                 if nativeAITTSQueueGeneration == generation, readAloudAudioSessionLease == nil {
@@ -1518,11 +1523,16 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
                 }
                 return
             }
-            ttsCurrentUtteranceIndex = index + 1
-            ttsCurrentCharacterRange = nil
-            updateAITTSProgress()
-            guard ownsReadAloudPlayback(lease, revision: revision) else { return }
-            persistReadAloudPosition()
+            // Synchronous delegate callbacks during speak() may already have
+            // advanced the cursor or spoken range for utterance `index + 1`.
+            if ttsDelegateProgressRevision == delegateProgressRevision {
+                ttsDelegateProgressRevision &+= 1
+                ttsCurrentUtteranceIndex = index + 1
+                ttsCurrentCharacterRange = nil
+                updateAITTSProgress()
+                guard ownsReadAloudPlayback(lease, revision: revision) else { return }
+                persistReadAloudPosition()
+            }
         }
         mediaDebugPrint(
             "# READALOUD ai.delegate.didFinish",

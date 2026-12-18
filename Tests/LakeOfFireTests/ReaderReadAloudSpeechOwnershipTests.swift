@@ -1123,6 +1123,53 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertTrue(viewModel.isPlaying)
     }
 
+    func testSynchronousWillSpeakRangeDuringFinishRefillIsNotClobberedOnReturn() throws {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let lease = SpeechOwnershipTestAudioSessionLease()
+        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        let queue = windowedUtterances
+        XCTAssertTrue(viewModel.presentAITTS(utterances: queue, autoplay: true))
+        let first = try XCTUnwrap(synthesizer.utterances.first)
+        let second = synthesizer.utterances[1]
+        let callbackSource = AVSpeechSynthesizer()
+
+        synthesizer.onSpeak = { [weak viewModel] in
+            viewModel?.speechSynthesizer(callbackSource, didStart: second)
+            viewModel?.speechSynthesizer(
+                callbackSource,
+                willSpeakRangeOfSpeechString: NSRange(location: 2, length: 3),
+                utterance: second
+            )
+        }
+
+        viewModel.speechSynthesizer(callbackSource, didFinish: first)
+
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, queue[1].sentenceIdentifier)
+        XCTAssertGreaterThan(viewModel.ttsProgressValue, 1.0)
+    }
+
+    func testSynchronousDidFinishDuringFinishRefillDoesNotRevertCursor() throws {
+        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
+        let lease = SpeechOwnershipTestAudioSessionLease()
+        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        let queue = windowedUtterances
+        XCTAssertTrue(viewModel.presentAITTS(utterances: queue, autoplay: true))
+        let first = try XCTUnwrap(synthesizer.utterances.first)
+        let second = synthesizer.utterances[1]
+        let callbackSource = AVSpeechSynthesizer()
+
+        synthesizer.onSpeak = { [weak viewModel] in
+            viewModel?.speechSynthesizer(callbackSource, didFinish: second)
+        }
+
+        viewModel.speechSynthesizer(callbackSource, didFinish: first)
+
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, queue[2].sentenceIdentifier)
+        XCTAssertEqual(viewModel.ttsProgressValue, 2.0)
+    }
+
     private var windowedUtterances: [ReaderTTSUtterance] {
         (0..<10).map {
             ReaderTTSUtterance(sentenceIdentifier: "refill-\($0)", text: "続きの文章\($0)です。")

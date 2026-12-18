@@ -3166,6 +3166,52 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let emptySpineOPF = "<package><manifest><item id=\"c1\" href=\"a.xhtml\"/></manifest><spine/><itemref idref=\"ghost\"/></package>"
         let parsedEmpty = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(emptySpineOPF))
         XCTAssertTrue(parsedEmpty.spineItems.isEmpty)
+
+        let spineBeforeManifestOPF = """
+        <package xmlns="http://www.idpf.org/2007/opf">
+          <spine>
+            <itemref idref="c1"/>
+          </spine>
+          <manifest>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+        </package>
+        """
+        let parsedReordered = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(spineBeforeManifestOPF))
+        XCTAssertEqual(parsedReordered.manifestHrefByID["c1"], "text/ch1.xhtml")
+        XCTAssertEqual(parsedReordered.spineItems.map(\.idref), ["c1"])
+
+        let selfClosingManifestOPF = "<package><manifest/><spine><itemref idref=\"c1\"/></spine></package>"
+        let parsedSelfClosingManifest = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(selfClosingManifestOPF))
+        XCTAssertTrue(parsedSelfClosingManifest.manifestHrefByID.isEmpty)
+        XCTAssertEqual(parsedSelfClosingManifest.spineItems.map(\.idref), ["c1"])
+    }
+
+    func testResolveOPFRelativeHrefHandlesQueriesLeadingSlashAndPercentEncoding() {
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/ch1.xhtml?v=2#sec1", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/ch1.xhtml", relativeTo: "./OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("../../../../ch1.xhtml", relativeTo: "OEBPS/Text/content.opf"),
+            "ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("/OEBPS/Text/ch1.xhtml", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("../Shared/ch%201%3F%23.xhtml?query=1#frag", relativeTo: "OEBPS/Text/content.opf"),
+            "OEBPS/Shared/ch 1?#.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/%2e%2e/ch1.xhtml", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/../ch1.xhtml"
+        )
     }
 
     func testParseSpineIndexAnchorsToEPUBCFISpinePrefix() {
