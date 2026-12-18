@@ -1648,6 +1648,11 @@ struct FeedRefreshLease: Sendable, Equatable {
     let rowKey: UInt64?
 }
 
+// Feed's stored UUID shadows ObjectKeyIdentifiable.id on the concrete type.
+// The protocol witness supplies Realm's physical row key for managed and
+// frozen objects, so a same-UUID delete/recreate cannot adopt an old fetch.
+fileprivate func feedRefreshRowKey<T: ObjectKeyIdentifiable>(_ object: T) -> UInt64 { object.id }
+
 final class FeedRefreshRegistry: @unchecked Sendable {
     static let shared = FeedRefreshRegistry()
 
