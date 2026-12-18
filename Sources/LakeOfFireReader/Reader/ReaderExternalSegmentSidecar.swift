@@ -1396,6 +1396,14 @@ func externalizingCanonicalReaderSegmentSidecar(
     scheme: ReaderExternalSegmentSidecarScheme,
     store: ReaderExternalSegmentSidecarStore = .shared
 ) -> ReaderExternalizedSegmentSidecarHTML {
+    var inline: ReaderExternalizedSegmentSidecarHTML {
+        ReaderExternalizedSegmentSidecarHTML(
+            documentHTML: Data(htmlBytes),
+            canonicalSidecarByteCount: 0,
+            signature: nil,
+            endpointURL: nil
+        )
+    }
     guard let sourceHTML = String(bytes: htmlBytes, encoding: .utf8),
           let sourceDocument = try? SwiftSoup.parse(sourceHTML),
           let completionProof = EbookReaderProcessingCompletionProof(
@@ -1405,12 +1413,10 @@ func externalizingCanonicalReaderSegmentSidecar(
             from: htmlBytes,
             completionProof: completionProof
           ) else {
-        return ReaderExternalizedSegmentSidecarHTML(
-            documentHTML: Data(htmlBytes),
-            canonicalSidecarByteCount: 0,
-            signature: nil,
-            endpointURL: nil
-        )
+        return inline
+    }
+    guard let insertionIndex = readerExternalSidecarDescriptorInsertionIndex(in: payload.documentHTML) else {
+        return inline
     }
     let published = publishingCanonicalReaderSegmentSidecar(
         payload,
@@ -1422,18 +1428,8 @@ func externalizingCanonicalReaderSegmentSidecar(
         // If authority validation or storage rejects the external payload,
         // retain the original document so lookup/tracking metadata is not
         // silently discarded from an otherwise usable reader render.
-        return ReaderExternalizedSegmentSidecarHTML(
-            documentHTML: Data(htmlBytes),
-            canonicalSidecarByteCount: 0,
-            signature: nil,
-            endpointURL: nil
-        )
+        return inline
     }
-    let closingHead = Data("</head>".utf8)
-    let openingBody = Data("<body".utf8)
-    let insertionIndex = published.documentHTML.range(of: closingHead)?.lowerBound
-        ?? published.documentHTML.range(of: openingBody)?.lowerBound
-        ?? published.documentHTML.startIndex
     var output = Data()
     output.reserveCapacity(published.documentHTML.count + descriptor.count)
     output.append(published.documentHTML[..<insertionIndex])
@@ -1445,6 +1441,114 @@ func externalizingCanonicalReaderSegmentSidecar(
         signature: published.signature,
         endpointURL: published.endpointURL
     )
+}
+
+private func readerExternalSidecarDescriptorInsertionIndex(in html: Data) -> Data.Index? {
+    let rawTextTags: [(opening: StaticString, closing: StaticString)] = [
+        ("<style", "</style"), ("<title", "</title"), ("<script", "</script"),
+        ("<textarea", "</textarea"), ("<iframe", "</iframe"), ("<xmp", "</xmp"),
+        ("<noembed", "</noembed"), ("<noframes", "</noframes"),
+    ]
+    return html.withUnsafeBytes { buffer -> Data.Index? in
+        guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        let count = buffer.count
+        func matchesTag(_ name: StaticString, at index: Int) -> Bool {
+            let end = index + name.utf8CodeUnitCount
+            return end < count && htmlIsTagNameBoundary(base[end])
+                && UTF8MarkupScanner.bytesMatchLowercased(
+                    base, at: index, count: name.utf8CodeUnitCount, expected: name
+                )
+        }
+
+        var index = 0
+        if count >= 3, base[0] == 0xEF, base[1] == 0xBB, base[2] == 0xBF {
+            index = 3
+        }
+        var firstContentIndex: Int?
+        var rawTextTag: (opening: StaticString, closing: StaticString)?
+        while index < count {
+            guard base[index] == ReaderHTMLASCII.lessThan else {
+                if firstContentIndex == nil && !UTF8MarkupScanner.isHTMLWhitespace(base[index]) {
+                    firstContentIndex = index
+                }
+                index += 1
+                continue
+            }
+            if let raw = rawTextTag {
+                if matchesTag(raw.closing, at: index) {
+                    guard let end = UTF8MarkupScanner.scanTagEnd(in: base, count: count, from: index + 2) else {
+                        return nil
+                    }
+                    rawTextTag = nil
+                    index = end + 1
+                } else {
+                    // Legacy script comments can change how the next closing tag is interpreted.
+                    if raw.opening.withUTF8Buffer({ $0.elementsEqual("<script".utf8) }),
+                       htmlASCIIMatches(
+                            ReaderHTMLASCII.commentOpening, in: html, at: html.startIndex + index,
+                            caseInsensitive: false
+                       ) {
+                        return nil
+                    }
+                    index += 1
+                }
+                continue
+            }
+
+            switch UTF8MarkupScanner.skipXMLComment(in: base, count: count, from: index) {
+            case .skipped(let nextIndex):
+                index = nextIndex
+                continue
+            case .unterminated:
+                return nil
+            case .notPresent:
+                break
+            }
+            switch UTF8MarkupScanner.skipProcessingInstruction(in: base, count: count, from: index) {
+            case .skipped(let nextIndex):
+                index = nextIndex
+                continue
+            case .unterminated:
+                return nil
+            case .notPresent:
+                break
+            }
+
+            let next = index + 1
+            if next < count, base[next] == ReaderHTMLASCII.exclamationMark {
+                guard matchesTag("<!doctype", at: index),
+                      let end = UTF8MarkupScanner.scanTagEnd(in: base, count: count, from: index + 9) else {
+                    return nil
+                }
+                index = end + 1
+                continue
+            }
+
+            if firstContentIndex == nil { firstContentIndex = index }
+            let nameStart = next < count && base[next] == ReaderHTMLASCII.forwardSlash ? next + 1 : next
+            guard nameStart < count, ReaderHTMLASCII.lowercaseLetters.contains(
+                UTF8MarkupScanner.lowerASCII(base[nameStart])
+            ) else {
+                index += 1
+                continue
+            }
+            guard let end = UTF8MarkupScanner.scanTagEnd(in: base, count: count, from: nameStart) else {
+                return nil
+            }
+            if matchesTag("</head", at: index) || matchesTag("<body", at: index) {
+                return html.startIndex + index
+            }
+            // The insertion scanner cannot resolve nested template markup or scripting modes.
+            if matchesTag("<template", at: index) || matchesTag("<noscript", at: index)
+                || matchesTag("<plaintext", at: index) {
+                return nil
+            }
+            rawTextTag = rawTextTags.first { matchesTag($0.opening, at: index) }
+            index = end + 1
+        }
+        guard rawTextTag == nil, let firstContentIndex else { return nil }
+        return html.startIndex + firstContentIndex
+    }
 }
 
 func publishingCanonicalReaderSegmentSidecar(
