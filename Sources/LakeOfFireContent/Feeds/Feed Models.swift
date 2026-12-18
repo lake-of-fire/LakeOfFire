@@ -1906,10 +1906,11 @@ public extension Feed {
             for start in stride(from: 0, to: remaining.count, by: batchSize) {
                 let candidates = remaining[start..<min(start + batchSize, remaining.count)]
                 try await realm.asyncWritePreservingOwnership {
-                    try requireOwnedFeed(
+                    let feed = try requireOwnedFeed(
                         in: realm, feedID: feedID, storage: storage,
                         expectedRSSURL: expectedRSSURL, refreshLease: refreshLease
                     )
+                    guard feed.deleteOrphans else { return }
                     try FeedEntryRefreshBatch.pruneOrphans(candidates, for: feedID, in: realm, at: orphanTimestamp)
                 }
                 await Task.yield()
@@ -2113,8 +2114,10 @@ public extension Feed {
                     expectedRSSURL: expectedRSSURL, refreshLease: refreshLease
                 )
                 feed.retireFetchMetadata()
-                try collectionBatch.persist(collectionObjects, deleteOrphans: canPrune, in: realm)
-                return try batch.persist(in: realm, containsFullContent: containsFullContent)
+                try collectionBatch.persist(collectionObjects, deleteOrphans: canPrune && feed.deleteOrphans, in: realm)
+                return try batch.persist(
+                    in: realm, containsFullContent: containsFullContent, allowsPruning: feed.deleteOrphans
+                )
             }
             for payload in payloads {
                 try await syncRelatedReaderContent(
@@ -2478,7 +2481,9 @@ struct FeedEntryRefreshBatch {
         }
     }
 
-    func persist(in realm: Realm, containsFullContent: Bool) throws -> [FeedEntryPayload] {
+    func persist(
+        in realm: Realm, containsFullContent: Bool, allowsPruning: Bool = true
+    ) throws -> [FeedEntryPayload] {
         precondition(realm.isInWriteTransaction)
         var orphans = orphanCandidates
         var resolved = [FeedEntry]()
@@ -2515,7 +2520,9 @@ struct FeedEntryRefreshBatch {
                 resolved.append(entry)
             }
         }
-        try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        if allowsPruning {
+            try Self.pruneOrphans(orphans, for: feedID, in: realm, at: Date())
+        }
         let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
         let changes = filterEntriesToPersist(realm: realm, entries: resolved, existingEntriesDict: existing)
         realm.add(changes, update: .modified)
