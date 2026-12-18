@@ -165,6 +165,48 @@ final class ReaderLoaderFragmentSelectionTests: XCTestCase {
         XCTAssertTrue(html.contains("<pre><code>```\n&lt;raw&gt;&amp;\"code\"\n```</code></pre>"))
     }
 
+    func testPasteboardRetainsOrderedListStartAndSeparatesThematicBreaks() {
+        let html = PasteboardHTMLGenerator.generateHTML(from: "7. 七\n8. 八\n- 次\n- - -\n1234567890. 番号")
+        XCTAssertEqual(html, """
+        <ol start="7">
+        <li>七</li>
+        <li>八</li>
+        </ol>
+        <ul>
+        <li>次</li>
+        </ul>
+        <hr/>
+        <p>1234567890. 番号</p>
+
+        """)
+    }
+
+    func testPasteboardCodeSpansProtectSurroundingLinksAndEmphasis() {
+        let html = PasteboardHTMLGenerator.generateHTML(
+            from: "**使い方 `x**y` 例** [`]` と `[`](guide) ~~`a~~b`~~"
+        )
+        XCTAssertEqual(html, """
+        <p><strong>使い方 <code>x**y</code> 例</strong> <a href="guide"><code>]</code> と <code>[</code></a> <del><code>a~~b</code></del></p>
+
+        """)
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: "\\``例` ``x`y`` `a\\`"),
+            "<p>`<code>例</code> <code>x`y</code> <code>a\\</code></p>\n"
+        )
+    }
+
+    func testPasteboardBacktickInLinkTitleDoesNotConsumeFollowingCode() {
+        XCTAssertEqual(
+            PasteboardHTMLGenerator.generateHTML(from: #"[doc](guide "Use `") then `x`"#),
+            "<p><a href=\"guide\">doc</a> then <code>x</code></p>\n"
+        )
+    }
+
+    func testPasteboardKeepsUnmatchedBacktickRunsOfDifferentLengthsLiteral() {
+        let text = (1...500).map { "a" + String(repeating: "`", count: $0) }.joined()
+        XCTAssertEqual(PasteboardHTMLGenerator.generateHTML(from: text), "<p>\(text)</p>\n")
+    }
+
     func testPasteboardHTMLGeneratorHandlesManyUnclosedDelimitersWithoutQuadraticBlowup() {
         // Inner valid link after an unclosed outer `[` must still resolve.
         let nested = "[[inner](https://example.com)"
