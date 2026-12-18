@@ -6,6 +6,104 @@ import XCTest
 
 final class FeedRSSPersistenceBatchTests: XCTestCase {
     @MainActor
+    func testIncompleteRefreshPreservesCachedMembershipUntilCompleteBody() async throws {
+        let configuration = makeRealmConfiguration()
+        let previousLibrary = LibraryDataManager.realmConfiguration
+        let previousBookmarks = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousEntries = ReaderContentLoader.feedEntryRealmConfiguration
+        let previousSession = makeFeedSessionOverrideForTesting
+        let previousHandler = BatchFeedURLProtocol.requestHandler
+        defer {
+            LibraryDataManager.realmConfiguration = previousLibrary
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmarks
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousEntries
+            makeFeedSessionOverrideForTesting = previousSession
+            BatchFeedURLProtocol.requestHandler = previousHandler
+        }
+        LibraryDataManager.realmConfiguration = configuration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        await ReaderContentLoader.resetTransientCachesForTesting()
+        addTeardownBlock {
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            await { @RealmBackgroundActor in rssFeedPersistBatchGateForTesting = nil }()
+        }
+
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let feed = Feed()
+        feed.rssUrl = URL(string: "https://example.com/news/latest.xml")!
+        feed.deleteOrphans = true
+        let cached = FeedEntry()
+        cached.feedID = feed.id
+        cached.url = URL(string: "https://example.com/cached")!
+        cached.updateCompoundKey()
+        try realm.write {
+            realm.add(feed)
+            realm.add(cached)
+        }
+        makeFeedSessionOverrideForTesting = {
+            let session = URLSessionConfiguration.ephemeral
+            session.protocolClasses = [BatchFeedURLProtocol.self]
+            return URLSession(configuration: session)
+        }
+        let goodRSS = "<item><link>story</link><title>Story</title></item>"
+        let missingRSS = "<item><title>Missing URL</title></item>"
+        let goodAtom = "<entry><id>urn:test:2</id><title>Second</title><link href='second'/></entry>"
+        let missingAtom = "<entry><id>urn:test:3</id><title>Missing URL</title></entry>"
+        func fetch(_ items: String, atom: Bool = false, status: Int = 200) async throws {
+            let xml = atom
+                ? "<feed xmlns='http://www.w3.org/2005/Atom'><title>News</title>\(items)</feed>"
+                : "<rss version='2.0'><channel><title>News</title>\(items)</channel></rss>"
+            BatchFeedURLProtocol.requestHandler = { request in
+                XCTAssertNil(request.value(forHTTPHeaderField: "If-None-Match"))
+                XCTAssertNil(request.value(forHTTPHeaderField: "If-Modified-Since"))
+                if request.httpMethod == "HEAD" { return (200, ["ETag": "\"head-only\""], Data()) }
+                var headers = ["Content-Type": atom ? "application/atom+xml" : "application/rss+xml"]
+                if items.contains("Missing URL") {
+                    headers["ETag"] = "\"partial\""
+                    headers["Last-Modified"] = "Wed, 01 Jan 2020 00:00:00 GMT"
+                }
+                return (status, headers, Data(xml.utf8))
+            }
+            try await feed.freeze().fetch(realmConfiguration: configuration)
+            await realm.asyncRefresh()
+        }
+        do {
+            try await fetch(goodRSS, status: 206)
+            XCTFail("Partial HTTP responses cannot establish feed membership")
+        } catch FeedError.downloadFailed { }
+        for atom in [false, true] {
+            do {
+                try await fetch(atom ? missingAtom : missingRSS, atom: atom)
+                XCTFail("All entries lack usable links")
+            } catch FeedError.parserFailed { }
+            await realm.asyncRefresh()
+            XCTAssertNil(feed.lastFetchedRSSURL)
+            XCTAssertFalse(cached.isDeleted)
+        }
+        try await fetch(goodRSS + missingRSS)
+        XCTAssertNil(feed.lastFetchedETag)
+        XCTAssertFalse(cached.isDeleted)
+        let story = try XCTUnwrap(realm.objects(FeedEntry.self).first { $0.title == "Story" })
+        XCTAssertEqual(story.url.absoluteString, "https://example.com/news/story")
+        try await fetch(goodAtom + missingAtom, atom: true)
+        XCTAssertNil(feed.lastFetchedETag)
+        XCTAssertNil(feed.lastFetchedModifiedAt)
+        XCTAssertNil(feed.lastFetchedRSSURL)
+        XCTAssertFalse(cached.isDeleted)
+        XCTAssertFalse(story.isDeleted)
+        XCTAssertTrue(realm.objects(FeedEntry.self).contains { $0.title == "Second" })
+        try await fetch(goodRSS)
+        XCTAssertEqual(feed.lastFetchedRSSURL, feed.rssUrl)
+        XCTAssertNil(feed.lastFetchedETag)
+        XCTAssertTrue(cached.isDeleted)
+        XCTAssertFalse(story.isDeleted)
+    }
+
+    @MainActor
     func testInterruptedRSSBatchesKeepOrphansUntilRetryCompletes() async throws {
         let configuration = makeRealmConfiguration()
         let previousLibrary = LibraryDataManager.realmConfiguration

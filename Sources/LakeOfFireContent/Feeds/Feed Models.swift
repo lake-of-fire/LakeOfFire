@@ -1174,13 +1174,6 @@ private func isNiponicaFeedURL(_ url: URL) -> Bool {
 fileprivate struct FeedFetchMetadata {
     let etag: String?
     let lastModifiedAt: Date?
-
-    func merged(with newer: FeedFetchMetadata) -> FeedFetchMetadata {
-        FeedFetchMetadata(
-            etag: newer.etag ?? etag,
-            lastModifiedAt: newer.lastModifiedAt ?? lastModifiedAt
-        )
-    }
 }
 
 fileprivate enum FeedFetchResult {
@@ -1498,7 +1491,7 @@ fileprivate func isFeedUnchanged(
 }
 
 fileprivate func isSuccessfulFeedRefreshStatus(_ statusCode: Int) -> Bool {
-    (200..<400).contains(statusCode)
+    statusCode == 304 || ((200..<300).contains(statusCode) && statusCode != 206)
 }
 
 fileprivate func getRssData(
@@ -1529,7 +1522,9 @@ fileprivate func getRssData(
     }
 
     // An unsupported HEAD describes an error representation, not the feed.
-    let headMetadata = isSuccessfulFeedRefreshStatus(headHTTPResponse.statusCode)
+    let isPartialHead = headHTTPResponse.statusCode == 206
+        || headHTTPResponse.value(forHTTPHeaderField: "Content-Range") != nil
+    let headMetadata = !isPartialHead && isSuccessfulFeedRefreshStatus(headHTTPResponse.statusCode)
         ? feedFetchMetadata(from: headHTTPResponse)
         : FeedFetchMetadata(etag: nil, lastModifiedAt: nil)
     if shouldLogNiponica {
@@ -1537,9 +1532,9 @@ fileprivate func getRssData(
             "stage=feedFetch.http.head rssURL=\(rssUrl.absoluteString) status=\(headHTTPResponse.statusCode) contentType=\(headHTTPResponse.value(forHTTPHeaderField: "Content-Type") ?? "nil") contentLength=\(headHTTPResponse.value(forHTTPHeaderField: "Content-Length") ?? "nil") etag=\(headMetadata.etag ?? "nil") lastModifiedAt=\(headMetadata.lastModifiedAt?.description ?? "nil")"
         )
     }
-    switch headHTTPResponse.statusCode {
-    case 405, 501:
-        // Some feed endpoints implement GET but not HEAD.
+    switch isPartialHead ? 206 : headHTTPResponse.statusCode {
+    case 405, 501, 206:
+        // An unsupported or partial HEAD cannot validate a complete body.
         break
     case 304:
         if allowNotModified {
@@ -1582,7 +1577,9 @@ fileprivate func getRssData(
         throw FeedError.downloadFailed
     }
 
-    let getMetadata = headMetadata.merged(with: feedFetchMetadata(from: getHTTPResponse))
+    // Only validators from the response that delivered the body describe
+    // the stored entries. A HEAD may describe a different revision.
+    let getMetadata = feedFetchMetadata(from: getHTTPResponse)
     if shouldLogNiponica {
         logNiponica(
             "stage=feedFetch.http.get rssURL=\(rssUrl.absoluteString) status=\(getHTTPResponse.statusCode) bytes=\(data.count) contentType=\(getHTTPResponse.value(forHTTPHeaderField: "Content-Type") ?? "nil") contentLength=\(getHTTPResponse.value(forHTTPHeaderField: "Content-Length") ?? "nil") etag=\(getMetadata.etag ?? "nil") lastModifiedAt=\(getMetadata.lastModifiedAt?.description ?? "nil")"
@@ -1598,6 +1595,12 @@ fileprivate func getRssData(
         }
         throw FeedError.downloadFailed
     case 200..<300:
+        // A partial response can contain parseable XML but cannot establish
+        // membership for orphan deletion or advance the feed's validators.
+        guard getHTTPResponse.statusCode != 206,
+              getHTTPResponse.value(forHTTPHeaderField: "Content-Range") == nil else {
+            throw FeedError.downloadFailed
+        }
         return .fetched(data, documentURL: getHTTPResponse.url ?? rssUrl, metadata: getMetadata)
     case 300..<400:
         if shouldLogNiponica {
@@ -1678,10 +1681,11 @@ private struct RSSFeedEntrySnapshot: Sendable {
     let audioSubtitlesURL: URL?
     let audioSubtitlesRoleRawValue: String?
 
-    init?(item: RSSFeedItem) {
-        guard let link = item.link,
-              let url = URL(string: link)
-                ?? link.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+    init?(item: RSSFeedItem, documentURL: URL) {
+        guard let link = item.link?.trimmingCharacters(in: .whitespacesAndNewlines), !link.isEmpty,
+              let url = URL(string: link, relativeTo: documentURL)?.absoluteURL
+                ?? link.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)
+                    .flatMap({ URL(string: $0, relativeTo: documentURL)?.absoluteURL })
         else { return nil }
 
         var imageURL: URL?
@@ -1946,13 +1950,13 @@ public extension Feed {
         realmConfiguration: Realm.Configuration,
         deleteOrphans: Bool,
         storage: ReaderContentLoader.DiscoveryStorage? = nil
-    ) async throws {
+    ) async throws -> Bool {
         let feedID = id
         let sourceIconURL = iconUrl
         let entryContentKind = entryContentKind
         let containsFullContent = rssContainsFullContent
         let storage = storage ?? .forFeed(configuration: realmConfiguration)
-        try await { @RealmBackgroundActor in
+        return try await { @RealmBackgroundActor in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(
                 for: realmConfiguration,
                 storageAdmission: storage.feedAdmission
@@ -1984,20 +1988,6 @@ public extension Feed {
                 collectionsBySchemeAndTerm["\(collection.scheme)\n\(collection.term)"] = collection
             }
             let incomingCollectionKeys = collectionObjects.map(\.compoundKey)
-            let existingCollectionKeys = Array(
-                realm.objects(FeedEntryCollection.self)
-                    .where { $0.feedID == feedID && !$0.isDeleted }
-                    .map(\.compoundKey)
-            )
-            let existingEntries = Array(
-                realm.objects(FeedEntry.self)
-                    .where { $0.feedID == feedID }
-                    .filter { !$0.isDeleted }
-                    .map { $0 }
-            )
-            
-            let existingEntryIDs = existingEntries.map(\.compoundKey)
-            
             let feedEntries: [FeedEntry] = atomItems.reversed().compactMap { (item) -> FeedEntry? in
                 var url: URL?
                 var htmlURL: URL?
@@ -2119,6 +2109,12 @@ public extension Feed {
                 feedEntry.updateCompoundKey()
                 return feedEntry
             }
+            guard atomItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }
+            let canPrune = deleteOrphans && feedEntries.count == atomItems.count
+            let existingCollectionKeys = canPrune ? Array(realm.objects(FeedEntryCollection.self)
+                .where { $0.feedID == feedID && !$0.isDeleted }.map(\.compoundKey)) : []
+            let existingEntryIDs = canPrune ? Array(realm.objects(FeedEntry.self)
+                .where { $0.feedID == feedID && !$0.isDeleted }.map(\.compoundKey)) : []
             let entriesToPersist = try await filterEntriesToPersist(realm: realm, entries: feedEntries)
             let incomingIDs = feedEntries.map(\.compoundKey)
             // A prior attempt may have committed these entries but failed to mirror them.
@@ -2148,10 +2144,10 @@ public extension Feed {
                     }
                 }
                 realm.add(collectionObjects, update: .modified)
-                if deleteOrphans {
+                if canPrune {
                     let collectionOrphans = Array(
                         realm.objects(FeedEntryCollection.self)
-                            .where { !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
+                            .where { $0.feedID == feedID && !$0.isDeleted && $0.compoundKey.in(existingCollectionKeys) && !$0.compoundKey.in(incomingCollectionKeys) }
                     )
                     for orphan in collectionOrphans {
                         orphan.isDeleted = true
@@ -2159,7 +2155,7 @@ public extension Feed {
                     }
                     let orphans = Array(
                         realm.objects(FeedEntry.self)
-                            .where { !$0.isDeleted && $0.compoundKey.in(existingEntryIDs) && !$0.compoundKey.in(incomingIDs) }
+                            .where { $0.feedID == feedID && !$0.isDeleted && $0.compoundKey.in(existingEntryIDs) && !$0.compoundKey.in(incomingIDs) }
                     )
                     for orphan in orphans {
                         orphan.isDeleted = true
@@ -2184,6 +2180,7 @@ public extension Feed {
                     refreshLease: refreshLease
                 )
             }
+            return feedEntries.count == atomItems.count
         }()
     }
     
@@ -2293,8 +2290,14 @@ public extension Feed {
                                     "stage=feed.fetch.parsed feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=rss items=\(items.count)"
                                 )
                             }
-                            let snapshots = items.reversed().compactMap(RSSFeedEntrySnapshot.init(item:))
+                            let snapshots = items.reversed().compactMap {
+                                RSSFeedEntrySnapshot(item: $0, documentURL: documentURL)
+                            }
                             let itemCount = items.count
+                            guard itemCount == 0 || !snapshots.isEmpty else {
+                                continuation.resume(throwing: FeedError.parserFailed)
+                                return
+                            }
                             Task { @MainActor in
                                 do {
                                     guard !Task.isCancelled, !self.isInvalidated, !self.isDeleted, self.rssUrl == requestedRSSURL,
@@ -2306,21 +2309,24 @@ public extension Feed {
                                         expectedRSSURL: requestedRSSURL,
                                         refreshLease: refreshLease,
                                         realmConfiguration: realmConfiguration,
-                                        deleteOrphans: self.deleteOrphans,
+                                        // An unidentifiable item may be a previously cached entry.
+                                        deleteOrphans: self.deleteOrphans && snapshots.count == itemCount,
                                         storage: capturedStorage
                                     )
                                     guard !Task.isCancelled, !self.isInvalidated, !self.isDeleted, self.rssUrl == requestedRSSURL,
                                           FeedRefreshRegistry.shared.isCurrent(refreshLease) else {
                                         throw CancellationError()
                                     }
-                                    try await self.persistFetchMetadata(
-                                        metadata,
-                                        replacesValidators: true,
-                                        expectedRSSURL: requestedRSSURL,
-                                        refreshLease: refreshLease,
-                                        realmConfiguration: realmConfiguration,
-                                        storage: capturedStorage
-                                    )
+                                    if snapshots.count == itemCount {
+                                        try await self.persistFetchMetadata(
+                                            metadata,
+                                            replacesValidators: true,
+                                            expectedRSSURL: requestedRSSURL,
+                                            refreshLease: refreshLease,
+                                            realmConfiguration: realmConfiguration,
+                                            storage: capturedStorage
+                                        )
+                                    }
                                     if shouldLogNiponica {
                                         logNiponica(
                                             "stage=feed.fetch.persisted feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=rss items=\(itemCount)"
@@ -2359,7 +2365,7 @@ public extension Feed {
                                         throw CancellationError()
                                     }
                                     try resolveAtomEntryLinks(items, from: atomDocumentData, documentURL: documentURL)
-                                    try await self.persist(
+                                    let complete = try await self.persist(
                                         atomItems: items,
                                         collections: atomCollections,
                                         expectedRSSURL: requestedRSSURL,
@@ -2372,14 +2378,16 @@ public extension Feed {
                                           FeedRefreshRegistry.shared.isCurrent(refreshLease) else {
                                         throw CancellationError()
                                     }
-                                    try await self.persistFetchMetadata(
-                                        metadata,
-                                        replacesValidators: true,
-                                        expectedRSSURL: requestedRSSURL,
-                                        refreshLease: refreshLease,
-                                        realmConfiguration: realmConfiguration,
-                                        storage: capturedStorage
-                                    )
+                                    if complete {
+                                        try await self.persistFetchMetadata(
+                                            metadata,
+                                            replacesValidators: true,
+                                            expectedRSSURL: requestedRSSURL,
+                                            refreshLease: refreshLease,
+                                            realmConfiguration: realmConfiguration,
+                                            storage: capturedStorage
+                                        )
+                                    }
                                     if shouldLogNiponica {
                                         logNiponica(
                                             "stage=feed.fetch.persisted feedID=\(feedIDString) title=\(feedTitleSnapshot) rssURL=\(feedRSSURLString) feedType=atom entries=\(items.count) collections=\(atomCollections.count)"
