@@ -2007,6 +2007,21 @@ for (const hidden of [true, false]) {
     })
 }
 
+test('endcap return holds the card until the live button has a producer', () => {
+    const f = fixture()
+    const readiness = []
+    f.reader.view.renderer.pageTrackingDidPublish = ready => readiness.push(ready)
+    f.reader.bookReadingRuntime = { state: { ready: true } }
+    f.context.manabiArticleProducer = {}
+    f.seedPage('last-page', true)
+    assert.equal(f.packets.at(-1).available, false)
+    assert.deepEqual(readiness, [false])
+    f.context.manabiArticleProducer = null
+    f.reader.testRender('producer-ready')
+    assert.equal(f.packets.at(-1).available, true)
+    assert.deepEqual(readiness, [false, true])
+})
+
 test('foreground refresh waits for the live page while a neighboring card is captured', async () => {
     const f = fixture()
     const renderer = f.reader.view.renderer

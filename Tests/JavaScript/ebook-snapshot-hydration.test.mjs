@@ -32,6 +32,7 @@ function loadReaderForHarvest() {
     const readerClass = source.slice(classStart, classEnd) + `
         queuePageProgress(message) { this.#postUpdateReadingProgressMessage(message) }
         advanceRelocation() { this.#relocateSequence++ }
+        publishLiveReadMarker(isRead) { this.#updatePageReadMarker('producer-ready', { isRead }) }
     }`
 
     const doc = {
@@ -2003,6 +2004,13 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
 
+    // A live control refresh cannot put the current page's green bar on
+    // the unread neighbor while WebKit is capturing it.
+    context.HTMLElement = class {}
+    reader.publishLiveReadMarker(true)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+
     // Peeking a read page turns the green top bar back on immediately for the snapshot.
     const readPeek = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
     assert.equal(readPeek.ok, true)
@@ -2010,9 +2018,12 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
 
-    // Ending the peek restores the original live attributes.
-    await reader.endSilentSnapshotPeek()
+    // If an Undo arrived during capture, restore its new value instead
+    // of rolling the live marker back to the state at capture start.
+    reader.publishLiveReadMarker(false)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+    await reader.endSilentSnapshotPeek()
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
 })
 

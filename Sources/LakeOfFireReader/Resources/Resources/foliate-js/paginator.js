@@ -8680,6 +8680,8 @@ export class Paginator extends HTMLElement {
     #buildEndcapTurn({ preview, direction, current, cleanup, commitTurn }) {
         const endcap = this.bookEndcap
         this.#pendingEndcapHandoff?.()
+        // Only a publication for this return can replace the moving controls.
+        if (direction < 0) this.#hasPageTrackingSample = false
         const { publication, element } = endcap
         const width = this.getBoundingClientRect().width
         const reading = this.pageTurnDirection

@@ -1849,6 +1849,9 @@ class LayeredPageTurnTests(unittest.TestCase):
             forwardTurn.update(.5);
             await forwardTurn.commit();
             const forward = take();
+            // A stale sample from the previous page must not retire the
+            // reverse card before this return's controls are available.
+            paginator.pageTrackingDidPublish(true);
             const reverseTurn = await paginator.preparePageTurn(-1);
             reverseTurn.update(.5);
             await reverseTurn.commit();

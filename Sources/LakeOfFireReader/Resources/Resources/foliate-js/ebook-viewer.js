@@ -9056,7 +9056,10 @@ class Reader {
                 });
                 const sampled = !this.bookEndcap?.visible && this.bookReadingRuntime?.state.ready === true
                     && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
-                this.view?.renderer?.pageTrackingDidPublish?.(available || sampled);
+                // An empty page or a hidden control can hand off immediately.
+                // A real button still awaiting its producer cannot.
+                const needsControl = mayShowPage && (!!visibleState || !!completionAction);
+                this.view?.renderer?.pageTrackingDidPublish?.(available || (sampled && !needsControl));
             } catch (_error) {}
         };
         const pageTrackingStates = this.pageTrackingStates || [];
@@ -9607,6 +9610,19 @@ class Reader {
         const doc = isDocumentLike(explicitDoc)
             ? explicitDoc
             : (getPrimaryRendererContent(this.view?.renderer)?.doc ?? null);
+        // A silent peek owns the outer marker until capture finishes. A
+        // producer refresh or Undo can still replace the live page's state.
+        // Save it for restoration without touching the neighbor's pixels.
+        const peek = this.#snapshotPeekSavedState;
+        if (peek && peek.doc === doc && this.view?.renderer?.snapshotPeekActive) {
+            const value = isRead ? 'true' : 'false';
+            if (peek.savedPageReadMarkerRead !== value) {
+                peek.savedPageReadMarkerRead = value;
+                peek.didModifyPageReadMarker = true;
+                this.#postNativeSlideStateReady(`page-read-marker:${reason}`);
+            }
+            return;
+        }
         const isVertical = !!doc?.body?.classList?.contains?.('reader-vertical-writing');
         const readerStage = document.getElementById('reader-stage');
         const preferredFoliateView = this.view?.isConnected ? this.view : null;
