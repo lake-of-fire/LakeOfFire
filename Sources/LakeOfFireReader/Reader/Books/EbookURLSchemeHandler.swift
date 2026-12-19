@@ -606,14 +606,14 @@ fileprivate actor EBookLoadingActor {
                     globalThis.manabiPageTurnInteractionDiagnostic = \(shouldEnablePageTurnInteractionDiagnostic);
                     if (\(shouldEnableProgressAdmissionDiagnostic)) {
                         const stages = new Set([
-                            'ebook.confirmedProgress.rejected',
+                            'ebook.confirmedProgress.rejected', 'ebook.confirmedProgress.turn',
                             'ebook.updateReadingProgress.rejected',
                             'ebook.updateReadingProgress.dispatch',
                             'ebook.relocate.progressAdmission',
                             'ebook.positionSave.userInput'
                         ]);
                         const fields = new Set([
-                            'stage', 'reason', 'source', 'closed', 'hasLoadedLastPosition',
+                            'stage', 'reason', 'source', 'closed', 'hasLoadedLastPosition', 'observationOnly', 'ownerCurrent',
                             'restoreInProgress', 'suppressNextSave', 'requiresUserInput',
                             'hasProducerOwner', 'hasBookScope', 'locationRevision',
                             'capturedRevision', 'currentRevision', 'sectionIndex',

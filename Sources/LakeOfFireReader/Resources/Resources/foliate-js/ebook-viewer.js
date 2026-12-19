@@ -1,5 +1,6 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
+import { installEbookViewerInitialization } from './ebook-viewer-initialization.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
 import {
@@ -14577,6 +14578,10 @@ class Reader {
     #postConfirmedPageTurnProgress = (
         producerOwner = this.#captureProducerEvidence(), turnOrigin = null
     ) => {
+        globalThis.__manabiRestoreDebugLog?.('ebook.confirmedProgress.turn', {
+            hasBookScope: !!turnOrigin?.scope, ownerCurrent: readerArticleProducerOwnerIsCurrent(producerOwner),
+            locationRevision: this.bookReadingRuntime?.state.locationRevision ?? null,
+        });
         if (turnOrigin && (!this.#isRendererLifecycleCurrent(
                 turnOrigin.lifecycleGeneration, turnOrigin.renderer)
             || this.bookReadingRuntime?.state.accountPresentation !== turnOrigin.accountPresentation
@@ -14838,7 +14843,7 @@ class Reader {
             return;
         }
         globalThis.__manabiRestoreDebugLog?.('ebook.updateReadingProgress.dispatch', {
-            hasProducerOwner: !!producerOwner, hasBookScope: !!bookEvent?.scope,
+            observationOnly, reason, hasProducerOwner: !!producerOwner, hasBookScope: !!bookEvent?.scope,
             locationRevision: bookEvent?.locationRevision ?? null, sectionIndex,
         });
         window.webkit.messageHandlers.updateReadingProgress.postMessage(progressMessage)
@@ -17303,40 +17308,7 @@ window.manabi_applyMarkSectionAsReadResult = (result) => {
     return globalThis.reader?.applyMarkSectionAsReadResult?.(result) ?? false;
 }
 
-(() => {
-    const retryDelaysMs = [250, 600, 1200, 2500];
-    let acknowledged = false;
-    let attemptCount = 0;
-    let retryIndex = 0;
-    let retryTimer = null;
-    const clearRetryTimer = () => {
-        if (retryTimer != null) {
-            clearTimeout(retryTimer);
-            retryTimer = null;
-        }
-    };
-    window.manabiMarkEbookViewerInitializedAck = () => {
-        acknowledged = true;
-        clearRetryTimer();
-        return true;
-    };
-    window.addEventListener?.('pagehide', clearRetryTimer, { once: true });
-    const postInitialized = () => {
-        if (acknowledged) return;
-        const isRetry = attemptCount > 0;
-        attemptCount += 1;
-        try {
-            window.webkit?.messageHandlers?.ebookViewerInitialized?.postMessage(
-                isRetry ? { isRetry: true } : {}
-            );
-        } catch (_error) {}
-        if (acknowledged || retryIndex >= retryDelaysMs.length) return;
-        const delayMs = retryDelaysMs[retryIndex++];
-        clearRetryTimer();
-        retryTimer = setTimeout(postInitialized, delayMs);
-    };
-    postInitialized();
-})();
+installEbookViewerInitialization(window);
 
 // The host replies to this reader's request ID; another reader cannot consume it.
 window.manabi_bookActionDidComplete = (requestID, result) =>

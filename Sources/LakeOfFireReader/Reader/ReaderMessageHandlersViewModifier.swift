@@ -208,6 +208,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     private let trackingSizeHistoryLimit = 10
     private var readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
     private let ebookInitializationAttempts = ReaderEBookInitialization.Attempts()
+    private var ebookHost: (binding: WebViewScriptCaller.JavaScriptBindingToken, url: URL, id: String)?
     private var activeOrCompletedEBookInitBindingToken: WebViewScriptCaller.JavaScriptBindingToken?
     internal private(set) var automaticReadabilityTask: Task<Void, Never>?
 
@@ -350,6 +351,35 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     }
 
     @MainActor
+    func announceEBookHostReady(binding: WebViewScriptCaller.JavaScriptBindingToken, url: URL) async {
+        guard !Task.isCancelled, scriptCaller.currentJavaScriptBindingToken == binding,
+              readerViewModel.state.pageURL == url, !readerViewModel.state.isProvisionallyNavigating,
+              activeOrCompletedEBookInitBindingToken != binding else { return }
+        // Keep the same invitation across view updates. A replacement document
+        // (including a reload of the same URL) gets a different invitation.
+        let hostID: String
+        if let host = ebookHost, host.binding == binding, urlsMatchIgnoringFragment(host.url, url) {
+            hostID = host.id
+        } else {
+            hostID = UUID().uuidString
+            ebookHost = (binding, url, hostID)
+        }
+        do {
+            try await scriptCaller.evaluateJavaScript(
+                """
+                window.manabiEbookHostID = hostID;
+                window.manabiEbookViewerHostReady?.();
+                """,
+                arguments: ["hostID": hostID],
+                requiring: binding
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            Logger.shared.logger.error("Ebook host readiness failed: \(String(describing: error))")
+        }
+    }
+
     private func registerEbookViewerFrame(_ frameInfo: WKFrameInfo?) {
         guard let frameInfo else { return }
         let stateURL = readerViewModel.state.pageURL
@@ -1166,16 +1196,11 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     )
                     return
                 }
-                let isRetry = (message.body as? [String: Any])?["isRetry"] as? Bool == true
-                if isRetry, activeOrCompletedEBookInitBindingToken == receiptBinding {
-                    Logger.shared.logger.info(
-                        "ebookViewerInitialized duplicate retry ignored: scheme=\(scheme)"
-                    )
-                    return
-                }
-                Logger.shared.logger.info(
-                    "ebookViewerInitialized accepted: scheme=\(scheme) isRetry=\(isRetry)"
-                )
+                guard let hostID = (message.body as? [String: Any])?["hostID"] as? String,
+                      let host = ebookHost, host.binding == receiptBinding, host.id == hostID,
+                      urlsMatchIgnoringFragment(host.url, url),
+                      activeOrCompletedEBookInitBindingToken != receiptBinding else { return }
+                Logger.shared.logger.info("ebookViewerInitialized accepted: scheme=\(scheme)")
                 activeOrCompletedEBookInitBindingToken = receiptBinding
                 let attempts = ebookInitializationAttempts
                 let attempt = attempts.begin()
@@ -1185,7 +1210,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     attempts.finish(attempt)
                     if !didFinishInitializationSuccessfully {
                         initialSectionPrewarmTask?.cancel()
-                        if activeOrCompletedEBookInitBindingToken == receiptBinding {
+                        if ebookHost?.id == hostID, activeOrCompletedEBookInitBindingToken == receiptBinding {
                             activeOrCompletedEBookInitBindingToken = nil
                         }
                     }
@@ -1199,11 +1224,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             self.registerEbookViewerFrame(message.frameInfo)
                         },
                         acknowledge: { bindingToken in
-                            _ = try await caller.evaluateJavaScript(
-                                "window.manabiMarkEbookViewerInitializedAck && window.manabiMarkEbookViewerInitializedAck()",
+                            let acknowledged = try await caller.evaluateJavaScript(
+                                "return window.manabiMarkEbookViewerInitializedAck?.(hostID)",
+                                arguments: ["hostID": hostID],
                                 in: message.frameInfo,
                                 requiring: bindingToken
                             )
+                            guard acknowledged as? Bool == true else { throw CancellationError() }
                         },
                         prepare: { bindingToken -> ReaderEBookPreparedOpen? in
                             try await openingPreparer?(loaderURL, bindingToken)
@@ -1380,6 +1407,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
             ebookInitializationAttempts.invalidate()
+            ebookHost = nil
             activeOrCompletedEBookInitBindingToken = nil
             automaticReadabilityTask?.cancel()
             automaticReadabilityTask = nil
@@ -1636,8 +1664,8 @@ internal struct ReaderMessageHandlersViewModifier: ViewModifier {
 private struct ReaderMessageHandlersInstaller<Content: View>: View {
     let content: Content
     var forceReaderModeWhenAvailable: Bool
-    var scriptCaller: WebViewScriptCaller
-    var readerViewModel: ReaderViewModel
+    @ObservedObject var scriptCaller: WebViewScriptCaller
+    @ObservedObject var readerViewModel: ReaderViewModel
     var readerModeViewModel: ReaderModeViewModel
     var readerContent: ReaderContent
     var navigator: WebViewNavigator
@@ -1703,6 +1731,8 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
         let readerContentID: ObjectIdentifier
         let navigatorID: ObjectIdentifier
         let colorScheme: ColorScheme
+        let ebookURL: URL?
+        let ebookBinding: WebViewScriptCaller.JavaScriptBindingToken?
     }
 
     var body: some View {
@@ -1713,6 +1743,9 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
             readerMessageHandlers.ebookOpeningPreparer = ebookOpeningPreparer
             readerMessageHandlers.colorScheme = colorScheme
         }()
+        let state = readerViewModel.state
+        let isViewer = !state.isProvisionallyNavigating && state.pageURL.isEBookURL
+            && (state.pageURL.scheme == "ebook" || state.pageURL.scheme == "ebook-url")
         let updateIdentity = UpdateIdentity(
             forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
             scriptCallerID: ObjectIdentifier(scriptCaller),
@@ -1720,11 +1753,14 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
             readerModeViewModelID: ObjectIdentifier(readerModeViewModel),
             readerContentID: ObjectIdentifier(readerContent),
             navigatorID: ObjectIdentifier(navigator),
-            colorScheme: colorScheme
+            colorScheme: colorScheme,
+            ebookURL: isViewer ? state.pageURL : nil,
+            ebookBinding: isViewer && scriptCaller.hasAsyncCaller ? scriptCaller.currentJavaScriptBindingToken : nil
         )
         content
             .environment(\.webViewMessageHandlers, readerMessageHandlers.webViewMessageHandlers + webViewMessageHandlers)
             .task(id: updateIdentity) { @MainActor in
+                guard !Task.isCancelled else { return }
                 readerMessageHandlers.update(
                     forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
                     scriptCaller: scriptCaller,
@@ -1738,6 +1774,9 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
                     ebookOpeningPreparer: ebookOpeningPreparer,
                     colorScheme: colorScheme
                 )
+                if let binding = updateIdentity.ebookBinding, let url = updateIdentity.ebookURL {
+                    await readerMessageHandlers.announceEBookHostReady(binding: binding, url: url)
+                }
             }
             .task(id: hideNavigationDueToScroll.wrappedValue) {
                 await pushHideNavigationStateToWebView(reason: "binding", force: false)
