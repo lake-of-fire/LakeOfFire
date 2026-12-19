@@ -350,9 +350,11 @@ export class BookReadingStateController {
         const ok = result.ok
         if (!admissionIsCurrent()) return false
         if (ok !== true) {
+            const publicationReconciling = !recovery && result.publicationReconciling === true
+            if (!admissionIsCurrent()) return false
             if (consumesPending) this.#pending = null
             this.#context = null
-            this.#invalidateRetiredProjection(this.#captureProjection())
+            this.#invalidateRetiredProjection(this.#captureProjection(), { publicationReconciling })
             return false
         }
         let prepared, notification

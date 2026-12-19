@@ -2048,6 +2048,48 @@ test('foreground refresh waits for the live page while a neighboring card is cap
     assert.equal(f.reader.pageTrackingStates[0].payload.segments[0].sentenceIdentifier, 'read-page')
 })
 
+test('Mark completion holds the green marker while the same card is resampled', async () => {
+    const f = fixture()
+    const { renderer } = f.reader.view
+    renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 9 }
+    f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
+    const body = f.context.document.body
+    body.getAttribute = key => f.attributes.get(key) ?? null
+    const writes = []
+    const setAttribute = body.setAttribute
+    body.setAttribute = (key, value) => {
+        if (key === 'data-page-read-marker-read') writes.push(value)
+        setAttribute(key, value)
+    }
+
+    f.seedPage('current-card')
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
+    writes.length = 0
+    f.reader.pageTrackingBusyStateIDs.add('visible-screen')
+    f.reader.lastNativeMarkReadRequestOutcome = 'pending'
+    f.reader.testRender('mark-read-busy')
+    f.seedPage('current-card', true)
+    f.reader.testInvalidate('renderer.relocate')
+    f.reader.pageTrackingBusyStateIDs.delete('visible-screen')
+    f.reader.lastNativeMarkReadRequestOutcome = 'committed'
+    f.reader.testRender('mark-read-finished')
+    assert.equal(f.reader.pageTrackingStates.length, 0)
+    assert.equal(f.packets.at(-1)?.available, false)
+    assert.equal(f.packets.at(-1)?.isRead, true)
+    assert.equal(f.packets.at(-1)?.canUnmark, false)
+    assert.equal(f.packets.at(-1)?.requestOutcome, 'committed')
+
+    f.installPage('current-card', true)
+    await f.reader.testRefreshState()
+    assert.equal(f.packets.at(-1)?.available, true)
+    assert.deepEqual(writes, ['true'])
+
+    renderer.settledSlideMetricsSnapshot.page = 3
+    f.reader.testInvalidate('renderer.relocate')
+    f.seedPage('unread-destination')
+    assert.deepEqual(writes, ['true', 'false'])
+})
+
 test('same-page foreground reflow withdraws subjects without flashing read chrome', async () => {
     const f = fixture()
     f.reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 9 }
@@ -2068,17 +2110,78 @@ test('same-page foreground reflow withdraws subjects without flashing read chrom
     assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
 })
 
-for (const route of ['page', 'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change']) {
+for (const phase of ['during', 'after', 'account', 'expired']) {
+    test(`pending Mark during sync requires the original chapter and a live receipt (${phase})`, async t => {
+        const f = pendingNativeMark(t)
+        const { reader, book } = f
+        const runtime = book.runtime
+        const segment = { i: 'runtime', sid: 'current-page-segment', sentenceID: 'sentence' }
+        Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead,
+            visibleTrackingSignatureForResult: productionVisibleTrackingSignature() })
+        vm.runInContext(source.slice(source.indexOf('const buildVisiblePageTrackingStates ='),
+            source.indexOf('const isZip =')) + 'globalThis.buildVisiblePageTrackingStates = buildVisiblePageTrackingStates;', f.context)
+        const publish = revision => {
+            const sample = book.response(revision, undefined, [segment.sid])
+            sample.state.manualSupportRevision = 'support'
+            sample.state.manualOverlayUnmarkEnabled = true
+            assert.equal(runtime.state.apply('native', { ...sample, nativeRefresh: true,
+                location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), true)
+        }
+        assert.equal(runtime.state.apply('native', { ok: false, nativeRefresh: true,
+            publicationReconciling: true, accountPresentation: runtime.state.accountPresentation,
+            location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), false)
+        assert.equal(f.packets.at(-1).available, false)
+        if (phase === 'account') runtime.accountDidChange('2:1')
+        if (phase === 'after') publish(3)
+        assert.equal(f.deliver({ recentMarkUndoAvailable: true, recentMarkUndoRemainingMilliseconds: 12345,
+            manualSupportRevision: 'support' }), true)
+        assert.equal((await f.join()).value, true)
+        if (phase === 'expired') [...f.timers.values()].find(timer => timer.delay === 12345).callback()
+        if (phase !== 'after') {
+            assert.equal(f.packets.at(-1).available, false)
+            publish(3)
+        }
+        assert.deepEqual(f.moves, [])
+        reader.testInvalidate()
+        runtime.updateLocation(true)
+        f.seedPage('neighbor')
+        reader.testInvalidate()
+        runtime.updateLocation(true)
+        publish(4)
+        f.installPage('current-page', true)
+        Object.assign(reader.visiblePageSegmentSnapshot.result, {
+            visibleSegments: [{ segmentIdentifier: segment.sid }],
+            segmentMetadataBootstrap: { byID: new Map([[segment.sid, segment]]),
+                segmentIDsBySentenceID: new Map([[segment.sentenceID, [segment.i]]]) },
+        })
+        const state = await reader.testRefreshState()
+        assert.equal(state.isRead, true)
+        assert.equal(state.canUnmark, phase === 'during' || phase === 'after')
+        assert.equal(f.requests.length, 1)
+    })
+}
+
+for (const route of [
+    'page', 'page-expired', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
+    'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
+]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
         const f = fixture()
         const { runtime, requests, response } = bookRuntimeFixture(f)
         t.after(() => runtime.close())
         const { reader } = f
+        const slideMessages = []
+        f.context.getNativeSlideControllerBridge = () => ({ postMessage: payload => slideMessages.push(payload) })
+        f.context.getComputedStyle = () => ({ getPropertyValue: () => '' })
+        f.context.document.body.getAttribute = key => f.attributes.get(key) ?? null
+        f.context.document.documentElement = { dataset: { mnbReaderRenderReady: '1' } }
+        reader.view.renderer.getAttribute = name => name === 'page-turn' ? 'slide' : null
+        const metrics = reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 8 }
         const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence' }
-        const publish = (revision, { isEndPage = false, resetChapter = false, support = 'support' } = {}) => {
+        const publish = (revision, { isEndPage = false, resetChapter = false, support = 'support', enabled = true } = {}) => {
             const sample = response(revision, undefined, isEndPage ? [] : [segment.sid])
             sample.state.manualSupportRevision = support
-            sample.state.manualOverlayUnmarkEnabled = true
+            sample.state.manualOverlayUnmarkEnabled = enabled
             if (isEndPage) {
                 sample.state.scope = null
                 Object.assign(sample.context, { isEndPage: true, scope: null, sectionLocation: null })
@@ -2117,11 +2220,57 @@ for (const route of ['page', 'endcap', 'endcap-account-change', 'endcap-chapter-
             recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
         assert.equal(await mark, true)
         assert.equal((await samplePage()).canUnmark, true)
-        if (route === 'page') {
+        assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, true)
+        if (route === 'peek-expired') {
+            reader.view.renderer.snapshotPeekActive = true
+            const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
+            expiry.callback()
+            assert.equal(slideMessages.at(-1)?.action, 'pageUndoRetired')
+            assert.equal(slideMessages.at(-1)?.pageUndoSequence, 2)
+            return
+        }
+        if (route === 'page-expired') {
+            const signature = reader.getNativeSlideTrackingSignature()
+            const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
+            expiry.callback()
+            assert.equal(reader.getNativeSlideTrackingSignature(), signature, 'expiry must not invalidate page images')
+            assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, false)
+            assert.equal(slideMessages.at(-1)?.pageUndoSequence, 0)
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+            assert.equal(f.requests.length, 1)
+            return
+        }
+        if (route === 'page' || route === 'neighbor-revoked' || route.startsWith('sync') || route === 'failure') {
+            metrics.page = 3
             reader.testInvalidate()
             runtime.updateLocation(true)
             publish(4)
             f.seedPage('neighbor')
+            assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, false)
+            if (route === 'neighbor-revoked') {
+                const signature = reader.getNativeSlideTrackingSignature()
+                assert.equal(slideMessages.at(-1)?.pageUndoSequence, 2)
+                runtime.state.refresh()
+                publish(5, { enabled: false })
+                assert.equal(reader.getNativeSlideTrackingSignature(), signature)
+                assert.equal(slideMessages.at(-1)?.pageUndoSequence, 0)
+                return
+            }
+            if (route !== 'page') {
+                const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
+                const rejectSample = () => runtime.state.apply('native', {
+                    ok: false, nativeRefresh: true, publicationReconciling: route !== 'failure',
+                    accountPresentation: runtime.state.accountPresentation,
+                    location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision },
+                })
+                assert.equal(rejectSample(), false)
+                assert.equal(f.packets.at(-1)?.available, false)
+                assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+                assert.equal(f.requests.length, 1)
+                if (route === 'sync-expired') expiry.callback()
+                if (route === 'sync-account-change') runtime.accountDidChange('2:1')
+            }
+            metrics.page = 2
             reader.testInvalidate()
             runtime.updateLocation(true)
         } else {
@@ -2132,10 +2281,11 @@ for (const route of ['page', 'endcap', 'endcap-account-change', 'endcap-chapter-
             assert.equal(runtime.endcap.leave(), true)
         }
         publish(5, { resetChapter: route === 'endcap-chapter-reset',
-            support: route === 'endcap-support-change' ? 'other' : 'support' })
+            support: route.endsWith('-support-change') ? 'other' : 'support' })
         const state = await samplePage()
-        const eligible = route === 'page' || route === 'endcap'
+        const eligible = route === 'page' || route === 'sync' || route === 'endcap'
         assert.equal(state.canUnmark, eligible)
+        assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, eligible)
         assert.equal(f.packets.at(-1).canUnmark, eligible)
         if (!eligible) return
         const undo = reader.unmarkVisiblePageAsRead()

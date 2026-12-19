@@ -335,7 +335,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
                 ebookNativeMarkReadHasBeenAvailable = true
             }
         } else if Self.isTransientEbookNativeMarkReadInvalidationReason(reason) {
-            if ebookNativeMarkReadHasBeenAvailable {
+            // Same-page sync suspension is ended by an explicit publication
+            // or by a page/document change, never by a layout timeout.
+            if ebookNativeMarkReadHasBeenAvailable && reason != "invalidation:same-page-reconciling" {
                 let delayNanoseconds: UInt64 = reason == "producer-unavailable"
                     ? transientMarkReadProducerUnavailableExpiryNanoseconds
                     : transientMarkReadInvalidationExpiryNanoseconds

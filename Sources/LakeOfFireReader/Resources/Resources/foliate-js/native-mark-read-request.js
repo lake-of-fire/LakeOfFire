@@ -224,7 +224,8 @@ export const createNativeMarkReadRequestCoordinator = ({
             catch (_) { pending.lastPresentationError = 'Unprintable error' }
         }
     }
-    const ownerCurrent = pending => present(pending, () => isOwnerCurrent(pending.owner)) === true
+    const ownerCurrent = pending => present(pending, () =>
+        isOwnerCurrent(pending.owner, pending.submitted === true)) === true
     const retainObservationOwnership = pending => {
         if (pendingByRequestID.get(pending.requestID) !== pending) return false
         const current = pending.recoveryOnly || ownerCurrent(pending)

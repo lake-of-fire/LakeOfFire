@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
-import { visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
+import { visibleMarkReadSegmentIsRead, visibleMarkReadSidecarSelection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 
 const source = readFileSync(
     new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url),
@@ -30,6 +30,7 @@ function loadReaderForHarvest() {
     const classEnd = source.indexOf('\n}\n', classStart)
     assert.ok(classStart > 0 && classEnd > classStart, 'expected Reader class in ebook-viewer.js')
     const readerClass = source.slice(classStart, classEnd) + `
+        setUndoOffer(offer) { this.#recentPageMarkUndoOffer = offer }
         queuePageProgress(message) { this.#postUpdateReadingProgressMessage(message) }
         advanceRelocation() { this.#relocateSequence++ }
         publishLiveReadMarker(isRead) { this.#updatePageReadMarker('producer-ready', { isRead }) }
@@ -91,7 +92,7 @@ function loadReaderForHarvest() {
         debounce: fn => { const wrapped = (...args) => fn(...args); wrapped.cancel = () => {}; return wrapped },
         NavigationHUD: class { refreshAuxiliaryLayout() {} },
         normalizeArticleReadingProgress: v => ({ readSegmentIdentifiers: [], sentenceIdentifiersRead: [], ...v }),
-        visibleMarkReadSegmentIsRead,
+        visibleMarkReadSegmentIsRead, visibleMarkReadSidecarSelection,
         orderedSegmentNodesForDocument: () => ({ nodes: [{}] }),
         viewportBoundsForReaderDocument: () => ({ visibleBounds: { left: 0, top: 0, right: 390, bottom: 844 } }),
         rectHasPositiveFiniteSize: rect => rect.width > 0 && rect.height > 0,
@@ -109,6 +110,7 @@ function loadReaderForHarvest() {
         getNativeSlideControllerBridge: () => ({ postMessage: msg => posted.push(msg) }),
     })
     context.window = context
+    vm.runInContext(source.slice(source.indexOf('const matchesVisiblePageUndoOffer ='), source.indexOf('const isZip =')), context)
     const Reader = vm.runInContext(`(() => {\n${readerClass}\nreturn Reader;\n})()`, context)
     const reader = new Reader()
     reader.view = { renderer }
@@ -1976,7 +1978,13 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
 
     let activePeekPage = 1
     reader.navHUD = { hideNavigationDueToScroll: false, navBar: null }
+    const segment = { i: 'runtime-1', sid: 'seg-p1', sentenceID: 'sent-1' }
+    reader.setUndoOffer({
+        document: doc, manualSupportRevision: 'support', stateSnapshotSequence: 9, expiresAtMs: Date.now() + 60000,
+        stableSegmentIDSet: new Set([segment.sid]), segments: [{ stableSegmentID: segment.sid }],
+    })
     reader.articleReadingProgress = {
+        manualSupportRevision: 'support', manualOverlayUnmarkEnabled: true,
         readSegmentIdentifiers: ['seg-p1'],
         sentenceIdentifiersRead: [],
     }
@@ -1984,7 +1992,10 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
         visibleSegments: activePeekPage === 1
             ? [{ segmentIdentifier: 'seg-p1', sentenceIdentifier: 'sent-1' }]
             : [{ segmentIdentifier: 'seg-p2', sentenceIdentifier: 'sent-2' }],
-        segmentMetadataBootstrap: { byID: new Map() },
+        segmentMetadataBootstrap: {
+            byID: new Map([[segment.sid, segment]]),
+            segmentIDsBySentenceID: new Map([[segment.sentenceID, [segment.i]]]),
+        },
     })
     context.prepareVisibleSegmentsResult = result => result
     reader.view.renderer.beginSnapshotPeek = page => {
@@ -2000,6 +2011,7 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
     // Peeking an unread neighbor page clears the green top bar immediately for the snapshot.
     const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
     assert.equal(unreadPeek.ok, true)
+    assert.equal(unreadPeek.pageCanUnmark, false)
     assert.equal(unreadPeek.pageIsRead, false)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
@@ -2015,6 +2027,8 @@ test('beginSilentSnapshotPeek bakes instant per-page read marker and restores or
     const readPeek = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
     assert.equal(readPeek.ok, true)
     assert.equal(readPeek.pageIsRead, true)
+    assert.equal(readPeek.pageCanUnmark, true)
+    assert.equal(readPeek.pageUndoSequence, 9)
     assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
     assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
 
