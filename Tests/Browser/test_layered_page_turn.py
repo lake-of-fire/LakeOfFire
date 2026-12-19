@@ -1789,6 +1789,92 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertTrue(page.evaluate('paginator.atEnd()'))
         self.assertEqual(page.evaluate('pageTurnErrors'), [])
 
+    def test_endcap_preview_keeps_ui_type_and_primary_button_paint(self):
+        page = self.open_reader(page_turn='slide')
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        preview, awaiting_native, admitted, busy, action_count, ui_family = page.evaluate("""async () => {
+            const cap = reader.bookEndcap;
+            const probe = document.createElement('span');
+            probe.style.fontFamily = 'var(--mnb-ui-font-family)';
+            document.body.append(probe);
+            document.body.style.fontFamily = '"Times New Roman", serif';
+            document.body.style.fontSize = '35px';
+            const readStyle = () => {
+                const heading = getComputedStyle(cap.heading), button = getComputedStyle(cap.button);
+                return [heading.fontFamily, button.fontFamily, heading.fontSize, button.fontSize,
+                    button.fontWeight, button.backgroundColor, button.opacity, cap.button.disabled];
+            };
+            const turn = await paginator.preparePageTurn(1);
+            turn.update(.5);
+            cap.setReady(false);
+            const preview = readStyle();
+            await turn.commit();
+            cap.setReady(false);
+            const awaitingNative = readStyle();
+            await cap.activate();
+            cap.setReady(true);
+            const admitted = readStyle();
+            cap.setExternalBusy(true);
+            await Promise.all(cap.button.getAnimations().map(animation => animation.finished));
+            const busy = readStyle();
+            return [preview, awaitingNative, admitted, busy, bookActionRequests.length,
+                getComputedStyle(probe).fontFamily];
+        }""")
+        self.assertEqual(preview[:2], [ui_family, ui_family])
+        self.assertGreater(float(preview[2].removesuffix('px')), float(preview[3].removesuffix('px')))
+        self.assertLess(float(preview[2].removesuffix('px')), 35)
+        self.assertEqual(preview, awaiting_native)
+        self.assertEqual(preview[:-1], admitted[:-1])
+        self.assertEqual((preview[-2], admitted[-2], busy[-2]), ('1', '1', '0.55'))
+        self.assertEqual((preview[-1], admitted[-1], busy[-1]), (True, False, True))
+        self.assertEqual(action_count, 0)
+
+    def test_endcap_bridge_tracks_both_turns_and_retires_cancelled_motion(self):
+        page = self.open_reader(page_turn='slide')
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        cancelled, forward, reverse, stale_update = page.evaluate("""async () => {
+            const motion = [];
+            const take = () => motion.splice(0);
+            webkit.messageHandlers.ebookSlideController = { postMessage(payload) {
+                if (payload.action === 'endcapSlide') motion.push(payload);
+            } };
+            const cancelledTurn = await paginator.preparePageTurn(1);
+            cancelledTurn.update(.6);
+            cancelledTurn.update(.6);
+            cancelledTurn.update(.2);
+            cancelledTurn.cancel();
+            const cancelled = take();
+            const forwardTurn = await paginator.preparePageTurn(1);
+            const staleUpdate = cancelledTurn.update(.7);
+            forwardTurn.update(.5);
+            await forwardTurn.commit();
+            const forward = take();
+            const reverseTurn = await paginator.preparePageTurn(-1);
+            reverseTurn.update(.5);
+            await reverseTurn.commit();
+            if (motion.at(-1).phase !== 'moving' || motion.at(-1).progress !== 1)
+                throw Error('Last-page controls disappeared before publication');
+            paginator.pageTrackingDidPublish(false);
+            if (motion.at(-1).phase !== 'moving') throw Error('Unavailable packet retired the card');
+            paginator.pageTrackingDidPublish(true);
+            paginator.pageTrackingDidPublish(true);
+            return [cancelled, forward, take(), staleUpdate];
+        }""")
+        self.assertFalse(stale_update)
+        self.assertEqual([event.get('progress') for event in cancelled], [0, .6, .2, None])
+        for events, direction, visible in ((cancelled, 1, False), (forward, 1, True), (reverse, -1, False)):
+            self.assertEqual({event['seq'] for event in events}, {events[0]['seq']})
+            self.assertEqual({event['direction'] for event in events}, {direction})
+            self.assertTrue(all(event['phase'] == 'moving' for event in events[:-1]))
+            self.assertEqual(events[-1]['phase'], 'settled')
+            self.assertEqual(events[-1]['endcapVisible'], visible)
+        self.assertLess(cancelled[0]['seq'], forward[0]['seq'])
+        self.assertLess(forward[0]['seq'], reverse[0]['seq'])
+        self.assertAlmostEqual(forward[1]['chapterOffsetX'], -195, delta=2)
+        self.assertAlmostEqual(reverse[1]['chapterOffsetX'], -195, delta=2)
+        self.assertGreater(forward[1]['endcapOffsetX'], 0)
+        self.assertGreater(reverse[1]['endcapOffsetX'], 0)
+
     def test_vertical_direction_keeps_captioned_figure_on_one_page(self):
         def chapter(name):
             # The image fits on page one but its caption would spill onto page two.

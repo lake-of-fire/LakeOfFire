@@ -87,9 +87,9 @@ export class BookReadingStateController {
     // Retiring an already-withdrawn display is optional cleanup, not admission
     // of a replacement account, native sample or recovery attempt. Keep this
     // failure policy in one place; a callback-created successor still wins.
-    #invalidateRetiredProjection(isCurrent) {
+    #invalidateRetiredProjection(isCurrent, details) {
         try {
-            return this.#notify('onInvalidate', [], isCurrent)
+            return this.#notify('onInvalidate', [details], isCurrent)
         } catch (_) {
             return isCurrent()
         }
@@ -214,6 +214,8 @@ export class BookReadingStateController {
         // A same-chapter move also retires location-bound History recovery.
         // Its failed/completed query no longer polls, so notify the owner now
         // rather than retaining its notice until another native sample arrives.
+        const endcapTransition = !replaced && !this.#historyRecovery && !!this.#location
+            && this.#location.isEndPage !== next.isEndPage
         const withdrawsProjection = changed || replaced || this.#historyRecovery !== null
         this.#revision++; this.#location = next; this.#pending = null
         this.#retireHistoryRecovery()
@@ -223,7 +225,7 @@ export class BookReadingStateController {
             // The location has already changed and withdrawn the old context.
             // Failed outgoing paint cannot suppress its read-only native refresh:
             // another observation of this same location would be a no-op.
-            this.#invalidateRetiredProjection(isCurrent)
+            this.#invalidateRetiredProjection(isCurrent, { endcapTransition })
         }
         // A nested relocation/refresh already requested its own sample.
         if (isCurrent()) this.refresh()

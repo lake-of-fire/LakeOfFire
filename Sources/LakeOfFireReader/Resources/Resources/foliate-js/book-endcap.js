@@ -41,7 +41,7 @@ export class BookEndcap {
             <div class="manabi-book-endcap-content">
                 <h1 tabindex="-1">End of Book</h1>
                 <p class="manabi-book-endcap-description" hidden>Check your progress with the &ldquo;Familiarity&rdquo; menu.</p>
-                <button type="button" class="manabi-book-endcap-action">Finish Book</button>
+                <button type="button" class="manabi-book-endcap-action" disabled>Finish Book</button>
                 <p class="manabi-book-endcap-error" role="alert" hidden></p>
             </div>`
         host.append(this.element)

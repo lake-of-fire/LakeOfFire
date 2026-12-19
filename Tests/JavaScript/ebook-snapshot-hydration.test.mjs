@@ -2144,3 +2144,28 @@ test('peek snapshots preserve disjoint pages across read aliases and attributed 
     reader.notifyNativeSlideStateReady('visibleStatusHydrated')
     assert.equal(posted.at(-1).trackingReuse, undefined)
 })
+
+test('native highlight paint waits for cover release and ignores a superseded reveal', () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const events = []
+    Object.assign(context, { clearTimeout, setTimeout: () => 1, performanceNowMs: () => 100 })
+    doc.defaultView.manabi_prepareEbookTrackingPaintNavigationTransition = ({ fromHidden, toHidden }) => {
+        events.push([fromHidden, toHidden])
+        return { staged: true, token: events.length }
+    }
+    doc.defaultView.manabi_commitEbookTrackingPaintNavigationTransition = token => {
+        events.push(token)
+        return { committed: true }
+    }
+    assert.equal(reader.stageNativeSlideHighlights(doc, false, false), false)
+    assert.equal(reader.stageNativeSlideHighlights(doc, false, true), true)
+    const first = reader.pendingSlideHighlightID
+    assert.deepEqual(events, [[false, true]])
+    assert.equal(reader.stageNativeSlideHighlights(doc, true, false), true)
+    const second = reader.pendingSlideHighlightID
+    assert.equal(reader.revealNativeSlideHighlights(first), false)
+    assert.equal(reader.revealNativeSlideHighlights(second), true)
+    assert.equal(reader.revealNativeSlideHighlights(second), false)
+    assert.deepEqual(events, [[false, true], [true, false], 2])
+    assert.equal(doc.body.__manabiNavigationTransitionUntilMs, 480)
+})

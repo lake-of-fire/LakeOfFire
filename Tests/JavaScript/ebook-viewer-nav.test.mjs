@@ -1001,3 +1001,26 @@ test('relocate jump rejected by hidden nav or in-flight jump does not consume pe
         origin.cfi,
     ])
 })
+
+test('a committed forward card honors destination chrome even immediately after a reveal', () => {
+    const hud = new NavigationHUD({})
+    const updates = []
+    hud.setHideNavigationDueToScroll = value => updates.push(value)
+    const renderer = { nativeSlideCommitActive: false }
+    const original = globalThis.reader
+    const previous = globalThis.__manabiLastExplicitNavigationRevealAtMs
+    const lastHide = globalThis.__manabiLastForwardPageTurnHideAtMs
+    try {
+        globalThis.reader = { view: { renderer } }
+        globalThis.__manabiLastExplicitNavigationRevealAtMs = Date.now()
+        hud._applyPageTurnNavigationVisibility({ pageTurnDirection: 'forward' })
+        assert.deepEqual(updates, [])
+        renderer.nativeSlideCommitActive = true
+        hud._applyPageTurnNavigationVisibility({ pageTurnDirection: 'forward' })
+        assert.deepEqual(updates, [true])
+    } finally {
+        globalThis.reader = original
+        globalThis.__manabiLastExplicitNavigationRevealAtMs = previous
+        globalThis.__manabiLastForwardPageTurnHideAtMs = lastHide
+    }
+})

@@ -11,8 +11,10 @@
     padding: max(32px, env(safe-area-inset-top, 0px)) max(48px, var(--side-nav-width, 32px), env(safe-area-inset-right, 0px)) max(32px, env(safe-area-inset-bottom, 0px)) max(48px, var(--side-nav-width, 32px), env(safe-area-inset-left, 0px));
     background: var(--theme-background-color, Canvas);
     color: var(--theme-text-color, CanvasText);
+    --endcap-ui-font-family: var(--mnb-ui-font-family, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+    font-size: 17px;
     font: -apple-system-body;
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     line-height: 1.45 !important;
     letter-spacing: normal !important;
     word-spacing: normal !important;
@@ -26,7 +28,7 @@
     user-select: none;
 }
 .manabi-book-endcap * {
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     writing-mode: horizontal-tb !important;
     text-orientation: mixed !important;
     direction: ltr !important;
@@ -42,8 +44,9 @@
 }
 .manabi-book-endcap h1 {
     margin: 0 0 18px;
+    font-size: 22px;
     font: -apple-system-title2;
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     font-weight: 500 !important;
     line-height: 1.25 !important;
     letter-spacing: normal !important;
@@ -55,8 +58,9 @@
 .manabi-book-endcap h1:focus { outline: none; }
 .manabi-book-endcap-description {
     margin: 0 0 22px;
+    font-size: 13px;
     font: -apple-system-footnote;
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     font-weight: 400 !important;
     line-height: 1.4 !important;
     color: var(--theme-text-color, CanvasText);
@@ -67,8 +71,9 @@
     appearance: none;
     -webkit-appearance: none;
     box-sizing: border-box;
+    font-size: 17px;
     font: -apple-system-body;
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     font-weight: 500 !important;
     line-height: 1.2 !important;
     color: var(--theme-text-color, CanvasText);
@@ -91,19 +96,24 @@
     opacity: 0.82;
 }
 .manabi-book-endcap button:disabled {
+    cursor: default;
+}
+.manabi-book-endcap[aria-busy="true"] button:disabled {
     opacity: 0.55;
     cursor: progress;
 }
 .manabi-book-endcap-error {
     margin: 14px 0 0;
     max-width: 340px;
+    font-size: 13px;
     font: -apple-system-footnote;
-    font-family: system-ui, -apple-system, sans-serif !important;
+    font-family: var(--endcap-ui-font-family) !important;
     line-height: 1.4 !important;
     color: var(--mnb-red, #ff4500);
 }
 
-.manabi-book-endcap-action:not(:disabled) {
+/* The incoming card keeps its settled appearance while native admits its location. */
+.manabi-book-endcap:not([aria-busy="true"]) .manabi-book-endcap-action {
     background-color: var(--theme-text-color, CanvasText);
     color: var(--theme-background-color, Canvas);
     font-weight: 600 !important;

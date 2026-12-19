@@ -805,7 +805,9 @@ export class NavigationHUD {
         const direction = reportedDirection;
         const shouldHide = direction === 'forward';
         const now = Date.now();
-        if (shouldHide) {
+        // A committed card has already shown the destination chrome. The
+        // grace period is only for other, potentially delayed relocations.
+        if (shouldHide && !globalThis.reader?.view?.renderer?.nativeSlideCommitActive) {
             const lastExplicitRevealAtMs = Number(globalThis.__manabiLastExplicitNavigationRevealAtMs || 0);
             const explicitRevealAgeMs = lastExplicitRevealAtMs > 0 ? now - lastExplicitRevealAtMs : Number.POSITIVE_INFINITY;
             if (explicitRevealAgeMs >= 0 && explicitRevealAgeMs < 900) {

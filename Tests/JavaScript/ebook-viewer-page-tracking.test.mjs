@@ -5,6 +5,7 @@ import vm from 'node:vm'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
 import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
+import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
@@ -199,7 +200,9 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
-        testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
+        testInvalidate(reason = 'renderer.relocate') { this.#invalidateVisiblePageSegmentSnapshot(reason) }
+        testRefreshState() { return this.#ensureVisiblePageTrackingState('fixture-resample') }
+        testInvalidateProjection(details) { this.#invalidateBookReadProjection(details) }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
         testRunPageTurn(prepare) {
             return this.#runPageTurn({ stage: 'fixture-native-turn', prepare,
@@ -211,7 +214,6 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         }
         testNativeBookReadProjection(state, details = { passChanged: false }) { return this.#applyNativeBookReadProjection(state, details) }
         testSuccessfulPublication() { return this.#successfulBookReadPublication }
-        testInvalidateBookPublication() { this.#successfulBookReadPublication = null }
         testDispatchUpdateReadingProgress(message) { return this.#dispatchUpdateReadingProgressMessage(message) }
         testPostUpdateReadingProgress(message) { return this.#postUpdateReadingProgressMessage(message) }
         testOnRelocate(detail) { return this.#onRelocate({ detail }) }
@@ -313,21 +315,21 @@ function bookRuntimeFixture(f) {
         f.doc.defaultView.manabi_bookReadingScope = null
     }
     const actionRequests = []
+    Object.assign(f.reader.view, {
+        getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+        classList: { add() {}, remove() {} },
+    })
     f.context.webkit.messageHandlers.ebookBookAction = { postMessage: request => actionRequests.push(request) }
     f.context.webkit.messageHandlers.ebookBookReadingState = { postMessage: request => requests.push(request) }
     const runtime = installBookReadingRuntime({ reader: f.reader, view: f.reader.view,
         document: { createElement: () => new Element(), getElementById: () => host },
         window: f.context, documentStartedAtMs: 1,
         applyProjection: (state, details) => f.reader.testNativeBookReadProjection(state, details),
-        invalidateProjection: () => {
-            f.reader.testInvalidateBookPublication()
-            f.reader.optimisticReadSegmentIdentifiers.clear()
-            f.reader.optimisticSentenceIdentifiersRead.clear()
-            f.reader.applyBookReadingProgress({}, 'chapter-state-unavailable', true)
-        },
+        invalidateProjection: details => f.reader.testInvalidateProjection(details),
         onVisibility() {},
     })
     f.reader.bookReadingRuntime = runtime
+    f.reader.bookEndcap = runtime.endcap
     runtime.updateLocation()
     const response = (revision = 1, accountPresentation = runtime.state.accountPresentation ?? '1:1',
         readSegmentIdentifiers = runtime.state.state?.readSegmentIdentifiers ?? [],
@@ -1985,3 +1987,149 @@ test('beginSilentSnapshotPeek returns positionChanged (not aborted) when atTarge
     assert.equal(aborted.ok, false)
     assert.equal(aborted.reason, 'aborted')
 })
+
+for (const hidden of [true, false]) {
+    test(`a native Mark with navigation hidden=${hidden} never swallows the next blank tap`, async () => {
+        const f = fixture()
+        f.seedPage('mark-page')
+        f.reader.navHUD.hideNavigationDueToScroll = hidden
+        f.reader.navHUD.setHideNavigationDueToScroll = next => { f.reader.navHUD.hideNavigationDueToScroll = next }
+        f.context.postEbookNavigationVisibilityToNative = () => {}
+        vm.runInContext(source.slice(source.indexOf('const ignoreNextIncomingHideNavigation ='),
+            source.indexOf('};', source.indexOf('const ignoreNextIncomingRevealNavigation =')) + 3)
+            + source.slice(source.indexOf('const setNativeHideNavigationState ='),
+                source.indexOf('const isCompactNavigationSheetSidePaginationDisabled =')), f.context)
+        // A rejected Mark or an in-chapter move need never send didDisplay.
+        await f.reader.markVisiblePageAsRead()
+        assert.equal(f.reader.navHUD.hideNavigationDueToScroll, hidden)
+        f.context.manabiSetHideNavigationDueToScroll(!hidden, 'touchstartCallbackHandler.noElement.nativeToggle')
+        assert.equal(f.reader.navHUD.hideNavigationDueToScroll, !hidden)
+    })
+}
+
+test('foreground refresh waits for the live page while a neighboring card is captured', async () => {
+    const f = fixture()
+    const renderer = f.reader.view.renderer
+    renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 9 }
+    f.seedPage('read-page', true)
+    f.reader.testInvalidate('font-family-change')
+    const count = f.packets.length
+    renderer.snapshotPeekActive = true
+    f.installPage('unread-neighbor')
+    assert.equal(await f.reader.testRefreshState(), null)
+    assert.equal(f.reader.pageTrackingStates.length, 0)
+    assert.equal(f.packets.length, count)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+
+    const frames = []
+    f.context.requestAnimationFrame = callback => frames.push(callback)
+    f.installPage('read-page', true)
+    renderer.snapshotPeekActive = false
+    f.reader.cleanupPendingPeekTransitionSuppression()
+    frames.shift()()
+    frames.shift()()
+    assert.equal(f.packets.at(-1).available, true)
+    assert.equal(f.packets.at(-1).isRead, true)
+    assert.equal(f.reader.pageTrackingStates[0].payload.segments[0].sentenceIdentifier, 'read-page')
+})
+
+test('same-page foreground reflow withdraws subjects without flashing read chrome', async () => {
+    const f = fixture()
+    f.reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 9 }
+    f.seedPage('read-page', true)
+    // Typography changes can repaginate the chapter under the same page.
+    f.reader.view.renderer.settledSlideMetricsSnapshot.pages = 10
+    for (const reason of ['font-size-change', 'renderer.relocate']) {
+        f.reader.testInvalidate(reason)
+        assert.equal(f.reader.pageTrackingStates.length, 0)
+        assert.equal(f.packets.at(-1).available, false)
+        assert.equal(f.packets.at(-1).isRead, true)
+        assert.equal(f.packets.at(-1).reason, 'invalidation:same-page')
+        assert.equal(f.packets.at(-1).canUnmark, false)
+        assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    }
+    f.reader.view.renderer.settledSlideMetricsSnapshot.page = 3
+    f.reader.testInvalidate()
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+})
+
+for (const route of ['page', 'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change']) {
+    test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
+        const f = fixture()
+        const { runtime, requests, response } = bookRuntimeFixture(f)
+        t.after(() => runtime.close())
+        const { reader } = f
+        const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence' }
+        const publish = (revision, { isEndPage = false, resetChapter = false, support = 'support' } = {}) => {
+            const sample = response(revision, undefined, isEndPage ? [] : [segment.sid])
+            sample.state.manualSupportRevision = support
+            sample.state.manualOverlayUnmarkEnabled = true
+            if (isEndPage) {
+                sample.state.scope = null
+                Object.assign(sample.context, { isEndPage: true, scope: null, sectionLocation: null })
+            } else if (resetChapter) sample.state.scope.chapterEpochID = 'next-pass'
+            const request = requests.at(-1)
+            assert.equal(runtime.state.apply(request.requestID, { ...sample,
+                location: { sectionURL: request.sectionURL, isEndPage, locationRevision: request.locationRevision } }), true)
+        }
+        Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead,
+            visibleTrackingSignatureForResult: productionVisibleTrackingSignature() })
+        vm.runInContext(source.slice(source.indexOf('const buildVisiblePageTrackingStates ='),
+            source.indexOf('const isZip =')) + 'globalThis.buildVisiblePageTrackingStates = buildVisiblePageTrackingStates;', f.context)
+        const samplePage = async () => {
+            f.installPage('marked', true)
+            Object.assign(reader.visiblePageSegmentSnapshot.result, {
+                visibleSegments: [{ segmentIdentifier: segment.sid }],
+                segmentMetadataBootstrap: { byID: new Map([[segment.sid, segment]]),
+                    segmentIDsBySentenceID: new Map([[segment.sentenceID, [segment.i]]]) },
+            })
+            return reader.testRefreshState()
+        }
+        f.seedPage('marked')
+        let acknowledge
+        reader.nativeMarkReadRequestCoordinator.request = request => {
+            f.requests.push(request)
+            return new Promise(resolve => { acknowledge = nativeResult => resolve({
+                success: true, presentationAllowed: true, nativeResult, context: request.context,
+            }) })
+        }
+        const mark = reader.markVisiblePageAsRead()
+        // A full native chapter refresh can arrive before the command reply.
+        runtime.state.refresh()
+        publish(3)
+        assert.equal((await samplePage()).canUnmark, false)
+        acknowledge({ stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
+            recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
+        assert.equal(await mark, true)
+        assert.equal((await samplePage()).canUnmark, true)
+        if (route === 'page') {
+            reader.testInvalidate()
+            runtime.updateLocation(true)
+            publish(4)
+            f.seedPage('neighbor')
+            reader.testInvalidate()
+            runtime.updateLocation(true)
+        } else {
+            assert.equal(runtime.endcap.enter(), true)
+            publish(4, { isEndPage: true })
+            assert.equal(f.packets.at(-1).available, false)
+            if (route === 'endcap-account-change') runtime.accountDidChange('2:1')
+            assert.equal(runtime.endcap.leave(), true)
+        }
+        publish(5, { resetChapter: route === 'endcap-chapter-reset',
+            support: route === 'endcap-support-change' ? 'other' : 'support' })
+        const state = await samplePage()
+        const eligible = route === 'page' || route === 'endcap'
+        assert.equal(state.canUnmark, eligible)
+        assert.equal(f.packets.at(-1).canUnmark, eligible)
+        if (!eligible) return
+        const undo = reader.unmarkVisiblePageAsRead()
+        assert.equal(f.requests.length, 2)
+        const payload = f.requests.at(-1).context.payload
+        assert.equal(payload.desiredState, 'unmarked')
+        assert.equal(payload.expectedManualSupportRevision, 'support')
+        assert.deepEqual(Array.from(payload.segments, item => item.stableSegmentID), [segment.sid])
+        acknowledge({ stateSnapshotSequence: 6 })
+        assert.equal(await undo, true)
+    })
+}

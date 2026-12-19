@@ -39,6 +39,7 @@ import {
     syncPageTurnPreviewSegmentMutations,
 } from './page-turn-preview.js'
 import { installBookContentStyles } from './book-content-style.js'
+import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { hasSingleMediaWithoutText } from './renderer-content.js'
 import { rendererNavigationNotOwned } from './renderer-navigation.js'
 import {
@@ -66,6 +67,7 @@ const MANABI_MAX_SLIDE_PREVIEW_ELEMENTS = 20_000;
 // Optional visual preparation must not hold a page turn behind a stalled asset.
 const MANABI_SLIDE_PREVIEW_READY_TIMEOUT_MS = 1200;
 const MANABI_CHAPTER_PREPARATION_TIMEOUT_MS = 1200;
+let endcapSlideSequence = 0
 // WebKit does not reliably fire iframe 'error' when a custom URL scheme fails.
 // Allow generous headroom for cold uncached Japanese chapter processing (esp. in Debug).
 const MANABI_VIEW_LOAD_TIMEOUT_MS = 60000;
@@ -8667,13 +8669,31 @@ export class Paginator extends HTMLElement {
             preview, direction, page, metrics: settled, current, locationIsCurrent, cleanup, commitTurn,
         })
     }
+    #pendingEndcapHandoff = null
+    #hasPageTrackingSample = false
+    pageTrackingDidPublish(hasSample) {
+        this.#hasPageTrackingSample = hasSample
+        if (hasSample) this.#pendingEndcapHandoff?.()
+    }
     // Slide the two live shell siblings. Neither the snapshot ring nor the
     // publication's page metrics have a synthetic page for this location.
     #buildEndcapTurn({ preview, direction, current, cleanup, commitTurn }) {
         const endcap = this.bookEndcap
+        this.#pendingEndcapHandoff?.()
         const { publication, element } = endcap
         const width = this.getBoundingClientRect().width
         const reading = this.pageTurnDirection
+        const bridge = this.#nativeSlideBridge()
+        // The native receiver outlives replaced paginator instances.
+        const motionIdentity = bridge && {
+            action: 'endcapSlide', seq: ++endcapSlideSequence, direction, reading,
+            documentStartedAtMs: readerDocumentStartedAtMs(element.ownerDocument.defaultView),
+            packageURL: String(globalThis.manabiLoadEBookURL || ''),
+        }
+        const publishMotion = motion => {
+            try { bridge?.postMessage?.({ ...motionIdentity, ...motion }) } catch {}
+        }
+        let lastProgress = null
         const shade = element.ownerDocument.createElement('div')
         shade.className = 'manabi-endcap-shade'
         // Transfer pending motion from the inner sheet to its ancestor.
@@ -8687,6 +8707,25 @@ export class Paginator extends HTMLElement {
             element.removeAttribute('data-preview')
             element.removeAttribute('aria-hidden')
             shade.remove()
+            if (lastProgress === null) return
+            const visible = endcap.visible
+            const settle = () => publishMotion({ phase: 'settled', endcapVisible: visible })
+            if (direction > 0 || visible || this.#hasPageTrackingSample
+                || !window.webkit?.messageHandlers?.ebookNativeMarkReadState) {
+                settle()
+                return
+            }
+            // Leaving the endcap requests a new chapter projection. The cached
+            // card is noninteractive and already at x=0. Retire it after the
+            // live page publishes its controls, without delaying navigation.
+            const release = () => {
+                if (this.#pendingEndcapHandoff !== release) return
+                this.#pendingEndcapHandoff = null
+                clearTimeout(deadline)
+                settle()
+            }
+            this.#pendingEndcapHandoff = release
+            const deadline = setTimeout(release, 500)
         }, { once: true })
         if (direction > 0) {
             element.setAttribute('aria-hidden', 'true')
@@ -8700,8 +8739,17 @@ export class Paginator extends HTMLElement {
             const forward = direction > 0
             this.#currentSlideTopTranslateX = forward ? pose.currentX : pose.neighborX
             publication.style.transform = `translate3d(${this.#currentSlideTopTranslateX}px,0,0)`
-            element.style.transform = `translate3d(${forward ? pose.neighborX : pose.currentX}px,0,0)`
-            shade.style.opacity = String(forward ? pose.neighborShade : pose.currentShade)
+            const endcapOffsetX = forward ? pose.neighborX : pose.currentX
+            const endcapShade = forward ? pose.neighborShade : pose.currentShade
+            element.style.transform = `translate3d(${endcapOffsetX}px,0,0)`
+            shade.style.opacity = String(endcapShade)
+            if (bridge && pose.progress !== lastProgress) {
+                lastProgress = pose.progress
+                publishMotion({
+                    phase: 'moving', progress: pose.progress, endcapVisible: endcap.visible,
+                    chapterOffsetX: this.#currentSlideTopTranslateX, endcapOffsetX, endcapShade,
+                })
+            }
             return true
         }
         update(0)
@@ -8775,12 +8823,14 @@ export class Paginator extends HTMLElement {
                 page = direction > 0 ? 1 : -1
             }
             if (this.bookEndcap?.visible || (index == null && direction > 0)) {
+                const turn = this.bookEndcap?.element && meta?.allowBookEndcap !== false
+                    ? this.#buildEndcapTurn({ preview, direction, current, cleanup, commitTurn })
+                    : fallback()
                 this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
                     input: 'slide', source: 'paginator.slide',
                 })
                 requireCurrent()
-                if (!this.bookEndcap?.element || meta?.allowBookEndcap === false) return fallback()
-                return this.#buildEndcapTurn({ preview, direction, current, cleanup, commitTurn })
+                return turn
             }
             const bridge = this.#nativeSlideBridge()
             if (bridge) {

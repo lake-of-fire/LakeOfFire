@@ -87,7 +87,7 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
         isLocationCurrent: () => !closed && reader.view === view
             && view.renderer === observed.renderer && primaryDocument() === observed.document
             && (observed.document !== null || endcap?.visible === true),
-        onInvalidate: () => {
+        onInvalidate: details => {
             // Recovery may restore the same account/pass/location values.
             // Retire the captured identities before invoking frame callbacks;
             // previously queued work must not acquire the recovered display.
@@ -101,7 +101,7 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
             if (!isCurrent()) return
             try { endcap?.setReady(false) } catch (_) {}
             if (!isCurrent()) return
-            invalidateProjection()
+            invalidateProjection(details)
         },
         onState: (projection, context, details, isCurrent) => {
             const activeDocument = primaryDocument()

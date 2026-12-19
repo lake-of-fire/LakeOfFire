@@ -145,6 +145,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             || reason.hasPrefix("invalidation:renderer.relocate")
             || reason.hasPrefix("invalidation:renderer.goTo")
             || reason.hasPrefix("invalidation:chapter-pass-changed")
+            || reason.hasPrefix("invalidation:same-page")
             || reason.hasPrefix("invalidation:unspecified")
             || reason == "producer-unavailable"
     }
