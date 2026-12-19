@@ -216,6 +216,8 @@ export class BookReadingStateController {
         // rather than retaining its notice until another native sample arrives.
         const endcapTransition = !replaced && !this.#historyRecovery && !!this.#location
             && this.#location.isEndPage !== next.isEndPage
+        const chapterTransition = changed && !this.#historyRecovery && !!this.#location
+            && !next.isEndPage && !this.#location.isEndPage
         const withdrawsProjection = changed || replaced || this.#historyRecovery !== null
         this.#revision++; this.#location = next; this.#pending = null
         this.#retireHistoryRecovery()
@@ -225,7 +227,7 @@ export class BookReadingStateController {
             // The location has already changed and withdrawn the old context.
             // Failed outgoing paint cannot suppress its read-only native refresh:
             // another observation of this same location would be a no-op.
-            this.#invalidateRetiredProjection(isCurrent, { endcapTransition })
+            this.#invalidateRetiredProjection(isCurrent, { endcapTransition, chapterTransition })
         }
         // A nested relocation/refresh already requested its own sample.
         if (isCurrent()) this.refresh()
@@ -351,10 +353,11 @@ export class BookReadingStateController {
         if (!admissionIsCurrent()) return false
         if (ok !== true) {
             const publicationReconciling = !recovery && result.publicationReconciling === true
+            const awaitingChapterCatalog = !recovery && result.awaitingChapterCatalog === true
             if (!admissionIsCurrent()) return false
             if (consumesPending) this.#pending = null
             this.#context = null
-            this.#invalidateRetiredProjection(this.#captureProjection(), { publicationReconciling })
+            this.#invalidateRetiredProjection(this.#captureProjection(), { publicationReconciling, awaitingChapterCatalog })
             return false
         }
         let prepared, notification

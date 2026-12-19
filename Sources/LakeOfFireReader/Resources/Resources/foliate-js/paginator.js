@@ -8998,6 +8998,9 @@ export class Paginator extends HTMLElement {
         }]
         return []
     }
+    get stagingDifferentSection() {
+        return this.#displayedView != null && this.#displayedIndex !== this.#index
+    }
     get displayedIndex() {
         return this.#displayedIndex
     }

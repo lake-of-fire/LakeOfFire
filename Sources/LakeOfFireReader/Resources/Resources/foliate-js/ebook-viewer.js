@@ -6290,6 +6290,7 @@ class Reader {
     #bookPositionRefreshNeeded = false;
     #confirmedTurnAwaitingChapter = null;
     #recentPageMarkUndoOffer = null;
+    #retiredPageUndoSequence = 0;
     get isClosed() {
         return this.#closed;
     }
@@ -7308,8 +7309,8 @@ class Reader {
                     window.manabiInvalidateEBookSlideSnapshots?.('markSectionAsRead', true);
                 }
             },
-            isOwnerCurrent: (owner, submitted) => this.#ownsMarkReadOwner(owner)
-                || (submitted && this.#ownsSubmittedMarkReceipt(owner)),
+            isOwnerCurrent: owner => this.#ownsMarkReadOwner(owner),
+            canRetainSubmittedReceipt: owner => this.#ownsSubmittedMarkReceipt(owner),
         });
         this.navHUD = new NavigationHUD({
             formatPercent: value => percentFormat.format(value),
@@ -7817,10 +7818,12 @@ class Reader {
         ) {
             return;
         }
+        const pageUndoOffer = this.#pageUndoOfferForDocument(doc);
         const pageTrackingSignature = visibleTrackingSignatureForResult(doc, visibleSegmentsResult, [
             `optimisticSeg=${this.optimisticReadSegmentIdentifiers.size}`,
             `optimisticSen=${this.optimisticSentenceIdentifiersRead.size}`,
-            `undoOfferSeq=${this.#recentPageMarkUndoOffer?.stateSnapshotSequence ?? 0}`,
+            `undoOfferSeq=${pageUndoOffer?.stateSnapshotSequence ?? 0}`,
+            `sidecar=${doc.body?.dataset?.mnbNativeSidecarContentFingerprint || ''}`,
             `unmarkRev=${this.articleReadingProgress?.manualSupportRevision ?? ''}`,
             `unmarkEnabled=${this.articleReadingProgress?.manualOverlayUnmarkEnabled === true}`,
             `finished=${this.markedAsFinished === true}`,
@@ -7848,7 +7851,7 @@ class Reader {
                 this.articleReadingProgress,
                 visibleRange,
                 visibleSegmentsResult,
-                this.#recentPageMarkUndoOffer
+                pageUndoOffer
             );
             states = builtState.states;
             diagnostics = builtState.diagnostics;
@@ -7903,9 +7906,17 @@ class Reader {
             clusterCount: diagnostics.clusterCount,
         }, 100);
     }
+    #pageUndoOfferForDocument(doc) {
+        const offer = this.#recentPageMarkUndoOffer;
+        if (!doc || offer?.document !== doc) return null;
+        if (offer.nativeSidecarContentFingerprint
+            && offer.nativeSidecarContentFingerprint !== doc.body?.dataset?.mnbNativeSidecarContentFingerprint) return null;
+        return offer;
+    }
     #setRecentPageMarkUndoOffer(offer) {
+        if (!offer || this.#closed || globalThis.reader !== this
+            || offer.stateSnapshotSequence <= this.#retiredPageUndoSequence) return;
         this.#retireRecentPageMarkUndoOffer('replaced', false);
-        if (!offer || this.#closed || globalThis.reader !== this) return;
         const remainingMs = Number(offer.remainingMs);
         if (!Number.isFinite(remainingMs) || remainingMs <= 0) return;
         const expiresAtMs = Date.now() + remainingMs;
@@ -7965,6 +7976,10 @@ class Reader {
         return true;
     }
     #retireRecentPageMarkUndoOfferIfAtOrBefore(cutoffSequence = null) {
+        // A native retirement can overtake the corresponding Mark reply.
+        if (Number.isSafeInteger(Number(cutoffSequence))) {
+            this.#retiredPageUndoSequence = Math.max(this.#retiredPageUndoSequence, Number(cutoffSequence));
+        }
         const offer = this.#recentPageMarkUndoOffer;
         if (!offer) return false;
         if (cutoffSequence == null || !Number.isSafeInteger(Number(cutoffSequence))
@@ -8004,7 +8019,13 @@ class Reader {
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
         this.#bookReadPublicationReconciling = details?.publicationReconciling === true;
-        if (!details?.endcapTransition && !this.#bookReadPublicationReconciling) {
+        if (details?.chapterTransition && this.#recentPageMarkUndoOffer?.nativeSidecarContentFingerprint) {
+            // The outer reader and its native binding survive chapter turns.
+            // Release the outgoing iframe and keep the receipt inert until a
+            // fresh projection proves the original chapter and sidecar.
+            this.#recentPageMarkUndoOffer.document = null;
+        } else if (!details?.endcapTransition && !this.#bookReadPublicationReconciling
+            && !(details?.awaitingChapterCatalog && this.#recentPageMarkUndoOffer?.document === null)) {
             this.#retireRecentPageMarkUndoOffer('chapter-state-unavailable', false);
         }
         this.#successfulBookReadPublication = null;
@@ -8032,15 +8053,27 @@ class Reader {
         if (this.#recentPageMarkUndoOffer) {
             const offer = this.#recentPageMarkUndoOffer;
             const nextScopeKey = bookScopeKey(state.scope);
+            const doc = this.#currentPageTrackingDocument();
+            const samePass = !!nextScopeKey && nextScopeKey === bookScopeKey(offer.scope);
+            const away = !offer.document && state.scope && state.scope.chapterKey !== offer.scope?.chapterKey;
+            // A matching pass can precede sidecar installation. Bind the
+            // document now, but withhold Undo until the fingerprint matches.
+            const fingerprint = doc?.body?.dataset?.mnbNativeSidecarContentFingerprint;
+            const returning = !offer.document && samePass && !!offer.nativeSidecarContentFingerprint;
+            const sameDocument = !!offer.document && offer.document === doc;
+            const keepForEndcap = !nextScopeKey && this.bookEndcap?.visible && (sameDocument || !offer.document);
             if (state.finished === true
-                || offer.document !== this.#currentPageTrackingDocument()
                 || offer.accountPresentation !== this.bookReadingRuntime?.state.accountPresentation
                 || state.articleProgressID !== offer.scope?.articleProgressID
                 || state.articleEpochID !== offer.scope?.articleEpochID
                 || state.manualOverlayUnmarkEnabled !== true
                 || state.manualSupportRevision !== offer.manualSupportRevision
-                || (nextScopeKey ? nextScopeKey !== bookScopeKey(offer.scope) : !this.bookEndcap?.visible)) {
+                || (samePass && fingerprint && offer.nativeSidecarContentFingerprint
+                    && fingerprint !== offer.nativeSidecarContentFingerprint)
+                || !(away || returning || keepForEndcap || (sameDocument && samePass))) {
                 this.#retireRecentPageMarkUndoOffer('projection-changed', false);
+            } else if (returning) {
+                offer.document = doc;
             }
         }
         const runtime = this.bookReadingRuntime;
@@ -8274,20 +8307,20 @@ class Reader {
             pageLifetime: this.#pageLifetime,
         };
     }
-    // A sync pause can invalidate chapter actions between native commit and
-    // delivery. Only a previously submitted page Mark can retain its receipt.
-    // This never admits a new command, paints progress or advances the page.
+    // Layout and page movement retire the original visible selection. A
+    // previously submitted Mark can retain its receipt in the same chapter.
     #ownsSubmittedMarkReceipt(owner) {
         const runtime = this.bookReadingRuntime;
         if (!runtime || !owner?.capturesUndoOffer || !owner.bookEvent
-            || owner.diagnosticGeneration !== this.#suspendedMarkGeneration
             || owner.bookReadingRuntime !== runtime || owner.pageLifetime !== this.#pageLifetime
             || owner.diagnosticGeneration !== this.#markReadDiagnosticGeneration
             || globalThis.reader !== this || this.#closed
             || !this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
             || runtime.state.accountPresentation !== owner.accountPresentation
-            || owner.bookEvent.locationRevision !== runtime.state.locationRevision
             || owner.document !== this.#currentPageTrackingDocument()) return false;
+        if (runtime.isScopeCurrent(owner.bookReadingScope, owner.document)) return true;
+        if (owner.diagnosticGeneration !== this.#suspendedMarkGeneration
+            || owner.bookEvent.locationRevision !== runtime.state.locationRevision) return false;
         return this.#bookReadPublicationReconciling || (runtime.state.ready
             && bookScopeKey(runtime.state.context?.scope) === bookScopeKey(owner.bookReadingScope));
     }
@@ -8546,7 +8579,14 @@ class Reader {
             } else {
                 this.#retireRecentPageMarkUndoOffer('superseded-by-mark', false);
             }
-            if (!current) return completed;
+            if (!current) {
+                // Refresh the current chapter through its own projection. The
+                // original visible selection cannot paint or advance the page.
+                const state = this.bookReadingRuntime?.state;
+                refreshCommittedVisibleMarkReadState({ outcome, state,
+                    isOwnerCurrent: () => state?.ready === true && this.#ownsSubmittedMarkReceipt(owner) });
+                return completed;
+            }
             if (refreshCommittedVisibleState) {
                 owner.minimumReadSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence;
                 owner.committedVisibleStableSegmentIDs = outcome.context.payload.segments.map(segment => segment.stableSegmentID);
@@ -8805,7 +8845,7 @@ class Reader {
         // Expiry/retirement can precede the scheduled repaint. A cached green
         // button cannot spend a retired receipt or a successor's authority.
         const offer = this.#recentPageMarkUndoOffer;
-        if (!offer || offer.document !== doc || Date.now() >= offer.expiresAtMs
+        if (!offer || this.#pageUndoOfferForDocument(doc) !== offer || Date.now() >= offer.expiresAtMs
             || !pageTrackingState?.isRead || !pageTrackingState.canUnmark
             || pageTrackingState.unmarkPayload?.segments !== offer.segments
             || pageTrackingState.unmarkPayload.expectedManualSupportRevision !== offer.manualSupportRevision) {
@@ -9000,7 +9040,9 @@ class Reader {
             return null;
         }
         const currentVisibleState = this.pageTrackingStates.find((state) => state.id === 'visible-screen') ?? null;
-        if (currentVisibleState && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration) {
+        const sidecarFingerprint = doc.body?.dataset?.mnbNativeSidecarContentFingerprint || '';
+        if (currentVisibleState && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
+            && (currentVisibleState.payload?.nativeSidecarContentFingerprint || '') === sidecarFingerprint) {
             return currentVisibleState;
         }
         if (this.#deferPageTrackingDuringPeek()) return null;
@@ -9026,10 +9068,12 @@ class Reader {
         ) {
             return null;
         }
+        const pageUndoOffer = this.#pageUndoOfferForDocument(doc);
         const pageTrackingSignature = visibleTrackingSignatureForResult(doc, visibleSegmentsResult, [
             `optimisticSeg=${this.optimisticReadSegmentIdentifiers.size}`,
             `optimisticSen=${this.optimisticSentenceIdentifiersRead.size}`,
-            `undoOfferSeq=${this.#recentPageMarkUndoOffer?.stateSnapshotSequence ?? 0}`,
+            `undoOfferSeq=${pageUndoOffer?.stateSnapshotSequence ?? 0}`,
+            `sidecar=${doc.body?.dataset?.mnbNativeSidecarContentFingerprint || ''}`,
             `unmarkRev=${this.articleReadingProgress?.manualSupportRevision ?? ''}`,
             `unmarkEnabled=${this.articleReadingProgress?.manualOverlayUnmarkEnabled === true}`,
             `finished=${this.markedAsFinished === true}`,
@@ -9053,7 +9097,7 @@ class Reader {
                 this.articleReadingProgress,
                 visibleRange,
                 visibleSegmentsResult,
-                this.#recentPageMarkUndoOffer
+                pageUndoOffer
             );
             states = builtState.states;
             if (
@@ -9120,7 +9164,7 @@ class Reader {
         // Layout invalidation can land between the committed read sample and
         // the Mark request's final control update. Keep the same page's paint
         // while it is awaiting a sample, including through those control renders.
-        const metrics = this.view?.renderer?.settledSlideMetricsSnapshot;
+        const metrics = this.#displayedPageReadMetrics();
         const doc = metrics ? this.#currentPageTrackingDocument() : null;
         const previous = this.#lastPageReadAppearance;
         const samePage = doc && previous?.doc === doc && previous.index === metrics.index
@@ -9128,6 +9172,7 @@ class Reader {
         const awaitingSample = !visibleState && mayShowPage
             && this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
             && (reason === 'invalidation:renderer.relocate'
+                || reason === 'invalidation:renderer.goTo' || reason === 'invalidation:document-load'
                 || /^invalidation:(font-(size|family)-change(-child)?|layout-change|resize|orientation)$/.test(reason)
                 || /^(un)?mark-read-(busy|finished|rejected)$/.test(reason)
                 || reason === 'producer-ready' || reason === 'producer-unavailable');
@@ -10376,11 +10421,22 @@ class Reader {
         ].join('|');
         return { signature, paintSignature, progressState, hasServerPrepaint, trackingModelVersion };
     }
+    #displayedPageReadMetrics() {
+        const renderer = this.view?.renderer;
+        if (!renderer?.stagingDifferentSection) return renderer?.settledSlideMetricsSnapshot;
+        // The paginator's layout index advances before the visible iframe
+        // commits. Font callbacks during staging still belong to the outgoing
+        // card. Use its last page for paint only, never to authorize a tap.
+        const previous = this.#lastPageReadAppearance;
+        return previous && previous.index === renderer.displayedIndex
+            && previous.doc === this.#currentPageTrackingDocument() ? previous : null;
+    }
     #hasCurrentPageUndoAppearance() {
         const offer = this.#recentPageMarkUndoOffer;
         const appearance = this.#lastPageReadAppearance;
-        const metrics = this.view?.renderer?.settledSlideMetricsSnapshot;
-        return !!offer && appearance?.undoOffer === offer && Date.now() < offer.expiresAtMs
+        const metrics = this.#displayedPageReadMetrics();
+        return !!offer && appearance?.undoOffer === offer && this.#pageUndoOfferForDocument(appearance.doc) === offer
+            && Date.now() < offer.expiresAtMs
             && appearance.index === metrics?.index && appearance.page === metrics?.page
             && appearance.doc === getPrimaryRendererContent(this.view.renderer)?.doc;
     }
@@ -10992,7 +11048,7 @@ class Reader {
             if (peekPageIsRead && this.#recentPageMarkUndoOffer) {
                 const identifiers = Array.from(this.#snapshotReadSubjects(doc, peekVisible), item => item.segmentIdentifier);
                 const bootstrap = peekVisible?.segmentMetadataBootstrap;
-                const offer = this.#recentPageMarkUndoOffer;
+                const offer = this.#pageUndoOfferForDocument(doc);
                 if (matchesVisiblePageUndoOffer(
                     doc, this.articleReadingProgress, offer, identifiers,
                     bootstrap && !bootstrap.renderabilityOnly ? bootstrap : segmentMetadataBootstrap(doc)
@@ -13849,7 +13905,9 @@ class Reader {
         // Retire an outstanding display before the replacement iframe commits.
         // Document identity alone remains unchanged during that navigation gap.
         this.#didDisplaySequence += 1;
-        this.#clearVisiblePageReadChrome('goTo');
+        // The outgoing chapter still owns the screen during iframe setup.
+        // Withdraw tap subjects now and let the document/page change retire
+        // its appearance, even if producer setup resamples it in between.
         this.#invalidateVisiblePageSegmentSnapshot('renderer.goTo');
         requestLookupCloseForPageMotion('renderer.goTo', {
             willLoadNewIndex: true,

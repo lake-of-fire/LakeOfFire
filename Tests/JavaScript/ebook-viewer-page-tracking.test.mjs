@@ -200,9 +200,11 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
+        testStartChapterTurn() { this.#onGoTo({ detail: { willLoadNewIndex: true } }) }
         testInvalidate(reason = 'renderer.relocate') { this.#invalidateVisiblePageSegmentSnapshot(reason) }
         testRefreshState() { return this.#ensureVisiblePageTrackingState('fixture-resample') }
         testInvalidateProjection(details) { this.#invalidateBookReadProjection(details) }
+        testNativeRetirement(sequence) { this.#retireRecentPageMarkUndoOfferIfAtOrBefore(sequence) }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
         testRunPageTurn(prepare) {
             return this.#runPageTurn({ stage: 'fixture-native-turn', prepare,
@@ -2084,6 +2086,30 @@ test('Mark completion holds the green marker while the same card is resampled', 
     assert.equal(f.packets.at(-1)?.available, true)
     assert.deepEqual(writes, ['true'])
 
+    // The chapter load starts before the outgoing iframe is replaced.
+    // Producer setup can resample that same card between invalidations.
+    f.context.requestLookupCloseForPageMotion = () => {}
+    renderer.pageTurnPreviewCovering = true
+    f.reader.testStartChapterTurn()
+    assert.equal(f.packets.at(-1).available, false)
+    assert.equal(f.packets.at(-1).isRead, true)
+    f.installPage('current-card', true)
+    await f.reader.testRefreshState()
+    const outgoing = renderer.settledSlideMetricsSnapshot
+    renderer.stagingDifferentSection = true
+    renderer.displayedIndex = outgoing.index
+    renderer.settledSlideMetricsSnapshot = null
+    f.reader.testInvalidate('font-family-change-child')
+    assert.equal(f.packets.at(-1).isRead, true)
+    f.installPage('current-card', true)
+    await f.reader.testRefreshState()
+    f.reader.testInvalidate('document-load')
+    renderer.stagingDifferentSection = false
+    renderer.settledSlideMetricsSnapshot = outgoing
+    f.installPage('current-card', true)
+    await f.reader.testRefreshState()
+    assert.deepEqual(writes, ['true'])
+
     renderer.settledSlideMetricsSnapshot.page = 3
     f.reader.testInvalidate('renderer.relocate')
     f.seedPage('unread-destination')
@@ -2110,8 +2136,8 @@ test('same-page foreground reflow withdraws subjects without flashing read chrom
     assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
 })
 
-for (const phase of ['during', 'after', 'account', 'expired']) {
-    test(`pending Mark during sync requires the original chapter and a live receipt (${phase})`, async t => {
+for (const phase of ['during', 'after', 'account', 'expired', 'layout', 'neighbor', 'failed', 'new-pass', 'retired', 'older-retirement']) {
+    test(`pending Mark requires the original chapter and a live receipt (${phase})`, async t => {
         const f = pendingNativeMark(t)
         const { reader, book } = f
         const runtime = book.runtime
@@ -2124,24 +2150,49 @@ for (const phase of ['during', 'after', 'account', 'expired']) {
             const sample = book.response(revision, undefined, [segment.sid])
             sample.state.manualSupportRevision = 'support'
             sample.state.manualOverlayUnmarkEnabled = true
+            if (phase === 'new-pass') sample.state.scope.chapterEpochID = 'successor'
             assert.equal(runtime.state.apply('native', { ...sample, nativeRefresh: true,
                 location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), true)
         }
-        assert.equal(runtime.state.apply('native', { ok: false, nativeRefresh: true,
-            publicationReconciling: true, accountPresentation: runtime.state.accountPresentation,
-            location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), false)
-        assert.equal(f.packets.at(-1).available, false)
+        const reflow = ['layout', 'neighbor', 'failed', 'new-pass'].includes(phase)
+        if (reflow) {
+            reader.testInvalidate(phase === 'layout' ? 'font-size-change' : 'renderer.relocate')
+            if (phase !== 'layout') {
+                runtime.updateLocation(true)
+                f.seedPage('neighbor')
+            }
+            if (phase === 'neighbor') {
+                const requestID = f.requests[0].message.requestID
+                assert.equal(reader.nativeMarkReadRequestCoordinator.cancel(requestID), false)
+                assert.equal(f.controls.length, 0)
+                const poll = [...f.timers.values()].find(timer => timer.delay === 15_000)
+                poll.callback()
+                assert.equal(f.controls.at(-1).manualReadPendingOperation, 'status')
+                assert.equal(f.controls.at(-1).manualReadPendingHistoryRecovery, undefined)
+            }
+            if (phase === 'new-pass') publish(3)
+        } else {
+            assert.equal(runtime.state.apply('native', { ok: false, nativeRefresh: true,
+                publicationReconciling: true, accountPresentation: runtime.state.accountPresentation,
+                location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), false)
+            assert.equal(f.packets.at(-1).available, false)
+        }
         if (phase === 'account') runtime.accountDidChange('2:1')
         if (phase === 'after') publish(3)
+        if (phase === 'retired') reader.testNativeRetirement(2)
+        if (phase === 'older-retirement' || phase === 'retired') reader.testNativeRetirement(1)
+        const queriesBeforeDelivery = book.requests.length
         assert.equal(f.deliver({ recentMarkUndoAvailable: true, recentMarkUndoRemainingMilliseconds: 12345,
-            manualSupportRevision: 'support' }), true)
-        assert.equal((await f.join()).value, true)
+            manualSupportRevision: 'support', ...(phase === 'failed' ? { success: false, errorCode: 'writeFailed' } : {}) }), true)
+        assert.equal((await f.join()).value, phase !== 'failed')
+        if (phase === 'layout' || phase === 'neighbor') assert.equal(book.requests.length, queriesBeforeDelivery + 1)
         if (phase === 'expired') [...f.timers.values()].find(timer => timer.delay === 12345).callback()
-        if (phase !== 'after') {
+        if (!reflow && phase !== 'after') {
             assert.equal(f.packets.at(-1).available, false)
             publish(3)
         }
         assert.deepEqual(f.moves, [])
+        if (phase === 'neighbor') assert.equal(await reader.unmarkVisiblePageAsRead(), false)
         reader.testInvalidate()
         runtime.updateLocation(true)
         f.seedPage('neighbor')
@@ -2156,7 +2207,7 @@ for (const phase of ['during', 'after', 'account', 'expired']) {
         })
         const state = await reader.testRefreshState()
         assert.equal(state.isRead, true)
-        assert.equal(state.canUnmark, phase === 'during' || phase === 'after')
+        assert.equal(state.canUnmark, ['during', 'after', 'layout', 'neighbor', 'older-retirement'].includes(phase))
         assert.equal(f.requests.length, 1)
     })
 }
@@ -2164,6 +2215,8 @@ for (const phase of ['during', 'after', 'account', 'expired']) {
 for (const route of [
     'page', 'page-expired', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
+    'chapter', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
+    'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
 ]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
         const f = fixture()
@@ -2204,6 +2257,10 @@ for (const route of [
             return reader.testRefreshState()
         }
         f.seedPage('marked')
+        if (route.startsWith('chapter')) {
+            f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'chapter-one' }
+            reader.pageTrackingStates[0].payload.nativeSidecarContentFingerprint = 'chapter-one'
+        }
         let acknowledge
         reader.nativeMarkReadRequestCoordinator.request = request => {
             f.requests.push(request)
@@ -2273,6 +2330,35 @@ for (const route of [
             metrics.page = 2
             reader.testInvalidate()
             runtime.updateLocation(true)
+        } else if (route.startsWith('chapter')) {
+            const other = { location: { href: 'ebook://fixture/second.xhtml' }, body: {}, defaultView: {
+                manabi_applyBookReadingPresentation: () => true,
+            } }
+            f.context.isDocumentLike = doc => doc === other || doc === f.doc
+            reader.view.renderer.getContents = () => [{ index: 1, doc: other }]
+            reader.view.renderer.displayedIndex = 1
+            runtime.updateLocation(true)
+            if (route === 'chapter-no-catalog' || route === 'chapter-error') {
+                assert.equal(runtime.state.apply(requests.at(-1).requestID, {
+                    ok: false, awaitingChapterCatalog: route === 'chapter-no-catalog',
+                    accountPresentation: runtime.state.accountPresentation,
+                }), false)
+                runtime.state.refresh()
+            }
+            const next = response(4, undefined, [])
+            next.state.scope.chapterKey = 'b'.repeat(64)
+            next.state.manualSupportRevision = 'support'
+            next.state.manualOverlayUnmarkEnabled = true
+            next.context.sectionLocation = 'second.xhtml'
+            assert.equal(runtime.state.apply(requests.at(-1).requestID, { ...next,
+                location: { ...runtime.state.location, locationRevision: runtime.state.locationRevision } }), true)
+            f.seedPage('other-chapter', true)
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+            reader.view.renderer.getContents = () => [{ index: 0, doc: f.doc }]
+            reader.view.renderer.displayedIndex = 0
+            if (route === 'chapter-new-content') f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'changed'
+            if (route === 'chapter-late-sidecar') delete f.doc.body.dataset.mnbNativeSidecarContentFingerprint
+            runtime.updateLocation(true)
         } else {
             assert.equal(runtime.endcap.enter(), true)
             publish(4, { isEndPage: true })
@@ -2280,10 +2366,15 @@ for (const route of [
             if (route === 'endcap-account-change') runtime.accountDidChange('2:1')
             assert.equal(runtime.endcap.leave(), true)
         }
-        publish(5, { resetChapter: route === 'endcap-chapter-reset',
+        publish(5, { resetChapter: route === 'endcap-chapter-reset' || route === 'chapter-new-pass',
             support: route.endsWith('-support-change') ? 'other' : 'support' })
+        if (route === 'chapter-late-sidecar') {
+            assert.equal((await samplePage()).canUnmark, false)
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+            f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'chapter-one'
+        }
         const state = await samplePage()
-        const eligible = route === 'page' || route === 'sync' || route === 'endcap'
+        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-late-sidecar', 'chapter-no-catalog'].includes(route)
         assert.equal(state.canUnmark, eligible)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, eligible)
         assert.equal(f.packets.at(-1).canUnmark, eligible)
