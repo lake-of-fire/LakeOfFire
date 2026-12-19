@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
 import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
+import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-undo.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
@@ -155,7 +156,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
             } }),
         presentNativeMarkReadPending() {},
         refreshNativeMarkReadBookStateForRecovery,
-        bookScopeKey,
+        bookScopeKey, PageMarkUndoOffer,
         nativeMarkReadCommandMessage: (payload, identity) => ({ ...identity,
             stableSegmentIDs: payload.segments.map(segment => segment.stableSegmentID),
             sentenceIdentifiers: payload.sentenceIdentifiers }),
@@ -2192,7 +2193,13 @@ for (const phase of ['during', 'after', 'account', 'expired', 'layout', 'neighbo
             publish(3)
         }
         assert.deepEqual(f.moves, [])
-        if (phase === 'neighbor') assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+        if (phase === 'neighbor') {
+            // Demand hydration now resamples the neighbor after the reply.
+            reader.visiblePageSegmentSnapshot.result.segmentMetadataBootstrap = {
+                byID: new Map(), segmentIDsBySentenceID: new Map(),
+            }
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+        }
         reader.testInvalidate()
         runtime.updateLocation(true)
         f.seedPage('neighbor')
@@ -2213,7 +2220,7 @@ for (const phase of ['during', 'after', 'account', 'expired', 'layout', 'neighbo
 }
 
 for (const route of [
-    'page', 'page-expired', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
+    'page', 'page-expired', 'timer-delayed', 'tap-before-repaint', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
     'chapter', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
     'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
@@ -2276,8 +2283,30 @@ for (const route of [
         acknowledge({ stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
             recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
         assert.equal(await mark, true)
+        if (route === 'tap-before-repaint') {
+            // A full read projection beat Mark's reply. Its cached Read
+            // state still has no Undo payload when the tap arrives.
+            const undo = reader.unmarkVisiblePageAsRead()
+            await Promise.resolve()
+            assert.equal(f.requests.length, 2)
+            assert.equal(f.requests.at(-1).context.payload.desiredState, 'unmarked')
+            acknowledge({ stateSnapshotSequence: 6 })
+            assert.equal(await undo, true)
+            return
+        }
         assert.equal((await samplePage()).canUnmark, true)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, true)
+        if (route === 'timer-delayed') {
+            // A suspended WebView can render again before the expiry task runs.
+            f.context.Date = { now: () => Date.now() + 20000 }
+            reader.testRender('producer-ready')
+            assert.equal(slideMessages.at(-1).pageUndoSequence, 0, 'cached neighbors must also lose Undo')
+            assert.equal(f.packets.at(-1).isRead, true)
+            assert.equal(f.packets.at(-1).canUnmark, false)
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+            assert.equal(f.requests.length, 1)
+            return
+        }
         if (route === 'peek-expired') {
             reader.view.renderer.snapshotPeekActive = true
             const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
