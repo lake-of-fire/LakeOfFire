@@ -470,6 +470,50 @@ test('multitouch does not cancel explicit turn preparation or lose its receipt',
     f.controller.destroy()
 })
 
+test('a touch during an explicit turn reports native eligibility and leaves the turn receipt intact', async () => {
+    const f = fixture({ deferred: true })
+    const targets = []
+    f.renderer.hasNativeSlideBridge = true
+    f.renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+    f.doc.defaultView = { performance: { timeOrigin: 2_000 } }
+    const options = { allowBookEndcap: false }
+    const turn = f.controller.turn(1, options)
+    await f.flush()
+
+    const press = (type, pointerId, timeStamp, extra = {}) => f.pointer(type, 600, 200, {
+        pointerId, timeStamp, isTrusted: true, ...extra,
+    }, f.doc)
+
+    press('pointerdown', 1, 10, { isTrusted: false })
+    assert.deepEqual(targets, [])
+    press('pointerdown', 2, 20)
+    assert.deepEqual(targets, [{ startEpochMs: 2_020, x: 600, y: 200, allowLeft: true, allowRight: true }])
+    assert.equal(f.controller.pointer, undefined)
+    assert.equal(f.pointer('pointermove', 480, 200, { pointerId: 2 }, f.doc).defaultPrevented, false)
+    press('pointercancel', 3, 30)
+    assert.equal(targets.length, 1)
+    f.controller.clearDeferredSwipe({ suppressActivePointer: true, maxTouchStartEpochMs: 2_010 })
+    press('pointercancel', 2, 40)
+    assert.deepEqual(targets.at(-1), { ...targets[0], allowLeft: false, allowRight: false })
+
+    press('pointerdown', 4, 50)
+    press('pointerup', 4, 60)
+    assert.equal(targets.length, 3, 'UIKit can match a normally released flick after the DOM reply arrives')
+    press('pointerdown', 5, 70)
+    f.touch('touchstart', [[5, 600, 200], [6, 605, 205]])
+    assert.deepEqual(targets.at(-1), { startEpochMs: 2_070, x: 600, y: 200, allowLeft: false, allowRight: false })
+    press('pointerdown', 7, 80)
+    f.commitDocument(f.makeDocument())
+    assert.deepEqual(targets.at(-1), { startEpochMs: 2_080, x: 600, y: 200, allowLeft: false, allowRight: false })
+    assert.equal(f.turns[0].cancelled, false)
+    f.release()
+    await f.flush()
+    await f.frame()
+    assert.equal(await turn, true)
+    assert.deepEqual(f.turns[0].commits, [options])
+    f.controller.destroy()
+})
+
 test('the mounted document reserves a horizontal touchmove in either event order', async () => {
     for (const touchFirst of [false, true]) {
         const f = fixture()
@@ -2507,7 +2551,14 @@ test('native touch eligibility comes from the trusted iframe target and authored
     renderer.hasNativeSlideBridge = true
     renderer.reportNativeSlideTouchTarget = target => targets.push(target)
     env.performance.timeOrigin = 1_000
-    doc.defaultView = { getComputedStyle: computedStyle, performance: { timeOrigin: 2_000 } }
+    const styleReads = []
+    doc.defaultView = {
+        getComputedStyle(element) {
+            styleReads.push(element)
+            return computedStyle(element)
+        },
+        performance: { timeOrigin: 2_000 },
+    }
     const scroller = {
         nodeType: 1,
         ownerDocument: doc,
@@ -2516,7 +2567,8 @@ test('native touch eligibility comes from the trusted iframe target and authored
         scrollLeft: 200,
         style: { overflowX: 'auto', overscrollBehaviorX: 'auto' },
     }
-    const input = (type, timeStamp, path = [scroller, doc], extra = {}) => pointer(type, 500, 100, {
+    const wrapper = { nodeType: 1, ownerDocument: doc }
+    const input = (type, timeStamp, path = [scroller, wrapper, doc], extra = {}) => pointer(type, 500, 100, {
         timeStamp, isTrusted: true, composedPath: () => path, ...extra,
     }, doc)
 
@@ -2524,11 +2576,14 @@ test('native touch eligibility comes from the trusted iframe target and authored
     input('pointerdown', 50)
     input('pointerup', 60)
     assert.deepEqual(targets, [])
+    assert.deepEqual(styleReads, [scroller])
 
     // An uncontained edge allows a swipe away from the available scroll range.
     scroller.scrollLeft = 0
+    styleReads.length = 0
     input('pointerdown', 70)
     assert.deepEqual(targets, [{ startEpochMs: 2_070, x: 500, y: 100, allowLeft: false, allowRight: true }])
+    assert.deepEqual(styleReads, [scroller, wrapper])
     input('pointercancel', 90)
     assert.deepEqual(targets.at(-1), { startEpochMs: 2_070, x: 500, y: 100, allowLeft: false, allowRight: false })
 
@@ -2544,6 +2599,33 @@ test('native touch eligibility comes from the trusted iframe target and authored
     assert.deepEqual(targets.at(-1), { startEpochMs: 2_140, x: 500, y: 100, allowLeft: true, allowRight: true })
     commitDocument(makeDocument())
     assert.deepEqual(targets.at(-1), { startEpochMs: 2_140, x: 500, y: 100, allowLeft: false, allowRight: false })
+    controller.destroy()
+})
+
+test('a fresh primary touch can replace a stale unclaimed touch after a dropped terminal event', () => {
+    const { controller, renderer, doc, pointer } = fixture()
+    const targets = []
+    renderer.hasNativeSlideBridge = true
+    renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+    doc.defaultView = { performance: { timeOrigin: 2_000 } }
+    const press = (type, pointerId, timeStamp, extra = {}) => pointer(type, 600, 200, {
+        pointerId, timeStamp, isTrusted: true, ...extra,
+    }, doc)
+
+    press('pointerdown', 1, 10)
+    press('pointerdown', 2, 20, { pointerType: 'mouse' })
+    assert.equal(controller.pointer?.id, 1)
+    press('pointerdown', 3, 30, { isTrusted: false })
+    assert.equal(controller.pointer?.id, 1)
+    press('pointerdown', 4, 40)
+    assert.equal(controller.pointer?.id, 4)
+    assert.deepEqual(targets.map(({ startEpochMs, allowLeft, allowRight }) =>
+        [startEpochMs, allowLeft, allowRight]), [[2_010, true, true], [2_040, true, true]])
+    press('pointercancel', 1, 50)
+    assert.equal(controller.pointer?.id, 4)
+    press('pointerup', 4, 60)
+    assert.equal(controller.pointer, undefined)
+    assert.equal(targets.length, 2)
     controller.destroy()
 })
 

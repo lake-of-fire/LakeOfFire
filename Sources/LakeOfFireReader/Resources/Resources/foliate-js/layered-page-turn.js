@@ -223,10 +223,12 @@ function scrollRangeIsNegative(style, horizontal) {
     return negative
 }
 
-function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
-    if (!doc?.defaultView) return false
-    const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
-    const delta = horizontal ? deltaX : deltaY
+const SCROLL_TOWARD_MIN = 1
+const SCROLL_TOWARD_MAX = 2
+
+function nestedScrollOwnership(path, doc, horizontal, directions) {
+    if (!path || !doc?.defaultView) return 0
+    let owned = 0
     for (const element of path) {
         if (element.nodeType !== 1 || element.ownerDocument !== doc
             || element === doc.body || element === doc.documentElement) continue
@@ -237,7 +239,7 @@ function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
         // Hidden scroll containers and containers without remaining range can
         // still require scrolling to stop at their boundary.
         const boundary = horizontal ? style.overscrollBehaviorX : style.overscrollBehaviorY
-        if (boundary === 'contain' || boundary === 'none') return true
+        if (boundary === 'contain' || boundary === 'none') return directions
         if (!scrollable) continue
         const extent = horizontal ? element.scrollWidth - element.clientWidth : element.scrollHeight - element.clientHeight
         if (!(extent > 0)) continue
@@ -245,9 +247,17 @@ function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
         const negative = scrollRangeIsNegative(style, horizontal)
         const min = negative ? -extent : 0
         const max = negative ? 0 : extent
-        if (delta < 0 ? offset > min : offset < max) return true
+        if (offset > min) owned |= SCROLL_TOWARD_MIN
+        if (offset < max) owned |= SCROLL_TOWARD_MAX
+        if ((owned & directions) === directions) return directions
     }
-    return false
+    return owned & directions
+}
+
+function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
+    const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
+    const delta = horizontal ? deltaX : deltaY
+    return nestedScrollOwnership(path, doc, horizontal, delta < 0 ? SCROLL_TOWARD_MIN : SCROLL_TOWARD_MAX) !== 0
 }
 
 // This listener follows the claimed press, including a release after loss of
@@ -308,6 +318,8 @@ function guardDragClick(pointer, env) {
 // Preparation only paints; the renderer's existing navigation transaction owns
 // the eventual commit. Every pending callback is fenced by this generation.
 export class LayeredPageTurnController {
+    #nativeOnlyPointer
+
     constructor(renderer, environment = globalThis) {
         this.renderer = renderer
         this.env = environment
@@ -334,6 +346,7 @@ export class LayeredPageTurnController {
         // An unclaimed mouse press has no capture. Its release can land on
         // surrounding chrome instead of either reader input surface.
         const releaseUnclaimedPointer = event => {
+            this.#endNativeOnlyPointer(event)
             if (this.pointer?.id === event.pointerId && !this.pointer.claimed) {
                 if (event.type === 'pointerup') {
                     this.#maybeQueueDeferredFlick(this.pointer, event)
@@ -370,8 +383,9 @@ export class LayeredPageTurnController {
     #reportNativeTouchTarget(pointer, event) {
         if (pointer.type !== 'touch' || !event.isTrusted || !this.renderer.hasNativeSlideBridge) return
         const { scrollPath, surface, startEpochMs, x, y } = pointer
-        const allowLeft = !scrollPath || !nestedScrollOwnsInput(scrollPath, surface, 1, 0)
-        const allowRight = !scrollPath || !nestedScrollOwnsInput(scrollPath, surface, -1, 0)
+        const owned = nestedScrollOwnership(scrollPath, surface, true, SCROLL_TOWARD_MIN | SCROLL_TOWARD_MAX)
+        const allowLeft = (owned & SCROLL_TOWARD_MAX) === 0
+        const allowRight = (owned & SCROLL_TOWARD_MIN) === 0
         if (!allowLeft && !allowRight) return
         pointer.nativeTouchTarget = { startEpochMs, x, y }
         this.renderer.reportNativeSlideTouchTarget({ ...pointer.nativeTouchTarget, allowLeft, allowRight })
@@ -380,6 +394,16 @@ export class LayeredPageTurnController {
         if (!pointer?.nativeTouchTarget || pointer.suppressedByNativeChain) return
         this.renderer.reportNativeSlideTouchTarget({ ...pointer.nativeTouchTarget, allowLeft: false, allowRight: false })
         pointer.nativeTouchTarget = undefined
+    }
+    #releaseNativeOnlyPointer(cancelTouchTarget) {
+        const pointer = this.#nativeOnlyPointer
+        this.#nativeOnlyPointer = undefined
+        if (cancelTouchTarget) this.#revokeNativeTouchTarget(pointer)
+    }
+    #endNativeOnlyPointer(event) {
+        if (this.#nativeOnlyPointer?.id === event.pointerId) {
+            this.#releaseNativeOnlyPointer(event.type !== 'pointerup')
+        }
     }
     releasePointer(cancelTouchTarget = false) {
         const pointer = this.pointer
@@ -570,12 +594,18 @@ export class LayeredPageTurnController {
         this.bind(element, events.signal)
     }
     bind(target, signal) {
+        signal.addEventListener('abort', () => {
+            if (this.#nativeOnlyPointer?.surface === target) this.#releaseNativeOnlyPointer(true)
+        }, { once: true })
         target.addEventListener('pointerdown', event => {
             const pointer = this.pointer
+            const trustedPrimaryTouch = event.isTrusted && event.isPrimary && event.pointerType === 'touch'
             if (pointer) {
-                if (pointer.suppressedByNativeChain && event.isPrimary) {
-                    // A fresh primary touch arrived after a dropped pointerup/pointercancel
-                    // on a native-chained touch; release the stale suppressed pointer cleanly.
+                const replacesStaleTouch = trustedPrimaryTouch && pointer.type === 'touch'
+                    && pointer.id !== event.pointerId && !pointer.claimed
+                if (replacesStaleTouch || (pointer.suppressedByNativeChain && event.isPrimary)) {
+                    // The terminal event may have been dropped. A revocation
+                    // here could land within UIKit's matching window for the new touch.
                     this.releasePointer()
                 } else {
                     // Ignore unrelated presses while another input owns the
@@ -589,24 +619,19 @@ export class LayeredPageTurnController {
                 }
             }
             if (!event.isPrimary) return
-            if (event.button !== 0 || this.explicitTurn || this.renderer.scrolled
+            if (trustedPrimaryTouch && this.#nativeOnlyPointer) {
+                if (this.#nativeOnlyPointer.id === event.pointerId) return
+                this.#releaseNativeOnlyPointer(false)
+            }
+            if (this.explicitTurn && (!trustedPrimaryTouch || !this.renderer.hasNativeSlideBridge)) return
+            if (event.button !== 0 || this.renderer.scrolled
                 || this.inputControl(event.target) || this.selected()
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             // Mouse text drags remain native; margins can turn the page.
             if (event.pointerType === 'mouse' && target.nodeType === 9) return
             const frame = event.target?.ownerDocument?.defaultView?.frameElement ?? null
             const frameRect = frame?.getBoundingClientRect?.()
-            const translateX = Number(this.renderer?.currentSlideTopTranslateX) || 0
-            const frameLeft0 = (frameRect?.left ?? 0) - translateX
-            const frameTop0 = frameRect?.top ?? 0
             const point = { x: event.clientX + (frameRect?.left ?? 0), y: event.clientY + (frameRect?.top ?? 0) }
-            const startedDuringTransition = this.committing
-                || this.settlingCommit
-                || this.renderer.navigationInFlight
-                || this.renderer.snapshotPeekActive === true
-            this.queuedDeferredFlickDirection = null
-            this.queuedDeferredFlickIsTouch = false
-            this.queuedDeferredFlickStartEpochMs = null
             const eventWindow = event.view ?? event.target?.ownerDocument?.defaultView ?? target.defaultView ?? this.env
             const nowEpochMs = (this.env.Date ?? Date).now()
             const perfNow = eventWindow.performance?.now?.()
@@ -616,12 +641,32 @@ export class LayeredPageTurnController {
                     ? eventWindow.performance.timeOrigin + event.timeStamp
                     : NaN)
             const startEpochMs = Number.isFinite(eventEpochMs) ? eventEpochMs : nowEpochMs
+            const scrollPath = event.pointerType === 'touch' && target.nodeType === 9 ? event.composedPath() : null
+            if (this.explicitTurn) {
+                // UIKit can chain this press while the command still owns
+                // the JavaScript turn. Track eligibility through cancellation.
+                const nativePointer = { id: event.pointerId, type: event.pointerType, surface: target,
+                    scrollPath, startEpochMs, ...point }
+                this.#reportNativeTouchTarget(nativePointer, event)
+                if (nativePointer.nativeTouchTarget) this.#nativeOnlyPointer = nativePointer
+                return
+            }
+            const translateX = Number(this.renderer?.currentSlideTopTranslateX) || 0
+            const frameLeft0 = (frameRect?.left ?? 0) - translateX
+            const frameTop0 = frameRect?.top ?? 0
+            const startedDuringTransition = this.committing
+                || this.settlingCommit
+                || this.renderer.navigationInFlight
+                || this.renderer.snapshotPeekActive === true
+            this.queuedDeferredFlickDirection = null
+            this.queuedDeferredFlickIsTouch = false
+            this.queuedDeferredFlickStartEpochMs = null
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp, startEpochMs,
                 claimed: false, deferredCommit: false, frameRectNeedsRefresh: startedDuringTransition,
                 lastPoint: null, lastTime: null,
                 target: event.target, type: event.pointerType, surface: target,
                 frame, frameLeft0, frameTop0,
-                scrollPath: event.pointerType === 'touch' && target.nodeType === 9 ? event.composedPath() : null }
+                scrollPath }
             this.#reportNativeTouchTarget(this.pointer, event)
         }, { signal })
         target.addEventListener('pointermove', event => {
@@ -639,6 +684,7 @@ export class LayeredPageTurnController {
             this.move(signed, { isTouch: pointer.type === 'touch' })
         }, { signal, passive: false })
         target.addEventListener('pointerup', event => {
+            this.#endNativeOnlyPointer(event)
             const pointer = this.pointer
             if (!pointer || pointer.id !== event.pointerId) return
             this.releasePointer()
@@ -662,6 +708,7 @@ export class LayeredPageTurnController {
             }
         }, { signal })
         const cancelOwnedPointer = event => {
+            this.#endNativeOnlyPointer(event)
             const pointer = this.pointer
             if (pointer?.id !== event.pointerId) return
             if (pointer.suppressedByNativeChain) {
@@ -686,6 +733,7 @@ export class LayeredPageTurnController {
         }
         target.addEventListener('pointercancel', cancelOwnedPointer, { signal })
         target.addEventListener('lostpointercapture', event => {
+            this.#endNativeOnlyPointer(event)
             const pointer = this.pointer
             // Touch implicitly captures the actual paper node. Claiming it on
             // the retargeted shadow host then emits loss from that old node.
@@ -696,6 +744,9 @@ export class LayeredPageTurnController {
         let touchIdentifier
         target.addEventListener('touchstart', event => {
             touchIdentifier = event.touches.length === 1 ? event.touches[0].identifier : undefined
+            if (event.touches.length > 1 && this.#nativeOnlyPointer?.surface === target) {
+                this.#releaseNativeOnlyPointer(true)
+            }
             if (event.touches.length > 1 && this.pointer?.type === 'touch') {
                 if (this.pointer.suppressedByNativeChain) this.releasePointer()
                 else this.cancel()
@@ -717,6 +768,10 @@ export class LayeredPageTurnController {
         }, { signal, passive: false })
         const clearTouch = event => {
             if (event.touches.length === 0) touchIdentifier = undefined
+            if (this.#nativeOnlyPointer?.surface === target
+                && (event.type === 'touchcancel' || event.touches.length === 0)) {
+                this.#releaseNativeOnlyPointer(event.type === 'touchcancel')
+            }
             if (event.type === 'touchcancel' && this.pointer?.surface === target)
                 this.#revokeNativeTouchTarget(this.pointer)
         }
@@ -1071,6 +1126,11 @@ export class LayeredPageTurnController {
         })
     }
     clearDeferredSwipe({ suppressActivePointer = false, maxTouchStartEpochMs = null } = {}) {
+        const nativeOnlyPointer = this.#nativeOnlyPointer
+        if (suppressActivePointer && nativeOnlyPointer
+            && (!Number.isFinite(maxTouchStartEpochMs) || nativeOnlyPointer.startEpochMs <= maxTouchStartEpochMs)) {
+            nativeOnlyPointer.suppressedByNativeChain = true
+        }
         const shouldClearQueuedFlick = maxTouchStartEpochMs == null
             || !Number.isFinite(maxTouchStartEpochMs)
             || this.queuedDeferredFlickStartEpochMs == null
@@ -1126,7 +1186,11 @@ export class LayeredPageTurnController {
         this.pending = null
         this.progress = 0
     }
-    cancel() { this.releasePointer(true); this.resetTurn() }
+    cancel() {
+        this.#releaseNativeOnlyPointer(true)
+        this.releasePointer(true)
+        this.resetTurn()
+    }
     destroy() {
         this.cancel()
         this.lifetime.abort()
