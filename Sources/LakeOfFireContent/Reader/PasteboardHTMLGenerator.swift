@@ -290,6 +290,19 @@ public enum PasteboardHTMLGenerator {
                 i += 2
                 continue
             }
+            // Only bare ruby elements are markup. Attributes and other raw
+            // HTML remain escaped, and a code span consumes its contents first.
+            if c == "<", let end = chars[i..<min(count, i + 7)].firstIndex(of: ">") {
+                let tag = String(chars[i...end]).lowercased()
+                switch tag {
+                case "<ruby>", "</ruby>", "<rt>", "</rt>", "<rp>", "</rp>",
+                     "<rb>", "</rb>", "<rtc>", "</rtc>":
+                    out.append(tag)
+                    i = end + 1
+                    continue
+                default: break
+                }
+            }
             if c == "`" {
                 if let span = scanState.codeSpans[i] {
                     var code = String(chars[span.content])

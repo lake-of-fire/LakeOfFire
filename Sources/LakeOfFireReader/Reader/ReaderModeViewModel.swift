@@ -1125,7 +1125,10 @@ internal func updateSnippetReaderTitleIfNeeded(
 ) throws -> Bool {
     guard let heading = try document.getElementById("reader-title") else { return false }
     if let preparedTitle = readerHeadingTextWithoutRuby(heading, trimAndNormaliseWhitespace: false),
-       preparedTitle.utf8.elementsEqual(title.utf8) { return false }
+       preparedTitle.utf8.elementsEqual(title.utf8)
+        || preparedTitle.trimmingCharacters(in: .newlines).utf8.elementsEqual(title.utf8) {
+        return false
+    }
     try heading.text(title)
     return true
 }

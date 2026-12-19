@@ -242,15 +242,25 @@ final class ReaderTitleSynchronizationTests: XCTestCase {
         XCTAssertEqual(hasOldWord as? Bool, false)
     }
 
-    func testArticleTitleSyncRetainsExistingTextReplacementBehavior() async throws {
+    func testArticleTitleSyncPreservesIdenticalSurfaceOutsideReadabilityMode() async throws {
         let fixture = Fixture(title: "学校へ行く")
+        try await fixture.load()
+        let webView = try await makePreparedTitleWebView()
+        defer { webView.stopLoading() }
+        try await deliverTitle(from: fixture, to: webView)
+        let reading = try await webView.evaluateJavaScript("document.querySelector('#native-title-word rt')?.textContent")
+        XCTAssertEqual(reading as? String, "がっこう")
+    }
+
+    func testArticleTitleSyncRetainsExistingTextReplacementBehavior() async throws {
+        let fixture = Fixture(title: "別の題")
         try await fixture.load()
         let webView = try await makePreparedTitleWebView()
 
         try await deliverTitle(from: fixture, to: webView)
 
         let heading = try await webView.evaluateJavaScript("document.getElementById('reader-title').innerHTML")
-        XCTAssertEqual(heading as? String, "学校へ行く")
+        XCTAssertEqual(heading as? String, "別の題")
     }
 
     func testSuccessfulAckDeduplicatesButFailureAndRenderReadyRecoveryRedispatch() async throws {

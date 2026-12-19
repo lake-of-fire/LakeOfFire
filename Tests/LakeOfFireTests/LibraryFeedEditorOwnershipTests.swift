@@ -70,7 +70,7 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
     }
 
     func testFailedFeedURLEditPreservesValidatorsAndRetriesTheDraft() async throws {
-        var config = configuration()
+        let config = configuration()
         let realm = try await Realm(configuration: config)
         let feed = try installFeed(id: UUID(), categoryID: UUID(), title: "Original", in: realm)
         let originalURL = feed.rssUrl
@@ -99,7 +99,9 @@ final class LibraryFeedEditorOwnershipTests: XCTestCase {
         XCTAssertEqual(feed.lastRefreshedEntriesAt, fetchedAt)
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
 
-        configureLakeOfFireMutationTrackingForTesting(&config)
+        // An omitted provider preserves the failing registration for this Realm.
+        BigSyncMutationTracking.install(configurations: [config], excludedClassNames: [],
+            installationIdentifierProvider: { "feed-ownership-retry" })
         try await model.finishEditing().value
         realm.refresh()
         XCTAssertEqual(feed.rssUrl, updatedURL)
