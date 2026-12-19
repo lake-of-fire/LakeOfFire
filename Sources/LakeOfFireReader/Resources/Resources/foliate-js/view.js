@@ -764,7 +764,7 @@ export class View extends HTMLElement {
     async getNavigationProgressOf(target) {
         try {
             const resolved = await this.#resolveTargetDocumentRange(target)
-            if (!resolved) return
+            if (!resolved) return null
             const { index, range } = resolved
             const tocItem = this.#tocProgress?.getProgress(index, range) ?? null
             const pageItem = this.#pageProgress?.getProgress(index, range) ?? null

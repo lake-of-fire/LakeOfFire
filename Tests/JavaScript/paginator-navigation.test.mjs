@@ -1978,3 +1978,194 @@ test('concurrent paginator.render calls with different signatures serialize and 
         globalThis.requestAnimationFrame = originalRAF
     }
 })
+
+test('reverting layout A -> B -> A while B is in flight renders A instead of leaving DOM stuck at B', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    let holdNextRAF = false
+    let heldExpandCallback = null
+    let expandHeldResolve = null
+    const expandHeld = new Promise(resolve => { expandHeldResolve = resolve })
+    const releaseHeldExpand = () => {
+        if (heldExpandCallback) {
+            const cb = heldExpandCallback
+            heldExpandCallback = null
+            cb(performance.now())
+        }
+    }
+    globalThis.requestAnimationFrame = cb => {
+        if (holdNextRAF) {
+            holdNextRAF = false
+            heldExpandCallback = cb
+            expandHeldResolve?.()
+            return 99
+        }
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'revert.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=revert.xhtml',
+            unload() {},
+        }],
+    })
+    const appliedWidths = []
+    const originalSetProperty = doc.documentElement.style.setProperty.bind(doc.documentElement.style)
+    doc.documentElement.style.setProperty = (name, value, priority) => {
+        if (name === 'width') {
+            appliedWidths.push(value)
+            if (value === '500px') {
+                // Hold the expand() animation frame inside view.render(layoutB) so renderB
+                // remains in flight with 500px applied while #lastTypographyRenderSignature is still 400px.
+                holdNextRAF = true
+            }
+        }
+        return originalSetProperty(name, value, priority)
+    }
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(appliedWidths.at(-1), '400px')
+        appliedWidths.length = 0
+
+        container.clientWidth = 500
+        const renderB = paginator.renderIfContainerSizeChanged('resize-to-b')
+        await expandHeld
+        assert.deepEqual(appliedWidths, ['500px'])
+
+        // Revert to A (400px) while B (500px) is actively mid-render.
+        container.clientWidth = 400
+        const renderA = paginator.renderIfContainerSizeChanged('revert-to-a')
+        // Allow renderA's sizes() RAF to resolve and enter Paginator.render() while renderB is still held.
+        await new Promise(r => setImmediate(r))
+        await new Promise(r => setImmediate(r))
+        releaseHeldExpand()
+
+        await Promise.all([renderB, renderA])
+        assert.deepEqual(appliedWidths, ['500px', '400px'])
+    } finally {
+        releaseHeldExpand()
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
+})
+
+test('failed paginator.render does not poison #lastTypographyRenderSignature and allows retry', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    globalThis.requestAnimationFrame = cb => {
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'retry-after-fail.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=retry-after-fail.xhtml',
+            unload() {},
+        }],
+    })
+    const appliedWidths = []
+    let failNext500 = false
+    const originalSetProperty = doc.documentElement.style.setProperty.bind(doc.documentElement.style)
+    doc.documentElement.style.setProperty = (name, value, priority) => {
+        if (name === 'width' && value === '500px' && failNext500) {
+            failNext500 = false
+            throw new Error('transient columnize failure')
+        }
+        if (name === 'width') appliedWidths.push(value)
+        return originalSetProperty(name, value, priority)
+    }
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(appliedWidths.at(-1), '400px')
+        appliedWidths.length = 0
+
+        container.clientWidth = 500
+        failNext500 = true
+        await assert.rejects(
+            () => paginator.renderIfContainerSizeChanged('failing-render'),
+            /transient columnize failure/
+        )
+        assert.deepEqual(appliedWidths, [])
+
+        // Retrying paginator.render() for the same 500px signature must not skip as already rendered.
+        await paginator.render()
+        assert.equal(appliedWidths.at(-1), '500px')
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
+})

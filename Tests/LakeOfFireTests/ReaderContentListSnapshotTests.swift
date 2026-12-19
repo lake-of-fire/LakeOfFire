@@ -131,6 +131,7 @@ private actor ProgressCacheCancellationProbe {
         callsByURL[url] = count
         let wasGated = gateURL == url
         if wasGated {
+            gateURL = nil
             await withTaskCancellationHandler {
                 await self.waitForGate()
             } onCancel: {
@@ -548,13 +549,13 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         let countAAfterStorageChange = await probe.callCount(for: urlA)
         XCTAssertEqual(countAAfterStorageChange, 2)
 
-        // 5. Revision 0 bypasses and resets cache so returning to revision 1 refetches.
+        // 5. Revision 0 bypasses caching without resetting cached revision-1 entries.
         _ = try await cache.load(url: urlA, revision: 0)
         let countAAfterRevZero = await probe.callCount(for: urlA)
         XCTAssertEqual(countAAfterRevZero, 3)
         _ = try await cache.load(url: urlA, revision: 1)
         let countAAfterReturnToRev1 = await probe.callCount(for: urlA)
-        XCTAssertEqual(countAAfterReturnToRev1, 4)
+        XCTAssertEqual(countAAfterReturnToRev1, 3, "Revision 0 must not clear cached revision-1 entries")
 
         // 6. Failed fetch cleans up in-flight state so retry succeeds.
         await probe.setShouldFailNext(for: urlD)
@@ -588,7 +589,6 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         let urlA = URL(string: "https://example.com/waiter-isolation")!
         let urlB = URL(string: "https://example.com/all-waiters-cancel")!
         let urlC = URL(string: "https://example.com/reset-fence")!
-        let urlOther = URL(string: "https://example.com/other")!
 
         // 1. Cancelling waiter 1 wakes waiter 1 immediately without aborting waiter 2.
         await probe.armGate(for: urlA)
@@ -630,22 +630,105 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         let callsB = await probe.callCount(for: urlB)
         XCTAssertEqual(callsB, 2)
 
-        // 3. A late-completing fetch from before resetCache() must not poison a recreated same-revision epoch.
+        // 3. A late-completing fetch from before resetCache() must still finish for its waiter
+        // without poisoning a recreated same-revision epoch.
         await probe.armGate(for: urlC, ignoreCancellation: true)
         let staleWaiter = Task { try await cache.load(url: urlC, revision: 1) }
         await probe.waitUntilGateEntered()
-        _ = try await cache.load(url: urlOther, revision: 0)
-        do {
-            _ = try await staleWaiter.value
-            XCTFail("Expected stale waiter to be cancelled by resetCache()")
-        } catch is CancellationError {
-        }
+        await cache.resetCache()
         await probe.releaseGate()
+        let staleResult = try await staleWaiter.value
+        XCTAssertEqual(staleResult.readingProgress, 0.1, "resetCache() must not fail in-flight waiters with CancellationError")
         await probe.waitUntilGateFinished()
         let freshC = try await cache.load(url: urlC, revision: 1)
         XCTAssertEqual(freshC.readingProgress, 0.2, "Late completion from a pre-reset generation must not poison the next epoch")
         let callsC = await probe.callCount(for: urlC)
         XCTAssertEqual(callsC, 2)
+    }
+
+    func testProgressCacheRevisionZeroStaleRevisionAndEpochAdvancePreserveActiveWaiters() async throws {
+        let probe = ProgressCacheCancellationProbe()
+        let cache = ReaderContentCellProgressCache(
+            maxEntries: 8,
+            epochProvider: { revision in
+                ReaderContentCellProgressCache.CacheEpoch(
+                    revision: revision,
+                    bookmarkConfigurationGeneration: 1,
+                    storageKey: "store-epoch-isolation"
+                )
+            },
+            fetcher: { url in
+                try await probe.fetch(url)
+            }
+        )
+
+        let urlCached = URL(string: "https://example.com/cached")!
+        let urlInFlight = URL(string: "https://example.com/in-flight")!
+        let urlAdvancing = URL(string: "https://example.com/advancing")!
+        let urlRev2Active = URL(string: "https://example.com/rev2-active")!
+
+        // 1. Revision 0 bypasses cache directly without clearing revision 1 or cancelling active waiters.
+        let cachedRev1 = try await cache.load(url: urlCached, revision: 1)
+        XCTAssertEqual(cachedRev1.readingProgress, 0.1)
+        await probe.armGate(for: urlInFlight)
+        let rev1Waiter = Task { try await cache.load(url: urlInFlight, revision: 1) }
+        await probe.waitUntilGateEntered()
+
+        let rev0Result = try await cache.load(url: urlCached, revision: 0)
+        XCTAssertEqual(rev0Result.readingProgress, 0.2)
+        let cachedAfterRev0 = try await cache.load(url: urlCached, revision: 1)
+        XCTAssertEqual(cachedAfterRev0.readingProgress, 0.1, "Revision 0 must not clear newer cached entries")
+        let cachedCallsAfterRev0 = await probe.callCount(for: urlCached)
+        XCTAssertEqual(cachedCallsAfterRev0, 2)
+        let cancelledByRev0 = await probe.wasGateCancelled()
+        XCTAssertFalse(cancelledByRev0, "Revision 0 must not cancel in-flight waiters")
+
+        await probe.releaseGate()
+        let rev1WaiterResult = try await rev1Waiter.value
+        XCTAssertEqual(rev1WaiterResult.readingProgress, 0.1)
+
+        // 2. Advancing to revision 2 lets prior revision-1 in-flight waiters finish without poisoning revision 2's cache.
+        await probe.armGate(for: urlAdvancing)
+        let priorEpochWaiter = Task { try await cache.load(url: urlAdvancing, revision: 1) }
+        await probe.waitUntilGateEntered()
+
+        let rev2Result = try await cache.load(url: urlAdvancing, revision: 2)
+        XCTAssertEqual(rev2Result.readingProgress, 0.2)
+        let cancelledByEpochAdvance = await probe.wasGateCancelled()
+        XCTAssertFalse(cancelledByEpochAdvance, "Advancing epoch must not cancel prior-epoch waiters")
+
+        await probe.releaseGate()
+        let priorEpochResult = try await priorEpochWaiter.value
+        XCTAssertEqual(priorEpochResult.readingProgress, 0.1, "Prior-epoch waiter must receive its fetched entry")
+        await probe.waitUntilGateFinished()
+
+        let rev2CachedAfterLatePrior = try await cache.load(url: urlAdvancing, revision: 2)
+        XCTAssertEqual(rev2CachedAfterLatePrior.readingProgress, 0.2, "Late prior-epoch completion must not overwrite newer epoch cache")
+        let advancingCalls = await probe.callCount(for: urlAdvancing)
+        XCTAssertEqual(advancingCalls, 2)
+
+        // 3. Lower revision for the same (bookmarkConfigurationGeneration, storageKey) bypasses directly
+        // without regressing currentEpoch, clearing revision 2 entries, or cancelling active revision 2 waiters.
+        await probe.armGate(for: urlRev2Active)
+        let rev2ActiveWaiter = Task { try await cache.load(url: urlRev2Active, revision: 2) }
+        await probe.waitUntilGateEntered()
+
+        let staleLowerRev = try await cache.load(url: urlAdvancing, revision: 1)
+        XCTAssertEqual(staleLowerRev.readingProgress, 0.3)
+        let cancelledByLowerRev = await probe.wasGateCancelled()
+        XCTAssertFalse(cancelledByLowerRev, "Stale lower revision must not cancel newer-epoch waiters")
+        let rev2StillCached = try await cache.load(url: urlAdvancing, revision: 2)
+        XCTAssertEqual(rev2StillCached.readingProgress, 0.2, "Stale lower revision must not regress currentEpoch or clear newer cache")
+        let advancingCallsAfterLowerRev = await probe.callCount(for: urlAdvancing)
+        XCTAssertEqual(advancingCallsAfterLowerRev, 3)
+
+        await probe.releaseGate()
+        let rev2ActiveResult = try await rev2ActiveWaiter.value
+        XCTAssertEqual(rev2ActiveResult.readingProgress, 0.1)
+        let rev2ActiveCached = try await cache.load(url: urlRev2Active, revision: 2)
+        XCTAssertEqual(rev2ActiveCached.readingProgress, 0.1)
+        let rev2ActiveCalls = await probe.callCount(for: urlRev2Active)
+        XCTAssertEqual(rev2ActiveCalls, 1)
     }
 
     func testBookCoverPixelSizeCacheInvalidatesOnFileOverwrite() async throws {

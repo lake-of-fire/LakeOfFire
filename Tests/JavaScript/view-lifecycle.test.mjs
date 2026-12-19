@@ -945,3 +945,22 @@ for (const [name, body, html, bookLanguage, expectedQuery, expectedRootLanguage,
         } finally { view.close() }
     })
 }
+
+test('View.getNavigationProgressOf returns null instead of undefined when target cannot be resolved', async () => {
+    globalThis.__viewRendererFactory = () => new FakeRenderer()
+    const view = new View()
+    const book = makeBook()
+    book.sections = []
+    book.resolveHref = () => null
+    try {
+        await view.open(book)
+        const unresolved = await view.getNavigationProgressOf('missing.xhtml')
+        assert.strictEqual(unresolved, null)
+
+        book.resolveHref = () => ({ index: 99 })
+        const missingSection = await view.getNavigationProgressOf('out-of-range.xhtml')
+        assert.strictEqual(missingSection, null)
+    } finally {
+        view.close()
+    }
+})

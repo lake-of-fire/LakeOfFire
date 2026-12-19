@@ -2832,6 +2832,9 @@ export class Paginator extends HTMLElement {
             zIndex: '',
         })
         this.#view = view
+        if (view.layout?.typographySignature) {
+            this.#lastTypographyRenderSignature = view.layout.typographySignature
+        }
     }
     #rememberViewDocument(view, detail) {
         if (!view || !detail?.doc) return
@@ -4066,8 +4069,16 @@ export class Paginator extends HTMLElement {
             this.#view.cachedViewSize = this.#view.cachedSizes = null
             this.#settledSlideMetrics = null
             this.#invalidateVisibleRangeCache()
+            const view = this.#view
             const layout = await this.#beforeRender(direction)
-            if (this.#isLifecycleCurrent(lifecycle)) await this.#view.render(layout)
+            if (this.#view === view && this.#isLifecycleCurrent(lifecycle)) {
+                await view.render(layout)
+                if (this.#view === view
+                    && this.#isLifecycleCurrent(lifecycle)
+                    && layout?.typographySignature) {
+                    this.#lastTypographyRenderSignature = layout.typographySignature
+                }
+            }
         } finally {
             this.#locked = false
         }
@@ -4083,7 +4094,7 @@ export class Paginator extends HTMLElement {
         const { width, height } = await this.sizes();
         const signature = this.#typographyRenderSignature({ width, height });
         const previousSignature = this.#lastTypographyRenderSignature;
-        if (signature === previousSignature) {
+        if (!this.#renderInFlightPromise && signature === previousSignature) {
             return { rendered: false, reason: 'unchanged', signature };
         }
         this.#cachedSizes = null;
@@ -4154,7 +4165,7 @@ export class Paginator extends HTMLElement {
             vertical,
             cacheWarmer: this.#isCacheWarmer,
         }, 0)
-        this.#lastTypographyRenderSignature = this.#typographyRenderSignature({
+        const typographySignature = this.#typographyRenderSignature({
             width,
             height,
             flow,
@@ -4248,7 +4259,7 @@ export class Paginator extends HTMLElement {
                 bottomMargin,
                 gap,
                 columnWidth,
-                typographySignature: this.#lastTypographyRenderSignature,
+                typographySignature,
             }
         }
 
@@ -4307,7 +4318,7 @@ export class Paginator extends HTMLElement {
             gap,
             columnWidth,
             divisor,
-            typographySignature: this.#lastTypographyRenderSignature,
+            typographySignature,
         }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.beforeRender.total', beforeRenderStartedAt, {
             width,
@@ -4338,7 +4349,9 @@ export class Paginator extends HTMLElement {
             lineHeight: typographyMetrics.lineHeight,
             inlineCharacterAdvance: typographyMetrics.inlineCharacterAdvance,
         })
-        if (this.#lastTypographyRenderSignature === signature && this.#view.layout) {
+        if (!this.#renderInFlightPromise
+            && this.#lastTypographyRenderSignature === signature
+            && this.#view.layout) {
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.render.skipSameSignature', {
                 index: this.#index,
                 signature,
@@ -4389,6 +4402,11 @@ export class Paginator extends HTMLElement {
                 return
             }
             await view.render(layout)
+            if (this.#view === view
+                && this.#isLifecycleCurrent(lifecycleGeneration)
+                && layout?.typographySignature) {
+                this.#lastTypographyRenderSignature = layout.typographySignature
+            }
         })()
         this.#renderInFlightTypographySignature = signature
         this.#renderInFlightPromise = renderWork
@@ -4414,19 +4432,26 @@ export class Paginator extends HTMLElement {
             height: Math.round(this.#container?.clientHeight || 0),
         }
         const previousSize = this.#lastRenderContainerSize
+        const currentSignature = this.#typographyRenderSignature({
+            width: currentSize.width,
+            height: currentSize.height,
+        })
         const changed =
             !!previousSize &&
             currentSize.width > 0 &&
             currentSize.height > 0 &&
             (currentSize.width !== previousSize.width || currentSize.height !== previousSize.height)
-        if (!changed) {
+        const inFlightDiffers =
+            !!this.#renderInFlightPromise &&
+            currentSize.width > 0 &&
+            currentSize.height > 0 &&
+            this.#renderInFlightTypographySignature !== currentSignature
+        if (!changed && !inFlightDiffers) {
             return { rendered: false, reason: 'unchanged', previousSize, currentSize }
         }
-        const currentSignature = this.#typographyRenderSignature({
-            width: currentSize.width,
-            height: currentSize.height,
-        })
-        if (this.#lastTypographyRenderSignature === currentSignature && this.#view.layout) {
+        if (!this.#renderInFlightPromise
+            && this.#lastTypographyRenderSignature === currentSignature
+            && this.#view.layout) {
             this.#lastRenderContainerSize = currentSize
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.renderIfContainerSizeChanged.skipSameSignature', {
                 reason,

@@ -67,10 +67,16 @@ actor ReaderContentCellProgressCache {
         let remainingTime: TimeInterval?
     }
 
-    struct CacheEpoch: Equatable, Sendable {
+    struct CacheEpoch: Hashable, Sendable {
         let revision: UInt64
         let bookmarkConfigurationGeneration: UInt64
         let storageKey: String
+    }
+
+    private struct InFlightKey: Hashable, Sendable {
+        let url: URL
+        let generation: UInt64
+        let epoch: CacheEpoch
     }
 
     private struct CachedEntry {
@@ -91,7 +97,7 @@ actor ReaderContentCellProgressCache {
     private var currentEpoch: CacheEpoch?
     private var cacheGeneration: UInt64 = 0
     private var entries: [URL: CachedEntry] = [:]
-    private var inFlight: [URL: InFlightEntry] = [:]
+    private var inFlight: [InFlightKey: InFlightEntry] = [:]
     private var accessTick: UInt64 = 0
 
     init(
@@ -117,21 +123,22 @@ actor ReaderContentCellProgressCache {
     }
 
     func inFlightWaiterCount(for url: URL) -> Int {
-        inFlight[url]?.waiters.count ?? 0
+        inFlight.reduce(0) { partial, item in
+            item.key.url == url ? partial + item.value.waiters.count : partial
+        }
+    }
+
+    private func advanceEpoch(to epoch: CacheEpoch) {
+        cacheGeneration &+= 1
+        currentEpoch = epoch
+        entries.removeAll(keepingCapacity: true)
+        accessTick = 0
     }
 
     func resetCache() {
         cacheGeneration &+= 1
         currentEpoch = nil
         entries.removeAll(keepingCapacity: true)
-        let pendingEntries = Array(inFlight.values)
-        inFlight.removeAll(keepingCapacity: true)
-        for pending in pendingEntries {
-            pending.task.cancel()
-            for continuation in pending.waiters.values {
-                continuation.resume(throwing: CancellationError())
-            }
-        }
         accessTick = 0
     }
 
@@ -143,24 +150,22 @@ actor ReaderContentCellProgressCache {
     }
 
     private func completeInFlight(
-        url: URL,
+        key: InFlightKey,
         entryID: UUID,
-        generation: UInt64,
-        epoch: CacheEpoch,
         result: Result<Entry, Error>
     ) {
-        guard cacheGeneration == generation,
-              currentEpoch == epoch,
-              let pending = inFlight[url],
+        guard let pending = inFlight[key],
               pending.id == entryID else {
             return
         }
-        inFlight.removeValue(forKey: url)
+        inFlight.removeValue(forKey: key)
         switch result {
         case .success(let entry):
-            evictLeastRecentlyUsedIfNeeded(beforeInserting: url)
-            accessTick &+= 1
-            entries[url] = CachedEntry(entry: entry, lastAccessTick: accessTick)
+            if cacheGeneration == key.generation, currentEpoch == key.epoch {
+                evictLeastRecentlyUsedIfNeeded(beforeInserting: key.url)
+                accessTick &+= 1
+                entries[key.url] = CachedEntry(entry: entry, lastAccessTick: accessTick)
+            }
             for continuation in pending.waiters.values {
                 continuation.resume(returning: entry)
             }
@@ -172,77 +177,82 @@ actor ReaderContentCellProgressCache {
     }
 
     private func cancelWaiter(
-        url: URL,
-        generation: UInt64,
+        key: InFlightKey,
         waiterID: UUID
     ) {
-        guard cacheGeneration == generation,
-              var pending = inFlight[url],
+        guard var pending = inFlight[key],
               let continuation = pending.waiters.removeValue(forKey: waiterID) else {
             return
         }
         if pending.waiters.isEmpty {
-            inFlight.removeValue(forKey: url)
+            inFlight.removeValue(forKey: key)
             pending.task.cancel()
         } else {
-            inFlight[url] = pending
+            inFlight[key] = pending
         }
         continuation.resume(throwing: CancellationError())
     }
 
     private func awaitInFlight(
-        url: URL,
-        generation: UInt64,
-        epoch: CacheEpoch,
+        key: InFlightKey,
         waiterID: UUID
     ) async throws -> Entry {
         try Task.checkCancellation()
-        guard cacheGeneration == generation, currentEpoch == epoch else {
-            throw CancellationError()
-        }
-        if var cached = entries[url] {
+        let isCurrentEpoch = cacheGeneration == key.generation && currentEpoch == key.epoch
+        if isCurrentEpoch, var cached = entries[key.url] {
             accessTick &+= 1
             cached.lastAccessTick = accessTick
-            entries[url] = cached
+            entries[key.url] = cached
             return cached.entry
         }
-        if inFlight[url] == nil {
+        if inFlight[key] == nil {
+            guard isCurrentEpoch else {
+                return try await fetcher(key.url)
+            }
             let newID = UUID()
             let fetcher = self.fetcher
             let created = Task {
                 let result: Result<Entry, Error>
                 do {
-                    result = .success(try await fetcher(url))
+                    result = .success(try await fetcher(key.url))
                 } catch {
                     result = .failure(error)
                 }
                 await self.completeInFlight(
-                    url: url,
+                    key: key,
                     entryID: newID,
-                    generation: generation,
-                    epoch: epoch,
                     result: result
                 )
             }
-            inFlight[url] = InFlightEntry(id: newID, task: created, waiters: [:])
+            inFlight[key] = InFlightEntry(id: newID, task: created, waiters: [:])
         }
         return try await withCheckedThrowingContinuation { continuation in
-            inFlight[url]?.waiters[waiterID] = continuation
+            if var pending = inFlight[key] {
+                pending.waiters[waiterID] = continuation
+                inFlight[key] = pending
+            } else {
+                continuation.resume(throwing: CancellationError())
+            }
         }
     }
 
     func load(url: URL, revision: UInt64) async throws -> Entry {
         try Task.checkCancellation()
         guard revision > 0 else {
-            if currentEpoch != nil {
-                resetCache()
-            }
             return try await fetcher(url)
         }
         let epoch = epochProvider(revision)
-        if currentEpoch != epoch {
-            resetCache()
-            currentEpoch = epoch
+        if let existingEpoch = currentEpoch {
+            if existingEpoch != epoch {
+                if existingEpoch.bookmarkConfigurationGeneration == epoch.bookmarkConfigurationGeneration,
+                   existingEpoch.storageKey == epoch.storageKey,
+                   epoch.revision < existingEpoch.revision {
+                    return try await fetcher(url)
+                }
+                advanceEpoch(to: epoch)
+            }
+        } else {
+            advanceEpoch(to: epoch)
         }
         if var cached = entries[url] {
             accessTick &+= 1
@@ -250,20 +260,17 @@ actor ReaderContentCellProgressCache {
             entries[url] = cached
             return cached.entry
         }
-        let generation = cacheGeneration
+        let key = InFlightKey(url: url, generation: cacheGeneration, epoch: epoch)
         let waiterID = UUID()
         let entry = try await withTaskCancellationHandler {
             try await self.awaitInFlight(
-                url: url,
-                generation: generation,
-                epoch: epoch,
+                key: key,
                 waiterID: waiterID
             )
         } onCancel: {
             Task {
                 await self.cancelWaiter(
-                    url: url,
-                    generation: generation,
+                    key: key,
                     waiterID: waiterID
                 )
             }
