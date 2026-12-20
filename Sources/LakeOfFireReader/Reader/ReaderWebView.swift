@@ -24,7 +24,15 @@ fileprivate let blockedHosts = Set([
     "adservice.google.ca", "adservice.google.com", "adservice.google.jp",
 ])
 
-enum ReaderNavigationInterception {
+public enum ReaderNavigationInterception {
+    /// A native network transfer has already left WebKit. Check each next
+    /// destination before URLSession follows it, even on a multi-hop redirect.
+    public static func allowsRemoteRedirect(to url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return allowsHandler(for: url)
+    }
+
     static func allowsHandler(for url: URL?) -> Bool {
         guard let host = url?.host?.lowercased() else { return true }
         return !blockedHosts.contains(where: { host.contains($0) })

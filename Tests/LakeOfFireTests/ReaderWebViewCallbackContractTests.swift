@@ -312,9 +312,15 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         for host in ["www.google-analytics.com", "SUB.OMAZE.COM"] {
             let pdf = try XCTUnwrap(URL(string: "https://\(host)/document.pdf"))
             XCTAssertFalse(ReaderNavigationInterception.allowsHandler(for: pdf))
+            XCTAssertFalse(ReaderNavigationInterception.allowsRemoteRedirect(to: pdf))
+        }
+        for destination in ["file:///tmp/local.pdf", "ebook://ebook/load/local.pdf", "/missing-host"] {
+            let url = try XCTUnwrap(URL(string: destination))
+            XCTAssertFalse(ReaderNavigationInterception.allowsRemoteRedirect(to: url))
         }
         let allowed = try XCTUnwrap(URL(string: "https://example.org/www.google-analytics.com/document.pdf"))
         XCTAssertTrue(ReaderNavigationInterception.allowsHandler(for: allowed))
+        XCTAssertTrue(ReaderNavigationInterception.allowsRemoteRedirect(to: allowed))
     }
 
     func testEbookLoadingBelongsToOneDocumentAcrossChapterChangesAndRetries() {
