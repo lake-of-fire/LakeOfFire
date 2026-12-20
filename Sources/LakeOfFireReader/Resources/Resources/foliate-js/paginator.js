@@ -21,6 +21,7 @@ import {
     scrolledPageTurnDecision as manabiScrolledPageTurnDecision,
     shouldSuppressPostPageTurnDuplicate as manabiShouldSuppressPostPageTurnDuplicate,
 } from './paginator-decisions.js'
+import { beginPageTurnPresentation, pageDragCommits, recordPageDrag } from './page-turn-coordination.js'
 import { installBookContentStyles } from './book-content-style.js'
 import { getDocumentLanguage } from './content-language.js'
 import { hasSingleMediaWithoutText } from './renderer-content.js'
@@ -98,36 +99,6 @@ function scrollRangeIsNegative(style, horizontal) {
         if (reversed) negative = !negative
     }
     return negative
-}
-
-// The live paginator alone owns movement. Native presentation can disappear
-// at any time (including Instant and Reduce Motion) without completing a turn.
-let pageTurnPresentationSequence = 0
-function beginPageTurnPresentation(y) {
-    const bridge = globalThis.webkit?.messageHandlers?.ebookSlideController
-    const scrollDocument = document.__swiftUIWebViewNavigationScrollDocument
-    if (!bridge || !scrollDocument) return null
-    const id = String(++pageTurnPresentationSequence)
-    const post = (phase, displacement, fingerY) => {
-        if (document.__swiftUIWebViewNavigationScrollDocument !== scrollDocument) return
-        try {
-            bridge.postMessage({ id, scrollDocument, phase, displacement,
-                y: fingerY / (globalThis.innerHeight || 1) })
-        } catch {}
-    }
-    post('begin', 0, y)
-    return post
-}
-
-// Use the final 100 ms of the contact. A pause at release removes the
-// velocity bonus, and a flick back toward the origin can cancel a long pull.
-function recordPageDrag(state, event, touch) {
-    const now = event.timeStamp
-    const samples = state.samples
-    while (samples.length && now - samples[0].time > 100) samples.shift()
-    const first = samples[0]
-    samples.push({ time: now, x: touch.screenX })
-    return first ? (touch.screenX - first.x) / Math.max(8, now - first.time) / state.width : 0
 }
 
 function wheelTargetOwnsScroll(event, doc) {
@@ -4574,6 +4545,7 @@ export class Paginator extends HTMLElement {
             startY: touch.screenY,
             initialY: touch.clientY,
             width: Math.max(1, this.#container.clientWidth),
+            height: this.#container.clientHeight,
             document: this.#displayedView?.document,
             samples: [{ time: e.timeStamp, x: touch.screenX }],
             adjustingSelection: false,
@@ -4750,16 +4722,15 @@ export class Paginator extends HTMLElement {
         const state = this.#touchState;
         if (!state || state.surface !== e.currentTarget) return
         const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier)
-        if (!touch) return
-        if (!state.triggered || e.type !== 'touchend' || e.touches.length || this.scrolled
+        if (!touch && Array.from(e.touches).some(t => t.identifier === state.identifier)) return
+        if (!touch || !state.triggered || e.type !== 'touchend' || e.touches.length || this.scrolled
             || this.#destroyed || state.document !== this.#displayedView?.document
-            || state.width !== this.#container.clientWidth) return this.#finishTouch()
+            || state.width !== this.#container.clientWidth || state.height !== this.#container.clientHeight) {
+            return this.#finishTouch()
+        }
 
         const dx = touch.screenX - state.startX
-        const progress = Math.abs(dx) / state.width
-        const speed = Math.sign(dx) * recordPageDrag(state, e, touch)
-        if (Math.abs(dx) <= Math.abs(touch.screenY - state.startY) || speed <= -0.0009
-            || (progress < 0.5 && !(speed >= 0.0009 && progress >= 0.08))) return this.#finishTouch()
+        if (!pageDragCommits(state, e, touch)) return this.#finishTouch()
         const direction = this.#logicalDirectionForSwipeDelta(dx, 'touch')
         const presentation = state.presentation
         state.presentation = null

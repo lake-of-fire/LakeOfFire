@@ -970,6 +970,28 @@ for (const [scenario, dragX, releaseX, releaseTime, expected] of [
     })
 }
 
+for (const interruption of ['cancel without changed touches', 'height-only resize', 'jump']) {
+    test('a stale release cannot move the chapter after ' + interruption, async () => {
+        const doc = makeLayoutDocument()
+        const target = { ownerDocument: doc }
+        await withProgressPaginator({ doc }, async (paginator, container) => {
+            assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+            const touch = x => [touchAt(target, 1, x)]
+            let turns = 0
+            paginator.next = async () => { turns += 1 }
+            sendTouch(doc, 'touchstart', touch(600))
+            sendTouch(doc, 'touchmove', touch(70))
+            if (interruption === 'jump') await paginator.goTo({ index: 0, anchor: 0 })
+            else if (interruption === 'height-only resize') container.clientHeight -= 60
+            else sendTouch(doc, 'touchcancel', [], [])
+            sendTouch(doc, 'touchend', touch(70), [])
+            assert.equal(turns, 0)
+            swipePage(doc)
+            assert.equal(turns, 1)
+        })
+    })
+}
+
 test('nested scrolling owns the entire contact even after reaching the edge', async () => {
     const doc = makeLayoutDocument()
     const box = { ownerDocument: doc, nodeType: 1, scrollLeft: 0, scrollWidth: 400, clientWidth: 200 }

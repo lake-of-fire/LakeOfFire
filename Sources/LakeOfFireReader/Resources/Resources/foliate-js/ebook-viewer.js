@@ -40,6 +40,7 @@ import {
     shouldPublishForDocumentFrame,
 } from './ebook-document-frame-identity.js'
 import {
+    beginPageTurnPresentation, pageDragCommits, recordPageDrag,
     PAGE_TURN_MOVEMENT_DISPOSITION,
     observedPageTurnMovementDisposition,
     pageTurnMovementDisposition,
@@ -5896,6 +5897,7 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
+        this.#cancelMainDocumentSwipe();
         this.#retireDisplayImages();
         this.#nativePackageSource = null;
         this.#retireMarkReadAdvance();
@@ -9587,55 +9589,65 @@ class Reader {
         });
     }
     #onMainDocumentTouchStart(event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
-            this.#mainDocumentSwipeState = null;
-            return;
-        }
-        if (event.touches?.length !== 1) {
-            this.#mainDocumentSwipeState = null;
-            return;
-        }
+        // Margins and the endcap live outside the paginator. Their swipes
+        // must use the same release decision as a contact in the chapter.
+        this.#cancelMainDocumentSwipe();
         const touch = event.changedTouches?.[0];
         const target = event.target;
-        if (!touch || !target || target.ownerDocument !== document) {
-            this.#mainDocumentSwipeState = null;
-            return;
-        }
+        const renderer = this.view?.renderer;
+        if (window.manabiNativePageTurnOwnsDrag === true || event.touches?.length !== 1
+            || !touch || target?.ownerDocument !== document || !renderer || (renderer.scrolled && !this.bookEndcap?.visible)) return;
         const isEndcapBackground = this.bookEndcap?.visible === true
             && target.closest?.('.manabi-book-endcap')
             && !target.closest?.('input, textarea, select, button, a, [role="button"], [contenteditable="true"]');
         const isExcludedTouchTarget = !isEndcapBackground && target.closest?.('#reader-stage, #side-bar, #page-tracking-container, #nav-hidden-overlay, .side-nav, input, textarea, select, button, a, [role="button"], [contenteditable="true"]');
         const isInteractiveNavTarget = target.closest?.('#progress-wrapper, #nav-primary-text, #nav-hidden-primary-text, #nav-bottom-row input, #nav-bottom-row button, .nav-relocate-button');
-        if (isExcludedTouchTarget || isInteractiveNavTarget) {
-            this.#mainDocumentSwipeState = null;
-            return;
-        }
+        if (isExcludedTouchTarget || isInteractiveNavTarget) return;
         this.#mainDocumentSwipeState = {
+            identifier: touch.identifier,
             startX: touch.screenX,
             startY: touch.screenY,
-            startClientX: touch.clientX,
-            startClientY: touch.clientY,
-            startAtMs: Date.now(),
+            initialY: touch.clientY,
+            samples: [{ time: event.timeStamp, x: touch.screenX }],
+            width: window.innerWidth,
+            height: window.innerHeight,
+            renderer,
+            document: getCurrentRendererDocument(renderer),
+            generation: this.visiblePageCollectionGeneration,
+            endcap: this.bookEndcap?.visible === true,
             triggered: false,
             chevronActive: false,
         };
     }
-    async #onMainDocumentTouchMove(event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
-            return;
-        }
+    #ownsMainDocumentSwipe(state) {
+        return !this.#closed && window.manabiNativePageTurnOwnsDrag !== true
+            && state.renderer === this.view?.renderer && (state.endcap || !state.renderer.scrolled)
+            && state.width > 0 && state.width === window.innerWidth && state.height === window.innerHeight
+            && state.generation === this.visiblePageCollectionGeneration
+            && state.document === getCurrentRendererDocument(state.renderer)
+            && state.endcap === (this.bookEndcap?.visible === true);
+    }
+    #onMainDocumentTouchMove(event) {
         const state = this.#mainDocumentSwipeState;
-        if (!state || state.triggered) {
-            return;
+        if (!state) return;
+        if (!this.#ownsMainDocumentSwipe(state) || event.defaultPrevented || event.touches.length !== 1) {
+            return this.#cancelMainDocumentSwipe();
         }
-        const touch = event.changedTouches?.[0];
-        if (!touch) {
-            return;
-        }
+        const touch = Array.from(event.changedTouches).find(t => t.identifier === state.identifier);
+        if (!touch) return;
+        recordPageDrag(state, event, touch);
         const dx = touch.screenX - state.startX;
         const dy = touch.screenY - state.startY;
         const minSwipe = 36;
-        if (Math.abs(dx) <= Math.abs(dy) || Math.abs(dx) <= 8) {
+        const horizontal = Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8;
+        if (!state.triggered && horizontal) {
+            state.triggered = true;
+            if (!state.endcap && !isCacheWarmerDocument(state.document) && !rendererNavigationInFlight(state.renderer)) {
+                state.presentation = beginPageTurnPresentation(state.initialY);
+            }
+        }
+        state.presentation?.('drag', dx / state.width, touch.clientY);
+        if (!horizontal) {
             if (state.chevronActive) {
                 this.view?.dispatchEvent?.(new CustomEvent('sideNavChevronOpacity', {
                     bubbles: true,
@@ -9670,38 +9682,11 @@ class Reader {
             },
         }));
         state.chevronActive = progress > 0;
-        if (Math.abs(dx) <= minSwipe) return;
-        state.triggered = true;
-        this.#fadeSideNavChevronAfterFullOpacity(chevronSide);
-        await this.#runPageTurn({
-            stage: 'pageTurn.mainDocumentSwipe',
-            markInputSource: `pageTurn.mainDocumentSwipe.${logicalDirection}`,
-            clearReadChromeReason: 'page-turn-swipe-intent',
-            ignoreIfRendererNavigationInFlight: true,
-            details: {
-                dx,
-                dy,
-                progress,
-                logicalDirection,
-                chevronSide,
-                swipedLeft,
-                isRTL: this.isRTL,
-            },
-            move: async () => logicalDirection === 'forward'
-                ? await this.view?.next?.(undefined, {
-                    ignoreIfNavigationInFlight: true,
-                })
-                : await this.view?.prev?.(undefined, {
-                    ignoreIfNavigationInFlight: true,
-                }),
-        });
     }
-    #onMainDocumentTouchEnd(_event) {
-        if (window.manabiNativePageTurnOwnsDrag === true) {
-            this.#mainDocumentSwipeState = null;
-            return;
-        }
+    #cancelMainDocumentSwipe() {
         const state = this.#mainDocumentSwipeState;
+        this.#mainDocumentSwipeState = null;
+        state?.presentation?.('cancel', 0, 0);
         if (state?.chevronActive) {
             this.view?.dispatchEvent?.(new CustomEvent('sideNavChevronOpacity', {
                 bubbles: true,
@@ -9709,7 +9694,40 @@ class Reader {
                 detail: { leftOpacity: '', rightOpacity: '', source: 'ebook-viewer', reason: 'mainDocumentSwipe.touchend' },
             }));
         }
+    }
+    async #onMainDocumentTouchEnd(event) {
+        const state = this.#mainDocumentSwipeState;
+        if (!state) return;
+        const touch = Array.from(event.changedTouches).find(t => t.identifier === state.identifier);
+        if (!touch || event.type !== 'touchend' || event.touches.length || !state.triggered
+            || !this.#ownsMainDocumentSwipe(state) || !pageDragCommits(state, event, touch)) {
+            return this.#cancelMainDocumentSwipe();
+        }
         this.#mainDocumentSwipeState = null;
+        const dx = touch.screenX - state.startX;
+        const logicalDirection = (dx < 0) !== !!this.isRTL ? 'forward' : 'backward';
+        const chevronSide = dx < 0 ? 'right' : 'left';
+        this.#fadeSideNavChevronAfterFullOpacity(chevronSide);
+        const present = state.presentation;
+        present?.('release', dx / state.width, touch.clientY);
+        let moved = false;
+        try {
+            const result = await this.#runPageTurn({
+                stage: 'pageTurn.mainDocumentSwipe',
+                markInputSource: `pageTurn.mainDocumentSwipe.${logicalDirection}`,
+                clearReadChromeReason: 'page-turn-swipe-intent',
+                ignoreIfRendererNavigationInFlight: true,
+                details: { dx, dy: touch.screenY - state.startY, progress: Math.min(1, Math.abs(dx) / state.width),
+                    logicalDirection, chevronSide, swipedLeft: dx < 0, isRTL: this.isRTL },
+                move: async () => logicalDirection === 'forward'
+                    ? await this.view?.next?.(undefined, { ignoreIfNavigationInFlight: true })
+                    : await this.view?.prev?.(undefined, { ignoreIfNavigationInFlight: true }),
+            });
+            moved = pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.moved;
+        } finally {
+            if (present && moved) requestAnimationFrame(() => requestAnimationFrame(() => present('commit', 0, 0)));
+            else present?.('cancel', 0, 0);
+        }
     }
     async open(file, options = {}) {
         if (this.#closed) throw readerOpenSupersededError()

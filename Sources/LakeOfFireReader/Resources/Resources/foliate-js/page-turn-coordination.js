@@ -1,3 +1,41 @@
+// The live paginator alone owns movement. Native presentation can disappear
+// at any time (including Instant and Reduce Motion) without completing a turn.
+let pageTurnPresentationSequence = 0
+export function beginPageTurnPresentation(y) {
+    const bridge = globalThis.webkit?.messageHandlers?.ebookSlideController
+    const scrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    if (!bridge || !scrollDocument) return null
+    const id = String(++pageTurnPresentationSequence)
+    const post = (phase, displacement, fingerY) => {
+        if (document.__swiftUIWebViewNavigationScrollDocument !== scrollDocument) return
+        try {
+            bridge.postMessage({ id, scrollDocument, phase, displacement,
+                y: fingerY / (globalThis.innerHeight || 1) })
+        } catch {}
+    }
+    post('begin', 0, y)
+    return post
+}
+
+// Use the final 100 ms of the contact. A pause at release removes the
+// velocity bonus, and a flick back toward the origin can cancel a long pull.
+export function recordPageDrag(state, event, touch) {
+    const now = event.timeStamp
+    const samples = state.samples
+    while (samples.length && now - samples[0].time > 100) samples.shift()
+    const first = samples[0]
+    samples.push({ time: now, x: touch.screenX })
+    return first ? (touch.screenX - first.x) / Math.max(8, now - first.time) / state.width : 0
+}
+
+export function pageDragCommits(state, event, touch) {
+    const dx = touch.screenX - state.startX
+    if (Math.abs(dx) <= Math.abs(touch.screenY - state.startY)) return false
+    const progress = Math.abs(dx) / state.width
+    const speed = Math.sign(dx) * recordPageDrag(state, event, touch)
+    return speed > -0.0009 && (progress >= 0.5 || (speed >= 0.0009 && progress >= 0.08))
+}
+
 export const PAGE_TURN_MOVEMENT_DISPOSITION = Object.freeze({
     moved: 'moved',
     noMove: 'no-move',

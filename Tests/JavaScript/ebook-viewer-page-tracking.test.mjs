@@ -1,3 +1,5 @@
+import { recordPageDrag, pageDragCommits, pageTurnMovementDisposition, PAGE_TURN_MOVEMENT_DISPOSITION } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
+import { rendererNavigationInFlight } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-navigation.js'
 import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
 import { createReaderProgressScrubController } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/reader-progress-scrub.js'
 import assert from 'node:assert/strict'
@@ -315,6 +317,11 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         nativeLookupHitTargetsUpdated: { postMessage() {} },
     } }
     const Reader = vm.runInContext(`${readerClass}
+        testTouch(event) {
+            if (event.type === 'touchstart') return this.#onMainDocumentTouchStart(event)
+            if (event.type === 'touchmove') return this.#onMainDocumentTouchMove(event)
+            return this.#onMainDocumentTouchEnd(event)
+        }
         testFlush() { this.#flushPendingBookContentHideNavigationDueToScroll('fixture') }
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
         testSample() { return this.#ensureVisiblePageTrackingState() }
@@ -365,6 +372,48 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     }
     return { reader, Reader, packets, requests, controls, attributes, seedPage, installPage, visibleRange,
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
+}
+
+for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', 'resize',
+    'second finger', 'control', 'endcap cancel', 'endcap back', 'rtl forward', 'forward']) {
+    test('main document swipe waits for release: ' + scenario, async () => {
+        const { reader, context, moves } = fixture()
+        const endcap = scenario.startsWith('endcap')
+        reader.bookEndcap = { visible: endcap }
+        reader.isRTL = scenario === 'rtl forward'
+        reader.view.next = async () => { moves.push('next'); return true }
+        reader.view.prev = async () => { moves.push('prev'); return true }
+        const messages = []
+        Object.assign(context, {
+            innerWidth: 800, innerHeight: 1000, pageDragCommits, recordPageDrag,
+            rendererNavigationInFlight, pageTurnMovementDisposition, PAGE_TURN_MOVEMENT_DISPOSITION,
+            markRestorePositionSavePageTurnInput() {},
+            beginPageTurnPresentation: () => phase => messages.push(phase),
+            requestAnimationFrame: callback => callback(),
+        })
+        const target = { ownerDocument: context.document, closest: selector =>
+            endcap ? selector === '.manabi-book-endcap' : scenario === 'control' && selector.includes('button') }
+        const backwards = reader.isRTL || endcap
+        const send = (type, x, timeStamp) => {
+            const finger = { identifier: 5, screenX: backwards ? 800 - x : x, screenY: 100, clientY: 100 }
+            return reader.testTouch({ type, timeStamp, target, changedTouches: [finger],
+                touches: type === 'touchend' || type === 'touchcancel' ? [] :
+                    type === 'touchmove' && scenario === 'second finger' ? [finger, {}] : [finger],
+                preventDefault() {} })
+        }
+        const x = scenario === 'held short drag' ? 424 : 60
+        await send('touchstart', 600, 0)
+        await send('touchmove', x, 85)
+        assert.deepEqual(moves, [])
+        if (scenario === 'resize') context.innerWidth = 700
+        if (scenario === 'replacement') reader.view.renderer = { ...reader.view.renderer }
+        await send(scenario.endsWith('cancel') ? 'touchcancel' : 'touchend',
+            scenario === 'reverse' ? 600 : x, 350)
+        const expected = scenario.endsWith('forward') ? ['next'] : scenario === 'endcap back' ? ['prev'] : []
+        assert.deepEqual(moves, expected)
+        assert.deepEqual(messages, endcap || ['control', 'second finger'].includes(scenario) ? [] :
+            expected.length ? ['drag', 'release', 'commit'] : ['drag', 'cancel'])
+    })
 }
 
 function paintFixture() {
