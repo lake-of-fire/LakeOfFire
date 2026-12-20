@@ -85,6 +85,62 @@ final class ReaderMediaMetadataTests: XCTestCase {
     }
 
     @MainActor
+    func testUnsupportedSameDocumentReplacementRetiresRecordedPlayback() async throws {
+        let model = ReaderMediaPlayerViewModel()
+        let content = HistoryRecord()
+        content.url = URL(string: "https://example.com/article")!
+        content.updateCompoundKey()
+        content.voiceAudioURL = URL(string: "https://example.com/voice.m4a")!
+        content.autoOpenMediaPlayer = true
+        var state = WebViewState.empty
+        state.pageURL = content.url
+        try await model.onNavigationCommitted(content: content, newState: state)
+        let loadID = model.currentContentLoadID
+        XCTAssertTrue(model.isMediaPlayerPresented)
+        model.isPlaying = true
+        model.requestAutoplay()
+        model.recordLookupRecordedAudioSuspension(wasPlaying: true)
+
+        let unsupported = URL(string: "https://example.com/voice.OGG?lang=ja")!
+        content.voiceAudioURL = unsupported
+        content.voiceAudioURLs.append(URL(string: "https://example.com/alternative.oga")!)
+        try await model.onNavigationCommitted(content: content, newState: state, startsNewDocument: false)
+
+        XCTAssertEqual(model.currentContentLoadID, loadID)
+        XCTAssertEqual(content.resolvedVoiceAudioURLs.first, unsupported)
+        XCTAssertTrue(model.audioURLs.isEmpty)
+        XCTAssertFalse(model.hasRecordedAudio)
+        XCTAssertFalse(model.isMediaPlayerPresented)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertNil(model.autoplayRequestToken)
+        XCTAssertFalse(model.consumeLookupRecordedAudioResumeRequest())
+    }
+
+    @MainActor
+    func testFirstRestoreCommitRetainsMissingMetadataAndRetiresUnsupportedReplacement() async throws {
+        let content = HistoryRecord()
+        content.url = URL(string: "https://example.com/restored")!
+        content.updateCompoundKey()
+        let playable = URL(string: "https://example.com/voice.m4a")!
+        let unsupported = URL(string: "https://example.com/voice.oga")!
+        var state = WebViewState.empty
+        state.pageURL = content.url
+        let model = ReaderMediaPlayerViewModel()
+
+        for committedAudioURL in [nil, unsupported] {
+            content.voiceAudioURL = committedAudioURL
+            XCTAssertTrue(model.prepareInitialRestoreRecordedAudio(
+                contentKey: content.compoundKey, contentURL: content.url, audioURLs: [unsupported, playable]
+            ))
+            let loadID = model.currentContentLoadID
+            try await model.onNavigationCommitted(content: content, newState: state)
+            XCTAssertEqual(model.currentContentLoadID, loadID)
+            XCTAssertEqual(model.isMediaPlayerPresented, committedAudioURL == nil)
+            XCTAssertEqual(model.audioURLs, committedAudioURL == nil ? [playable] : [])
+        }
+    }
+
+    @MainActor
     func testSameDocumentURLChangeKeepsPlaybackUseButReloadDoesNot() async throws {
         let model = ReaderMediaPlayerViewModel()
         let content = HistoryRecord()
@@ -323,6 +379,7 @@ final class ReaderMediaMetadataTests: XCTestCase {
         subtitleOnlyEntry.audioSubtitlesURL = URL(string: "https://example.com/subtitles.vtt")!
         subtitleOnlyEntry.audioSubtitlesRoleRawValue = AudioSubtitlesRole.content.rawValue
         XCTAssertTrue(subtitleOnlyEntry.hasContentAudio)
+        XCTAssertFalse(subtitleOnlyEntry.hasAudio)
         XCTAssertEqual(
             subtitleOnlyEntry.contentSubtitleURL,
             URL(string: "https://example.com/subtitles.vtt")!
@@ -333,6 +390,28 @@ final class ReaderMediaMetadataTests: XCTestCase {
         mediaSubtitleEntry.audioSubtitlesRoleRawValue = AudioSubtitlesRole.media.rawValue
         XCTAssertFalse(mediaSubtitleEntry.hasContentAudio)
         XCTAssertNil(mediaSubtitleEntry.contentSubtitleURL)
+    }
+
+    func testRecordingBadgeAndAvailabilityRequirePlaybackCandidates() {
+        let entry = FeedEntry()
+        let ogg = URL(string: "https://example.com/voice.OGG?lang=ja")!
+        let oga = URL(string: "https://example.com/alternative.oga")!
+        let stream = URL(string: "https://example.com/stream?name=voice.ogg")!
+        entry.voiceAudioURL = ogg
+        entry.voiceAudioURLs.append(oga)
+        XCTAssertTrue(entry.hasContentAudio)
+        XCTAssertFalse(entry.hasAudio)
+        XCTAssertEqual(entry.resolvedVoiceAudioURLs, [ogg, oga])
+        let availability = ReaderAudioAvailabilitySnapshot(
+            contentURL: nil, pageURL: URL(string: "https://example.com/article")!,
+            isReaderModeContent: true, recordedAudioURLs: [ogg], currentRecordedMediaURL: oga
+        )
+        XCTAssertFalse(availability.hasRecordedAudio)
+        XCTAssertTrue(availability.canReadAloud)
+
+        entry.voiceAudioURLs.append(stream)
+        XCTAssertTrue(entry.hasAudio)
+        XCTAssertEqual(entry.playableVoiceAudioURLs, [stream])
     }
 
     func testCopyReaderMediaStatePromotesFirstListAudioURLAndCopiesSubtitles() {

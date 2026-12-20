@@ -51,24 +51,6 @@ private func resolveReaderReadAloudVoice(
     }
 }
 
-public extension ReaderContentProtocol {
-    /// Keep all authored alternatives in storage, including codecs that the
-    /// current playback backend cannot decode.
-    var playableVoiceAudioURLs: [URL] {
-        resolvedVoiceAudioURLs.filter(ReaderRecordedAudioFormat.isPlaybackCandidate)
-    }
-}
-
-public enum ReaderRecordedAudioFormat {
-    public static func isPlaybackCandidate(_ url: URL) -> Bool {
-        // Extensionless streams still need the player's normal format probing.
-        switch url.pathExtension.lowercased() {
-        case "ogg", "oga": return false
-        default: return true
-        }
-    }
-}
-
 @MainActor
 public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     /// Changes only for transport/presentation commands, never progress ticks.
@@ -183,7 +165,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     public var hasAnyPlayableMedia: Bool {
-        !audioURLs.isEmpty || hasPreparedAITTS
+        hasRecordedAudio || hasPreparedAITTS
     }
 
     public var shouldShowMinimizedPlaybackControls: Bool {
@@ -191,7 +173,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     public var hasRecordedAudio: Bool {
-        !audioURLs.isEmpty
+        audioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
     }
 
     public var isPreparingReadAloud: Bool {
@@ -337,9 +319,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         switch playbackSource {
         case .recordedAudio:
             return hasLoadedRecordedMedia
-                || currentRecordedMediaURL != nil
+                || currentRecordedMediaURL.map(ReaderRecordedAudioFormat.isPlaybackCandidate) == true
                 || hasRecordedAudio
-                || !contentVoiceAudioURLs.isEmpty
+                || contentVoiceAudioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
         case .aiTextToSpeech:
             return hasPreparedAITTS
         }
@@ -367,6 +349,16 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             beginPlaybackContentLoad(contentKey: incomingContentKey, contentURL: content.url)
         }
         let voiceAudioURLs = content.playableVoiceAudioURLs
+        if voiceAudioURLs.isEmpty, content.hasAuthoredVoiceAudio {
+            if !audioURLs.isEmpty { audioURLs = [] }
+            if playbackSource == .recordedAudio {
+                cancelAutoplayRequest(reason: "navigation.unsupportedRecordedAudio")
+                cancelLookupRecordedAudioSuspension()
+                dismissPlaybackError()
+                isPlaying = false
+                isMediaPlayerPresented = false
+            }
+        }
         if !beginsNewPlaybackLoad {
             // A transient loader/render can omit metadata. Preserve the active
             // queue and the user's open/closed presentation within this article.
@@ -376,7 +368,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             return
         }
         if !newState.pageURL.isNativeReaderView, newState.pageURL.host != nil, !newState.pageURL.isFileURL {
-            if voiceAudioURLs != audioURLs {
+            // The restored load can also pass through a stage with missing
+            // metadata before the reader finishes rendering.
+            if voiceAudioURLs != audioURLs,
+               !voiceAudioURLs.isEmpty || !initialRestoreMatchesCurrentLoad {
                 audioURLs = voiceAudioURLs
             }
             // The restored presentation was selected before the first

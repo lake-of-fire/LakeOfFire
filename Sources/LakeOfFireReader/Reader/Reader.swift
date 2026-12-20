@@ -926,7 +926,8 @@ fileprivate struct ReaderStateChangeModifier: ViewModifier {
 fileprivate struct ReaderHeaderMediaSyncID: Equatable {
     let readerPageURL: URL
     let contentCompoundKey: String?
-    let contentHasAudio: Bool
+    let hasAuthoredVoiceAudio: Bool
+    let hasPlayableVoiceAudio: Bool
     let hasRecordedAudio: Bool
     let hasPreparedAITTS: Bool
     let isPlaying: Bool
@@ -950,8 +951,9 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
             }
             .onChange(of: readerMediaPlayerViewModel.audioURLs) { audioURLs in
                 Task { @MainActor in
-                    guard readerMediaPlayerViewModel.playbackSource == .recordedAudio else { return }
-                    if audioURLs.isEmpty {
+                    guard readerMediaPlayerViewModel.playbackSource == .recordedAudio,
+                          readerMediaPlayerViewModel.audioURLs == audioURLs else { return }
+                    if !readerMediaPlayerViewModel.hasRecordedAudio {
                         readerMediaPlayerViewModel.isMediaPlayerPresented = false
                     }
                     await syncReaderHeaderMediaButton(reason: "audioURLs")
@@ -985,10 +987,12 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
     }
 
     private var readerHeaderMediaSyncID: ReaderHeaderMediaSyncID {
-        ReaderHeaderMediaSyncID(
+        let content = readerContent.validCachedContent
+        return ReaderHeaderMediaSyncID(
             readerPageURL: readerContent.pageURL,
-            contentCompoundKey: readerContent.content?.compoundKey,
-            contentHasAudio: readerContent.content?.hasAudio ?? false,
+            contentCompoundKey: content?.compoundKey,
+            hasAuthoredVoiceAudio: content?.hasAuthoredVoiceAudio ?? false,
+            hasPlayableVoiceAudio: content?.hasAudio ?? false,
             hasRecordedAudio: readerMediaPlayerViewModel.hasRecordedAudio,
             hasPreparedAITTS: readerMediaPlayerViewModel.hasPreparedAITTS,
             isPlaying: readerMediaPlayerViewModel.isPlaying,
@@ -1006,19 +1010,21 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
         }
         let isPlaying = readerMediaPlayerViewModel.isPlaying
         let webViewPageURL = readerViewModel.state.pageURL
-        let contentURL = readerContent.content?.url ?? readerContent.pageURL
+        let content = readerContent.validCachedContent
+        let contentURL = content?.url ?? readerContent.pageURL
         let contentCanonicalURL = contentURL.canonicalReaderContentURLForHotfix()
         let renderedCanonicalURL = readerModeViewModel.lastRenderedURL?.canonicalReaderContentURLForHotfix()
-        let isReaderModeContent = (readerContent.content?.isReaderModeByDefault ?? false)
+        let isReaderModeContent = (content?.isReaderModeByDefault ?? false)
             || readerModeViewModel.isReaderMode
             || readerModeViewModel.pendingReaderModeURL != nil
             || renderedCanonicalURL == contentCanonicalURL
         let availability = ReaderAudioAvailabilitySnapshot(
-            contentURL: readerContent.content?.url,
+            contentURL: content?.url,
             pageURL: webViewPageURL,
             isReaderModeContent: isReaderModeContent,
-            recordedAudioURLs: readerContent.content?.playableVoiceAudioURLs ?? [],
-            hasLoadedRecordedMedia: readerMediaPlayerViewModel.hasRecordedAudio
+            recordedAudioURLs: content?.hasAuthoredVoiceAudio == true
+                ? content?.playableVoiceAudioURLs ?? []
+                : readerMediaPlayerViewModel.audioURLs
         )
         let hasRecordedAudio = availability.hasRecordedAudio
         let ttsAvailable = availability.canReadAloud
