@@ -846,8 +846,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func seekAITTS(toProgressValue value: Double, shouldPlay: Bool) {
-        playbackInteractionRevision &+= 1
         guard value.isFinite, !ttsUtterances.isEmpty else { return }
+        playbackInteractionRevision &+= 1
         let upperBound = max(ttsProgressUpperBound, 1)
         let clamped = min(max(value, 0), upperBound)
         let endScrubEpsilon = 0.001
@@ -861,8 +861,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func seekAITTS(toSentenceIdentifier sentenceIdentifier: String, shouldPlay: Bool) {
-        playbackInteractionRevision &+= 1
         guard let index = ttsSentenceIdentifierToIndex[sentenceIdentifier] else { return }
+        playbackInteractionRevision &+= 1
         seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
     }
 

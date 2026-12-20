@@ -2113,10 +2113,9 @@ export class Paginator extends HTMLElement {
     #touchState
     #swipeTurn = null
     #isCacheWarmer = false
-    #wheelArmed = true // Hysteresis-based horizontal wheel paging
     #wheelCooldown = false
     #wheelCooldownTimer = null
-    #lastWheelDeltaX = 0
+    #lastWheelDelta = 0
     #suspendOnExpandAnchor = false
     #prefetchTimer = null
     #prefetchCache = new Map()
@@ -2459,8 +2458,7 @@ export class Paginator extends HTMLElement {
         clearTimeout(this.#wheelCooldownTimer)
         this.#wheelCooldownTimer = null
         this.#wheelCooldown = false
-        this.#wheelArmed = true
-        this.#lastWheelDeltaX = 0
+        this.#lastWheelDelta = 0
         this.#finishTouch()
         this.#retireTurnPresentation()
     }
@@ -4842,30 +4840,48 @@ export class Paginator extends HTMLElement {
                 }) :
                 f => f
     }
+    #restartWheelCooldown(lifecycleGeneration) {
+        clearTimeout(this.#wheelCooldownTimer)
+        const timer = setTimeout(() => {
+            if (this.#wheelCooldownTimer !== timer || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            this.#wheelCooldownTimer = null
+            this.#wheelCooldown = false
+            this.#lastWheelDelta = 0
+        }, 100)
+        this.#wheelCooldownTimer = timer
+    }
     async #onWheel(e) {
         const lifecycleGeneration = this.#lifecycleGeneration
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
-        if (this.scrolled || e.defaultPrevented || e.ctrlKey) return
+        const hostWindow = this.ownerDocument?.defaultView ?? globalThis.window
+        if (this.scrolled || e.defaultPrevented || e.ctrlKey || e.metaKey
+            || (hostWindow?.visualViewport?.scale ?? 1) > 1) return
+
+        const deltaMode = e.deltaMode
+        const { deltaX, deltaY } = e
+        const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
+        const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? this.getBoundingClientRect().width : 1
+        const delta = (horizontal ? deltaX : -deltaY) * unit
+        if (!Number.isFinite(delta) || delta === 0) return
         const surface = e.currentTarget
         if (surface !== this) {
-            // Iframe events do not bubble to the paginator host. Only the
-            // live chapter may hand a wheel gesture off to pagination.
+            // Only the live chapter may hand a wheel gesture off to pagination.
             if (surface !== this.#view?.document || !surface.defaultView) return
             if (wheelTargetOwnsScroll(e, surface)) return
         }
-        e.preventDefault();
-        if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) return;
+        e.preventDefault()
+        if (this.#wheelCooldown) {
+            // Wait for a quiet interval after navigation and its trailing wheel events.
+            if (this.#wheelCooldownTimer !== null) this.#restartWheelCooldown(lifecycleGeneration)
+            return
+        }
 
-        const TRIGGER_THRESHOLD = 12;
-        const RESET_THRESHOLD = 3;
-        const REVEAL_CHEVRON_THRESHOLD = 5;
-
-        // Early exit for "momentum falling" (hide chevrons if armed, deltaX dropping, and below threshold)
-        if (
-            this.#wheelArmed &&
-            Math.abs(e.deltaX) < Math.abs(this.#lastWheelDeltaX) &&
-            Math.abs(e.deltaX) < TRIGGER_THRESHOLD
-        ) {
+        const TRIGGER_THRESHOLD = 12
+        const REVEAL_CHEVRON_THRESHOLD = 5
+        const speed = Math.abs(delta)
+        const momentumFalling = speed < Math.abs(this.#lastWheelDelta) && speed < TRIGGER_THRESHOLD
+        this.#lastWheelDelta = delta
+        if (momentumFalling) {
             this.dispatchEvent(new CustomEvent('sideNavChevronOpacity', {
                 bubbles: true,
                 composed: true,
@@ -4875,47 +4891,30 @@ export class Paginator extends HTMLElement {
                     source: 'paginator',
                     reason: 'paginator.wheel.momentum-falling',
                 }
-            }));
-            this.#lastWheelDeltaX = e.deltaX;
-            return;
+            }))
+            return
         }
 
-        if (this.#wheelArmed) {
-            if (Math.abs(e.deltaX) > REVEAL_CHEVRON_THRESHOLD) {
-                this.#updateSwipeChevron(e.deltaX, TRIGGER_THRESHOLD, { input: 'wheel' });
-            } else {
-                this.#updateSwipeChevron(0, TRIGGER_THRESHOLD, { input: 'wheel' });
-            }
-        }
+        this.#updateSwipeChevron(speed > REVEAL_CHEVRON_THRESHOLD ? delta : 0, TRIGGER_THRESHOLD, { input: 'wheel' })
+        if (speed <= TRIGGER_THRESHOLD) return
 
-        if (this.#wheelArmed && Math.abs(e.deltaX) > TRIGGER_THRESHOLD) {
-            this.#wheelArmed = false;
-            this.#wheelCooldown = true;
-            this.#dispatchForegroundPageTurnActivity(this.#logicalDirectionForSwipeDelta(e.deltaX, 'wheel'), {
-                input: 'wheel',
-                source: 'paginator.wheel',
-            });
+        this.#wheelCooldown = true
+        const direction = this.#logicalDirectionForSwipeDelta(delta, 'wheel')
+        try {
+            this.#dispatchForegroundPageTurnActivity(direction, { input: 'wheel', source: 'paginator.wheel' })
             this.#retireTurnPresentation()
             const presentation = !this.#isCacheWarmer && !this.navigationInFlight
                 ? beginPageTurnPresentation(e.clientY ?? 0, this) : null
-            const sign = (this.bookDir === 'rtl' ? -1 : 1) * Math.sign(e.deltaX)
+            const sign = (this.bookDir === 'rtl' ? -1 : 1) * Math.sign(delta)
             presentation?.('release', sign * 0.08, e.clientY ?? 0)
             await this.#presentTurn(presentation, async () =>
-                (await (e.deltaX > 0 ? this.prev() : this.next())) === true)
-            if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
-            this.#updateSwipeChevron(e.deltaX, TRIGGER_THRESHOLD, { input: 'wheel' })
-            clearTimeout(this.#wheelCooldownTimer)
-            const cooldownTimer = setTimeout(() => {
-                if (this.#wheelCooldownTimer !== cooldownTimer) return
-                this.#wheelCooldownTimer = null
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
-                this.#wheelCooldown = false;
-            }, 100);
-            this.#wheelCooldownTimer = cooldownTimer
-        } else if (!this.#wheelArmed && !this.#wheelCooldown && Math.abs(e.deltaX) < RESET_THRESHOLD) {
-            this.#wheelArmed = true;
+                (await (direction === 'forward' ? this.next() : this.prev())) === true)
+            if (this.#isLifecycleCurrent(lifecycleGeneration)) {
+                this.#updateSwipeChevron(delta, TRIGGER_THRESHOLD, { input: 'wheel' })
+            }
+        } finally {
+            if (this.#isLifecycleCurrent(lifecycleGeneration)) this.#restartWheelCooldown(lifecycleGeneration)
         }
-        this.#lastWheelDeltaX = e.deltaX;
     }
     async #scrollToRect(rect, reason, requireCurrent = null) {
         requireCurrent?.()

@@ -23,6 +23,12 @@ final class ReaderEBookServingSessionTests: XCTestCase {
             return try .init(sourceURL: sourceURL ?? self.sourceURL, snapshot: snapshot, packageDocumentPath: "OPS/book.opf")
         }
     }
+    func testMembershipRequiresExactArchiveBytes() throws {
+        let package = try package(name: "OPS/caf\u{e9}.xhtml")
+        XCTAssertTrue(package.containsEntry(subpath: "OPS/caf\u{e9}.xhtml"))
+        XCTAssertFalse(package.containsEntry(subpath: "OPS/cafe\u{301}.xhtml"))
+        XCTAssertFalse(package.containsEntry(subpath: "OPS/other.xhtml"))
+    }
     func testServesTheSameResourcesAsTheStrictFingerprint() throws {
         let package = try package()
         let store = ReaderEBookServingSessionStore()
