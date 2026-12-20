@@ -22,39 +22,6 @@ func ebookViewerAssetCacheHeaderFields() -> [String: String] {
     ]
 }
 
-fileprivate func ebookRequestBodyData(_ request: URLRequest) -> Data? {
-    if let body = request.httpBody, !body.isEmpty {
-        return body
-    }
-    guard let stream = request.httpBodyStream else {
-        return nil
-    }
-    stream.open()
-    defer { stream.close() }
-    let chunkSize = 64 * 1024
-    let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
-    defer { buffer.deallocate() }
-    var result = Data()
-    while stream.hasBytesAvailable {
-        let readCount = stream.read(buffer, maxLength: chunkSize)
-        if readCount < 0 {
-            return nil
-        }
-        if readCount == 0 {
-            break
-        }
-        result.append(buffer, count: readCount)
-    }
-    return result.isEmpty ? nil : result
-}
-
-fileprivate func ebookEntrySubpath(from url: URL) -> String? {
-    URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?
-        .first(where: { $0.name == "subpath" })?
-        .value
-}
-
 func ebookURLSchemeTaskPriority(for url: URL) -> TaskPriority {
     guard url.path == "/processed-section" else {
         return .userInitiated
@@ -98,6 +65,7 @@ func ebookValidatedSourceURL(
 ) -> URL? {
     guard url.scheme == "ebook",
           url.host == "ebook",
+          url.user == nil, url.password == nil, url.port == nil,
           let canonicalReaderURL = readerFileManager.canonicalReaderBackingURL(for: url),
           var components = URLComponents(url: canonicalReaderURL, resolvingAgainstBaseURL: false) else {
         return nil
@@ -127,18 +95,11 @@ func ebookAuthorizedMainDocumentURL(
         ) {
             return packageURL
         }
-        guard documentURL.scheme == "ebook",
-              documentURL.host == "ebook",
-              documentURL.path == "/processed-section",
-              let rawSourceURL = URLComponents(url: documentURL, resolvingAgainstBaseURL: false)?
-                .queryItems?
-                .first(where: { $0.name == "sourceURL" })?
-                .value,
-              ebookURLStringHasValidPercentEncoding(rawSourceURL),
-              let sourceURL = URL(string: rawSourceURL) else {
-            return nil
-        }
-        return ebookValidatedSourceURL(sourceURL, readerFileManager: readerFileManager)
+        guard let section = ebookDirectSectionRequest(from: documentURL),
+              let rawSource = URLComponents(url: documentURL, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "sourceURL" })?.value,
+              ebookURLStringHasValidPercentEncoding(rawSource) else { return nil }
+        return ebookValidatedSourceURL(section.sourceURL, readerFileManager: readerFileManager)
     }
 
     guard let documentPackageURL = packageURL(from: request.mainDocumentURL) else {
@@ -148,13 +109,11 @@ func ebookAuthorizedMainDocumentURL(
     guard documentPackageURL == authorizedPackageURL else { return nil }
 
     let requestedSourceURL = request.value(forHTTPHeaderField: "X-Ebook-Source-URL")
-    let requestSourceURL = URLComponents(
-        url: request.url ?? URL(fileURLWithPath: "/"),
-        resolvingAgainstBaseURL: false
-    )?
-        .queryItems?
-        .first(where: { $0.name == "sourceURL" })?
-        .value
+    guard let url = request.url,
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+    let sources = components.queryItems?.filter { $0.name == "sourceURL" } ?? []
+    guard sources.count <= 1, sources.first.map({ $0.value != nil }) != false else { return nil }
+    let requestSourceURL = sources.first?.value
 
     for candidateString in [requestedSourceURL, requestSourceURL].compactMap({ $0 }) {
         guard ebookURLStringHasValidPercentEncoding(candidateString),
@@ -925,7 +884,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             if url.path == "/processed-section" {
                 guard let sectionRequest = ebookDirectSectionRequest(from: url),
                       let capturedRead = packageRead,
-                      sectionRequest.sourceURL == capturedRead.sourceURL else {
+                      capturedRead.lease == nil || sectionRequest.sourceURL == capturedRead.sourceURL else {
                     await { @MainActor in
                         self.failActiveTask(
                             urlSchemeTask,
@@ -1342,20 +1301,21 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let suppliedID = try ebookPackageSessionID(in: url,
             header: request.value(forHTTPHeaderField: "X-Ebook-Package-Session"))
         switch url.path {
-        case "/processed-section":
-            guard let parsed = ebookDirectSectionRequest(from: url) else { throw CustomSchemeHandlerError.fileNotFound }
-            // The document's URL must retain the capability for relative asset
-            // ownership; accepting only a header here would lose that context.
-            guard parsed.packageSessionID == suppliedID,
-                  ebookPackageSourceURL(requestURL: url, mainDocumentURL: request.mainDocumentURL,
-                    header: request.value(forHTTPHeaderField: "X-Ebook-Source-URL"))
-                    == parsed.sourceURL else { throw CustomSchemeHandlerError.fileNotFound }
-            sourceURL = parsed.sourceURL; sessionID = suppliedID; generationID = nil
-        case "/entries", "/entry":
-            guard let source = ebookPackageSourceURL(requestURL: url, mainDocumentURL: request.mainDocumentURL,
-                header: request.value(forHTTPHeaderField: "X-Ebook-Source-URL")) else {
-                throw CustomSchemeHandlerError.fileNotFound
+        case "/processed-section", "/entries", "/entry":
+            if url.path == "/processed-section" {
+                // A header alone cannot carry the session into relative asset requests.
+                guard let section = ebookDirectSectionRequest(from: url),
+                      section.packageSessionID == suppliedID else {
+                    throw CustomSchemeHandlerError.fileNotFound
+                }
             }
+            // Unbound readers identify the physical book, even if a caller
+            // supplies chapter decorations. Bound readers own an exact snapshot.
+            let source = suppliedID == nil
+                ? validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
+                : ebookPackageSourceURL(requestURL: url, mainDocumentURL: request.mainDocumentURL,
+                    header: request.value(forHTTPHeaderField: "X-Ebook-Source-URL"))
+            guard let source else { throw CustomSchemeHandlerError.fileNotFound }
             sourceURL = source; sessionID = suppliedID; generationID = nil
         default:
             guard url.path.hasPrefix("/entry-source/") || url.path.hasPrefix("/entry-session/") else { return nil }
@@ -1374,10 +1334,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 throw CustomSchemeHandlerError.fileNotFound
             }
         }
-        // Bound sessions authorize their immutable snapshot even after the
-        // physical path disappears. Legacy requests retain file-manager and
-        // main-document authorization before any asynchronous source lookup.
-        if sessionID == nil {
+        // Legacy path tokens also have to agree with the active book. Query
+        // routes already captured that canonical URL above.
+        if sessionID == nil, generationID != nil {
             guard validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
                     == sourceURL else { throw CustomSchemeHandlerError.fileNotFound }
         }

@@ -103,6 +103,41 @@ final class EbookServingHandlerTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyCaptureCanonicalizesChapterDecorationsButRejectsAmbiguousSources() throws {
+        let handler = EbookURLSchemeHandler()
+        handler.readerFileManager = ReaderFileManager()
+        let webView = WKWebView()
+        for route in ["entries", "entry", "processed-section"] {
+            var decorated = request(route: route, session: nil)
+            decorated.setValue(sourceURL.absoluteString + "?subpath=OPS/book.opf#start",
+                               forHTTPHeaderField: "X-Ebook-Source-URL")
+            let admitted = ServingSchemeTask(decorated)
+            handler.webView(webView, start: admitted)
+            // Capture is synchronous. Stop before the detached filesystem read.
+            XCTAssertTrue(admitted.failures.isEmpty, route)
+            handler.webView(webView, stop: admitted)
+
+            var rejected = [URLRequest]()
+            for value in [nil, "", sourceURL.absoluteString] as [String?] {
+                var duplicate = decorated
+                var components = try XCTUnwrap(URLComponents(url: XCTUnwrap(decorated.url), resolvingAgainstBaseURL: false))
+                components.queryItems?.append(.init(name: "sourceURL", value: value))
+                duplicate.url = components.url
+                rejected.append(duplicate)
+            }
+            var missingOwner = decorated
+            missingOwner.mainDocumentURL = nil
+            rejected.append(missingOwner)
+            for invalid in rejected {
+                let task = ServingSchemeTask(invalid)
+                handler.webView(webView, start: task)
+                XCTAssertEqual(task.failures.count, 1, route)
+                XCTAssertTrue(task.responses.isEmpty)
+            }
+        }
+    }
+
+    @MainActor
     func testNewTopLevelNavigationRejectsOldLegacyResourcesBeforeDetachedReadsRun() throws {
         let handler = EbookURLSchemeHandler()
         handler.readerFileManager = ReaderFileManager()
