@@ -78,6 +78,20 @@ function evaluateViewerDeclarations(context, ...boundaries) {
     }
 }
 
+test('viewer blank taps and page movement carry the sending frame clock', () => {
+    const packets = []
+    const window = { webkit: { messageHandlers: {
+        touchstartCallbackHandler: { postMessage: packet => packets.push(packet) },
+    } } }
+    const context = vm.createContext({ window, readerDocumentStartedAtMs: view => view === window ? 1717 : 88 })
+    evaluateViewerDeclarations(context, ['const postViewerTouch =', 'const resolveFoliatePaginator ='])
+    vm.runInContext(`postViewerTouch({ source: 'chapter.blank', documentStartedAtMs: 88, wasAlreadySelected: false })
+        requestLookupCloseForPageMotion('renderer.goTo')`, context)
+    assert.deepEqual(packets.map(packet => packet.documentStartedAtMs), [1717, 1717])
+    assert.equal(packets[0].source, 'chapter.blank')
+    assert.equal(packets[1].lookupCloseReason, 'renderer.goTo')
+})
+
 test('native bootstrap text is single-use and stays bound to the active package', async () => {
     const reads = []
     const context = vm.createContext({
@@ -1847,6 +1861,30 @@ test('reversing a chapter load resamples the retained page after withdrawing its
     assert.equal(f.packets.at(-1).isRead, false)
     await f.reader.markVisiblePageAsRead()
     assert.deepEqual(Array.from(f.requests[0].message.stableSegmentIDs), ['fresh-segment'])
+})
+
+test('opening paint retries the current settled document only, without bypassing the visible content probe', () => {
+    for (const change of ['none', 'cleared', 'reader', 'document', 'chapter', 'restore', 'navigating', 'unsettled']) {
+        const f = fixture()
+        const frames = [], samples = []
+        f.context.requestAnimationFrame = callback => frames.push(callback)
+        f.context.rendererNavigationInFlight = rendererNavigationInFlight
+        f.context.requestLookupCloseForPageMotion = () => {}
+        f.reader.initialDisplaySettled = change !== 'unsettled'
+        f.reader.loadingPaintPending = true
+        f.reader.clearLoadingForRelocatedVisibleContent = async reason => samples.push(reason)
+        f.reader.setLoadingIndicator = () => {}
+        f.reader.reconcileOpeningPaint()
+        assert.deepEqual(samples, [])
+        if (change === 'cleared') f.reader.loadingPaintPending = false
+        if (change === 'reader') f.context.reader = {}
+        if (change === 'document') f.reader.view.renderer.getContents = () => [{ doc: {} }]
+        if (change === 'chapter') f.reader.testGoTo({ willLoadNewIndex: true, index: 1 })
+        if (change === 'restore') f.context.lastPositionRestoreCoordinator.current = { context: { reader: f.reader } }
+        if (change === 'navigating') f.reader.view.renderer.navigationInFlight = true
+        frames.splice(0).forEach(run => run())
+        assert.deepEqual(samples, change === 'none' ? ['readerOpenResolved'] : [], change)
+    }
 })
 
 test('a failed chapter load releases its own cover without clearing a same-index successor', () => {

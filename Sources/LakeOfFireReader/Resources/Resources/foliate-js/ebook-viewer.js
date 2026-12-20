@@ -1604,9 +1604,18 @@ const recordPageTurnNavigationIntent = (direction, _source, _details = {}) => {
     }
 };
 
+// These messages are sent by the viewer frame, even when the contact
+// originated inside a chapter. Native admission proves the sender's clock.
+const postViewerTouch = payload => {
+    window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
+        ...payload,
+        documentStartedAtMs: readerDocumentStartedAtMs(window),
+    });
+};
+
 const requestLookupCloseForPageMotion = (reason, _details = {}) => {
     try {
-        window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
+        postViewerTouch({
             touchedEntryWithElementId: null,
             wasAlreadySelected: false,
             lookupCloseReason: reason,
@@ -6106,6 +6115,27 @@ class Reader {
             timerPending: this.loadingVisualTimer != null,
         });
     }
+    reconcileOpeningPaint() {
+        if (this.#closed || globalThis.reader !== this || !this.loadingPaintPending
+            || !this.initialDisplaySettled) return;
+        const renderer = this.view?.renderer;
+        const lifecycle = this.#lifecycleGeneration;
+        const display = this.#didDisplaySequence;
+        const doc = getPrimaryRendererContent(renderer)?.doc;
+        if (!doc) return;
+        // Geometry can settle after didDisplay sampled an empty chapter. The
+        // ready message isn't proof of paint. Re-sample the committed document
+        // after layout and keep the normal image and paint guards on release.
+        requestAnimationFrame(() => {
+            if (!this.#isRendererLifecycleCurrent(lifecycle, renderer) || globalThis.reader !== this
+                || display !== this.#didDisplaySequence || !this.loadingPaintPending
+                || doc !== getPrimaryRendererContent(renderer)?.doc
+                || rendererNavigationInFlight(renderer) || globalThis.__manabiRestoreInProgress
+                || lastPositionRestoreCoordinator.current?.context?.reader === this) return;
+            void this.clearLoadingForRelocatedVisibleContent('readerOpenResolved')
+                .catch(error => console.error(error));
+        });
+    }
     finishRestoreLoading(settleResult, reason) {
         if (settleResult?.reason === 'visible-image-pending') return;
         finishInitialRestoreRenderReadyGateWithTerminalResult(reason);
@@ -10162,7 +10192,7 @@ class Reader {
                     }
                     : null;
             }
-            window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
+            postViewerTouch({
                 touchedEntryWithElementId: null,
                 wasAlreadySelected: false,
                 touchstartAtMs,
@@ -12057,7 +12087,7 @@ class Reader {
                     } else {
                         globalThis.__manabiPendingContentDocumentBlankNavigationEcho = null;
                     }
-                    window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
+                    postViewerTouch({
                         touchedEntryWithElementId: null,
                         wasAlreadySelected: false,
                         touchstartAtMs,
@@ -13495,8 +13525,10 @@ window.loadEBook = ({
                         bookDir: globalThis.reader?.bookDir || null,
                         isRTL: !!globalThis.reader?.isRTL,
                     }) ?? null;
+                    reader.reconcileOpeningPaint();
                     window.webkit.messageHandlers.ebookViewerLoaded.postMessage({
                         topWindowURL: window.top.location.href,
+                        isLoading: document.body?.classList?.contains('loading') === true,
                         probe,
                         initialRestoreResult,
                         initialRestoreHandled: initialRestoreResult?.restoreSatisfied ?? false,
