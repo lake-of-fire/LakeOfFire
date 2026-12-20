@@ -74,13 +74,9 @@ final class LibraryExportPresentationTests: XCTestCase {
         let retryVisible = await waitUntil {
             accessibilityElement(in: exportWindow.contentView, identifier: "library-opml-retry") != nil
         }
-        if !retryVisible, exportWindow.contentView?.accessibilityChildren()?.isEmpty != false {
-            throw XCTSkip(
-                "The ordered AppKit XCTest host exposes no SwiftUI accessibility descendants; " +
-                "the real Retry press and ShareLink assertions require Mac UI acceptance."
-            )
+        guard retryVisible else {
+            return XCTFail("The mounted library must expose Retry after an OPML write fails.")
         }
-        XCTAssertTrue(retryVisible)
         XCTAssertNil(accessibilityElement(in: exportWindow.contentView, identifier: "library-opml-share"))
         let retry = try XCTUnwrap(accessibilityElement(in: exportWindow.contentView, identifier: "library-opml-retry"))
         XCTAssertTrue(retry.accessibilityPerformPress())
@@ -967,12 +963,15 @@ final class LibraryExportPresentationTests: XCTestCase {
 
     private func window(for manager: LibraryManagerViewModel) -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 800),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
             NavigationStack { LibraryCategoriesView().environmentObject(manager) }
+                // Unit-test hosts have no external accessibility client. Ask
+                // SwiftUI to build the real tree for this window only.
+                .environment(\.accessibilityEnabled, true)
         )
         window.contentView?.layoutSubtreeIfNeeded()
         return window
@@ -1110,22 +1109,20 @@ final class LibraryExportPresentationTests: XCTestCase {
     private func accessibilityElement(in root: NSView?, identifier: String) -> NSAccessibilityProtocol? {
         guard let root else { return nil }
         root.layoutSubtreeIfNeeded()
-        // The NSHostingView itself may be ignored. In that case the window
-        // exposes the SwiftUI elements as its own accessibility children.
-        if let window = root.window,
-           let match = accessibilityElement(in: window as NSAccessibilityProtocol, identifier: identifier) {
-            return match
-        }
-        return accessibilityElement(in: root as NSAccessibilityProtocol, identifier: identifier)
-    }
-
-    private func accessibilityElement(in element: NSAccessibilityProtocol, identifier: String) -> NSAccessibilityProtocol? {
-        if element.accessibilityIdentifier() == identifier { return element }
-        for child in element.accessibilityChildren() ?? [] {
-            if let child = child as? NSAccessibilityProtocol,
-               let match = accessibilityElement(in: child, identifier: identifier) {
-                return match
+        // SwiftUI can elide the hosting view, and List can vend separate
+        // row hosts. Search both trees, without revisiting shared ancestors.
+        var visited = Set<ObjectIdentifier>()
+        var pending: [NSAccessibilityProtocol] = [root]
+        if let window = root.window { pending.append(window) }
+        while let element = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(element as AnyObject)).inserted else { continue }
+            if element.accessibilityIdentifier() == identifier { return element }
+            if let view = element as? NSView {
+                pending.append(contentsOf: view.subviews.map { $0 as NSAccessibilityProtocol })
             }
+            pending.append(contentsOf: (element.accessibilityChildren() ?? []).compactMap {
+                $0 as? NSAccessibilityProtocol
+            })
         }
         return nil
     }
