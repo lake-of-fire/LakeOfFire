@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as CFI from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/epubcfi.js'
+import { Overlayer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/overlayer.js'
 
 function makeNode({ nodeType, localName = '', nodeValue = '', id = '', childNodes = [], ownerDocument = null }) {
     const node = {
@@ -269,4 +270,47 @@ test('a surviving descendant ID can recover a path whose parent no longer exists
     const restored = CFI.toRange(doc, CFI.parse('epubcfi(/2/8/2[chapter]/1:1)'))
     assert.equal(restored.startContainer, text)
     assert.equal(restored.startOffset, 1)
+})
+
+test('epubcfi.toRange handles shifted range CFIs without ! indirection and empty shifted base CFIs', () => {
+    const text = makeNode({ nodeType: 3, nodeValue: 'こんにちは' })
+    const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })
+    const doc = makeDocument([p])
+
+    // Simulate view.js resolveCFI shifting the fake spine step off a range CFI with no `!`.
+    const rangeParts = CFI.parse('epubcfi(/6/4,/2/2/1:1,/2/2/1:4)')
+    assert.equal(CFI.fake.toIndex(rangeParts.parent.shift()), 1)
+    assert.equal(rangeParts.parent.length, 0)
+    const range = CFI.toRange(doc, rangeParts)
+    assert.ok(range)
+    assert.equal(range.startContainer, text)
+    assert.equal(range.startOffset, 1)
+    assert.equal(range.endContainer, text)
+    assert.equal(range.endOffset, 4)
+
+    // Simulate view.js resolveCFI shifting the only step off a base fake CFI.
+    const baseParts = CFI.parse('epubcfi(/6/4)')
+    assert.equal(CFI.fake.toIndex(baseParts.shift()), 1)
+    assert.equal(CFI.toRange(doc, baseParts), null)
+    assert.equal(CFI.toRange(doc, null), null)
+    assert.equal(CFI.toRange(doc, undefined), null)
+})
+
+test('epubcfi.fromElements returns empty array for empty input', () => {
+    assert.deepEqual(CFI.fromElements([]), [])
+})
+
+test('Overlayer.copyImage returns an empty SVG group when rects is empty', () => {
+    const originalDocument = globalThis.document
+    globalThis.document = {
+        createElementNS(ns, tag) {
+            return { ns, tag, attrs: {}, setAttribute(k, v) { this.attrs[k] = v } }
+        },
+    }
+    try {
+        const el = Overlayer.copyImage([], { src: 'image.png' })
+        assert.equal(el.tag, 'g')
+    } finally {
+        globalThis.document = originalDocument
+    }
 })

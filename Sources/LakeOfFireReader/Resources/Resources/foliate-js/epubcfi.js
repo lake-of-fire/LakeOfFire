@@ -2,8 +2,9 @@ const findIndices = (arr, f) => arr
 .map((x, i, a) => f(x, i, a) ? i : null).filter(x => x != null)
 const splitAt = (arr, is) => [-1, ...is, arr.length].reduce(({ xs, a }, b) =>
                                                             ({ xs: xs?.concat([arr.slice(a + 1, b)]) ?? [], a: b }), {}).xs
-const concatArrays = (a, b) =>
-a.slice(0, -1).concat([a[a.length - 1].concat(b[0])]).concat(b.slice(1))
+const concatArrays = (a, b) => !a?.length ? (b ?? [])
+: !b?.length ? a
+: a.slice(0, -1).concat([a[a.length - 1].concat(b[0])]).concat(b.slice(1))
 
 const isNumber = /\d/
 export const isCFI = /^epubcfi\((.*)\)$/
@@ -133,7 +134,7 @@ const toString = parsed => wrap(toInnerString(parsed))
 
 export const collapse = (x, toEnd) => typeof x === 'string'
 ? toString(collapse(parse(x), toEnd))
-: x.parent ? concatArrays(x.parent, x[toEnd ? 'end' : 'start']) : x
+: x?.parent ? concatArrays(x.parent, x[toEnd ? 'end' : 'start']) : x
 
 // create range CFI from two CFIs
 const buildRange = (from, to) => {
@@ -381,7 +382,7 @@ const readerLocationPoints = (root, paths) => {
 export const toRange = (doc, parts) => {
     const root = doc.documentElement
     const parsed = typeof parts === 'string' ? parse(parts) : parts
-    const paths = [collapse(parsed)[0], collapse(parsed, true)[0]]
+    const paths = [collapse(parsed)?.[0], collapse(parsed, true)?.[0]]
     if (!paths.every(path => Array.isArray(path) && path.length)) return null
     const [start, end] = readerLocationPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
     if (!start?.node || !end?.node) return null
@@ -402,6 +403,7 @@ export const toRange = (doc, parts) => {
 
 // faster way of getting CFIs for sorted elements in a single parent
 export const fromElements = elements => {
+    if (!elements?.length) return []
     const results = []
     const { parentNode } = elements[0]
     const parts = nodeToParts(parentNode)

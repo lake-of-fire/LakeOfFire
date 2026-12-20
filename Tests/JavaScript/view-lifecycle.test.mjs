@@ -1145,3 +1145,22 @@ test('an accepted fraction navigation cannot publish history after its owner ret
     assert.equal(await view.history.back(), true)
     assert.equal(view.history.canGoBack, false)
 })
+
+test('View.getNavigationProgressOf returns null instead of undefined when target cannot be resolved', async () => {
+    globalThis.__viewRendererFactory = () => new FakeRenderer()
+    const view = new View()
+    const book = makeBook()
+    book.sections = []
+    book.resolveHref = () => null
+    try {
+        await view.open(book)
+        const unresolved = await view.getNavigationProgressOf('missing.xhtml')
+        assert.strictEqual(unresolved, null)
+
+        book.resolveHref = () => ({ index: 99 })
+        const missingSection = await view.getNavigationProgressOf('out-of-range.xhtml')
+        assert.strictEqual(missingSection, null)
+    } finally {
+        view.close()
+    }
+})

@@ -770,6 +770,8 @@ class View {
     async load(src, afterLoad, beforeRender) {
         if (typeof src !== 'string') throw new Error(`${src} is not string`)
         this.prepareForReuse()
+        const generation = this.#expandGeneration
+        const isCurrent = () => this.#expandGeneration === generation
         const loadStartedAt = manabiPerfNow();
         const logReaderLoad = manabiShouldLogPaginatorReaderLoad(this.#isCacheWarmer);
         const basePayload = {
@@ -802,7 +804,6 @@ class View {
             } else {
                 const onLoad = async () => {
                     this.#iframe.removeEventListener('error', onError)
-                    this.#loadCleanup = null
                     try {
                         const eventPayload = {
                             ...basePayload,
@@ -824,6 +825,7 @@ class View {
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.iframeLoad', eventPayload);
                         }
+                        if (!isCurrent()) return resolve(false)
                         const doc = this.document
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.view.nativeProcessing', {
                             ...basePayload,
@@ -853,6 +855,7 @@ class View {
 
                         const externalSidecarStartedAt = manabiPerfNow();
                         const externalSidecar = await doc?.defaultView?.manabi_waitForExternalSegmentSidecar?.();
+                        if (!isCurrent()) return resolve(false)
                         const externalSidecarState = doc?.defaultView?.manabi_externalSegmentSidecarState ?? null;
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.view.externalSidecar', externalSidecarStartedAt, {
                             ...basePayload,
@@ -884,6 +887,7 @@ class View {
                             });
                         }
 
+                        if (!isCurrent()) return resolve(false)
                         let direction = await manabiRunPaginatorBoundary(
                             'paginator.view.direction.document',
                             {
@@ -933,6 +937,7 @@ class View {
                                 bodyClass: doc?.body?.className ?? null,
                             });
                         }
+                        if (!isCurrent()) return resolve(false)
                         manabiRememberObservedWritingDirection(doc, {
                             ...direction,
                             source: directionSource,
@@ -998,6 +1003,7 @@ class View {
                             }, 0);
                         }
 
+                        if (!isCurrent()) return resolve(false)
                         this.#contentRange.selectNodeContents(doc.body)
 
                         const layout = await manabiRunPaginatorBoundary(
@@ -1027,6 +1033,7 @@ class View {
                                 rtl: this.#rtl,
                             });
                         }
+                        if (!isCurrent()) return resolve(false)
                         await manabiRunPaginatorBoundary(
                             'paginator.view.render',
                             {
@@ -1062,9 +1069,11 @@ class View {
                             });
                         }
 
+                        if (!isCurrent()) return resolve(false)
                         this.#resizeObserver.observe(doc.body)
                         if (doc.fonts?.ready && doc.fonts.status !== 'loaded') {
                             doc.fonts.ready.then(() => {
+                                if (!isCurrent()) return
                                 void manabiRunPaginatorBoundary(
                                     'paginator.view.fontsReadyExpand',
                                     { ...basePayload, href: doc?.location?.href ?? null },
@@ -1111,6 +1120,8 @@ class View {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.load.error', errorPayload);
                         }
                         reject(error)
+                    } finally {
+                        if (isCurrent()) this.#loadCleanup = null
                     }
                 }
                 const onError = error => {
@@ -1130,6 +1141,7 @@ class View {
                 this.#loadCleanup = () => {
                     this.#iframe.removeEventListener('load', onLoad)
                     this.#iframe.removeEventListener('error', onError)
+                    resolve(false)
                 }
                 this.#iframe.addEventListener('load', onLoad, { once: true })
                 this.#iframe.addEventListener('error', onError, { once: true })
@@ -1191,7 +1203,7 @@ class View {
             vertical: !!this.#vertical,
             rtl: !!this.#rtl,
         }
-        if (this.#lastRenderSignature === renderSignature) {
+        if (!this.#renderInFlightPromise && this.#lastRenderSignature === renderSignature) {
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.view.render.skipSameSignature', renderPayload)
             if (logReaderLoad) {
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.render.skipSameSignature', {
@@ -1230,7 +1242,11 @@ class View {
         this.#renderInFlightPromise = renderWork
         try {
             await renderWork
-            this.#lastRenderSignature = renderSignature
+            if (this.#renderInFlightPromise === renderWork) this.#lastRenderSignature = renderSignature
+        } catch (error) {
+            // Columnization may already have modified the document before failing.
+            if (this.#renderInFlightPromise === renderWork) this.#lastRenderSignature = null
+            throw error
         } finally {
             if (this.#renderInFlightPromise === renderWork) {
                 this.#renderInFlightPromise = null
@@ -2342,12 +2358,10 @@ export class Paginator extends HTMLElement {
                 if (this.#destroyed || this.bookEndcap?.visible || !this.scrolled
                     || this.#index !== index || this.#view?.document !== doc) return
                 const progress = this.#scrolledRelocationProgress(metrics)
-                const destination = this.#publishedScrollDestination
                 // WebKit can echo a programmatic scroll after navigation has
                 // already published the destination. A second, range-less
                 // relocation would retire the pending chapter admission.
-                if (destination && destination.document === this.#view?.document
-                    && destination.index === index && destination.fraction === progress.fraction) return
+                if (this.#isPublishedScrollDestination(progress)) return
                 this.#publishedScrollDestination = null
                 // Just enough detail for the slider.
                 this.dispatchEvent(new CustomEvent('relocate', {
@@ -2366,7 +2380,13 @@ export class Paginator extends HTMLElement {
                 if (this.#justAnchored) {
                     this.#justAnchored = false
                 } else {
-                    await this.#afterScroll('scroll')
+                    const doc = this.#view.document
+                    const index = this.#index
+                    const metrics = await this.pageMetrics()
+                    if (this.#destroyed || this.bookEndcap?.visible || !this.scrolled
+                        || this.#index !== index || this.#view?.document !== doc
+                        || this.#isPublishedScrollDestination(this.#scrolledRelocationProgress(metrics))) return
+                    await this.#afterScroll('scroll', metrics)
                 }
             }
         }, 450)
@@ -2528,6 +2548,11 @@ export class Paginator extends HTMLElement {
             zIndex: '',
         })
         this.#view = view
+        this.#rememberRenderedLayout(view.layout)
+    }
+    #rememberRenderedLayout(layout) {
+        this.#lastTypographyRenderSignature = layout?.typographySignature ?? null
+        this.#lastRenderContainerSize = layout?.containerSize ?? null
     }
     #rememberViewDocument(view, detail) {
         if (!view || !detail?.doc) return
@@ -3518,6 +3543,10 @@ export class Paginator extends HTMLElement {
         //        console.log("trackSentinelVisibilities...")
         await new Promise(r => requestAnimationFrame(r));
 
+        const body = this.#view?.document?.body
+        const initialElements = body?.getElementsByTagName('reader-sentinel')
+        if (!initialElements?.length) return []
+
         let sentinelVisibilityObserver
 
         return new Promise(resolve => {
@@ -3532,7 +3561,8 @@ export class Paginator extends HTMLElement {
 
                 sentinelVisibilityObserver.disconnect()
 
-                const elements = Array.from(this.#view.document.body.getElementsByTagName('reader-sentinel'))
+                if (this.#view?.document?.body !== body) return resolve([])
+                const elements = Array.from(body.getElementsByTagName('reader-sentinel'))
                 let visibleIDSet = new Set(visibleSentinelIDs)
                 let visibleSource = 'observer'
                 if (visibleIDSet.size === 0) {
@@ -3571,9 +3601,8 @@ export class Paginator extends HTMLElement {
                 threshold: [0],
             });
 
-            const elements = this.#view.document.body.getElementsByTagName('reader-sentinel')
-            for (let i = 0; i < elements.length; i++) {
-                sentinelVisibilityObserver.observe(elements[i])
+            for (let i = 0; i < initialElements.length; i++) {
+                sentinelVisibilityObserver.observe(initialElements[i])
             }
         })
     }
@@ -3709,8 +3738,13 @@ export class Paginator extends HTMLElement {
             this.#view.cachedViewSize = this.#view.cachedSizes = null
             this.#sizesPromise = this.#viewSizePromise = null
             this.#invalidateVisibleRangeCache()
+            const view = this.#view
             const layout = await this.#beforeRender(direction)
-            if (this.#isLifecycleCurrent(lifecycle)) await this.#view.render(layout)
+            if (this.#view !== view || !this.#isLifecycleCurrent(lifecycle)) return
+            await view.render(layout)
+            if (this.#view === view && this.#isLifecycleCurrent(lifecycle)) {
+                this.#rememberRenderedLayout(layout)
+            }
         } finally {
             this.#locked = false
         }
@@ -3726,7 +3760,7 @@ export class Paginator extends HTMLElement {
         const { width, height } = await this.sizes();
         const signature = this.#typographyRenderSignature({ width, height });
         const previousSignature = this.#lastTypographyRenderSignature;
-        if (signature === previousSignature) {
+        if (!this.#renderInFlightPromise && signature === previousSignature) {
             return { rendered: false, reason: 'unchanged', signature };
         }
         this.#cachedSizes = null;
@@ -3783,7 +3817,7 @@ export class Paginator extends HTMLElement {
             vertical,
             cacheWarmer: this.#isCacheWarmer,
         }, 0)
-        this.#lastRenderContainerSize = { width, height }
+        const containerSize = { width, height }
         const size = vertical ? height : width
         const renderView = view ?? this.#view
         const doc = renderDocument ?? renderView?.document ?? null
@@ -3797,7 +3831,7 @@ export class Paginator extends HTMLElement {
             vertical,
             cacheWarmer: this.#isCacheWarmer,
         }, 0)
-        this.#lastTypographyRenderSignature = this.#typographyRenderSignature({
+        const typographySignature = this.#typographyRenderSignature({
             width,
             height,
             flow,
@@ -3891,7 +3925,8 @@ export class Paginator extends HTMLElement {
                 bottomMargin,
                 gap,
                 columnWidth,
-                typographySignature: this.#lastTypographyRenderSignature,
+                typographySignature,
+                containerSize,
             }
         }
 
@@ -3950,7 +3985,8 @@ export class Paginator extends HTMLElement {
             gap,
             columnWidth,
             divisor,
-            typographySignature: this.#lastTypographyRenderSignature,
+            typographySignature,
+            containerSize,
         }
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.beforeRender.total', beforeRenderStartedAt, {
             width,
@@ -3981,7 +4017,7 @@ export class Paginator extends HTMLElement {
             lineHeight: typographyMetrics.lineHeight,
             inlineCharacterAdvance: typographyMetrics.inlineCharacterAdvance,
         })
-        if (this.#lastTypographyRenderSignature === signature && view.layout) {
+        if (!this.#renderInFlightPromise && this.#lastTypographyRenderSignature === signature && view.layout) {
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.render.skipSameSignature', {
                 index: this.#index,
                 signature,
@@ -4002,21 +4038,40 @@ export class Paginator extends HTMLElement {
         //        this.#hasResizeObserverTriggered = false
         //        this.#resizeObserver.observe(this.#container);
 
+        // Finish the current DOM write before starting another layout. Only
+        // the latest queued request may update the active chapter.
+        const previousRender = this.#renderInFlightPromise
         const renderWork = (async () => {
+            if (previousRender) {
+                try { await previousRender } catch { /* The caller of that render owns its failure. */ }
+                if (this.#renderInFlightPromise !== renderWork || this.#view !== view
+                    || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            }
             const layout = await this.#beforeRender({
                 vertical: this.#vertical,
                 verticalRTL: this.#verticalRTL,
                 rtl: this.#rtl,
             })
             if (this.#view !== view || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            if (this.#renderInFlightPromise !== renderWork) return
             await view.render(layout)
+            if (this.#renderInFlightPromise === renderWork && this.#view === view
+                && this.#isLifecycleCurrent(lifecycleGeneration)) {
+                this.#rememberRenderedLayout(layout)
+            }
         })()
         this.#renderInFlightTypographySignature = signature
         this.#renderInFlightPromise = renderWork
         try {
             await renderWork
+        } catch (error) {
+            if (this.#renderInFlightPromise === renderWork && this.#view === view
+                && this.#isLifecycleCurrent(lifecycleGeneration)) {
+                this.#lastTypographyRenderSignature = null
+            }
+            throw error
         } finally {
-            if (this.#renderInFlightTypographySignature === signature) {
+            if (this.#renderInFlightPromise === renderWork) {
                 this.#renderInFlightTypographySignature = null
                 this.#renderInFlightPromise = null
             }
@@ -4035,19 +4090,20 @@ export class Paginator extends HTMLElement {
             height: Math.round(this.#container?.clientHeight || 0),
         }
         const previousSize = this.#lastRenderContainerSize
-        const changed =
-            !!previousSize &&
-            currentSize.width > 0 &&
-            currentSize.height > 0 &&
-            (currentSize.width !== previousSize.width || currentSize.height !== previousSize.height)
-        if (!changed) {
-            return { rendered: false, reason: 'unchanged', previousSize, currentSize }
-        }
         const currentSignature = this.#typographyRenderSignature({
             width: currentSize.width,
             height: currentSize.height,
         })
-        if (this.#lastTypographyRenderSignature === currentSignature && this.#view.layout) {
+        const changed = previousSize && currentSize.width > 0 && currentSize.height > 0 && (
+            currentSize.width !== previousSize.width || currentSize.height !== previousSize.height
+            || (this.#renderInFlightPromise && this.#renderInFlightTypographySignature !== currentSignature)
+            || !this.#lastTypographyRenderSignature
+        )
+        if (!changed) {
+            return { rendered: false, reason: 'unchanged', previousSize, currentSize }
+        }
+        if (!this.#renderInFlightPromise
+            && this.#lastTypographyRenderSignature === currentSignature && this.#view.layout) {
             this.#lastRenderContainerSize = currentSize
             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark('paginator.renderIfContainerSizeChanged.skipSameSignature', {
                 reason,
@@ -5162,6 +5218,11 @@ export class Paginator extends HTMLElement {
             && Number.isFinite(start)
             && Number.isFinite(expandedContentSize) && expandedContentSize > 0
     }
+    #isPublishedScrollDestination(progress) {
+        const destination = this.#publishedScrollDestination
+        return destination && destination.document === this.#view?.document
+            && destination.index === this.#index && destination.fraction === progress.fraction
+    }
     #scrolledRelocationProgress(metrics) {
         const fraction = metrics.start / metrics.viewSize
         return this.#hasRelocationGeometry(metrics) && Number.isFinite(fraction)
@@ -5173,6 +5234,7 @@ export class Paginator extends HTMLElement {
         if (this.#isCacheWarmer) {
             return;
         }
+        const scrollDocument = reason === 'scroll' ? this.#view?.document : null
         const shouldProbePageTurnVisibleSentinels =
             reason === 'page'
             && manabiDocumentIsProcessedEbook(this.#view?.document)
@@ -5190,6 +5252,8 @@ export class Paginator extends HTMLElement {
                 ? this.#rangeForVisibleSentinelIDs(pageTurnVisibleSentinelIDs)
                 : await this.#getVisibleRange())
         requireCurrent?.()
+        if (scrollDocument && (this.#destroyed || this.#view?.document !== scrollDocument
+            || this.#isPublishedScrollDestination(this.#scrolledRelocationProgress(knownMetrics)))) return
         const visibleRangeRect = range?.getBoundingClientRect?.() ?? null
         const visibleRangeDiagnostics = {
             visibleRangeSource: canUseMetricsOnlyRelocate ? 'metrics-only' : (range ? (hasPageTurnVisibleSentinelRange ? 'page-sentinel-geometry-range' : 'range') : 'none'),
