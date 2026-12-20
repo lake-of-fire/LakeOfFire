@@ -2380,3 +2380,57 @@ test('a relocation without a replacement stage retires only the obsolete reveal'
     assert.equal(refreshCalls.at(-1).options.cancelTransitionStage, true)
     assert.equal(refreshCalls.at(-1).options.suppressTransition, false)
 })
+
+test('same-page suppression restores transition flag when superseded without an active stage on the same doc', async () => {
+    const { reader, doc, context, refreshCalls } = loadSamePageChainedCommit()
+    reader.navHUD.hideNavigationDueToScroll = false
+    // Pre-existing stage on doc will be cleared by the !staged branch (which sets suppressTransition: true).
+    reader.stageNativeSlideHighlights(doc, true, false)
+    const foreignDoc = { body: {}, defaultView: doc.defaultView }
+    let superseded = false
+    context.requestAnimationFrame = callback => {
+        if (!superseded) {
+            superseded = true
+            // Another document stages highlights while `doc` remains the primary document.
+            reader.stageNativeSlideHighlights(foreignDoc, false, true)
+        }
+        callback()
+    }
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: false,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.committed, false)
+    assert.equal(result.moved, false)
+    assert.equal(result.reason, 'paintSuperseded')
+    assert.equal(refreshCalls.at(-1)?.options?.source, 'native-slide-same-page.restore-flag')
+    assert.equal(refreshCalls.at(-1)?.options?.suppressTransition, false)
+})
+
+test('same-page suppression preserves a newer stage installed on the same doc during the paint wait', async () => {
+    const { reader, doc, context, refreshCalls } = loadSamePageChainedCommit()
+    reader.navHUD.hideNavigationDueToScroll = false
+    reader.stageNativeSlideHighlights(doc, true, false)
+    let replacement
+    context.requestAnimationFrame = callback => {
+        if (!replacement) {
+            reader.stageNativeSlideHighlights(doc, false, true)
+            replacement = reader.pendingSlideHighlightID
+        }
+        callback()
+    }
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: false,
+    })
+    assert.ok(replacement)
+    assert.equal(result.ok, true)
+    assert.equal(result.committed, false)
+    assert.equal(result.moved, false)
+    assert.equal(result.reason, 'paintSuperseded')
+    assert.equal(reader.pendingSlideHighlightID, replacement)
+    assert.equal(
+        refreshCalls.some(call => call.options?.source === 'native-slide-same-page.restore-flag'),
+        false,
+        'must not clear suppressTransition when a newer stage owns the same document'
+    )
+})

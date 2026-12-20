@@ -11376,15 +11376,18 @@ class Reader {
         // owns the page if it arrived while these frames were being drawn.
         const pending = this.#pendingSlideHighlights;
         await this.#waitForAnimationFrames(2);
-        if (this.#closed || pending !== this.#pendingSlideHighlights) return 'superseded';
+        if (this.#closed) return 'superseded';
         const sameDocument = renderer === this.view?.renderer && doc === getPrimaryRendererContent(renderer)?.doc;
         const liveHidden = this.#liveNavigationHiddenState();
-        if (sameDocument && typeof previousTransitionSuppressed === 'boolean') {
+        if (sameDocument
+            && typeof previousTransitionSuppressed === 'boolean'
+            && this.#pendingSlideHighlights?.doc !== doc) {
             doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
                 source: 'native-slide-same-page.restore-flag',
                 suppressTransition: previousTransitionSuppressed,
             });
         }
+        if (pending !== this.#pendingSlideHighlights) return 'superseded';
         if (!sameDocument || sequence !== this.#relocateSequence || toHidden !== liveHidden) {
             if (pending) this.clearPendingSlideHighlights(doc, liveHidden, { suppressTransition: false });
             return 'superseded';
