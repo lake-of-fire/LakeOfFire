@@ -10656,7 +10656,10 @@ class Reader {
     }
     cleanupPendingPeekTransitionSuppression({ discardDeferredPageProgress = false } = {}) {
         if (discardDeferredPageProgress) {
+            // The failed turn skipped scroll restoration. Its temporary
+            // viewport cannot supply live controls or reading progress.
             this.#deferredPageProgress = null;
+            this.#deferredPageTrackingSync = false;
         }
         const renderer = this.view?.renderer ?? null;
         if (renderer?.snapshotPeekActive === true) return;
@@ -14912,9 +14915,12 @@ class Reader {
         this.#deferredPageProgress = null;
         const relocateSequence = ++this.#relocateSequence;
         const lifecycleGeneration = this.#lifecycleGeneration;
-        const isCurrentRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)
+        // A peek can start at any await after relocation withdraws the
+        // old control. Leave sampling to peek completion if it interrupts
+        // this relocation, but never enqueue work for a superseded one.
+        const canContinueRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)
             && relocateSequence === this.#relocateSequence
-            && this.view?.renderer?.snapshotPeekActive !== true;
+            && !this.#deferPageTrackingDuringPeek();
         const {
             fraction,
             location,
@@ -15135,7 +15141,7 @@ class Reader {
         let relocatedDocument = null;
         try {
         await this.navHUD?.handleRelocate(detail);
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         const relocatedContent = getPrimaryRendererContent(this.view?.renderer);
         relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
         if (isDocumentLike(relocatedDocument)) {
@@ -15379,7 +15385,7 @@ class Reader {
             }
         }
         await this.clearLoadingForRelocatedVisibleContent?.(reason ?? 'relocate', relocatedVisibleSegmentsResult);
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         const primaryLabelDiagnostics = this.navHUD?.lastPrimaryLabelDiagnostics ?? null;
         const effectiveFractionDiagnostics = getAuthoritativeReaderFractionDiagnostics({
             navHUD: this.navHUD,
@@ -15415,7 +15421,7 @@ class Reader {
         const section = typeof sectionIndex === 'number'
             ? (this.view?.book?.sections?.[sectionIndex] ?? null)
             : null;
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         let livePageMetrics = null;
         try {
             livePageMetrics = typeof this.view?.renderer?.pageMetrics === 'function'
@@ -15424,7 +15430,7 @@ class Reader {
         } catch (_error) {
             livePageMetrics = null;
         }
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         const liveTextPageTotal = typeof livePageMetrics?.pages === 'number'
             ? Math.max(1, Math.round(livePageMetrics.pages) - 2)
             : null;
@@ -15479,7 +15485,7 @@ class Reader {
             rendererTotal,
             reason,
         });
-        if (didUpdateSubscriptionPreviewPage && isCurrentRelocate()) {
+        if (didUpdateSubscriptionPreviewPage && canContinueRelocate()) {
             void Promise.resolve(
                 globalThis.manabiRefreshVisibleTrackingStatuses?.('subscription-preview-page-changed')
             ).catch(() => {});
@@ -15609,7 +15615,7 @@ class Reader {
         }
 
         await this.updateNavButtons({ relocateSequence });
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
 
         if (Number.isFinite(effectiveFraction)) {
             this.lastPercentValue = Math.round(effectiveFraction * 100);

@@ -1821,10 +1821,12 @@ test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument
     assert.equal(progressPosts[0].ebookLocationObservationOnly, true)
 })
 
-test('onRelocate stops before pageMetrics if snapshotPeekActive begins during handleRelocate await', async () => {
+test('a peek interrupting relocation defers the live page control until the snapshot is restored', async () => {
     const f = fixture()
     let pageMetricsCalls = 0
     let handleRelocateCalled = false
+    f.seedPage('outgoing-page')
+    f.reader.visiblePageSegmentResult = () => ({ visibleSegments: [] })
     f.context.safeRound = value => value
     f.context.requestLookupCloseForPageMotion = () => {}
     f.context.requestClearSelectionForPageMotion = () => {}
@@ -1864,6 +1866,19 @@ test('onRelocate stops before pageMetrics if snapshotPeekActive begins during ha
     })
     assert.equal(handleRelocateCalled, true)
     assert.equal(pageMetricsCalls, 0)
+    assert.equal(f.packets.at(-1).available, false)
+
+    // No later nav-button update or chapter publication is guaranteed.
+    // Ending the peek must sample the restored page without another swipe.
+    const frames = []
+    f.context.requestAnimationFrame = callback => frames.push(callback)
+    f.installPage('returned-page', true)
+    f.reader.view.renderer.snapshotPeekActive = false
+    f.reader.cleanupPendingPeekTransitionSuppression()
+    for (let frame = 0; frame < 2; frame++) frames.shift()?.()
+    assert.equal(f.packets.at(-1).available, true)
+    assert.equal(f.packets.at(-1).isRead, true)
+    assert.equal(f.reader.pageTrackingStates[0].payload.segments[0].sentenceIdentifier, 'returned-page')
 })
 
 test('runNativeSlideCommitWithTelemetry discards deferred page progress when finalized peek commit does not move', async () => {
@@ -1908,6 +1923,12 @@ test('runNativeSlideCommitWithTelemetry discards deferred page progress when fin
     })
     assert.equal(progressPosts.length, 0)
 
+    const frames = []
+    f.context.requestAnimationFrame = callback => frames.push(callback)
+    f.reader.testInvalidate()
+    f.installPage('temporary-neighbor', true)
+    assert.equal(await f.reader.testRefreshState(), null)
+
     // Commit finalizes peek without restoring scroll, then runCommit reports moved: false.
     const result = await runNativeSlideCommitWithTelemetry(f.reader, f.reader.view.renderer, {
         seq: 1,
@@ -1917,6 +1938,8 @@ test('runNativeSlideCommitWithTelemetry discards deferred page progress when fin
     })
     assert.equal(result.moved, false)
     assert.equal(progressPosts.length, 0, 'deferred page progress must not flush from an unrestored peeked scroll position')
+    for (let frame = 0; frame < 2; frame++) frames.shift()?.()
+    assert.equal(f.packets.at(-1).available, false, 'the temporary neighbor cannot become the live page control')
 })
 
 test('beginSilentSnapshotPeek returns positionChanged (not aborted) when atTarget flips false during post-paint rAF while snapshotPeekActive remains true', async () => {
