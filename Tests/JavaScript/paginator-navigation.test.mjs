@@ -512,8 +512,9 @@ const touchAt = (target, identifier, x) => ({
     target, identifier, screenX: x, screenY: 10, clientX: x, clientY: 10,
 })
 
-const sendTouch = (surface, type, changedTouches, touches = changedTouches) => {
+const sendTouch = (surface, type, changedTouches, touches = changedTouches, time = null) => {
     const event = new Event(type, { cancelable: true })
+    if (time != null) Object.defineProperty(event, 'timeStamp', { value: time })
     Object.defineProperties(event, {
         composedPath: { value: () => [changedTouches[0]?.target, surface].filter(Boolean) },
         changedTouches: { value: changedTouches },
@@ -928,6 +929,47 @@ test('a fresh swipe at the confirmed edge can enter the adjacent chapter once', 
     })
 })
 
+for (const [scenario, dragX, releaseX, releaseTime, expected] of [
+    ['held 22 percent pull', 424, 424, 360, 1],
+    ['return to origin', 80, 600, 140, 1],
+    ['late reverse flick', 40, 160, 140, 1],
+    ['system cancellation', 80, 80, 140, 1],
+    ['held long turn', 80, 80, 360, 2],
+    ['quick flick', 424, 424, 95, 2],
+]) {
+    test('page drag waits for release: ' + scenario, async () => {
+        const previous = globalThis.webkit
+        const messages = []
+        globalThis.webkit = { messageHandlers: { ebookSlideController: { postMessage: v => messages.push(v) } } }
+        document.__swiftUIWebViewNavigationScrollDocument = 'owned'
+        try {
+            await withSwipePages(async (paginator, doc) => {
+                const target = { ownerDocument: doc }
+                const touch = x => [touchAt(target, 1, x)]
+                const moves = []
+                paginator.addEventListener('relocate', e => moves.push(e.detail.pageTurnDirection))
+                sendTouch(doc, 'touchstart', touch(600), undefined, 0)
+                sendTouch(doc, 'touchmove', touch(dragX), undefined, 70)
+                await waitForTurn(paginator)
+                assert.equal((await paginator.pageMetrics()).page, 1)
+                assert.deepEqual(moves, [])
+                sendTouch(doc, scenario === 'system cancellation' ? 'touchcancel' : 'touchend',
+                    touch(releaseX), [], releaseTime)
+                await waitForTurn(paginator)
+                for (let i = 0; i < 3; ++i) await new Promise(resolve => requestAnimationFrame(resolve))
+                assert.equal((await paginator.pageMetrics()).page, expected)
+                assert.deepEqual(moves, expected === 2 ? ['forward'] : [])
+                assert.deepEqual(messages.map(m => m.phase), expected === 2
+                    ? ['begin', 'drag', 'release', 'commit'] : ['begin', 'drag', 'cancel'])
+                assert.ok(messages.every(m => m.scrollDocument === 'owned' && m.id === messages[0].id))
+            })
+        } finally {
+            globalThis.webkit = previous
+            delete document.__swiftUIWebViewNavigationScrollDocument
+        }
+    })
+}
+
 test('nested scrolling owns the entire contact even after reaching the edge', async () => {
     const doc = makeLayoutDocument()
     const box = { ownerDocument: doc, nodeType: 1, scrollLeft: 0, scrollWidth: 400, clientWidth: 200 }
@@ -945,7 +987,9 @@ test('nested scrolling owns the entire contact even after reaching the edge', as
         sendTouch(doc, 'touchend', [touchAt(box, 1, 10)], [])
         assert.equal(turns, 0)
         sendTouch(doc, 'touchstart', [touchAt(box, 2, 100)])
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 2, 40)]), true)
+        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 2, 30)]), true)
+        assert.equal(turns, 0)
+        sendTouch(doc, 'touchend', [touchAt(box, 2, 30)], [])
         assert.equal(turns, 1)
     })
 })
@@ -967,8 +1011,9 @@ test('paginator swipe ignores another touch release and clears the owning chevro
         sendTouch(doc, 'touchend', [foreign], [start])
         assert.equal(chevrons.length, 0)
         assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), true)
+        assert.equal(turns, 0)
+        sendTouch(doc, 'touchend', [touchAt(target, 1, 30)], [])
         assert.equal(turns, 1)
-        sendTouch(doc, 'touchend', [start], [])
         assert.equal(chevrons.at(-1)?.rightOpacity, '')
     })
 })
@@ -1002,6 +1047,8 @@ test('paginator cancels a swipe when another surface gains a contact', async () 
         assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 30)]), false)
         sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 4, 100)])
         assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 4, 30)]), true)
+        assert.equal(turns, 0)
+        sendTouch(paginator, 'touchend', [touchAt(hostTarget, 4, 30)], [])
         assert.equal(turns, 1)
     })
 })

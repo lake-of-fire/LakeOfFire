@@ -100,6 +100,36 @@ function scrollRangeIsNegative(style, horizontal) {
     return negative
 }
 
+// The live paginator alone owns movement. Native presentation can disappear
+// at any time (including Instant and Reduce Motion) without completing a turn.
+let pageTurnPresentationSequence = 0
+function beginPageTurnPresentation(y) {
+    const bridge = globalThis.webkit?.messageHandlers?.ebookSlideController
+    const scrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    if (!bridge || !scrollDocument) return null
+    const id = String(++pageTurnPresentationSequence)
+    const post = (phase, displacement, fingerY) => {
+        if (document.__swiftUIWebViewNavigationScrollDocument !== scrollDocument) return
+        try {
+            bridge.postMessage({ id, scrollDocument, phase, displacement,
+                y: fingerY / (globalThis.innerHeight || 1) })
+        } catch {}
+    }
+    post('begin', 0, y)
+    return post
+}
+
+// Use the final 100 ms of the contact. A pause at release removes the
+// velocity bonus, and a flick back toward the origin can cancel a long pull.
+function recordPageDrag(state, event, touch) {
+    const now = event.timeStamp
+    const samples = state.samples
+    while (samples.length && now - samples[0].time > 100) samples.shift()
+    const first = samples[0]
+    samples.push({ time: now, x: touch.screenX })
+    return first ? (touch.screenX - first.x) / Math.max(8, now - first.time) / state.width : 0
+}
+
 function wheelTargetOwnsScroll(event, doc) {
     const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY)
     const delta = horizontal ? event.deltaX : event.deltaY
@@ -2442,7 +2472,8 @@ export class Paginator extends HTMLElement {
         this.#wheelCooldown = false
         this.#wheelArmed = true
         this.#lastWheelDeltaX = 0
-        this.#touchState = null
+        this.#finishTouch()
+        this.#retireTurnPresentation()
     }
 
     // NOTE: In this foliate-js fork, currently paginator can only open a book once
@@ -4510,6 +4541,11 @@ export class Paginator extends HTMLElement {
             })
         })
     }
+    #turnPresentation = null
+    #retireTurnPresentation() {
+        this.#turnPresentation?.('retire', 0, 0)
+        this.#turnPresentation = null
+    }
     #onTouchStart(e) {
         const touch = e.changedTouches?.[0];
         if (!touch) return;
@@ -4536,6 +4572,10 @@ export class Paginator extends HTMLElement {
             identifier: touch.identifier,
             startX: touch.screenX,
             startY: touch.screenY,
+            initialY: touch.clientY,
+            width: Math.max(1, this.#container.clientWidth),
+            document: this.#displayedView?.document,
+            samples: [{ time: e.timeStamp, x: touch.screenX }],
             adjustingSelection: false,
             showedChevron: false,
             skipEndOpacity: false,
@@ -4565,7 +4605,7 @@ export class Paginator extends HTMLElement {
             }
         }
     }
-    async #onTouchMove(e) {
+    #onTouchMove(e) {
         const state = this.#touchState;
         if (!state || state.surface !== e.currentTarget) return;
         if (e.touches.length !== 1) {
@@ -4574,12 +4614,12 @@ export class Paginator extends HTMLElement {
         }
         const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier);
         if (!touch || state.adjustingSelection || this.scrolled) return;
-        if (state.triggered) { e.preventDefault(); return; }
+        recordPageDrag(state, e, touch)
         const dx = touch.screenX - state.startX;
         const dy = touch.screenY - state.startY;
-        if (!dx && !dy) return;
+        if (!state.triggered && !dx && !dy) return;
         // Leave the entire contact with the chapter, even after direction changes.
-        if (e.defaultPrevented || (state.surface !== this && wheelTargetOwnsScroll({
+        if (e.defaultPrevented || (!state.triggered && state.surface !== this && wheelTargetOwnsScroll({
             deltaX: -dx, deltaY: -dy, composedPath: () => e.composedPath(),
         }, state.surface))) {
             this.#finishTouch();
@@ -4591,16 +4631,14 @@ export class Paginator extends HTMLElement {
         state.showedChevron = true;
         this.#updateSwipeChevron(dx, minSwipe, { input: 'touch' });
 
-        if (!state.triggered && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > minSwipe) {
-            state.triggered = true;
-            const direction = this.#logicalDirectionForSwipeDelta(dx, 'touch')
-            this.#dispatchForegroundPageTurnActivity(direction, {
-                input: 'touch',
-                source: 'paginator.touchmove',
-            });
-
-            await this.#turnFromContact(direction === 'forward' ? 1 : -1)
+        if (!state.triggered && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) >= 4) {
+            state.triggered = true
+            this.#retireTurnPresentation()
+            if (!this.#isCacheWarmer && !this.navigationInFlight && !this.bookEndcap?.visible) {
+                state.presentation = beginPageTurnPresentation(state.initialY)
+            }
         }
+        state.presentation?.('drag', dx / state.width, touch.clientY)
     }
     #projectSwipe(page, step, pages) {
         // Only the adjacent chapter's entry edge is known. Do not project
@@ -4664,39 +4702,78 @@ export class Paginator extends HTMLElement {
             base: null,
         }
         this.#swipeTurn = turn
+        let didMove = false
         try {
             do {
                 const moved = step > 0 ? await this.next(undefined, turn) : await this.prev(undefined, turn)
+                if (moved === true || moved?.endcapNavigation) didMove = true
                 if (this.#swipeTurn !== turn || this.navigationInFlight
                     || this.scrolled || !this.#isLifecycleCurrent(turn.generation)
-                    || turn.document !== this.#view?.document || turn.index !== this.#index) return
+                    || turn.document !== this.#view?.document || turn.index !== this.#index) break
                 if (moved?.reason === 'swipeReversed' && turn.crossing) {
                     // The cancelled display has completed its rollback.
                     turn.requested = turn.crossing.origin
                     turn.crossing = null
-                } else if (moved !== true) return
+                } else if (moved !== true) break
                 if (turn.target === turn.requested) {
                     if (turn.lastProjectedStep) this.#publishSamePageSwipe(turn, turn.lastProjectedStep)
-                    return
+                    break
                 }
                 // Commit just the final destination. A reversal cancels only
                 // the unpainted part of the burst, never the settled turn.
                 turn.base = turn.requested
                 step = Math.sign(turn.target - turn.base)
             } while (step)
+            return didMove
         } finally {
             if (this.#swipeTurn === turn) this.#swipeTurn = null
         }
     }
+    async #presentTurn(presentation, run) {
+        this.#turnPresentation = presentation
+        let moved = false
+        try {
+            moved = await run()
+        } finally {
+            if (presentation && this.#turnPresentation === presentation) {
+                const finish = () => {
+                    if (this.#turnPresentation !== presentation) return
+                    this.#turnPresentation = null
+                    presentation(moved ? 'commit' : 'cancel', 0, 0)
+                }
+                if (moved) requestAnimationFrame(() => requestAnimationFrame(finish))
+                else finish()
+            }
+        }
+    }
     #onTouchEnd(e) {
         const state = this.#touchState;
-        if (!state || state.surface !== e.currentTarget
-            || !Array.from(e.changedTouches).some(touch => touch.identifier === state.identifier)) return;
-        this.#finishTouch();
+        if (!state || state.surface !== e.currentTarget) return
+        const touch = Array.from(e.changedTouches).find(touch => touch.identifier === state.identifier)
+        if (!touch) return
+        if (!state.triggered || e.type !== 'touchend' || e.touches.length || this.scrolled
+            || this.#destroyed || state.document !== this.#displayedView?.document
+            || state.width !== this.#container.clientWidth) return this.#finishTouch()
+
+        const dx = touch.screenX - state.startX
+        const progress = Math.abs(dx) / state.width
+        const speed = Math.sign(dx) * recordPageDrag(state, e, touch)
+        if (Math.abs(dx) <= Math.abs(touch.screenY - state.startY) || speed <= -0.0009
+            || (progress < 0.5 && !(speed >= 0.0009 && progress >= 0.08))) return this.#finishTouch()
+        const direction = this.#logicalDirectionForSwipeDelta(dx, 'touch')
+        const presentation = state.presentation
+        state.presentation = null
+        this.#finishTouch()
+        presentation?.('release', dx / state.width, touch.clientY)
+        this.#dispatchForegroundPageTurnActivity(direction, {
+            input: 'touch', source: 'paginator.touchmove',
+        })
+        return this.#presentTurn(presentation, () => this.#turnFromContact(direction === 'forward' ? 1 : -1))
     }
     #finishTouch() {
         const state = this.#touchState;
         this.#touchState = null;
+        state?.presentation?.('cancel', 0, 0)
         if (!state?.showedChevron || state.skipEndOpacity) return;
         this.dispatchEvent(new CustomEvent('sideNavChevronOpacity', {
             bubbles: true,
@@ -4810,11 +4887,13 @@ export class Paginator extends HTMLElement {
                 input: 'wheel',
                 source: 'paginator.wheel',
             });
-            if (e.deltaX > 0) {
-                await this.prev();
-            } else {
-                await this.next();
-            }
+            this.#retireTurnPresentation()
+            const presentation = !this.#isCacheWarmer && !this.navigationInFlight
+                ? beginPageTurnPresentation(e.clientY ?? 0) : null
+            const sign = (this.bookDir === 'rtl' ? -1 : 1) * Math.sign(e.deltaX)
+            presentation?.('release', sign * 0.08, e.clientY ?? 0)
+            await this.#presentTurn(presentation, async () =>
+                (await (e.deltaX > 0 ? this.prev() : this.next())) === true)
             if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
             this.#updateSwipeChevron(e.deltaX, TRIGGER_THRESHOLD, { input: 'wheel' })
             clearTimeout(this.#wheelCooldownTimer)
@@ -6581,6 +6660,10 @@ export class Paginator extends HTMLElement {
         }
         const owner = this.#beginDirectNavigation(options)
         if (!owner) return rendererNavigationNotOwned('rendererNavigationInFlight')
+        // A live jump, including a jump in the same chapter, supersedes a
+        // gesture that has not yet been released.
+        this.#finishTouch()
+        this.#retireTurnPresentation()
         const cancel = () => this.#cancelDirectNavigation(owner, 'rendererNavigationSuperseded')
         signal?.addEventListener('abort', cancel, { once: true })
         if (signal?.aborted) cancel()
