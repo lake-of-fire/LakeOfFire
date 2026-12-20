@@ -103,6 +103,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     private var latestMarkReadReceiptSequence: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
+    public private(set) var ebookNativeMarkReadRequestAction = "none"
     @Published public private(set) var ebookNativeMarkReadRequestOutcome: String = "none"
     @Published public private(set) var ebookNativeMarkReadRequestErrorCode: String = ""
     public var scriptCaller = WebViewScriptCaller()
@@ -161,6 +162,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         if !ebookNativeMarkReadStateReason.isEmpty {
             ebookNativeMarkReadStateReason = ""
         }
+        ebookNativeMarkReadRequestAction = "none"
         if ebookNativeMarkReadRequestOutcome != "none" {
             ebookNativeMarkReadRequestOutcome = "none"
         }
@@ -309,6 +311,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         canUnmark: Bool = false,
         isBusy: Bool,
         reason: String,
+        requestAction: String = "none",
         requestOutcome: String = "none",
         requestErrorCode: String = "",
         receiptSequence: UInt64? = nil
@@ -320,6 +323,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             guard receiptSequence > latestMarkReadReceiptSequence else { return false }
             latestMarkReadReceiptSequence = receiptSequence
         }
+        ebookNativeMarkReadRequestAction = requestAction
         ebookNativeMarkReadStateVersion &+= 1
         ebookNativeMarkReadStateReason = reason
         ebookNativeMarkReadRequestOutcome = requestOutcome

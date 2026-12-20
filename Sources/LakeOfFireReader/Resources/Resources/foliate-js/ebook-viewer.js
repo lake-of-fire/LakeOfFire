@@ -7631,6 +7631,9 @@ class Reader {
         visibleStableSegmentIDs = null,
     }) {
         const bookReadingRuntime = this.bookReadingRuntime;
+        const requestAction = diagnosticGeneration === null ? 'markAll'
+            : payload?.desiredState === 'unmarked' ? 'unmark' : 'mark';
+        this.lastNativeMarkReadRequestAction = requestAction;
         const validatedPayload = this.#validatedMarkReadPayload(payload);
         if (!validatedPayload) {
             this.lastNativeMarkReadRequestOutcome = 'failed';
@@ -7680,6 +7683,7 @@ class Reader {
         if (diagnosticGeneration !== null && (diagnosticGeneration !== this.#markReadDiagnosticGeneration
             || !this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
             || globalThis.reader !== this)) return completed;
+        this.lastNativeMarkReadRequestAction = requestAction;
         this.lastNativeMarkReadRequestOutcome = outcome.outcomeKnown === false
             ? 'unavailable'
             : outcome.success === true
@@ -7933,6 +7937,7 @@ class Reader {
         advanceOwner.bookEvent = bookEvent;
         advanceOwner.capturesUndoOffer = !unmark;
         if (!unmark) advanceOwner.navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
+        this.lastNativeMarkReadRequestAction = unmark ? 'unmark' : 'mark';
         this.lastNativeMarkReadRequestOutcome = 'pending';
         this.lastNativeMarkReadRequestErrorCode = '';
         const busyOwner = {};
@@ -8032,6 +8037,7 @@ class Reader {
     }
     #rejectNativeMarkRead(errorCode, generation) {
         if (generation !== this.#markReadDiagnosticGeneration || this.#closed || globalThis.reader !== this) return false;
+        this.lastNativeMarkReadRequestAction = 'none';
         this.lastNativeMarkReadRequestOutcome = 'failed';
         this.lastNativeMarkReadRequestErrorCode = errorCode;
         console.debug('# READER ebook-native-mark', 'phase=rejected', `errorCode=${errorCode}`);
@@ -8100,6 +8106,7 @@ class Reader {
                     hasAnyMarkedReadContent: !!state?.hasAnyMarkedReadContent,
                     stateID: state?.id ?? null,
                     reason,
+                    requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
                     requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                     requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
                 });
@@ -8155,6 +8162,7 @@ class Reader {
                 canUnmark: !!nativeMarkReadState?.canUnmark,
                 isBusy: !!nativeMarkReadBusy,
                 hasAnyMarkedReadContent: !!nativeMarkReadState?.hasAnyMarkedReadContent,
+                requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
                 requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                 requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
                 unavailableReason: nativeMarkReadAvailable

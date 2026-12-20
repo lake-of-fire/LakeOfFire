@@ -1769,7 +1769,8 @@ for (const interruption of [
         }
         assert.equal(f.reader.articleReadingProgress.manualSupportRevision, reply.state.manualSupportRevision)
         assert.equal(f.reader.testRetireOffer(1), false)
-        Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead })
+        Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead,
+            segmentEntryIDsForMetadata: () => [7] })
         const start = source.indexOf('const buildVisiblePageTrackingStates = ')
         const end = source.indexOf('const isZip = ', start)
         vm.runInContext(source.slice(start, end), f.context)
@@ -1811,10 +1812,21 @@ for (const interruption of [
             assert.equal(message.desiredState, 'unmarked')
             assert.equal(message.expectedManualSupportRevision, 'rev-2')
             assert.deepEqual(Array.from(message.stableSegmentIDs), ['page-segment'])
-            assert.equal(complete(message, { stateSnapshotSequence: 3 }), true)
+            assert.equal(complete(message, { stateSnapshotSequence: reply.state.revision + 1 }), true)
         }
         assert.equal(await unmark, canUndo)
-        if (canUndo) assert.equal(f.reader.testRetireOffer(2), false)
+        if (canUndo) {
+            assert.equal(f.reader.testRetireOffer(2), false)
+            const after = book.response(reply.state.revision + 1, '1:1', [], [])
+            Object.assign(after.state, { manualSupportRevision: 'rev-after', manualOverlayUnmarkEnabled: true,
+                ownedManualSegmentIDs: [], ownedManualSentenceIDs: [] })
+            publish(after)
+            const restored = await f.reader.testSample()
+            assert.equal(restored.isRead, false)
+            assert.equal(restored.canUnmark, false)
+            assert.equal(f.packets.at(-1).requestOutcome, 'committed')
+            assert.equal(f.packets.at(-1).requestAction, 'unmark')
+        }
         assert.deepEqual(f.moves, [])
     })
 }

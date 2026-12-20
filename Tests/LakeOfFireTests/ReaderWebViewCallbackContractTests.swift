@@ -410,13 +410,20 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertFalse(model.ebookNativeMarkReadHasBeenAvailable)
         model.setEbookNativeMarkReadState(
             available: true, isRead: true, canUnmark: true, isBusy: true,
-            reason: "page", requestOutcome: "pending"
+            reason: "page", requestAction: "unmark", requestOutcome: "pending", receiptSequence: 8
         )
+        XCTAssertFalse(model.setEbookNativeMarkReadState(
+            available: true, isRead: true, isBusy: false, reason: "late",
+            requestAction: "mark", requestOutcome: "committed", receiptSequence: 7
+        ))
+        XCTAssertEqual(model.ebookNativeMarkReadRequestAction, "unmark")
+        XCTAssertEqual(model.ebookNativeMarkReadRequestOutcome, "pending")
         model.state.pageURL = URL(string: "ebook://ebook/load/successor.epub")!
         XCTAssertFalse(model.ebookNativeMarkReadAvailable)
         XCTAssertFalse(model.ebookNativeMarkReadCanUnmark)
         XCTAssertFalse(model.ebookNativeMarkReadHasBeenAvailable)
         XCTAssertFalse(model.ebookNativeMarkReadIsBusy)
+        XCTAssertEqual(model.ebookNativeMarkReadRequestAction, "none")
         XCTAssertEqual(model.ebookNativeMarkReadRequestOutcome, "none")
     }
 
