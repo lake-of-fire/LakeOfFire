@@ -323,6 +323,31 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         recordedAudioLookupOwner = nil
     }
 
+    /// The native lookup sidecar identifies a sentence, while the speech queue
+    /// may omit that sentence. Keep the current position in that case.
+    @MainActor
+    public func suspendAITTSForLookup(sentenceIdentifier: String?) -> Bool {
+        guard playbackSource == .aiTextToSpeech, isMediaPlayerPresented, hasPreparedAITTS else {
+            return false
+        }
+        let shouldResume = isPlaying || shouldResumeAITTSAfterAudioInterruption
+        if let sentenceIdentifier, !sentenceIdentifier.isEmpty,
+           ttsSentenceIdentifierToIndex[sentenceIdentifier] != nil {
+            // A seek clears interruption intent. Save it before moving.
+            recordLookupAITTSSuspension(wasPlaying: shouldResume)
+            seekAITTS(toSentenceIdentifier: sentenceIdentifier, shouldPlay: false)
+            return true
+        }
+        guard shouldResume else { return false }
+        recordLookupAITTSSuspension(wasPlaying: true)
+        if isPlaying {
+            playbackInteractionRevision &+= 1
+            if isPreparingReadAloud { cancelReadAloudPreparation() }
+            pauseAITTSPlayback()
+        }
+        return true
+    }
+
     @MainActor
     public func recordLookupAITTSSuspension(wasPlaying: Bool) {
         guard !isAITTSSuspendedForLookup else { return }
