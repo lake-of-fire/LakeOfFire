@@ -598,7 +598,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: recentURL.path))
     }
 
-    func testSidecarStoreHonorsMemoryBudgetWhenDiskPersistenceFails() throws {
+    func testSidecarStoreDeclinesMemoryOnlyDescriptorsWhenDiskPersistenceFails() throws {
         let parentURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("manabi-sidecar-failure-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
@@ -613,14 +613,10 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             diskCountLimit: 2
         )
 
-        let first = try XCTUnwrap(store.insert(Data("aaaa".utf8)))
-        let second = try XCTUnwrap(store.insert(Data("bbbb".utf8)))
-        let usage = store.memoryUsageForTesting()
-
-        XCTAssertLessThanOrEqual(usage.byteCount, 4)
-        XCTAssertLessThanOrEqual(usage.count, 1)
-        XCTAssertNil(store.entry(for: first.token))
-        XCTAssertEqual(store.entry(for: second.token)?.data, Data("bbbb".utf8))
+        XCTAssertNil(store.insert(Data("aaaa".utf8)))
+        XCTAssertNil(store.insert(Data("bbbb".utf8)))
+        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
         XCTAssertEqual(store.diskUsageForTesting().count, 0)
     }
 
@@ -634,7 +630,8 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             totalByteLimit: 1,
             countLimit: 1,
             diskByteLimit: 12,
-            diskCountLimit: 2
+            diskCountLimit: 2,
+            descriptorLeaseDuration: 0
         )
 
         _ = try XCTUnwrap(store.insert(Data("aaaaaa".utf8)))
@@ -666,14 +663,73 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(store.insert(Data("oversized".utf8)))
         XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
         XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
-        let published = publishingCanonicalReaderSegmentSidecar(
-            ebookIndexedSidecarPayload(99),
-            scheme: .ebook,
-            store: store
-        )
+        let payload = ebookIndexedSidecarPayload(99)
+        let published = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
         XCTAssertNil(published.endpointURL)
         XCTAssertNil(published.signature)
-        XCTAssertEqual(published.canonicalSidecarByteCount, 0)
+        XCTAssertNotNil(published.headDescriptor)
+        XCTAssertEqual(published.canonicalSidecarByteCount, payload.segmentSidecar.count)
+    }
+
+    func testStreamingPublicationKeepsSafeInlineJSONWhenOnlyMemoryIsAvailable() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("file".utf8).write(to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ReaderExternalSegmentSidecarStore(directoryURL: directory)
+        let original = ebookIndexedSidecarPayload(7)
+        let special = "</ScRiPt><script>bad()</script>&"
+        let json = String(decoding: original.segmentSidecar, as: UTF8.self)
+            .replacingOccurrences(of: #""h7""#, with: "\"\(special)\"")
+        let payload = EbookProcessedSectionPayload.successfulReaderProcessing(
+            documentHTML: Data(#"<html><head></head><body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">7</m-m></m-s></m-c></body></html>"#.utf8),
+            segmentSidecar: Data(json.utf8)
+        )
+        let published = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
+        XCTAssertNil(published.endpointURL)
+        XCTAssertNil(published.signature)
+        let response = ebookHTMLDataWithInjectedResponseMetadata(
+            published.documentHTML, baseURL: "ebook://ebook/chapter.xhtml", writingHint: nil, bodyAttributes: [:],
+            additionalHeadMarkup: try XCTUnwrap(published.headDescriptor)
+        )
+        let document = try SwiftSoup.parse(String(decoding: response, as: UTF8.self))
+        let scripts = try document.select("script").array()
+        XCTAssertEqual(scripts.count, 1)
+        let element = try XCTUnwrap(document.select("script#mnb-segment-metadata").first())
+        let data = Data(element.data().utf8)
+        let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let table = try XCTUnwrap(decoded["t"] as? [String: Any])
+        XCTAssertEqual(table["h"] as? [String], [special])
+    }
+
+    func testSidecarReadRenewsProtectionUntilExpiryAcrossStores() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let producer = ReaderExternalSegmentSidecarStore(directoryURL: directory, totalByteLimit: 1, diskCountLimit: 1)
+        let consumer = ReaderExternalSegmentSidecarStore(directoryURL: directory, diskCountLimit: 1)
+        let payload = ebookIndexedSidecarPayload(1)
+        let first = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: producer)
+        let endpoint = try XCTUnwrap(first.endpointURL.flatMap(URL.init(string:)))
+        let url = directory.appendingPathComponent(endpoint.lastPathComponent)
+        func expire() throws {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: url.path
+            )
+        }
+        XCTAssertNil(producer.insert(Data("another document".utf8)))
+        try expire()
+        XCTAssertEqual(readerExternalSegmentSidecarResponse(for: endpoint, scheme: .ebook, store: consumer)?.data,
+                       payload.segmentSidecar)
+        let next = ebookIndexedSidecarPayload(2)
+        let inline = publishingCanonicalReaderSegmentSidecar(next, scheme: .ebook, store: producer)
+        XCTAssertNil(inline.endpointURL)
+        XCTAssertNotNil(inline.headDescriptor)
+        XCTAssertEqual(producer.diskUsageForTesting().count, 1)
+        XCTAssertEqual(try Data(contentsOf: url), payload.segmentSidecar)
+        try expire()
+        let replacement = publishingCanonicalReaderSegmentSidecar(next, scheme: .ebook, store: producer)
+        XCTAssertNotNil(replacement.endpointURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(producer.diskUsageForTesting().count, 1)
     }
 
     func testSpeechProgressSaturatesOverflowingUTF16Range() {

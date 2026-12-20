@@ -941,7 +941,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     private static let lowNibbleMask: UInt8 = 0x0F
 
     private let lock = NSLock()
-    private let diskLock = NSLock()
+    // Readers share the app's private cache. Serialize pruning with the last-use
+    // timestamp that protects a newly published descriptor across store instances.
+    private static let diskLock = NSLock()
+    private static let maximumEntryBytes = 256 * 1024 * 1024
+    private let descriptorLeaseDuration: TimeInterval
     private let totalByteLimit: Int
     private let countLimit: Int
     private let diskByteLimit: Int
@@ -949,7 +953,6 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     private let maximumDiskAge: TimeInterval
     private let directoryURL: URL
     private var entries = [String: ReaderExternalSegmentSidecarEntry]()
-    private var durableTokens = Set<String>()
     private var tokensInAccessOrder = [String]()
     private var totalBytes = 0
 
@@ -960,6 +963,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         diskByteLimit: Int = 256 * 1024 * 1024,
         diskCountLimit: Int = 1_024,
         maximumDiskAge: TimeInterval = 90 * 24 * 60 * 60,
+        descriptorLeaseDuration: TimeInterval = 15 * 60,
         now: Date = Date()
     ) {
         self.directoryURL = directoryURL
@@ -968,6 +972,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         self.diskByteLimit = max(diskByteLimit, 1)
         self.diskCountLimit = max(diskCountLimit, 1)
         self.maximumDiskAge = max(maximumDiskAge, 0)
+        self.descriptorLeaseDuration = max(descriptorLeaseDuration, 0)
         try? FileManager.default.createDirectory(
             at: directoryURL,
             withIntermediateDirectories: true
@@ -976,79 +981,75 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
         try? resourceURL.setResourceValues(resourceValues)
+        Self.diskLock.lock()
         _ = pruneDiskCache(now: now)
+        Self.diskLock.unlock()
     }
 
     func insert(_ data: Data) -> (token: String, signature: String)? {
+        guard !data.isEmpty, data.count <= min(diskByteLimit, Self.maximumEntryBytes) else { return nil }
         let token = Self.contentToken(for: data)
         let signature = "sha256:\(data.count):\(token)"
         let entry = ReaderExternalSegmentSidecarEntry(data: data, signature: signature)
-        // An entry larger than both tiers could never be served while honoring
-        // either configured byte budget. Do not publish a dangling URL for it.
-        guard data.count <= totalByteLimit || data.count <= diskByteLimit else {
-            return nil
-        }
-        let isDurable = data.count <= diskByteLimit
-            && persistIfNeeded(data, token: token)
-
+        // A memory-only URL can disappear between delivery of HTML and WebKit's
+        // first request. Let the producer send inline metadata in that case.
+        guard persistIfNeeded(data, token: token) else { return nil }
         lock.lock()
-        insertIntoMemory(entry, token: token, isDurable: isDurable)
-        let isMemoryResident = entries[token] != nil
+        insertIntoMemory(entry, token: token)
         lock.unlock()
-        guard isDurable || isMemoryResident else { return nil }
         return (token, signature)
     }
 
     func entry(for token: String) -> ReaderExternalSegmentSidecarEntry? {
         guard Self.isValidToken(token) else { return nil }
+        let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
         lock.lock()
-        if let entry = entries[token] {
-            touch(token)
-            lock.unlock()
-            return entry
-        }
+        let cached = entries[token]
+        if cached != nil { touch(token) }
         lock.unlock()
 
-        let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
-        diskLock.lock()
-        let diskData = try? Data(contentsOf: fileURL, options: [.mappedIfSafe])
-        let dataIsValid = diskData.map { Self.contentToken(for: $0) == token }
-            ?? false
-        if dataIsValid {
-            touchDiskFile(fileURL)
+        Self.diskLock.lock()
+        if let cached {
+            _ = touchDiskFile(fileURL)
+            Self.diskLock.unlock()
+            return cached
         }
-        diskLock.unlock()
-        guard let data = diskData, dataIsValid else {
-            return nil
-        }
+        let diskData = validatedDiskData(at: fileURL, token: token)
+        if diskData != nil { _ = touchDiskFile(fileURL) }
+        Self.diskLock.unlock()
+        guard let data = diskData else { return nil }
         let entry = ReaderExternalSegmentSidecarEntry(
             data: data,
             signature: "sha256:\(data.count):\(token)"
         )
         lock.lock()
-        insertIntoMemory(entry, token: token, isDurable: true)
+        insertIntoMemory(entry, token: token)
         lock.unlock()
         return entry
     }
 
+    private func validatedDiskData(at url: URL, token: String) -> Data? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, let size = values.fileSize,
+              size > 0, size <= min(diskByteLimit, Self.maximumEntryBytes),
+              let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count == size, Self.contentToken(for: data) == token else { return nil }
+        return data
+    }
+
     private func persistIfNeeded(_ data: Data, token: String) -> Bool {
-        diskLock.lock()
-        defer { diskLock.unlock() }
+        Self.diskLock.lock()
+        defer { Self.diskLock.unlock() }
         let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            if let storedData = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]),
-               Self.contentToken(for: storedData) == token {
-                touchDiskFile(fileURL)
-                return true
-            }
+        if validatedDiskData(at: fileURL, token: token) != nil {
+            return touchDiskFile(fileURL)
         }
         do {
             try data.write(to: fileURL, options: [.atomic])
             // Enforce the disk budget during long-lived reader sessions, not
             // only the next time this process constructs the store.
             guard pruneDiskCache(now: Date(), preserving: token) else {
-                // If older files cannot be removed, keep the configured disk
-                // bound authoritative and fall back to the bounded memory tier.
+                // Keep prior descriptors valid and the disk budget intact.
                 try? FileManager.default.removeItem(at: fileURL)
                 return false
             }
@@ -1060,16 +1061,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
 
     private func insertIntoMemory(
         _ entry: ReaderExternalSegmentSidecarEntry,
-        token: String,
-        isDurable: Bool
+        token: String
     ) {
+        guard entry.data.count <= totalByteLimit else { return }
         if let previous = entries.updateValue(entry, forKey: token) {
             totalBytes -= previous.data.count
-        }
-        if isDurable {
-            durableTokens.insert(token)
-        } else {
-            durableTokens.remove(token)
         }
         touch(token)
         totalBytes += entry.data.count
@@ -1083,14 +1079,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
 
     private func evictEntriesIfNeeded() {
         while entries.count > countLimit || totalBytes > totalByteLimit {
-            // Prefer evicting entries that can be reloaded from disk. If disk
-            // persistence failed, still evict the oldest in-memory entry so a
-            // disk-full or permission failure cannot disable the memory bound.
-            guard let index = tokensInAccessOrder.firstIndex(
-                where: durableTokens.contains
-            ) ?? tokensInAccessOrder.indices.first else { break }
-            let token = tokensInAccessOrder.remove(at: index)
-            durableTokens.remove(token)
+            let token = tokensInAccessOrder.removeFirst()
             if let removed = entries.removeValue(forKey: token) {
                 totalBytes -= removed.data.count
             }
@@ -1148,6 +1137,9 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         let oldestAllowedDate = now.addingTimeInterval(-maximumDiskAge)
         for entry in entries {
             guard entry.url.lastPathComponent != preservedToken else { continue }
+            // A newer read or publication renews the lease for all consumers.
+            if descriptorLeaseDuration > 0,
+               entry.lastUsedAt.addingTimeInterval(descriptorLeaseDuration) > now { continue }
             let isExpired = entry.lastUsedAt < oldestAllowedDate
             let isOverBudget = remainingCount > diskCountLimit || totalDiskBytes > diskByteLimit
             guard isExpired || isOverBudget else { continue }
@@ -1165,8 +1157,8 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     }
 
     func diskUsageForTesting() -> (byteCount: Int, count: Int) {
-        diskLock.lock()
-        defer { diskLock.unlock() }
+        Self.diskLock.lock()
+        defer { Self.diskLock.unlock() }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: directoryURL,
@@ -1182,11 +1174,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         }
     }
 
-    private func touchDiskFile(_ fileURL: URL) {
-        try? FileManager.default.setAttributes(
+    private func touchDiskFile(_ fileURL: URL) -> Bool {
+        (try? FileManager.default.setAttributes(
             [.modificationDate: Date()],
             ofItemAtPath: fileURL.path
-        )
+        )) != nil
     }
 
     private static func contentToken(for data: Data) -> String {
@@ -1421,7 +1413,8 @@ func externalizingCanonicalReaderSegmentSidecar(
     let published = publishingCanonicalReaderSegmentSidecar(
         payload,
         scheme: scheme,
-        store: store
+        store: store,
+        hasInlineOriginal: true
     )
     guard let descriptor = published.headDescriptor else {
         // Splitting removes the canonical inline sidecar before publication.
@@ -1551,10 +1544,26 @@ private func readerExternalSidecarDescriptorInsertionIndex(in html: Data) -> Dat
     }
 }
 
+private func inlineCanonicalReaderSegmentSidecar(_ json: Data) -> Data {
+    var script = Data(#"<script id="mnb-segment-metadata" type="application/json" data-mnb-seg-meta="true">"#.utf8)
+    // The HTML tokenizer recognizes even a mixed-case closing tag inside JSON.
+    // Escape XML entities too, since an EPUB may be parsed as XHTML.
+    for byte in json {
+        switch byte {
+        case UInt8(ascii: "<"): script.append(contentsOf: #"\u003C"#.utf8)
+        case UInt8(ascii: "&"): script.append(contentsOf: #"\u0026"#.utf8)
+        default: script.append(byte)
+        }
+    }
+    script.append(contentsOf: "</script>".utf8)
+    return script
+}
+
 func publishingCanonicalReaderSegmentSidecar(
     _ payload: EbookProcessedSectionPayload,
     scheme: ReaderExternalSegmentSidecarScheme,
-    store: ReaderExternalSegmentSidecarStore = .shared
+    store: ReaderExternalSegmentSidecarStore = .shared,
+    hasInlineOriginal: Bool = false
 ) -> ReaderPublishedSegmentSidecar {
     guard !payload.segmentSidecar.isEmpty,
           ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload) else {
@@ -1569,8 +1578,8 @@ func publishingCanonicalReaderSegmentSidecar(
     guard let stored = store.insert(payload.segmentSidecar) else {
         return ReaderPublishedSegmentSidecar(
             documentHTML: payload.documentHTML,
-            headDescriptor: nil,
-            canonicalSidecarByteCount: 0,
+            headDescriptor: hasInlineOriginal ? nil : inlineCanonicalReaderSegmentSidecar(payload.segmentSidecar),
+            canonicalSidecarByteCount: payload.segmentSidecar.count,
             signature: nil,
             endpointURL: nil
         )
