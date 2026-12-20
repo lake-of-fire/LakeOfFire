@@ -100,6 +100,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadIsRead: Bool = false
     @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
+    private var latestMarkReadReceiptSequence: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
     @Published public private(set) var ebookNativeMarkReadRequestOutcome: String = "none"
@@ -133,6 +134,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             || reason.hasPrefix("invalidation:renderer.relocate")
             || reason.hasPrefix("invalidation:renderer.goTo")
             || reason.hasPrefix("invalidation:chapter-pass-changed")
+            || reason.hasPrefix("invalidation:same-page")
             || reason.hasPrefix("invalidation:unspecified")
             || reason == "producer-unavailable"
     }
@@ -300,6 +302,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    @discardableResult
     public func setEbookNativeMarkReadState(
         available: Bool,
         isRead: Bool,
@@ -307,8 +310,16 @@ public class ReaderViewModel: NSObject, ObservableObject {
         isBusy: Bool,
         reason: String,
         requestOutcome: String = "none",
-        requestErrorCode: String = ""
-    ) {
+        requestErrorCode: String = "",
+        receiptSequence: UInt64? = nil
+    ) -> Bool {
+        // WebKit reserves a process-wide sequence before scheduling each
+        // callback. A late relocation invalidation must not erase the sample
+        // that followed it, or a late sample restore an expired Undo.
+        if let receiptSequence {
+            guard receiptSequence > latestMarkReadReceiptSequence else { return false }
+            latestMarkReadReceiptSequence = receiptSequence
+        }
         ebookNativeMarkReadStateVersion &+= 1
         ebookNativeMarkReadStateReason = reason
         ebookNativeMarkReadRequestOutcome = requestOutcome
@@ -323,7 +334,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
                 ebookNativeMarkReadHasBeenAvailable = true
             }
         } else if Self.isTransientEbookNativeMarkReadInvalidationReason(reason) {
-            if ebookNativeMarkReadHasBeenAvailable {
+            // Same-page sync suspension is ended by an explicit publication
+            // or by a page/document change, never by a layout timeout.
+            if ebookNativeMarkReadHasBeenAvailable && reason != "invalidation:same-page-reconciling" {
                 let delayNanoseconds: UInt64 = reason == "producer-unavailable"
                     ? transientMarkReadProducerUnavailableExpiryNanoseconds
                     : transientMarkReadInvalidationExpiryNanoseconds
@@ -350,6 +363,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         if ebookNativeMarkReadIsBusy != isBusy {
             ebookNativeMarkReadIsBusy = isBusy
         }
+        return true
     }
     
     public convenience init(

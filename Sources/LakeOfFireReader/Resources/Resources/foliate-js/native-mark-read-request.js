@@ -150,6 +150,7 @@ export const createNativeMarkReadRequestCoordinator = ({
     postMessage,
     postControlMessage,
     isOwnerCurrent = () => true,
+    canRetainSubmittedReceipt = () => false,
     makeRequestID = defaultRequestID,
     timeoutMilliseconds = 15_000,
     scheduleTimeout = globalThis.setTimeout,
@@ -225,9 +226,11 @@ export const createNativeMarkReadRequestCoordinator = ({
         }
     }
     const ownerCurrent = pending => present(pending, () => isOwnerCurrent(pending.owner)) === true
+    const receiptOwnerCurrent = pending => ownerCurrent(pending)
+        || (pending.submitted && present(pending, () => canRetainSubmittedReceipt(pending.owner)) === true)
     const retainObservationOwnership = pending => {
         if (pendingByRequestID.get(pending.requestID) !== pending) return false
-        const current = pending.recoveryOnly || ownerCurrent(pending)
+        const current = pending.recoveryOnly || receiptOwnerCurrent(pending)
         // Checking the renderer can synchronously join or retire this request.
         if (pendingByRequestID.get(pending.requestID) !== pending) return false
         if (!current) pending.recoveryOnly = true
@@ -372,7 +375,7 @@ export const createNativeMarkReadRequestCoordinator = ({
             // Claim the terminal before consulting renderer ownership. That
             // callback can close the Reader, but cannot reject an acknowledged
             // native outcome or send Cancel for this already-finished request.
-            const ownerIsCurrent = ownerCurrent(pending)
+            const ownerIsCurrent = receiptOwnerCurrent(pending)
             outcome.stale = !ownerIsCurrent
             outcome.presentationAllowed = outcome.presentationAllowed === true && ownerIsCurrent && !closed
             if (timer != null) present(pending, () => cancelTimeout?.(timer))
@@ -583,6 +586,7 @@ export const createNativeMarkReadRequestCoordinator = ({
             observe(pending)
             return false
         }
+        if (!ownerCurrent(pending) || !observing || pendingByRequestID.get(requestID) !== pending) return false
         pending.cancelling = true
         notify(pending)
         postControl(pending)

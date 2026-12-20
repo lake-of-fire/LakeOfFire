@@ -6,6 +6,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
 import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
+import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-undo.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
@@ -221,7 +222,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
             } }),
         presentNativeMarkReadPending() {},
         refreshNativeMarkReadBookStateForRecovery,
-        bookScopeKey,
+        bookScopeKey, PageMarkUndoOffer,
         nativeMarkReadCommandMessage: (payload, identity) => ({ ...identity,
             stableSegmentIDs: payload.segments.map(segment => segment.stableSegmentID),
             sentenceIdentifiers: payload.sentenceIdentifiers }),
@@ -268,6 +269,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     } }
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
+        testSample() { return this.#ensureVisiblePageTrackingState() }
         testGoTo(detail) { this.#onGoTo({ detail }) }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
@@ -284,7 +286,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         }
         testNativeBookReadProjection(state, details = { passChanged: false }) { return this.#applyNativeBookReadProjection(state, details) }
         testSuccessfulPublication() { return this.#successfulBookReadPublication }
-        testInvalidateBookPublication() { this.#successfulBookReadPublication = null }
+        testInvalidateBookPublication(details) { this.#invalidateBookReadProjection(details) }
     }; Reader`, context)
     const reader = new Reader()
     context.reader = reader
@@ -368,12 +370,7 @@ function bookRuntimeFixture(f) {
         document: { createElement: () => new Element(), getElementById: () => host },
         window: f.context, documentStartedAtMs: 1,
         applyProjection: (state, details) => f.reader.testNativeBookReadProjection(state, details),
-        invalidateProjection: () => {
-            f.reader.testInvalidateBookPublication()
-            f.reader.optimisticReadSegmentIdentifiers.clear()
-            f.reader.optimisticSentenceIdentifiersRead.clear()
-            f.reader.applyBookReadingProgress({}, 'chapter-state-unavailable', true)
-        },
+        invalidateProjection: details => f.reader.testInvalidateBookPublication(details),
         onVisibility() {},
     })
     f.reader.bookReadingRuntime = runtime
@@ -1699,7 +1696,11 @@ test('terminal unavailability supersedes an identical transient page invalidatio
     assert.equal(f.packets.at(-1).reason, 'sync-empty:invalidation:renderer.relocate')
 })
 
-for (const interruption of ['none', 'expired', 'retired', 'retired before reply', 'replaced account']) {
+for (const interruption of [
+    'none', 'expired', 'retired', 'retired before reply', 'replaced account',
+    'temporary sync', 'blocked publication', 'chapter return', 'missing catalog',
+    'changed chapter pass', 'changed content', 'changed support', 'sync before reply', 'timer suspended',
+]) {
     test('contextual Unmark after native Mark with ' + interruption, async t => {
         const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
         t.after(() => book.runtime.close())
@@ -1720,6 +1721,17 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         assert.equal(f.requests.length, 1)
         const markMessage = f.requests[0].message
         assert.match(markMessage.sectionId, /^ebook-page:visible-screen:\d+$/)
+        const canUndo = ['none', 'temporary sync', 'chapter return', 'missing catalog', 'sync before reply'].includes(interruption)
+        const withdraw = details => {
+            const state = book.runtime.state
+            assert.equal(state.apply('native', { nativeRefresh: true, ok: false,
+                accountPresentation: '1:1', location: { ...state.location, locationRevision: state.locationRevision },
+                ...details }), false)
+            assert.equal(state.ready, false)
+            assert.equal(f.packets.at(-1).available, false)
+            assert.equal(f.packets.at(-1).canUnmark, false)
+        }
+        if (interruption === 'sync before reply') withdraw({ publicationReconciling: true })
         if (interruption === 'retired before reply') assert.equal(f.reader.testRetireOffer(2), false)
         assert.equal(complete(markMessage, {
             stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
@@ -1729,8 +1741,33 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         const reply = book.response(2, '1:1', ['page-segment'])
         Object.assign(reply.state, { manualSupportRevision: 'rev-2', manualOverlayUnmarkEnabled: true,
             ownedManualSegmentIDs: ['page-segment'], ownedManualSentenceIDs: [] })
-        assert.equal(book.runtime.state.apply(book.requests.at(-1).requestID, reply), true)
-        assert.equal(f.reader.articleReadingProgress.manualSupportRevision, 'rev-2')
+        const publish = projection => {
+            book.runtime.state.refresh()
+            assert.equal(book.runtime.state.apply(book.requests.at(-1).requestID, projection), true)
+        }
+        publish(reply)
+        if (['temporary sync', 'blocked publication', 'changed support'].includes(interruption)) {
+            withdraw({ publicationReconciling: interruption !== 'blocked publication' })
+            if (interruption === 'changed support') reply.state.manualSupportRevision = 'rev-3'
+            publish(reply)
+        } else if (['chapter return', 'missing catalog', 'changed chapter pass', 'changed content'].includes(interruption)) {
+            f.doc.location.href = 'ebook://fixture/neighbor.xhtml'
+            book.runtime.updateLocation()
+            const neighbor = structuredClone(reply)
+            neighbor.state.scope.chapterKey = 'b'.repeat(64)
+            neighbor.context.sectionLocation = 'neighbor.xhtml'
+            neighbor.state.revision = 3
+            publish(neighbor)
+            assert.equal(f.packets.at(-1).canUnmark, false)
+            f.doc.location.href = 'ebook://fixture/chapter.xhtml'
+            book.runtime.updateLocation()
+            if (interruption === 'missing catalog') withdraw({ awaitingChapterCatalog: true })
+            if (interruption === 'changed content') f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'changed'
+            if (interruption === 'changed chapter pass') reply.state.scope.chapterEpochID = 'replacement'
+            reply.state.revision = 4
+            publish(reply)
+        }
+        assert.equal(f.reader.articleReadingProgress.manualSupportRevision, reply.state.manualSupportRevision)
         assert.equal(f.reader.testRetireOffer(1), false)
         Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead })
         const start = source.indexOf('const buildVisiblePageTrackingStates = ')
@@ -1744,7 +1781,12 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
                 segmentIDsBySentenceID: new Map([['page', ['runtime']]]),
             },
         })
-        if (interruption === 'expired') {
+        if (interruption === 'timer suspended') {
+            assert.equal((await f.reader.testSample()).canUnmark, true)
+            f.context.Date = { now: () => Date.now() + 10000 }
+            f.reader.testRender('foreground')
+            assert.equal(f.packets.at(-1).canUnmark, false)
+        } else if (interruption === 'expired') {
             const expiry = [...f.timers.values()].find(timer => timer.delay === 9000)
             assert.ok(expiry)
             expiry.callback()
@@ -1756,18 +1798,23 @@ for (const interruption of ['none', 'expired', 'retired', 'retired before reply'
         const unmark = f.reader.unmarkVisiblePageAsRead('page', '1:1')
         // Demand hydration crosses the VM Promise boundary before posting.
         await new Promise(resolve => setImmediate(resolve))
-        assert.equal(f.requests.length, interruption === 'none' ? 2 : 1)
-        if (interruption === 'none') {
+        assert.equal(f.requests.length, canUndo ? 2 : 1)
+        if (canUndo) {
             const { message } = f.requests[1]
-            assert.equal(message.sectionId, markMessage.sectionId)
+            if (['chapter return', 'missing catalog'].includes(interruption)) {
+                assert.notEqual(message.sectionId, markMessage.sectionId)
+                assert.equal(message.sectionId, 'ebook-page:visible-screen:' + f.reader.visiblePageCollectionGeneration)
+            } else {
+                assert.equal(message.sectionId, markMessage.sectionId)
+            }
             assert.notEqual(message.requestID, markMessage.requestID)
             assert.equal(message.desiredState, 'unmarked')
             assert.equal(message.expectedManualSupportRevision, 'rev-2')
             assert.deepEqual(Array.from(message.stableSegmentIDs), ['page-segment'])
             assert.equal(complete(message, { stateSnapshotSequence: 3 }), true)
         }
-        assert.equal(await unmark, interruption === 'none')
-        if (interruption === 'none') assert.equal(f.reader.testRetireOffer(2), false)
+        assert.equal(await unmark, canUndo)
+        if (canUndo) assert.equal(f.reader.testRetireOffer(2), false)
         assert.deepEqual(f.moves, [])
     })
 }
