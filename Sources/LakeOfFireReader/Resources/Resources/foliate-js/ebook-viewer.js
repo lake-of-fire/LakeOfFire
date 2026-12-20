@@ -2203,7 +2203,13 @@ const setNativeHideNavigationState = (shouldHide, source = 'native-bridge') => {
     return normalized;
 };
 
-window.manabiSetHideNavigationDueToScroll = (shouldHide, source = 'window.manabiSetHideNavigationDueToScroll') => {
+window.manabiSetHideNavigationDueToScroll = (
+    shouldHide, source = 'window.manabiSetHideNavigationDueToScroll', observedWebVisibilityID
+) => {
+    const hud = globalThis.reader?.navHUD;
+    if (observedWebVisibilityID !== undefined && (hud?.webNavigationVisibilityID ?? null) !== observedWebVisibilityID) {
+        return hud?.hideNavigationDueToScroll === true;
+    }
     const requestedHide = !!shouldHide;
     if (requestedHide) {
         const ignoreCount = Number(globalThis.__manabiIgnoreNextIncomingHideNavigationCount || 0);
@@ -2223,6 +2229,7 @@ window.manabiSetHideNavigationDueToScroll = (shouldHide, source = 'window.manabi
         const lastBackwardPageTurnRevealAtMs = Number(globalThis.__manabiLastBackwardPageTurnRevealAtMs || 0);
         const isStaleSwiftRevealAfterForwardPageTurn =
             source === 'swift.bindingPush'
+            && observedWebVisibilityID === undefined
             && lastForwardPageTurnHideAtMs > lastBackwardPageTurnRevealAtMs
             && now - lastForwardPageTurnHideAtMs < 1500
             && globalThis.reader?.navHUD?.hideNavigationDueToScroll === true;
@@ -6653,6 +6660,7 @@ class Reader {
                     {
                         previous: details?.previous ?? null,
                         navigationPaintID: this.navHUD?.navigationPaintID,
+                        webNavigationVisibilityID: this.navHUD?.webNavigationVisibilityID,
                         direction: details?.context?.direction ?? null,
                         context: details?.context ?? null,
                     }

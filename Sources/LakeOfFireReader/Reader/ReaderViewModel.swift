@@ -102,6 +102,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
     private var latestMarkReadReceiptSequence: UInt64 = 0
     private var navigationPaintID: String?
+    private var ebookWebNavigationVisibility: (id: String, binding: WebViewScriptCaller.JavaScriptBindingToken)?
     private var latestPaintOwnerSequence: UInt64 = 0
     private var latestNavigationPaintSequence: UInt64 = 0
     private var latestLoadingSequence: UInt64 = 0
@@ -158,6 +159,20 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public func ebookPaintedNavigationHidden(for target: Bool) -> Bool? {
         guard let paint = ebookNavigationPaint, paint.target == target else { return nil }
         return paint.painted
+    }
+
+    // Sample the web visibility receipt, since paint and label messages can
+    // reach Swift before the visibility binding for that turn changes.
+    public func noteEbookWebNavigationVisibility(
+        _ id: String,
+        binding: WebViewScriptCaller.JavaScriptBindingToken
+    ) {
+        ebookWebNavigationVisibility = (id, binding)
+    }
+
+    public func ebookWebNavigationVisibilityID(for binding: WebViewScriptCaller.JavaScriptBindingToken) -> String? {
+        guard ebookWebNavigationVisibility?.binding == binding else { return nil }
+        return ebookWebNavigationVisibility?.id
     }
 
     // Visibility and label callbacks can arrive before the paint message

@@ -182,6 +182,7 @@ export class NavigationHUD {
         this.relocateSequence = 0;
         this.samePageSwipeSequence = 0;
         this.navigationPaintID = null;
+        this.webNavigationVisibilityID = null;
         this.navigationPaintSequence = 0;
         this.scrubSession = null;
         this.pendingReleasedScrubDescriptor = null;
@@ -369,11 +370,12 @@ export class NavigationHUD {
         const next = !!shouldHide;
         const previousClass = this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false;
         // A fresh relocation owns fresh paint even when the logical
-        // visibility is unchanged. Echoes keep the current identity.
+        // visibility is unchanged. Only web decisions advance echo ownership.
         if ((source === 'relocate.page-turn' && !context?.bridgeSource)
             || (previous !== next && (next || globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay !== true))) {
             this.navigationPaintID = globalThis.crypto?.randomUUID?.()
                 ?? String(++this.navigationPaintSequence);
+            if (!context?.bridgeSource) this.webNavigationVisibilityID = this.navigationPaintID;
         }
         if (!next && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) {
             this.onHideNavigationDueToScrollChange?.(this.hideNavigationDueToScroll, {
@@ -899,6 +901,7 @@ export class NavigationHUD {
                 hideNavigationDueToScroll: shouldHide,
                 source: 'relocate.page-turn',
                 navigationPaintID: this.navigationPaintID,
+                webNavigationVisibilityID: this.webNavigationVisibilityID,
                 direction,
                 reportedDirection,
                 isRTL: this.isRTL,

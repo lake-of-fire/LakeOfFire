@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import vm from 'node:vm'
 
 globalThis.document = { getElementById: () => null }
 globalThis.requestAnimationFrame = callback => { callback(); return 0 }
@@ -508,12 +510,58 @@ test('a real turn advances the paint identity on both native channels while an e
             hud._applyPageTurnNavigationVisibility({ reason: 'page', pageTurnDirection: 'backward' })
             const id = visibility[index]?.navigationPaintID
             assert.ok(id)
+            assert.equal(visibility[index].webNavigationVisibilityID, id)
             hud.setHideNavigationDueToScroll(false, 'relocate.page-turn', { bridgeSource: 'relocate.page-turn' })
             hud._postNativeOverlayState('echo')
             assert.equal(overlays.at(-1).navigationPaintID, id)
         }
         assert.notEqual(visibility[0].navigationPaintID, visibility[1].navigationPaintID)
     } finally { globalThis.window = original }
+})
+
+test('delayed Swift visibility pushes cannot override a newer swipe', () => {
+    const viewer = readFileSync(new URL(
+        '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url,
+    ), 'utf8')
+    const bridgeStart = viewer.indexOf('const setNativeHideNavigationState =')
+    const bridgeEnd = viewer.indexOf('const isCompactNavigationSheetSidePaginationDisabled =', bridgeStart)
+    const changes = []
+    const hud = new NavigationHUD({ onHideNavigationDueToScrollChange: hidden => changes.push(hidden) })
+    const context = vm.createContext({ reader: { navHUD: hud }, document: {}, window: {} })
+    vm.runInContext(viewer.slice(bridgeStart, bridgeEnd), context)
+    const setHidden = context.window.manabiSetHideNavigationDueToScroll
+
+    hud.handleSamePageSwipe('forward')
+    const forward = hud.webNavigationVisibilityID
+    assert.equal(setHidden(false, 'swift.bindingPush', null), true)
+    hud.handleSamePageSwipe('backward')
+    const backward = hud.webNavigationVisibilityID
+    for (const source of ['swift.bindingPush', 'swiftHideNavigationChanged', 'pageMotion.compactFamilyChanged']) {
+        assert.equal(setHidden(true, source, forward), false)
+    }
+    assert.equal(hud.hideNavigationDueToScroll, false)
+    assert.equal(hud.navigationPaintID, backward)
+    assert.deepEqual(changes, [true, false])
+
+    hud.handleSamePageSwipe('forward')
+    const latest = hud.webNavigationVisibilityID
+    assert.equal(setHidden(false, 'swiftHideNavigationChanged', backward), true)
+    // Even the same value from an earlier turn would run the paint callback.
+    assert.equal(setHidden(true, 'swift.bindingPush', forward), true)
+    assert.deepEqual(changes, [true, false, true])
+    assert.equal(hud.navigationPaintID, latest)
+
+    // Native controls may override the current visibility without minting new
+    // web ownership. A later native binding change still sees the same owner.
+    context.__manabiLastForwardPageTurnHideAtMs = Date.now()
+    assert.equal(setHidden(false, 'swift.bindingPush', latest), false)
+    assert.equal(hud.hideNavigationDueToScroll, false)
+    assert.notEqual(hud.navigationPaintID, latest)
+    assert.equal(hud.webNavigationVisibilityID, latest)
+    assert.equal(setHidden(true, 'swiftHideNavigationChanged', latest), true)
+    assert.equal(hud.hideNavigationDueToScroll, true)
+    assert.equal(setHidden(false, 'explicitReveal.nativeButton'), false)
+    assert.equal(hud.hideNavigationDueToScroll, false)
 })
 
 test('a partial reversal controls visibility without changing the physical page direction', () => {

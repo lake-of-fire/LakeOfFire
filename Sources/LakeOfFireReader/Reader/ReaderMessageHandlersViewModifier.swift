@@ -798,8 +798,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 if let sequence = message.receiptSequence {
                     if let lastEBookVisibilitySequence, sequence <= lastEBookVisibilitySequence { return }
                     lastEBookVisibilitySequence = sequence
-                    if message.frameInfo.isMainFrame, let id = payload["navigationPaintID"] as? String {
-                        readerViewModel.observeEbookPaintOwner(id, receiptSequence: sequence)
+                    if message.frameInfo.isMainFrame {
+                        if let id = payload["navigationPaintID"] as? String {
+                            readerViewModel.observeEbookPaintOwner(id, receiptSequence: sequence)
+                        }
+                        if let id = payload["webNavigationVisibilityID"] as? String {
+                            readerViewModel.noteEbookWebNavigationVisibility(id, binding: binding)
+                        }
                     }
                 }
                 if source == "toolbar.blankTap" {
@@ -1772,8 +1777,9 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
     @MainActor
     private func pushHideNavigationStateToWebView(reason: String, force: Bool) async {
         let pageURL = readerContent.pageURL
-        guard pageURL.isEBookURL else { return }
+        guard pageURL.isEBookURL, let binding = scriptCaller.currentJavaScriptBindingToken else { return }
         let shouldHide = hideNavigationDueToScroll.wrappedValue
+        let visibilityID = readerViewModel.ebookWebNavigationVisibilityID(for: binding)
         if reason == "binding", !force, !shouldHide {
             await Task.yield()
             let settledPageURL = readerContent.pageURL
@@ -1793,9 +1799,12 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
         if isRecentNativeLookupHide {
             return
         }
-        let boolLiteral = shouldHide ? "true" : "false"
         do {
-            try await scriptCaller.evaluateJavaScript("window.manabiSetHideNavigationDueToScroll?.(\(boolLiteral), 'swift.bindingPush');")
+            try await scriptCaller.evaluateJavaScript(
+                "return window.manabiSetHideNavigationDueToScroll?.(hidden, 'swift.bindingPush', visibilityID);",
+                arguments: ["hidden": shouldHide, "visibilityID": (visibilityID as (any Sendable)?) ?? NSNull()],
+                requiring: binding
+            )
             lastPushedHideNavigationDueToScroll = shouldHide
             lastPushedHideNavigationPageURL = pageURL
         } catch {
