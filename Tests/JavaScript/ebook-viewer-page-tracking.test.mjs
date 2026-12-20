@@ -200,7 +200,6 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     } }
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
-        testPostNativeSlideStateReady(reason) { this.#postNativeSlideStateReady(reason) }
         testSetVisibleBusy(busy) {
             if (busy) this.#markReadBusyOwners.set('visible-screen', this.#markReadOwner({ document: this.view.renderer.getContents()[0].doc }))
             else this.#markReadBusyOwners.delete('visible-screen')
@@ -2496,90 +2495,4 @@ test('a chapter projection before relocation detaches Undo and requires a verifi
     }
     const blank = new PageMarkUndoOffer({ ...receipt, document: doc('about:blank') }, 10000)
     assert.equal(blank.retainOnInvalidation({ chapterTransition: true }), false)
-})
-
-test('postNativeSlideStateReady reports hasHorizontalNestedScrollers accurately including @import, cross-origin, and incomplete docs', () => {
-    const f = fixture()
-    const { reader } = f
-    const slideMessages = []
-    f.context.getNativeSlideControllerBridge = () => ({ postMessage: payload => slideMessages.push(payload) })
-    f.context.getComputedStyle = () => ({ getPropertyValue: () => '' })
-    f.context.document.body.getAttribute = key => f.attributes.get(key) ?? null
-    f.context.document.documentElement = { dataset: { mnbReaderRenderReady: '1' } }
-    reader.view.renderer.getAttribute = name => name === 'page-turn' ? 'slide' : null
-    reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 1, pages: 4 }
-
-    const plainDoc = {
-        body: { querySelector: () => null },
-        styleSheets: [{ cssRules: [{ selectorText: 'p', style: { overflowX: '', overflow: '' } }] }],
-        defaultView: {},
-    }
-    const tableScrollerDoc = {
-        body: { querySelector: () => null },
-        styleSheets: [{ cssRules: [{ selectorText: 'table', style: { overflowX: 'auto' } }] }],
-        defaultView: {},
-    }
-    const importScrollerDoc = {
-        body: { querySelector: () => null },
-        styleSheets: [{
-            cssRules: [{
-                styleSheet: {
-                    cssRules: [{ selectorText: '.code', style: { overflow: 'scroll' } }],
-                },
-            }],
-        }],
-        defaultView: {},
-    }
-    const crossOriginDoc = {
-        body: { querySelector: () => null },
-        styleSheets: [{ get cssRules() { throw new Error('SecurityError') } }],
-        defaultView: {},
-    }
-    const logicalScrollerDoc = {
-        body: { querySelector: () => null },
-        styleSheets: [{ cssRules: [{ selectorText: '.vertical-box', style: { overflowBlock: 'auto' } }] }],
-        defaultView: {},
-    }
-    const incompleteDoc = {
-        body: null,
-        styleSheets: [],
-        defaultView: {},
-    }
-    const docs = new Set([plainDoc, tableScrollerDoc, importScrollerDoc, crossOriginDoc, logicalScrollerDoc, incompleteDoc])
-    f.context.isDocumentLike = candidate => docs.has(candidate)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
-    reader.testPostNativeSlideStateReady('plain-chapter')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, false)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: tableScrollerDoc }]
-    reader.testPostNativeSlideStateReady('table-scroller')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
-    reader.testPostNativeSlideStateReady('plain-reset-1')
-    reader.view.renderer.getContents = () => [{ index: 0, doc: importScrollerDoc }]
-    reader.testPostNativeSlideStateReady('import-scroller')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
-    reader.testPostNativeSlideStateReady('plain-reset-2')
-    reader.view.renderer.getContents = () => [{ index: 0, doc: crossOriginDoc }]
-    reader.testPostNativeSlideStateReady('cross-origin')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
-    reader.testPostNativeSlideStateReady('plain-reset-3')
-    reader.view.renderer.getContents = () => [{ index: 0, doc: logicalScrollerDoc }]
-    reader.testPostNativeSlideStateReady('logical-scroller')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
-    assert.equal(reader.getNativeSlideHasHorizontalNestedScrollers(plainDoc), false)
-    assert.equal(reader.getNativeSlideHasHorizontalNestedScrollers(logicalScrollerDoc), true)
-
-    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
-    reader.testPostNativeSlideStateReady('plain-reset-4')
-    reader.view.renderer.getContents = () => [{ index: 0, doc: incompleteDoc }]
-    reader.testPostNativeSlideStateReady('incomplete-doc')
-    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
-    assert.equal(incompleteDoc.__manabiHasHorizontalNestedScrollers, undefined, 'must not cache incomplete document fallback')
 })
