@@ -170,6 +170,16 @@ public class ReaderFileManager: ObservableObject {
         let realmConfiguration: Realm.Configuration
         let storageAdmission: RealmStorageAdmission
 
+        // Only a full inventory owns a directory snapshot. Point reads,
+        // imports and deletes retain their independent storage admission.
+        var inventoryGeneration: UInt64?
+
+        func forInventory(_ generation: UInt64) -> Self {
+            var selection = self
+            selection.inventoryGeneration = generation
+            return selection
+        }
+
         var ownsStorage: Bool {
             storageAdmission.matchesCurrentStorageIdentity {
                 RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
@@ -187,6 +197,7 @@ public class ReaderFileManager: ObservableObject {
     private struct MetadataRefreshKey: Hashable {
         let driveIdentifier: ObjectIdentifier
         let selectionScope: String
+        let inventoryGeneration: UInt64?
         let driveRootPath: String
         let driveContainerIdentifier: String?
         let relativePath: String
@@ -258,6 +269,7 @@ public class ReaderFileManager: ObservableObject {
     public static var shared = ReaderFileManager()
 
     private let stateLock = NSLock()
+    private var driveInventoryGeneration: UInt64 = 0
     private var _historyRealmConfigurationOverride: Realm.Configuration?
     /// Keeps a manager's asynchronous indexing work in the same content Realm when a
     /// caller supplies an isolated configuration. Production managers continue to use
@@ -1153,6 +1165,10 @@ public class ReaderFileManager: ObservableObject {
     // Realm before and after the batch. Avoid a filesystem lookup per row.
     private func validateRefreshDrivesAndConfiguration(_ selection: MetadataRefreshSelection) throws {
         try Task.checkCancellation()
+        if let generation = selection.inventoryGeneration,
+           stateLock.withLock({ driveInventoryGeneration != generation }) {
+            throw ReaderFileRefreshQueue.InventoryChanged()
+        }
         guard localDrive === selection.localDrive, cloudDrive === selection.cloudDrive,
               initializationID == selection.initializationIdentifier,
               Self.sameHistoryRealm(resolvedHistoryRealmConfiguration, selection.realmConfiguration) else {
@@ -1330,6 +1346,8 @@ public class ReaderFileManager: ObservableObject {
             force: force
         ) { @MainActor [weak self] in
             guard let self else { return }
+            // Capture at execution time so replay always observes the newest generation.
+            let selection = selection.forInventory(self.stateLock.withLock { self.driveInventoryGeneration })
             try self.validateMetadataRefreshSelection(selection)
             guard selection.localDrive != nil || selection.cloudDrive != nil else { return }
 
@@ -1381,6 +1399,8 @@ public class ReaderFileManager: ObservableObject {
                     if scan.isComplete {
                         completeLocations.insert(location)
                     }
+                } catch let changed as ReaderFileRefreshQueue.InventoryChanged {
+                    throw changed
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -1449,12 +1469,14 @@ public class ReaderFileManager: ObservableObject {
             try Task.checkCancellation()
             try self.validateMetadataRefreshSelection(selection)
             // Retain unknown-root records in the published inventory too.
-            self.files = activeIDs.compactMap {
+            let inventory = activeIDs.compactMap {
                 realm.object(
                     ofType: ContentFile.self,
                     forPrimaryKey: $0
                 )
             }.filter { !$0.isDeleted }
+            try self.validateRefreshDrivesAndConfiguration(selection)
+            self.files = inventory
         }
 
         try await completion.wait().get()
@@ -1515,6 +1537,7 @@ public class ReaderFileManager: ObservableObject {
         let key = MetadataRefreshKey(
             driveIdentifier: ObjectIdentifier(drive),
             selectionScope: selection.queueScope,
+            inventoryGeneration: selection.inventoryGeneration,
             driveRootPath: drive.rootDirectory.standardizedFileURL.path,
             driveContainerIdentifier: drive.ubiquityContainerIdentifier,
             relativePath: relativePath?.path ?? "",
@@ -1693,7 +1716,7 @@ public class ReaderFileManager: ObservableObject {
                 scan.isComplete = false
                 return scan
             }
-            if !(error is CancellationError) {
+            if !(error is CancellationError || error is ReaderFileRefreshQueue.InventoryChanged) {
                 debugPrint("refreshFilesMetadata error:", error)
             }
             throw error
@@ -2657,8 +2680,16 @@ public extension ReaderFileManager {
 
 extension ReaderFileManager: CloudDriveObserver {
     nonisolated public func cloudDriveDidChange(_ drive: CloudDrive, rootRelativePaths: [RootRelativePath]) {
+        // Invalidate synchronously, before an older enumeration can resume.
+        let accepted = stateLock.withLock {
+            guard drive === _localDrive || drive === _cloudDrive else { return false }
+            driveInventoryGeneration &+= 1
+            return true
+        }
+        guard accepted else { return }
         Task { @MainActor [weak self] in
-            try await self?.refreshAllFilesMetadata()
+            guard let self, drive === self.localDrive || drive === self.cloudDrive else { return }
+            try await self.refreshAllFilesMetadata(force: true)
         }
     }
 }

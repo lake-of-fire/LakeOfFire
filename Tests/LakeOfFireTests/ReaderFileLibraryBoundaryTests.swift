@@ -1,5 +1,6 @@
 import BigSyncKit
 import Foundation
+import Combine
 import RealmSwift
 import RealmSwiftGaps
 import SwiftCloudDrive
@@ -532,6 +533,36 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
             try await first.value
             try await late.value
             XCTAssertEqual(manager.files?.map { $0.url.lastPathComponent }, ["late.txt"])
+        }
+    }
+
+    func testDriveNotificationReplacesHeldInventoryBeforePublicationOrCallerCompletion() async throws {
+        let enumeration = LibraryBoundaryEnumeration()
+        let manager = ReaderFileManager(payloadStateProvider: { _ in .current },
+            directoryContentsProvider: { try await enumeration.read($0) })
+        try await withFixture(manager: manager) { f in
+            let drive = try XCTUnwrap(manager.localDrive)
+            var publications = [[String]]()
+            let observation = manager.$files.dropFirst().sink { files in
+                publications.append((files ?? []).map { $0.url.lastPathComponent })
+            }
+            defer { observation.cancel() }
+            let refresh = Task { @MainActor in try await manager.refreshAllFilesMetadata() }
+            await enumeration.entered.wait()
+            do {
+                try self.write("arrived during enumeration", to: f.library.appendingPathComponent("late.txt"))
+            } catch {
+                await enumeration.release.open()
+                _ = try? await refresh.value
+                throw error
+            }
+            manager.cloudDriveDidChange(drive, rootRelativePaths: [.root])
+            await enumeration.release.open()
+            try await refresh.value
+            XCTAssertEqual(manager.files?.map { $0.url.lastPathComponent }, ["late.txt"])
+            await manager.inventoryRefreshQueue?.waitForIdle()
+            XCTAssertFalse(publications.isEmpty)
+            XCTAssertTrue(publications.allSatisfy { $0 == ["late.txt"] }, "Published stale inventory: \(publications)")
         }
     }
 

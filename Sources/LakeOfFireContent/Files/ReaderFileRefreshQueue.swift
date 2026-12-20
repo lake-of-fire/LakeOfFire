@@ -4,6 +4,10 @@ import Foundation
 /// not by dropping notifications received while a scan or throttle is active.
 @MainActor
 final class ReaderFileRefreshQueue {
+    /// A drive notification invalidated the snapshot while enumeration was
+    /// suspended. Transfer this batch's waiters to the new scan.
+    struct InventoryChanged: Error {}
+
     @MainActor
     final class Completion {
         private var result: Result<Void, Error>?
@@ -211,6 +215,10 @@ final class ReaderFileRefreshQueue {
                     completion.finish(.success(()))
                 }
                 inFlight = nil
+            } catch is InventoryChanged {
+                // The replay in defer retains the original completion and
+                // combines it with any refresh already queued for this scope.
+                return
             } catch {
                 // Suspension cancels the driver, not the logical request.
                 // Keep its completions attached so resume can replay it.

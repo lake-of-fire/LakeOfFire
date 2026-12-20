@@ -74,6 +74,25 @@ private enum InventoryRefreshTestError: Error, Equatable {
 
 @MainActor
 final class ReaderFileRefreshQueueTests: XCTestCase, @unchecked Sendable {
+    func testInvalidatedInventoryWaiterReceivesTheReplacementOutcome() async {
+        struct ReplacementFailure: Error {}
+        let queue = ReaderFileRefreshQueue(interval: 0)
+        var scans = 0
+        let original = queue.enqueue(scope: "library", force: false) {
+            scans += 1
+            queue.enqueue(scope: "library", force: true) {
+                scans += 1
+                throw ReplacementFailure()
+            }
+            throw ReaderFileRefreshQueue.InventoryChanged()
+        }
+        let result = await original.wait()
+        guard case let .failure(error) = result, error is ReplacementFailure else {
+            return XCTFail("The first waiter must receive the replacement scan's error")
+        }
+        XCTAssertEqual(scans, 2)
+    }
+
     func testOrdinaryInvalidationDuringScanRunsAnotherSnapshot() async {
         let queue = ReaderFileRefreshQueue(interval: 0)
         let entered = InventoryTestGate()
