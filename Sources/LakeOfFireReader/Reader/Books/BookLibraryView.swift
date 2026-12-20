@@ -36,8 +36,14 @@ struct BookLibrarySheetsModifier: ViewModifier {
                     NavigationStack {
                         OPDSCatalogsView()
                     }
+#if os(macOS)
+                    .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
+#endif
                     .sheet(isPresented: $bookLibraryModalsModel.showingAddCatalog) {
                         AddCatalogView()
+#if os(macOS)
+                            .frame(minWidth: 380, idealWidth: 420, minHeight: 240, idealHeight: 280)
+#endif
                     }
                 }
             }
@@ -82,13 +88,18 @@ public extension View {
 }
 
 fileprivate struct EditorsPicksView: View {
+    private struct RowID: Hashable {
+        let publication: Publication
+        let driveGeneration: UUID
+    }
+
     @ObservedObject var viewModel: BookLibraryViewModel
 
-    @EnvironmentObject private var readerContent: ReaderContent
-    @EnvironmentObject private var readerModeViewModel: ReaderModeViewModel
-    @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
+    @EnvironmentObject private var readerFileManager: ReaderFileManager
+    @State private var driveGeneration = UUID()
 
     var body: some View {
+        let localCopies = viewModel.editorsPicks.isEmpty ? nil : viewModel.localCopies(in: readerFileManager)
         Group {
             if let errorMessage = viewModel.errorMessage {
                 VStack(alignment: .leading, spacing: 10) {
@@ -103,28 +114,20 @@ fileprivate struct EditorsPicksView: View {
                     BookListRow(
                         publication: publication,
                         selectionOwner: viewModel,
-                        onSelected: { wasAlreadyDownloaded, selection in
-                            guard wasAlreadyDownloaded else { return }
-                            do {
-                                try await viewModel.open(
-                                    publication: publication,
-                                    selection: selection,
-                                    readerFileManager: ReaderFileManager.shared,
-                                    readerPageURL: readerContent.pageURL,
-                                    navigator: navigator,
-                                    readerModeViewModel: readerModeViewModel
-                                )
-                            } catch {
-                                if viewModel.isCurrentOpenSelection(selection) {
-                                    viewModel.errorMessage = ReaderFileOperationMessageMapper.openMessage(for: error) ?? error.localizedDescription
-                                }
-                            }
-                        },
+                        localFile: localCopies?.matching(publication),
+                        localInventoryIsLoaded: localCopies != nil,
                         onNavigateToReader: viewModel.onNavigateToReader
                     )
+                    .id(RowID(publication: publication, driveGeneration: driveGeneration))
                     .accessibilityIdentifier("BookLibrary.EditorsPick.Row.\(publication.title)")
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: ReaderFileManager.driveAvailabilityDidChangeNotification, object: readerFileManager
+        ).receive(on: DispatchQueue.main)) { _ in
+            viewModel.cancelOpenSelection()
+            driveGeneration = UUID()
         }
         .onDisappear {
             viewModel.cancelOpenSelection()
@@ -377,7 +380,9 @@ public class BookLibraryViewModel: ObservableObject {
         self.onNavigateToReader = onNavigateToReader
         let requiresEPUB = fileTypes.contains(.epub) || fileTypes.contains(.epubZip)
         publicationFetcher = { url in
-            await BookLibraryViewModel.fetchPublications(from: url, requiresEPUB: requiresEPUB)
+            await BookLibraryViewModel.fetchPublications(
+                from: url, requiresEPUB: requiresEPUB, alternateFileTypes: fileTypes
+            )
         }
     }
 
@@ -393,27 +398,44 @@ public class BookLibraryViewModel: ObservableObject {
     private var editorsPicksFetchTask: Task<Void, Never>?
     private var openSelectionGeneration: UInt64 = 0
     private var openSelectionTask: Task<Void, Never>?
+    private var activeSelection: Publication.SelectionIdentity?
 
     deinit {
         editorsPicksFetchTask?.cancel()
     }
 
+    func localCopies(in manager: ReaderFileManager) -> BookLibraryLocalCopies? {
+        guard let files = manager.files(ofTypes: fileTypes) else { return nil }
+        let filteredFiles = fileFilter.map { filter in
+            files.filter { file in (try? filter(file)) == true }
+        } ?? files
+        return BookLibraryLocalCopies(filteredFiles, publications: editorsPicks)
+    }
+
     @discardableResult
     func startOpenSelection(
+        for publication: Publication? = nil,
         _ operation: @escaping @MainActor (OpenSelection) async -> Void
     ) -> Task<Void, Never>? {
         guard !Task.isCancelled else { return nil }
+        let identity = publication?.selectionIdentity
+        if let identity, activeSelection == identity, let openSelectionTask, !openSelectionTask.isCancelled {
+            return openSelectionTask
+        }
         openSelectionTask?.cancel()
+        activeSelection = identity
         openSelectionGeneration &+= 1
         let selection = OpenSelection(generation: openSelectionGeneration)
         let task = Task { @MainActor [weak self] in
-            guard let self, self.isCurrentOpenSelection(selection) else {
-                return
+            guard let self else { return }
+            defer {
+                if self.openSelectionGeneration == selection.generation {
+                    self.openSelectionTask = nil
+                    self.activeSelection = nil
+                }
             }
+            guard self.isCurrentOpenSelection(selection) else { return }
             await operation(selection)
-            if self.isCurrentOpenSelection(selection) {
-                self.openSelectionTask = nil
-            }
         }
         openSelectionTask = task
         return task
@@ -423,10 +445,12 @@ public class BookLibraryViewModel: ObservableObject {
         !Task.isCancelled && selection.generation == openSelectionGeneration
     }
 
-    func cancelOpenSelection() {
+    func cancelOpenSelection(for publication: Publication? = nil) {
+        if let publication, activeSelection != publication.selectionIdentity { return }
         openSelectionGeneration &+= 1
         openSelectionTask?.cancel()
         openSelectionTask = nil
+        activeSelection = nil
     }
 
     func fetchAllData() async {
@@ -470,6 +494,12 @@ public class BookLibraryViewModel: ObservableObject {
                 return
             }
 
+            // A fresh parse assigns new publication UUIDs. Keep a selection
+            // only while the exact signed resource and format are still offered.
+            if let active = self.activeSelection,
+               !publications.contains(where: { $0.selectionIdentity == active }) {
+                self.cancelOpenSelection()
+            }
             self.editorsPicks = publications
             self.errorMessage = errorMessage.map { _ in
                 "\(self.mediaTypeTitle) editor's picks are unavailable. Pull to refresh or try again later."
@@ -518,7 +548,10 @@ public class BookLibraryViewModel: ObservableObject {
     /// Standalone OPDS entry documents have the same Reader presentation as
     /// feed entries; navigation/empty feeds remain the loader's responsibility.
     static func mappedPublications(
-        in document: ParseData, relativeTo url: URL, requiresEPUB: Bool = true
+        in document: ParseData,
+        relativeTo url: URL,
+        requiresEPUB: Bool = true,
+        alternateFileTypes: [UTType]? = nil
     ) -> [Publication]? {
         let publications: [LakeOfFireOPDS.Publication]
         // The catalog UI presents one list. Keep books from declared groups
@@ -539,7 +572,12 @@ public class BookLibraryViewModel: ObservableObject {
                 // OPDS 2.0 images already identify visual representations;
                 // the collection's links do not require legacy image relations.
                 ?? publication.images.lazy.compactMap { $0.url(relativeTo: url) }.first
-            let acquisition = publication.downloadAcquisition(relativeTo: url, requiresEPUB: requiresEPUB)
+            let acquisition = publication.downloadAcquisition(
+                relativeTo: url, requiresEPUB: requiresEPUB
+            ) { resourceURL, mediaType in
+                guard let alternateFileTypes else { return true }
+                return Self.matchesAlternateMedia(resourceURL, mediaType: mediaType, fileTypes: alternateFileTypes)
+            }
             return Publication(
                 title: publication.metadata.title,
                 author: publication.metadata.authors.map(\.name).joined(separator: ", "),
@@ -552,8 +590,19 @@ public class BookLibraryViewModel: ObservableObject {
         }
     }
 
+    private static func matchesAlternateMedia(_ url: URL, mediaType: String?, fileTypes: [UTType]) -> Bool {
+        // Outside EPUB, the importer derives the file type from the destination name.
+        let filenameExtension = (url.lastPathComponent as NSString).pathExtension.lowercased()
+        guard let filenameType = UTType(filenameExtension: filenameExtension),
+              fileTypes.contains(where: { filenameType.conforms(to: $0) }) else { return false }
+        guard let mediaType, !mediaType.isEmpty, mediaType != "application/octet-stream" else { return true }
+        guard let declaredType = UTType(mimeType: mediaType) else { return false }
+        return fileTypes.contains(where: { declaredType.conforms(to: $0) })
+    }
+
     static func fetchPublications(
-        from url: URL, session: URLSession = .shared, requiresEPUB: Bool = true
+        from url: URL, session: URLSession = .shared, requiresEPUB: Bool = true,
+        alternateFileTypes: [UTType]? = nil
     ) async -> ([Publication], String?) {
         var nextURL = url
         var visited = Set<URL>()
@@ -570,7 +619,10 @@ public class BookLibraryViewModel: ObservableObject {
                 if documentURL != requestURL, !visited.insert(documentURL).inserted {
                     return ([], "The catalog links back to a document that was already opened.")
                 }
-                if let mapped = mappedPublications(in: document, relativeTo: documentURL, requiresEPUB: requiresEPUB) {
+                if let mapped = mappedPublications(
+                    in: document, relativeTo: documentURL, requiresEPUB: requiresEPUB,
+                    alternateFileTypes: alternateFileTypes
+                ) {
                     return (mapped, nil)
                 }
                 guard let allBooksLink = document.feed?.navigation.first(where: {
@@ -599,72 +651,6 @@ public class BookLibraryViewModel: ObservableObject {
 
     @MainActor
     func open(
-        publication: Publication,
-        selection: OpenSelection,
-        readerFileManager: ReaderFileManager = .shared,
-        readerPageURL: URL,
-        navigator: WebViewNavigator,
-        readerModeViewModel: ReaderModeViewModel
-    ) async throws {
-        var downloadable: Downloadable?
-        var importedURL: URL?
-        var content: (any ReaderContentProtocol)?
-        let stages = OpenStageOperations(
-            resolveDownloadable: {
-                guard let downloadURL = publication.downloadURL else {
-                    return false
-                }
-                downloadable = try? await readerFileManager.downloadable(
-                    url: downloadURL,
-                    name: publication.title,
-                    mediaType: publication.downloadMediaType
-                )
-                return downloadable != nil
-            },
-            existsLocally: {
-                guard let downloadable else { return false }
-                return await ReaderFileManager.isDownloadReadyForImport(downloadable)
-            },
-            importContent: { existsLocally in
-                guard existsLocally, let downloadable else { return false }
-                importedURL = try await readerFileManager.ensureImported(
-                    downloadable: downloadable
-                )
-                return importedURL != nil
-            },
-            loadContent: {
-                guard let importedURL else { return false }
-                content = try await ReaderContentLoader.load(
-                    url: importedURL,
-                    persist: true,
-                    countsAsHistoryVisit: true,
-                    source: "BookLibraryView.openOrDownloadPublication"
-                )
-                return content?.url.matchesReaderURL(readerPageURL) == false
-            },
-            navigate: { claim in
-                guard let content else { return }
-                try await navigator.load(
-                    content: content,
-                    readerFileManager: readerFileManager,
-                    readerModeViewModel: readerModeViewModel,
-                    shouldLoad: claim.isCurrent
-                )
-            },
-            publishNavigation: { [weak self] in
-                self?.onNavigateToReader?()
-            }
-        )
-        try await Self.runOpenStages(
-            stages: stages,
-            shouldContinue: { [weak self] in
-                self?.isCurrentOpenSelection(selection) == true
-            }
-        )
-    }
-
-    @MainActor
-    func open(
         selection: OpenSelection,
         stages: OpenStageOperations
     ) async throws {
@@ -674,6 +660,10 @@ public class BookLibraryViewModel: ObservableObject {
                 self?.isCurrentOpenSelection(selection) == true
             }
         )
+    }
+
+    static func shouldLoadNewReaderContent(_ contentURL: URL, currentPageURL: URL) -> Bool {
+        !contentURL.matchesReaderURL(currentPageURL)
     }
 
     @MainActor
@@ -722,31 +712,50 @@ public class BookLibraryViewModel: ObservableObject {
         shouldOpen: @escaping @MainActor () -> Bool = { true },
         onNavigateToReader: (() -> Void)? = nil
     ) async throws {
-        var downloadable: Downloadable?
+        guard !Task.isCancelled, shouldOpen() else { return }
+        guard let downloadURL = publication.downloadURL else { throw BookSelectionError.downloadUnavailable }
+        guard let descriptor = try await readerFileManager.downloadable(
+            url: downloadURL, name: publication.title, mediaType: publication.downloadMediaType
+        ) else {
+            guard !Task.isCancelled, shouldOpen() else { return }
+            throw BookSelectionError.storageUnavailable
+        }
+        try await openDownloaded(
+            download: ReaderFileManager.currentDownload(descriptor),
+            readerFileManager: readerFileManager,
+            readerContent: readerContent,
+            navigator: navigator,
+            readerModeViewModel: readerModeViewModel,
+            shouldOpen: shouldOpen,
+            onNavigateToReader: onNavigateToReader
+        )
+    }
+
+    @MainActor
+    static func openDownloaded(
+        download: Downloadable,
+        readerFileManager: ReaderFileManager,
+        readerContent: ReaderContent,
+        navigator: WebViewNavigator,
+        readerModeViewModel: ReaderModeViewModel,
+        shouldOpen: @escaping @MainActor () -> Bool,
+        onNavigateToReader: (() -> Void)?
+    ) async throws {
         var importedURL: URL?
         var content: (any ReaderContentProtocol)?
+        let canOpen = { @MainActor in
+            !Task.isCancelled && shouldOpen() && !download.isActive && !download.isFailed
+        }
         let stages = OpenStageOperations(
-            resolveDownloadable: {
-                guard let downloadURL = publication.downloadURL else {
-                    return false
-                }
-                downloadable = try? await readerFileManager.downloadable(
-                    url: downloadURL,
-                    name: publication.title,
-                    mediaType: publication.downloadMediaType
-                )
-                return downloadable != nil
-            },
-            existsLocally: {
-                guard let downloadable else { return false }
-                return await ReaderFileManager.isDownloadReadyForImport(downloadable)
-            },
-            importContent: { existsLocally in
-                guard existsLocally, let downloadable else { return false }
-                importedURL = try await readerFileManager.ensureImported(
-                    downloadable: downloadable
-                )
-                return importedURL != nil
+            resolveDownloadable: { true },
+            existsLocally: { canOpen() },
+            importContent: { isIdle in
+                // ensureImported validates the receipt and installed bytes.
+                guard isIdle else { return false }
+                importedURL = try await readerFileManager.ensureImported(downloadable: download)
+                guard canOpen() else { return false }
+                guard importedURL != nil else { throw BookSelectionError.downloadUnavailable }
+                return true
             },
             loadContent: {
                 guard let importedURL else { return false }
@@ -756,12 +765,15 @@ public class BookLibraryViewModel: ObservableObject {
                     countsAsHistoryVisit: true,
                     source: "BookLibraryView.openDownloaded"
                 )
-                return content?.url.matchesReaderURL(
-                    readerContent.pageURL
-                ) == false
+                guard canOpen() else { return false }
+                guard content != nil else { throw BookSelectionError.libraryCopyUnavailable }
+                return true
             },
             navigate: { claim in
-                guard let content else { return }
+                guard let content, canOpen(), Self.shouldLoadNewReaderContent(
+                    content.url,
+                    currentPageURL: readerContent.pageURL
+                ) else { return }
                 try await navigator.load(
                     content: content,
                     readerFileManager: readerFileManager,
@@ -771,7 +783,7 @@ public class BookLibraryViewModel: ObservableObject {
             },
             publishNavigation: { onNavigateToReader?() }
         )
-        try await openDownloaded(stages: stages, shouldOpen: shouldOpen)
+        try await openDownloaded(stages: stages, shouldOpen: canOpen)
     }
 }
 
@@ -785,4 +797,17 @@ public struct Publication: Identifiable, Hashable {
     public var summary: String?
     public var hasContentAudio = false
     public var downloadMediaType: String?
+
+    // A legacy local copy can be selected by author even without a remote URL.
+    struct SelectionIdentity: Equatable {
+        let download: BookDownloadIdentity
+        let author: String?
+    }
+
+    var selectionIdentity: SelectionIdentity {
+        SelectionIdentity(
+            download: BookDownloadIdentity(url: downloadURL, name: title, mediaType: downloadMediaType),
+            author: author
+        )
+    }
 }

@@ -74,10 +74,15 @@ public struct Publication: Hashable {
         self.images = images
     }
 
-    /// Select a full-book HTTP resource, retaining the format declared for it.
+    /// Keep the declared type paired with the HTTP resource it describes.
+    public func downloadAcquisition(relativeTo baseURL: URL?, requiresEPUB: Bool) -> (url: URL, mediaType: String?)? {
+        downloadAcquisition(relativeTo: baseURL, requiresEPUB: requiresEPUB) { _, _ in true }
+    }
+
     public func downloadAcquisition(
         relativeTo baseURL: URL?,
-        requiresEPUB: Bool
+        requiresEPUB: Bool,
+        acceptsOtherMedia: (URL, String?) -> Bool
     ) -> (url: URL, mediaType: String?)? {
         for relation in [LinkRelation.opdsAcquisition, .opdsAcquisitionOpenAccess] {
             for link in links where link.rels.contains(relation) {
@@ -91,10 +96,12 @@ public struct Publication: Hashable {
                       let scheme = url.scheme?.lowercased(),
                       scheme == "http" || scheme == "https",
                       url.host?.isEmpty == false else { continue }
-                if !requiresEPUB { return (url, nil) }
-
                 let mediaType = link.type?.components(separatedBy: ";").first?
                     .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !requiresEPUB {
+                    if acceptsOtherMedia(url, mediaType) { return (url, nil) }
+                    continue
+                }
                 if mediaType == "application/epub+zip" { return (url, mediaType) }
                 let isGenericType = mediaType == nil || mediaType == ""
                     || mediaType == "application/octet-stream" || mediaType == "application/zip"

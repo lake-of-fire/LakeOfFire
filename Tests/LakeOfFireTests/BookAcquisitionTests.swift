@@ -1,9 +1,34 @@
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 @testable import LakeOfFireOPDS
 @testable import LakeOfFireReader
 
 final class BookAcquisitionTests: XCTestCase {
+    @MainActor
+    func testMangaCatalogSkipsUnsupportedAcquisitionsAndKeepsDuplicateTitlesDistinct() throws {
+        let document = try parse(#"""
+        {"metadata":{"title":"Manga"},"publications":[
+          {"metadata":{"title":"同じ題名","author":["作者一"]},"links":[
+            {"href":"book.epub","type":"application/epub+zip","rel":"acquisition"},
+            {"href":"wrong.zip","type":"application/pdf","rel":"acquisition"},
+            {"href":"download?name=book.zip","type":"application/zip","rel":"acquisition"},
+            {"href":"first.zip?token=a%2Fb.signed","type":"application/zip","rel":"acquisition"}]},
+          {"metadata":{"title":"同じ題名","author":["作者二"]},"links":[
+            {"href":"second.ZIP","type":"application/octet-stream","rel":"acquisition"}]},
+          {"metadata":{"title":"同じ題名","author":["作者三"]},"links":[
+            {"href":"unsupported.pdf","type":"application/pdf","rel":"acquisition"}]}
+        ]}
+        """#)
+        let books = try XCTUnwrap(BookLibraryViewModel.mappedPublications(
+            in: document, relativeTo: catalogURL, requiresEPUB: false, alternateFileTypes: [.zip]
+        ))
+
+        XCTAssertEqual(books.map { $0.downloadURL?.lastPathComponent }, ["first.zip", "second.ZIP", nil])
+        XCTAssertEqual(books.first?.downloadURL?.query, "token=a%2Fb.signed")
+        XCTAssertEqual(Set(books.map(\.id)).count, 3)
+    }
+
     private let catalogURL = URL(string: "https://catalog.example/opds/index.json")!
 
     private func parse(_ json: String) throws -> ParseData {

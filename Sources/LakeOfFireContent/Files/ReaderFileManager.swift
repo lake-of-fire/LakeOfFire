@@ -2542,6 +2542,11 @@ public class ReaderFileManager: ObservableObject {
         return false
     }
 
+    public static func isManagedDownloadReaderFileURL(_ fileURL: URL) -> Bool {
+        guard let relativePath = try? extractRelativePath(fileURL: fileURL) else { return false }
+        return ReaderFileStoragePaths.isManagedDownloadPath(relativePath.path)
+    }
+
     public static func isInternalStorageReaderFileURL(_ fileURL: URL) -> Bool {
         guard let relativePath = try? extractRelativePath(fileURL: fileURL) else {
             return false
@@ -2562,6 +2567,21 @@ public class ReaderFileManager: ObservableObject {
 public extension ReaderFileManager {
     // Downloadables
     
+    static func downloadIdentity(for url: URL) -> String {
+        ReaderFileStoragePaths.downloadIdentity(for: url)
+    }
+
+    // Rows observe the transfer itself. Keep its progress and failure state
+    // only when it belongs to this request with the same decoding policy.
+    @MainActor
+    static func currentDownload(_ candidate: Downloadable, in downloadController: DownloadController = .shared) -> Downloadable {
+        guard let registered = downloadController.downloadable(for: candidate.id),
+              registered.url.absoluteString == candidate.url.absoluteString,
+              registered.executionConfigurationSignature == candidate.executionConfigurationSignature
+        else { return candidate }
+        return registered
+    }
+
     @MainActor
     func downloadable(
         url: URL, name: String, mediaType: String? = nil,
@@ -2607,15 +2627,9 @@ public extension ReaderFileManager {
         let cloudResult = Result { try descriptor(on: drive) }
         let cloud = try? cloudResult.get()
 
-        // Rows observe the transfer itself. Keep its progress and failure state
-        // only when it belongs to this request with the same decoding policy.
         @MainActor
         func current(_ candidate: Downloadable) -> Downloadable {
-            guard let registered = downloadController.downloadable(for: candidate.id),
-                  registered.url.absoluteString == candidate.url.absoluteString,
-                  registered.executionConfigurationSignature == candidate.executionConfigurationSignature
-            else { return candidate }
-            return registered
+            Self.currentDownload(candidate, in: downloadController)
         }
 
         @MainActor
