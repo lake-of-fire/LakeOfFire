@@ -359,9 +359,15 @@ final class FeedRefreshIntegrityTests: XCTestCase {
                     ? "<author>New author</author><enclosure type='image/jpeg' url='https://example.com/new.jpg' length='20'/>"
                     : ""
                 return "<item><title>Article \(index)</title><link>\(index)</link>\(extra)</item>"
-            }.joined()
+            }.joined(separator: "\n")
             let duplicate = "<item><title>Superseded</title><link>0</link></item>"
-            let rss = "<rss version='2.0'><channel><title>Feed</title>\(items)\(duplicate)</channel></rss>"
+            let rss = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel><title>Feed</title>
+            \(items)
+            \(duplicate)
+            </channel></rss>
+            """
             RefreshIntegrityURLProtocol.response = (Data(rss.utf8), ["ETag": "new", "Content-Type": "application/rss+xml"])
             addTeardownBlock { await { @RealmBackgroundActor in rssFeedPersistBatchGateForTesting = nil }() }
             await { @RealmBackgroundActor in
@@ -374,6 +380,10 @@ final class FeedRefreshIntegrityTests: XCTestCase {
                 try await feed.freeze().fetch(realmConfiguration: config)
                 XCTFail("The interrupted batch must stop before pruning")
             } catch is CancellationError { }
+            catch {
+                XCTFail("Initial interrupted refresh failed before the batch gate: \(error)")
+                return
+            }
             await realm.asyncRefresh()
             XCTAssertFalse(cached.isDeleted)
             XCTAssertNil(feed.lastFetchedETag)
@@ -648,7 +658,12 @@ final class FeedRefreshIntegrityTests: XCTestCase {
 }
 
 private final class RefreshIntegrityURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var response: (body: Data, headers: [String: String])?
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var storedResponse: (body: Data, headers: [String: String])?
+    static var response: (body: Data, headers: [String: String])? {
+        get { lock.withLock { storedResponse } }
+        set { lock.withLock { storedResponse = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "example.com" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

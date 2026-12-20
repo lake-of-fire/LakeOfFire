@@ -50,7 +50,11 @@ final class LibraryExportPresentationTests: XCTestCase {
         }
 
         let exportWindow = window(for: manager)
-        defer { exportWindow.contentView = nil; exportWindow.close() }
+        defer { exportWindow.orderOut(nil); exportWindow.contentView = nil; exportWindow.close() }
+        // AppKit doesn't publish SwiftUI list descendants for an unordered
+        // host. Order behind the user's windows without taking key status.
+        exportWindow.orderBack(nil)
+        exportWindow.displayIfNeeded()
         let failed = await waitUntil { manager.opmlExportFailed }
         XCTAssertTrue(failed)
         XCTAssertNil(manager.exportedOPML)
@@ -72,7 +76,7 @@ final class LibraryExportPresentationTests: XCTestCase {
         }
         if !retryVisible, exportWindow.contentView?.accessibilityChildren()?.isEmpty != false {
             throw XCTSkip(
-                "The hidden AppKit XCTest host exposes no SwiftUI accessibility descendants; " +
+                "The ordered AppKit XCTest host exposes no SwiftUI accessibility descendants; " +
                 "the real Retry press and ShareLink assertions require Mac UI acceptance."
             )
         }
@@ -1106,6 +1110,12 @@ final class LibraryExportPresentationTests: XCTestCase {
     private func accessibilityElement(in root: NSView?, identifier: String) -> NSAccessibilityProtocol? {
         guard let root else { return nil }
         root.layoutSubtreeIfNeeded()
+        // The NSHostingView itself may be ignored. In that case the window
+        // exposes the SwiftUI elements as its own accessibility children.
+        if let window = root.window,
+           let match = accessibilityElement(in: window as NSAccessibilityProtocol, identifier: identifier) {
+            return match
+        }
         return accessibilityElement(in: root as NSAccessibilityProtocol, identifier: identifier)
     }
 

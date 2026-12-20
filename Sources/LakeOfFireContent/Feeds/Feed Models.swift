@@ -2191,6 +2191,11 @@ public extension Feed {
                 }
             } catch {
                 try Task.checkCancellation()
+#if DEBUG
+                if makeFeedSessionOverrideForTesting != nil {
+                    debugPrint("FeedKit rejected fixture (\(rssData.count) bytes): \(error)")
+                }
+#endif
                 if shouldLogNiponica {
                     logNiponica("stage=feed.fetch.parserError feedID=\(diagnosticFeedID.uuidString) title=\(diagnosticTitle) rssURL=\(requestedRSSURL.absoluteString) feedType=unknown reason=parseFailure error=\(String(describing: error))")
                 }
