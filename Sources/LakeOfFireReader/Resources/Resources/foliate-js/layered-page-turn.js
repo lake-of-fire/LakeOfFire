@@ -320,6 +320,24 @@ function guardDragClick(pointer, env) {
 export class LayeredPageTurnController {
     #nativeOnlyPointer
     #nativeCommitDepth = 0
+    #pendingSlideInput = null
+
+    // A speculative peek temporarily changes page geometry. Hold commands
+    // until both the peek and any enclosing native commit have released it.
+    get pendingSlideInput() {
+        if (!this.#nativeCommitDepth && !this.renderer.snapshotPeekActive) return null
+        if (!this.#pendingSlideInput) {
+            let resolve
+            const ready = new Promise(done => { resolve = done })
+            this.#pendingSlideInput = { ready, resolve }
+        }
+        return this.#pendingSlideInput.ready
+    }
+    #releaseSlideInput(ready) {
+        const pending = this.#pendingSlideInput
+        this.#pendingSlideInput = null
+        pending?.resolve(ready)
+    }
 
     // The renderer can end a peek before its new page is committed. Keep
     // input queued until the new metrics and navigation state are available.
@@ -826,7 +844,7 @@ export class LayeredPageTurnController {
     }
     #preparationMetadata({ isTouch = false, deferredTouchFlick = false, touchStartEpochMs, allowBookEndcap = true }) {
         const meta = { isTouch, deferredTouchFlick, progress: this.progress }
-        if (deferredTouchFlick && Number.isFinite(touchStartEpochMs)) meta.touchStartEpochMs = touchStartEpochMs
+        if ((isTouch || deferredTouchFlick) && Number.isFinite(touchStartEpochMs)) meta.touchStartEpochMs = touchStartEpochMs
         if (!allowBookEndcap) meta.allowBookEndcap = false
         return meta
     }
@@ -945,6 +963,9 @@ export class LayeredPageTurnController {
         }
     }
     #resumeDeferredSwipeAfterTurn() {
+        if (!this.#nativeCommitDepth && !this.renderer.snapshotPeekActive) {
+            this.#releaseSlideInput(!this.pointer?.deferredCommit && this.queuedDeferredFlickDirection == null)
+        }
         if (this._phase !== 'idle' || this.#blocksSwipe || this.renderer.scrolled) return
         const pointer = this.pointer
         if (pointer && !pointer.claimed && pointer.deferredCommit && pointer.lastPoint) {
@@ -966,7 +987,7 @@ export class LayeredPageTurnController {
                 const sign = reading === 'rtl' ? 1 : -1
                 const signed = pointer.base + sign * (resumePoint.x - pointer.x) / width
                 this.recordDragSample(pointer, signed, resumeTime)
-                this.move(signed, { isTouch: pointer.type === 'touch' })
+                this.move(signed, { isTouch: pointer.type === 'touch', touchStartEpochMs: pointer.startEpochMs })
             }
             return
         }
@@ -995,10 +1016,14 @@ export class LayeredPageTurnController {
         this.resolveFinish = null
     }
     async turn(direction, options = {}, direct) {
-        // Peeks temporarily scroll the real viewport. Keep the user's queued
-        // flick intact for snapshotpeekend, including for direct/reduced motion.
-        if (this.renderer.snapshotPeekActive === true) return { ignored: true, reason: 'snapshotPeekActive' }
-        if (this.#nativeCommitDepth > 0) return { ignored: true, reason: 'pageTurnInFlight' }
+        // A contact already queued for this handoff retains its ownership.
+        // Otherwise wait for the actual release, including for reduced motion.
+        let pending
+        while ((pending = this.pendingSlideInput)) {
+            if (this.pointer?.deferredCommit || this.queuedDeferredFlickDirection != null || !await pending) {
+                return { ignored: true, reason: 'pageTurnInFlight' }
+            }
+        }
         const isDeferredTouchFlick = options?.__deferredTouchFlick === true
         if (!isDeferredTouchFlick) this.#discardQueuedFlick()
         // Once navigation has begun, the renderer owns duplicate suppression,
@@ -1208,6 +1233,7 @@ export class LayeredPageTurnController {
         this.progress = 0
     }
     cancel() {
+        this.#releaseSlideInput(false)
         this.#discardQueuedFlick()
         this.#releaseNativeOnlyPointer(true)
         this.releasePointer(true)

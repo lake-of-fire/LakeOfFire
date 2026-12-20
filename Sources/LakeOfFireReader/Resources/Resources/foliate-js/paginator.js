@@ -7596,6 +7596,9 @@ export class Paginator extends HTMLElement {
             || this.#nativeChainedCommitActive
         )
     }
+    get pendingSlideInput() {
+        return this.#slideController?.pendingSlideInput ?? null
+    }
     beginNativeSlideCommit() {
         return this.#slideController?.beginNativeSlideCommit()
     }

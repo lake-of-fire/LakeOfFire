@@ -2262,6 +2262,27 @@ test('native highlight paint waits for cover release and ignores a superseded re
     assert.equal(doc.body.__manabiNavigationTransitionUntilMs, 480)
 })
 
+test('an intermediate card releases highlights without scheduling a fade or blocking harvest', () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const timers = new Set()
+    context.setTimeout = callback => { timers.add(callback); return callback }
+    context.clearTimeout = id => timers.delete(id)
+    context.performanceNowMs = () => 100
+    doc.defaultView.manabi_prepareEbookTrackingPaintNavigationTransition = () => ({ staged: true, token: 12 })
+    const commits = []
+    doc.defaultView.manabi_commitEbookTrackingPaintNavigationTransition = (token, options) => {
+        commits.push([token, options?.animate])
+        return { committed: true }
+    }
+    reader.stageNativeSlideHighlights(doc, false, true)
+    const id = reader.pendingSlideHighlightID
+    assert.equal(reader.revealNativeSlideHighlights(id, { animate: false }), true)
+    assert.equal(reader.revealNativeSlideHighlights(id), false)
+    assert.deepEqual(commits, [[12, false]])
+    assert.equal(timers.size, 0)
+    assert.equal(doc.body.__manabiNavigationTransitionUntilMs, undefined)
+})
+
 function loadSamePageChainedCommit() {
     const { reader, doc, context } = loadReaderForHarvest()
     const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')

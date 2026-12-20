@@ -9390,6 +9390,25 @@ class Reader {
             });
         }
 
+        // Slide previews and speculative peeks are reversible. Let relocation
+        // withdraw the old marker and lookup targets only after real movement.
+        deferVisiblePageResetUntilMovement ||= this.#usesSlidePageTurns();
+        const renderer = this.view?.renderer;
+        const lifetime = this.#pageLifetime;
+        const generation = this.#lifecycleGeneration;
+        const runtime = this.bookReadingRuntime;
+        const account = runtime?.state?.accountPresentation;
+        const waitForSlideInput = async () => {
+            let pending;
+            while ((pending = renderer.pendingSlideInput)) {
+                if (!await pending || !this.#isRendererLifecycleCurrent(generation, renderer)
+                    || lifetime !== this.#pageLifetime || runtime !== this.bookReadingRuntime
+                    || account !== runtime?.state?.accountPresentation
+                    || (details.lookupRelocateSequence != null
+                        && details.lookupRelocateSequence !== this.#relocateSequence)) return false;
+            }
+            return true;
+        };
         const startedAt = performanceNowMs();
         this.#pageTurnInFlight = true;
         let result = null;
@@ -9427,9 +9446,10 @@ class Reader {
             };
         };
         try {
+            // Never use the temporary viewport as the keyboard/lookup origin.
             const rendererOwnershipRefusedBeforeSetup =
-                ignoreIfRendererNavigationInFlight
-                && rendererNavigationInFlight(this.view?.renderer);
+                (renderer?.pendingSlideInput && !await waitForSlideInput())
+                || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer));
             let preparedMove;
             if (rendererOwnershipRefusedBeforeSetup) {
                 result = {
@@ -9448,8 +9468,8 @@ class Reader {
                     result = this.#readerClosedPageTurnResult('after-prepare');
                 } else {
                     const rendererOwnershipRefused =
-                        ignoreIfRendererNavigationInFlight
-                        && rendererNavigationInFlight(this.view?.renderer);
+                        (renderer?.pendingSlideInput && !await waitForSlideInput())
+                        || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer));
                     if (preparedMove?.skipMove === true) {
                         result = preparedMove.result;
                     } else if (rendererOwnershipRefused) {
@@ -9467,8 +9487,8 @@ class Reader {
                             // Recheck renderer ownership inside that boundary before the
                             // destructive reset and renderer call become one attempt.
                             if (
-                                ignoreIfRendererNavigationInFlight
-                                && rendererNavigationInFlight(this.view?.renderer)
+                                (renderer?.pendingSlideInput && !await waitForSlideInput())
+                                || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer))
                             ) {
                                 return {
                                     ignored: true,
@@ -10577,6 +10597,7 @@ class Reader {
             renderer.pageTurnPreviewActive
             || renderer.navigationInFlight
             || renderer.snapshotPeekActive
+            || this.#pendingMarkReadAdvance
             || this.#pageTurnInFlight
         ) {
             return { ok: false, reason: 'busy' };
@@ -11451,15 +11472,16 @@ class Reader {
         return true;
     }
 
-    revealNativeSlideHighlights(id) {
+    revealNativeSlideHighlights(id, { animate = true } = {}) {
         const pending = this.#pendingSlideHighlights;
         if (!pending || pending.id !== id) return false;
         this.#pendingSlideHighlights = null;
         clearTimeout(pending.fallback);
         const { doc, token } = pending;
         if (this.#closed || !doc.body) return false;
-        const result = doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(token);
+        const result = doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(token, { animate });
         if (!result?.committed) return false;
+        if (!animate) return true;
         // Keep speculative harvest off the live page throughout the fade.
         doc.body.__manabiNavigationTransitionUntilMs = performanceNowMs() + 380;
         clearTimeout(this.#navHiddenHarvestRescheduleTimer);
@@ -11642,6 +11664,22 @@ class Reader {
             return false;
         }
         if (this.#pendingMarkReadAdvance !== pending) return false;
+        // A harvest already in progress may have passed preflight before
+        // Mark completed. Retain this exact intent through the handoff, then
+        // revalidate navigation and the latest full read publication.
+        const input = owner.renderer?.pendingSlideInput;
+        if (input) {
+            if (pending.waitingForInput) return false;
+            pending.waitingForInput = true;
+            const ready = await input;
+            if (this.#pendingMarkReadAdvance !== pending) return false;
+            pending.waitingForInput = false;
+            if (!ready) {
+                this.#retireMarkReadAdvance(pending);
+                return false;
+            }
+            return this.#tryMarkReadAdvance();
+        }
         // Consume before invoking navigation: relocation and native publications
         // can reenter, and must never replay the action.
         this.#retireMarkReadAdvance(pending);
@@ -13584,6 +13622,7 @@ class Reader {
             {
                 deferVisiblePageResetUntilMovement: true,
                 ignoreIfPageTurnInFlight: true,
+                lookupRelocateSequence: this.#relocateSequence,
                 allowBookEndcap: false,
             },
             (result) => {

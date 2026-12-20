@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
+import { PAGE_TURN_MOVEMENT_DISPOSITION, pageTurnMovementDisposition } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
 import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
 import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-undo.js'
@@ -976,6 +977,76 @@ for (const continuation of ['unchanged scope', 'same-scope progress', 'producer 
         advance.callback()
         assert.equal(await operation, true, 'The durable Mark outcome remains successful')
         assert.deepEqual(f.moves, ['right'])
+    })
+}
+
+function holdSlideInput(renderer) {
+    renderer.getAttribute = key => key === 'page-turn' ? 'slide' : null
+    let release
+    renderer.pendingSlideInput = new Promise(resolve => { release = resolve })
+    return () => {
+        renderer.pendingSlideInput = null
+        release(true)
+    }
+}
+
+for (const superseded of [false, true]) {
+    test('Mark advance waits for slide input and rechecks navigation ownership, superseded=' + superseded, async t => {
+        const f = fixture(), book = bookRuntimeFixture(f)
+        t.after(() => book.runtime.close())
+        const { operation, advance } = await successfulMarkAwaitingAdvance(f)
+        const release = holdSlideInput(f.reader.view.renderer)
+        assert.equal(f.reader.canRunSilentSnapshotHarvest().reason, 'busy')
+        advance.callback()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(f.moves, [])
+        if (superseded) f.retireNavigation()
+        release()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(await operation, true)
+        assert.deepEqual(f.moves, superseded ? [] : ['right'])
+    })
+}
+
+for (const command of ['keyboard', 'lookup', 'superseded lookup']) {
+    test(command + ' waits for slide geometry and preserves live targets and read marker on refusal', async () => {
+        const f = fixture()
+        f.seedPage('page', true)
+        const snapshot = f.reader.visiblePageSegmentSnapshot
+        const calls = []
+        const renderer = f.reader.view.renderer
+        const release = holdSlideInput(renderer)
+        Object.assign(f.context, {
+            PAGE_TURN_MOVEMENT_DISPOSITION, pageTurnMovementDisposition,
+            rendererNavigationInFlight: renderer => !!renderer.navigationInFlight,
+            markRestorePositionSavePageTurnInput() {},
+            postNativeLookupPageTurnAttemptStarted() {},
+            $: () => ({ classList: { contains: () => false } }),
+        })
+        renderer.pageMetrics = async () => { calls.push('sample'); return { page: 3 } }
+        f.reader.view.goRight = async options => {
+            calls.push('move')
+            if (command !== 'keyboard') assert.equal(options.allowBookEndcap, false)
+            return { ignored: true }
+        }
+        const result = command === 'keyboard'
+            ? f.reader.handlePhysicalArrowKey('right')
+            : f.reader.performLookupNavigationPageTurn({ direction: 'next', navigationToken: 'token' })
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(calls, [])
+        if (command === 'superseded lookup') f.reader.testAdvanceRelocation()
+        release()
+        if (command === 'keyboard') assert.equal(await result, false)
+        else {
+            const receipt = await result
+            assert.equal(receipt.moved, false)
+            assert.equal(receipt.navigationToken, 'token')
+            assert.equal(receipt.movementDisposition, 'not-owned')
+        }
+        if (command === 'superseded lookup') assert.equal(calls.includes('move'), false)
+        else assert.deepEqual(calls, ['sample', 'move'])
+        assert.equal(f.reader.visiblePageSegmentSnapshot, snapshot)
+        assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
     })
 }
 

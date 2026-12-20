@@ -2215,6 +2215,56 @@ test('clearDeferredSwipe({ suppressActivePointer: true }) suppresses already-cla
     controller.destroy()
 })
 
+test('explicit command survives nested commit and peek fences and uses only the settled viewport', async () => {
+    const { controller, renderer, turns, flush, frame } = fixture({ reduced: true })
+    renderer.snapshotPeekActive = true
+    const finish = controller.beginNativeSlideCommit()
+    const command = controller.turn(1, { allowBookEndcap: false })
+    await flush()
+    assert.equal(turns.length, 0)
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(turns.length, 0)
+    finish()
+    await flush()
+    await frame()
+    assert.equal(await command, true)
+    assert.equal(turns.length, 1)
+    assert.deepEqual(turns[0].commits, [{ allowBookEndcap: false }])
+    controller.destroy()
+})
+
+test('a held touch resumed before the commit reply carries its original epoch without becoming a flick', async () => {
+    const { controller, renderer, pointer } = fixture()
+    let metadata
+    renderer.preparePageTurnSync = (_, meta) => {
+        metadata = meta
+        return { update: () => true, cancel() {} }
+    }
+    const finish = controller.beginNativeSlideCommit()
+    pointer('pointerdown', 700, 200, { timeStamp: 0 })
+    const epoch = controller.pointer.startEpochMs
+    pointer('pointermove', 692, 200, { timeStamp: 10 })
+    assert.equal(metadata, undefined)
+    finish()
+    assert.equal(metadata?.isTouch, true)
+    assert.equal(metadata.deferredTouchFlick, false)
+    assert.equal(metadata.touchStartEpochMs, epoch)
+    controller.destroy()
+})
+
+test('cancel retires explicit input waiting for a native commit without touching the new page', async () => {
+    const { controller, turns } = fixture()
+    const finish = controller.beginNativeSlideCommit()
+    const command = controller.turn(1)
+    controller.cancel()
+    finish()
+    assert.equal((await command).ignored, true)
+    assert.equal(turns.length, 0)
+    controller.destroy()
+})
+
 test('wheel and explicit turns during a peek preserve the original deferred touch for async preparation', async () => {
     const { controller, renderer, env, pointer, wheel, turns, flush, frame } = fixture({ reduced: true })
     renderer.snapshotPeekActive = true
