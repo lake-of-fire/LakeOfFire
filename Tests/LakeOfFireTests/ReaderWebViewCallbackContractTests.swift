@@ -256,20 +256,36 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
     func testNativeOverlayReceivesWebKitHistoryCommitsThroughPDF() async throws {
         let session = ReaderMountedSession()
         try await withMountedSession(session) { root in
-            try await waitForMountedCondition { self.descendantWebView(in: root) != nil }
-            let webView = try XCTUnwrap(descendantWebView(in: root))
+            try await waitForMountedCondition {
+                guard let view = session.navigator.webView else { return false }
+                return view === self.descendantWebView(in: root)
+                    && view.window != nil && view.superview != nil && view.navigationDelegate != nil
+            }
+            let webView = try XCTUnwrap(session.navigator.webView)
             let base = try XCTUnwrap(URL(string: "readerhistory://local/"))
+            var observedCommitCount = session.committed.count
             @MainActor func waitForCommit(_ path: String) async throws {
-                try await waitForMountedCondition {
-                    session.committed.last?.path == path && webView.url?.path == path && !webView.isLoading
+                do {
+                    try await waitForMountedCondition {
+                        session.committed.count > observedCommitCount
+                            && session.committed.last?.path == path && webView.url?.path == path && !webView.isLoading
+                    }
+                    observedCommitCount = session.committed.count
+                } catch let error as URLError where error.code == .timedOut {
+                    XCTFail(
+                        "Timed out waiting for \(path) to commit. "
+                            + "Current URL: \(webView.url?.absoluteString ?? "nil"), "
+                            + "loading: \(webView.isLoading), commits: \(session.committed.map(\.path))"
+                    )
+                    throw error
                 }
             }
-            webView.load(URLRequest(url: base.appendingPathComponent("first")))
+            session.navigator.load(URLRequest(url: base.appendingPathComponent("first")))
             try await waitForCommit("/first")
             _ = try await webView.evaluateJavaScript("document.getElementById('pdf').click()")
             try await waitForCommit("/book.pdf")
             XCTAssertEqual(webView.backForwardList.backItem?.url.path, "/first")
-            webView.load(URLRequest(url: base.appendingPathComponent("next")))
+            session.navigator.load(URLRequest(url: base.appendingPathComponent("next")))
             try await waitForCommit("/next")
             XCTAssertNotNil(webView.goBack())
             try await waitForCommit("/book.pdf")
@@ -285,7 +301,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             // Add a second history item at the identical URL, now serving
             // HTML. Revisit both items through the intervening /next page.
             session.history.servesPDF = false
-            webView.load(URLRequest(url: base.appendingPathComponent("book.pdf")))
+            session.navigator.load(URLRequest(url: base.appendingPathComponent("book.pdf")))
             try await waitForCommit("/book.pdf")
             let htmlItem = try XCTUnwrap(webView.backForwardList.currentItem)
             XCTAssertNotNil(webView.goBack())
@@ -324,7 +340,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 XCTAssertEqual(request?.url, item.url)
                 XCTAssertEqual(mime, expected)
             }
-            webView.load(URLRequest(url: base.appendingPathComponent("login.pdf")))
+            session.navigator.load(URLRequest(url: base.appendingPathComponent("login.pdf")))
             try await waitForCommit("/login.pdf")
         }
     }
@@ -2949,6 +2965,7 @@ private final class ReaderMountedSession: ObservableObject {
     @Published var store = WKWebsiteDataStore.nonPersistent()
     var callbackStores: [WKWebsiteDataStore] = []
     let history = ReaderHistoryScheme()
+    let navigator: WebViewNavigator
     var committed: [URL] = []
     var pdfDocumentIDs = Set<UUID>()
     let content = ReaderContent()
@@ -2956,6 +2973,12 @@ private final class ReaderMountedSession: ObservableObject {
     let mode = ReaderModeViewModel()
     let media = ReaderMediaPlayerViewModel()
     let files = ReaderFileManager()
+
+    init() {
+        let navigator = WebViewNavigator()
+        navigator.shouldLoadFallbackOnAttach = false
+        self.navigator = navigator
+    }
 }
 
 private struct ReaderMountedSessionView: View {
@@ -2987,6 +3010,7 @@ private struct ReaderMountedSessionView: View {
                     return .cancel
                 }
             }
+            .environment(\.webViewNavigator, session.navigator)
             .environmentObject(session.content)
             .environmentObject(session.reader)
             .environmentObject(session.reader.scriptCaller)
