@@ -2198,3 +2198,84 @@ test('native highlight paint waits for cover release and ignores a superseded re
     assert.deepEqual(events, [[false, true], [true, false], 2])
     assert.equal(doc.body.__manabiNavigationTransitionUntilMs, 480)
 })
+
+test('same-page chained commit updates navHUD visibility and stages highlight transition when reversed to base page', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')
+    const helpersEnd = source.indexOf('class Reader {', helpersStart)
+    assert.ok(helpersStart > 0 && helpersEnd > helpersStart)
+    context.globalThis = context
+    context.reader = reader
+    vm.runInContext(source.slice(helpersStart, helpersEnd), context)
+    const navCalls = []
+    const stagedEvents = []
+    const refreshCalls = []
+    Object.assign(context, {
+        clearTimeout,
+        setTimeout: () => 1,
+        requestAnimationFrame: cb => { cb(); return 1 },
+        recordPageTurnNavigationIntent: () => {},
+    })
+    reader.navHUD = {
+        hideNavigationDueToScroll: true,
+        isRTL: false,
+        setHideNavigationDueToScroll(hidden, source, details) {
+            this.hideNavigationDueToScroll = !!hidden
+            navCalls.push({ hidden: !!hidden, source, details })
+        },
+    }
+    doc.defaultView.manabi_prepareEbookTrackingPaintNavigationTransition = ({ fromHidden, toHidden }) => {
+        stagedEvents.push([fromHidden, toHidden])
+        return { staged: true, token: stagedEvents.length }
+    }
+    doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = (hidden, options) => {
+        refreshCalls.push({ hidden, options })
+        return { previousTransitionSuppressed: false }
+    }
+    reader.view.renderer.commitNativeChainedTurn = async () => ({
+        ok: true,
+        committed: true,
+        moved: false,
+        sectionIndex: 0,
+        pageIndex: 1,
+        totalPages: 8,
+    })
+
+    // Reversing p1(navHidden=true) -> p2(deferred) -> p1(direction=-1, sourceNavHidden=true)
+    // lands on p1 (moved=false) and must reveal navHUD and stage true->false highlights.
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0,
+        targetPage: 1,
+        direction: -1,
+        kind: 'sameSection',
+        seq: -2,
+        sourceNavHidden: true,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.moved, false)
+    assert.equal(result.liveNavHidden, false)
+    assert.equal(reader.navHUD.hideNavigationDueToScroll, false)
+    assert.equal(navCalls.length, 1)
+    assert.equal(navCalls[0].hidden, false)
+    assert.equal(navCalls[0].source, 'relocate.page-turn')
+    assert.deepEqual(stagedEvents, [[true, false]])
+    assert.equal(result.highlightTransition, reader.pendingSlideHighlightID)
+    assert.equal(result.highlightTransitionFromHidden, true)
+    assert.equal(result.highlightTransitionToHidden, false)
+
+    // A follow-up same-page commit whose desired nav visibility already matches must
+    // clear any superseded staged highlight transition and cancel its transition stage.
+    const second = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0,
+        targetPage: 1,
+        direction: -1,
+        kind: 'sameSection',
+        seq: -3,
+        sourceNavHidden: false,
+    })
+    assert.equal(second.liveNavHidden, false)
+    assert.equal(second.highlightTransition, undefined)
+    assert.equal(reader.pendingSlideHighlightTransition, null)
+    assert.equal(refreshCalls.some(call => call.options?.cancelTransitionStage === true), true)
+    assert.equal(refreshCalls.at(-1)?.options?.suppressTransition, false)
+})

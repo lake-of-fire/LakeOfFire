@@ -6134,18 +6134,33 @@ window.manabiCommitNativeChainedTurn = async (payload = {}) => {
     if (!renderer || typeof renderer.commitNativeChainedTurn !== 'function') {
         return { ok: false, committed: false, moved: false };
     }
-    return runNativeSlideCommitWithTelemetry(reader, renderer, {
-        seq: payload?.seq ?? null,
-        kind: payload?.kind ?? 'sameSection',
-        committed: true,
-        runCommit: () => renderer.commitNativeChainedTurn(payload),
-    });
+    const sourceNavHidden = typeof payload?.sourceNavHidden === 'boolean'
+        ? payload.sourceNavHidden
+        : null;
+    const previousSourceNavHidden = reader?.pendingNativeChainedSourceNavHidden ?? null;
+    if (reader) {
+        reader.pendingNativeChainedSourceNavHidden = sourceNavHidden;
+    }
+    try {
+        return await runNativeSlideCommitWithTelemetry(reader, renderer, {
+            seq: payload?.seq ?? null,
+            kind: payload?.kind ?? 'sameSection',
+            direction: typeof payload?.direction === 'number' ? payload.direction : null,
+            sourceNavHidden,
+            committed: true,
+            runCommit: () => renderer.commitNativeChainedTurn(payload),
+        });
+    } finally {
+        if (reader) {
+            reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
+        }
+    }
 };
 
 async function runNativeSlideCommitWithTelemetry(
     reader,
     renderer,
-    { seq = null, kind = 'sameSection', committed = true, runCommit }
+    { seq = null, kind = 'sameSection', direction = null, sourceNavHidden = null, committed = true, runCommit }
 ) {
     const nowMs = () => (typeof performance !== 'undefined' && typeof performance?.now === 'function' ? performance.now() : Date.now());
     const startedAt = nowMs();
@@ -6178,6 +6193,22 @@ async function runNativeSlideCommitWithTelemetry(
             reader?.cleanupPendingPeekTransitionSuppression?.();
         }
     }
+    let didSyncSamePageNav = false;
+    if (
+        committed
+        && kind === 'sameSection'
+        && result?.ok === true
+        && result?.moved !== true
+        && result?.supersededByChainedJump !== true
+        && typeof direction === 'number'
+        && direction !== 0
+        && typeof reader?.applySamePageNativeSlideNavigationVisibility === 'function'
+    ) {
+        didSyncSamePageNav = await reader.applySamePageNativeSlideNavigationVisibility(
+            direction,
+            { sourceNavHidden }
+        ) === true;
+    }
     const relocateDoneAt = nowMs();
     if (result && typeof result === 'object') {
         if (reader?.navHUD && typeof reader.navHUD.hideNavigationDueToScroll === 'boolean') {
@@ -6187,7 +6218,7 @@ async function runNativeSlideCommitWithTelemetry(
             result.trackingSignature = reader.getNativeSlideTrackingSignature();
         }
         const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
-        if (result.moved && reader?.pendingSlideHighlightID != null) {
+        if ((result.moved || didSyncSamePageNav) && reader?.pendingSlideHighlightID != null) {
             result.highlightTransition = reader.pendingSlideHighlightID;
             const transition = reader.pendingSlideHighlightTransition;
             if (transition) {
@@ -6269,6 +6300,7 @@ class Reader {
     #pendingNativeSlideRelocatePaintPromise = null;
     #highlightSerial = 0;
     #pendingSlideHighlights = null;
+    #pendingNativeChainedSourceNavHidden = null;
     #pageLifetime = {};
     #successfulBookReadPublication = null;
     #pendingMarkReadAdvance = null;
@@ -11269,6 +11301,97 @@ class Reader {
             toHidden: pending.toHidden,
         };
     }
+    get pendingNativeChainedSourceNavHidden() {
+        return this.#pendingNativeChainedSourceNavHidden;
+    }
+    set pendingNativeChainedSourceNavHidden(value) {
+        this.#pendingNativeChainedSourceNavHidden = typeof value === 'boolean' ? value : null;
+    }
+
+    clearPendingSlideHighlights(doc = null, targetHidden = null) {
+        const pending = this.#pendingSlideHighlights;
+        if (!pending) return false;
+        this.#pendingSlideHighlights = null;
+        clearTimeout(pending.fallback);
+        const targetDoc = doc ?? pending.doc ?? null;
+        const resolvedHidden = typeof targetHidden === 'boolean'
+            ? targetHidden
+            : this.#liveNavigationHiddenState();
+        targetDoc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(resolvedHidden, {
+            source: 'native-slide-clear-pending',
+            suppressTransition: true,
+            cancelTransitionStage: true,
+        });
+        return true;
+    }
+
+    async applySamePageNativeSlideNavigationVisibility(direction, { sourceNavHidden = null } = {}) {
+        if (this.#closed || !this.navHUD || typeof this.navHUD.hideNavigationDueToScroll !== 'boolean') {
+            return false;
+        }
+        const normalizedDir = direction < 0 ? -1 : 1;
+        const desiredHidden = normalizedDir > 0;
+        const previousHidden = this.navHUD.hideNavigationDueToScroll === true;
+        const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        if (previousHidden === desiredHidden) {
+            if (this.#pendingSlideHighlights != null) {
+                this.clearPendingSlideHighlights(doc, desiredHidden);
+                await this.#waitForAnimationFrames(2);
+                if (!this.#closed) {
+                    doc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                        this.#liveNavigationHiddenState(),
+                        {
+                            source: 'native-slide-same-page.restore-flag',
+                            suppressTransition: false,
+                        }
+                    );
+                }
+            }
+            return false;
+        }
+        const logicalDirection = desiredHidden ? 'forward' : 'backward';
+        recordPageTurnNavigationIntent(logicalDirection, 'native-slide.same-page');
+        this.navHUD.setHideNavigationDueToScroll(desiredHidden, 'relocate.page-turn', {
+            direction: logicalDirection,
+            reportedDirection: logicalDirection,
+            isRTL: this.navHUD.isRTL,
+            reason: 'page',
+        });
+        if (isDocumentLike(doc) && doc.body) {
+            const docWin = doc.defaultView ?? null;
+            doc.body.__manabiPendingEbookNavigationTransition = null;
+            doc.body.__manabiPreviousNavigationHiddenDueToScroll = desiredHidden;
+            doc.body.__manabiNavigationHiddenDueToScroll = desiredHidden;
+            const stageFromHidden = typeof sourceNavHidden === 'boolean'
+                ? sourceNavHidden
+                : previousHidden;
+            const staged = this.stageNativeSlideHighlights(doc, stageFromHidden, desiredHidden);
+            if (staged) {
+                await this.#waitForAnimationFrames(2);
+            } else {
+                const cleared = this.clearPendingSlideHighlights(doc, desiredHidden);
+                let previousTransitionSuppressed = cleared ? false : null;
+                if (!cleared) {
+                    const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(desiredHidden, {
+                        source: 'native-slide-same-page',
+                        suppressTransition: true,
+                        cancelTransitionStage: true,
+                    });
+                    if (typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
+                        previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
+                    }
+                }
+                await this.#waitForAnimationFrames(2);
+                if (!this.#closed && typeof previousTransitionSuppressed === 'boolean') {
+                    docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(this.#liveNavigationHiddenState(), {
+                        source: 'native-slide-same-page.restore-flag',
+                        suppressTransition: previousTransitionSuppressed,
+                    });
+                }
+            }
+        }
+        return true;
+    }
 
     // Native commit can overlap the spring. The incoming page must keep
     // the same paint as its snapshot until the cover actually comes off.
@@ -15194,26 +15317,35 @@ class Reader {
             const previousBodyHidden = typeof body?.__manabiPendingEbookNavigationTransition?.fromHidden === 'boolean'
                 ? body.__manabiPendingEbookNavigationTransition.fromHidden
                 : sourceHidden;
+            const effectiveFromHidden = typeof this.#pendingNativeChainedSourceNavHidden === 'boolean'
+                ? this.#pendingNativeChainedSourceNavHidden
+                : previousBodyHidden;
             const inheritedPeekTransition = this.#snapshotPeekSavedTransitionSuppressed;
             if (typeof inheritedPeekTransition === 'boolean') {
                 this.#snapshotPeekSavedTransitionSuppressed = null;
             }
-            const needsNavPaintTransitionSuppression = previousBodyHidden !== nextHiddenValue
-                || typeof inheritedPeekTransition === 'boolean'
-                || document.documentElement?.classList?.contains?.('mnb-snapshot-peek-no-transition') === true;
             if (body) {
                 body.__manabiPendingEbookNavigationTransition = null;
                 body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
                 body.__manabiNavigationHiddenDueToScroll = nextHiddenValue;
             }
-            const staged = this.stageNativeSlideHighlights(doc, previousBodyHidden, nextHiddenValue);
+            const staged = this.stageNativeSlideHighlights(doc, effectiveFromHidden, nextHiddenValue);
+            const clearedPendingSlideHighlights = !staged && this.#pendingSlideHighlights != null
+                ? this.clearPendingSlideHighlights(doc, nextHiddenValue)
+                : false;
+            const needsNavPaintTransitionSuppression = previousBodyHidden !== nextHiddenValue
+                || effectiveFromHidden !== nextHiddenValue
+                || clearedPendingSlideHighlights
+                || typeof inheritedPeekTransition === 'boolean'
+                || document.documentElement?.classList?.contains?.('mnb-snapshot-peek-no-transition') === true;
             let previousTransitionSuppressed = typeof inheritedPeekTransition === 'boolean'
                 ? inheritedPeekTransition
-                : null;
+                : (clearedPendingSlideHighlights ? false : null);
             if (!staged && needsNavPaintTransitionSuppression) {
                 const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
                     source: `native-slide-commit.${reason ?? 'unknown'}`,
                     suppressTransition: true,
+                    cancelTransitionStage: true,
                 });
                 if (previousTransitionSuppressed === null && typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
                     previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
