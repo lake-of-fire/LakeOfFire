@@ -42,14 +42,25 @@ public struct ReaderNativeViewContext {
     }
 }
 
+/// The main document owns the native overlay. A failed provisional load
+/// can leave the previous document (and its overlay) mounted.
+public enum ReaderNativeNavigationEvent: Sendable {
+    case committed(URL, httpStatus: Int?)
+    case failed(preservingDocument: Bool)
+    case invalidated
+}
+
 public struct ReaderNativeViewProvider: @unchecked Sendable {
+    let navigationEvent: @MainActor @Sendable (ReaderNativeNavigationEvent, WKWebsiteDataStore) -> Void
     private let canHandleURL: @MainActor @Sendable (URL) -> Bool
     private let makeView: @MainActor @Sendable (ReaderNativeViewContext) -> AnyView?
 
     public init(
         canHandle: @escaping @MainActor @Sendable (URL) -> Bool,
-        makeView: @escaping @MainActor @Sendable (ReaderNativeViewContext) -> AnyView?
+        makeView: @escaping @MainActor @Sendable (ReaderNativeViewContext) -> AnyView?,
+        navigationEvent: @escaping @MainActor @Sendable (ReaderNativeNavigationEvent, WKWebsiteDataStore) -> Void = { _, _ in }
     ) {
+        self.navigationEvent = navigationEvent
         self.canHandleURL = canHandle
         self.makeView = makeView
     }

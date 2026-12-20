@@ -231,8 +231,10 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
-    func testMountedReaderChangesWebViewAndCallbackStoreTogether() async throws {
-        let session = ReaderMountedSession()
+    private func withMountedSession(
+        _ session: ReaderMountedSession,
+        run: @MainActor (ReaderMountedPlatformView) async throws -> Void
+    ) async throws {
         let root = ReaderMountedSessionView(session: session)
         #if os(iOS)
         let controller = UIHostingController(rootView: root)
@@ -248,40 +250,78 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         window.orderFront(nil)
         defer { window.close(); window.contentViewController = nil }
         #endif
-        weak var previousWebView: WKWebView?
-        for token in ["first", "second"] {
-            let store = WKWebsiteDataStore.nonPersistent()
-            let cookie = try XCTUnwrap(HTTPCookie(properties: [
-                .domain: "example.com", .path: "/", .name: "reader-session", .value: token,
-            ]))
-            await withCheckedContinuation { continuation in
-                store.httpCookieStore.setCookie(cookie) { continuation.resume() }
+        try await run(controller.view)
+    }
+
+    func testNativeOverlayReceivesWebKitHistoryCommitsThroughPDF() async throws {
+        let session = ReaderMountedSession()
+        try await withMountedSession(session) { root in
+            try await waitForMountedCondition { self.descendantWebView(in: root) != nil }
+            let webView = try XCTUnwrap(descendantWebView(in: root))
+            let base = try XCTUnwrap(URL(string: "readerhistory://local/"))
+            @MainActor func waitForCommit(_ path: String) async throws {
+                try await waitForMountedCondition {
+                    session.committed.last?.path == path && webView.url?.path == path && !webView.isLoading
+                }
             }
-            session.store = store
-            try await waitForMountedCondition {
-                guard let view = self.descendantWebView(in: controller.view) else { return false }
-                return view.configuration.websiteDataStore === store && view !== previousWebView
-            }
-            let webView = try XCTUnwrap(descendantWebView(in: controller.view))
-            previousWebView = webView
-            session.objectWillChange.send()
-            await Task.yield()
-            XCTAssertTrue(descendantWebView(in: controller.view) === webView)
-            webView.loadHTMLString(
-                "<html><body id='ready'><a id='pdf' href='https://example.com/book.pdf'>PDF</a></body></html>",
-                baseURL: URL(string: "https://example.com/")
-            )
-            try await waitForMountedJavaScript("document.body.id === 'ready'", in: webView)
-            let cookies = try await webView.evaluateJavaScript("document.cookie") as? String
-            XCTAssertEqual(cookies, "reader-session=\(token)")
-            let previousCount = session.callbackStores.count
+            webView.load(URLRequest(url: base.appendingPathComponent("first")))
+            try await waitForCommit("/first")
             _ = try await webView.evaluateJavaScript("document.getElementById('pdf').click()")
-            try await waitForMountedCondition { session.callbackStores.count > previousCount }
-            XCTAssertTrue(session.callbackStores.last === store)
-            XCTAssertNotEqual(webView.url?.path, "/book.pdf")
+            try await waitForCommit("/book.pdf")
+            XCTAssertEqual(webView.backForwardList.backItem?.url.path, "/first")
+            webView.load(URLRequest(url: base.appendingPathComponent("next")))
+            try await waitForCommit("/next")
+            XCTAssertNotNil(webView.goBack())
+            try await waitForCommit("/book.pdf")
+            XCTAssertNotNil(webView.goBack())
+            try await waitForCommit("/first")
+            XCTAssertNotNil(webView.goForward())
+            try await waitForCommit("/book.pdf")
+            XCTAssertNotNil(webView.goForward())
+            try await waitForCommit("/next")
+            XCTAssertEqual(session.committed.map(\.path),
+                           ["/first", "/book.pdf", "/next", "/book.pdf", "/first", "/book.pdf", "/next"])
         }
-        XCTAssertEqual(session.callbackStores.count, 2)
-        XCTAssertFalse(session.callbackStores[0] === session.callbackStores[1])
+    }
+
+    func testMountedReaderChangesWebViewAndCallbackStoreTogether() async throws {
+        let session = ReaderMountedSession()
+        try await withMountedSession(session) { root in
+            weak var previousWebView: WKWebView?
+            for token in ["first", "second"] {
+                let store = WKWebsiteDataStore.nonPersistent()
+                let cookie = try XCTUnwrap(HTTPCookie(properties: [
+                    .domain: "example.com", .path: "/", .name: "reader-session", .value: token,
+                ]))
+                await withCheckedContinuation { continuation in
+                    store.httpCookieStore.setCookie(cookie) { continuation.resume() }
+                }
+                session.store = store
+                try await waitForMountedCondition {
+                    guard let view = self.descendantWebView(in: root) else { return false }
+                    return view.configuration.websiteDataStore === store && view !== previousWebView
+                }
+                let webView = try XCTUnwrap(descendantWebView(in: root))
+                previousWebView = webView
+                session.objectWillChange.send()
+                await Task.yield()
+                XCTAssertTrue(descendantWebView(in: root) === webView)
+                webView.loadHTMLString(
+                    "<html><body id='ready'><a id='pdf' href='https://example.com/book.pdf'>PDF</a></body></html>",
+                    baseURL: URL(string: "https://example.com/")
+                )
+                try await waitForMountedJavaScript("document.body.id === 'ready'", in: webView)
+                let cookies = try await webView.evaluateJavaScript("document.cookie") as? String
+                XCTAssertEqual(cookies, "reader-session=\(token)")
+                let previousCount = session.callbackStores.count
+                _ = try await webView.evaluateJavaScript("document.getElementById('pdf').click()")
+                try await waitForMountedCondition { session.callbackStores.count > previousCount }
+                XCTAssertTrue(session.callbackStores.last === store)
+                XCTAssertNotEqual(webView.url?.path, "/book.pdf")
+            }
+            XCTAssertEqual(session.callbackStores.count, 2)
+            XCTAssertFalse(session.callbackStores[0] === session.callbackStores[1])
+        }
     }
 
     private func waitForMountedCondition(_ condition: () -> Bool) async throws {
@@ -2821,9 +2861,41 @@ private typealias ReaderMountedPlatformView = NSView
 #endif
 
 @MainActor
+private final class ReaderHistoryScheme: NSObject, WKURLSchemeHandler {
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else { return task.didFailWithError(URLError(.badURL)) }
+        let pdf = url.path == "/book.pdf"
+        let bytes: Data
+        if pdf {
+            let data = NSMutableData()
+            var page = CGRect(x: 0, y: 0, width: 300, height: 400)
+            guard let sink = CGDataConsumer(data: data as CFMutableData),
+                  let context = CGContext(consumer: sink, mediaBox: &page, nil) else {
+                return task.didFailWithError(URLError(.cannotDecodeContentData))
+            }
+            context.beginPDFPage(nil)
+            context.fill(CGRect(x: 20, y: 20, width: 20, height: 20))
+            context.endPDFPage()
+            context.closePDF()
+            bytes = data as Data
+        } else {
+            bytes = Data("<html><body><a id='pdf' href='/book.pdf'>PDF</a></body></html>".utf8)
+        }
+        task.didReceive(URLResponse(url: url, mimeType: pdf ? "application/pdf" : "text/html",
+                                    expectedContentLength: bytes.count, textEncodingName: pdf ? nil : "utf-8"))
+        task.didReceive(bytes)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+}
+
+@MainActor
 private final class ReaderMountedSession: ObservableObject {
     @Published var store = WKWebsiteDataStore.nonPersistent()
     var callbackStores: [WKWebsiteDataStore] = []
+    let history = ReaderHistoryScheme()
+    var committed: [URL] = []
     let content = ReaderContent()
     let reader = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
     let mode = ReaderModeViewModel()
@@ -2835,11 +2907,20 @@ private struct ReaderMountedSessionView: View {
     @ObservedObject var session: ReaderMountedSession
 
     var body: some View {
-        ReaderWebView(obscuredInsets: nil)
+        ReaderWebView(obscuredInsets: nil, schemeHandlers: [(session.history, "readerhistory")])
             .readerWebViewDataStore(session.store)
+            .readerNativeViewProvider(ReaderNativeViewProvider(
+                canHandle: { _ in false }, makeView: { _ in nil },
+                navigationEvent: { event, store in
+                    if case let .committed(url, _) = event, url.scheme == "readerhistory" {
+                        XCTAssertTrue(store === session.store)
+                        session.committed.append(url)
+                    }
+                }
+            ))
             .readerNavigationActionContextHandler { context in
                 await MainActor.run {
-                    guard context.action.request.url?.path == "/book.pdf" else { return nil }
+                    guard context.action.request.url?.scheme == "https", context.action.request.url?.path == "/book.pdf" else { return nil }
                     session.callbackStores.append(context.websiteDataStore)
                     return .cancel
                 }

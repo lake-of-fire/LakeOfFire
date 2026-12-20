@@ -693,6 +693,7 @@ fileprivate struct ReaderWebViewInternal: View {
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.readerWebViewConfigurationTransform) private var readerWebViewConfigurationTransform
+    @Environment(\.readerNativeViewProvider) private var nativeViewProvider
     @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
     @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
     @Environment(\.readerWebViewMessageHandlersTransform) private var readerWebViewMessageHandlersTransform
@@ -779,18 +780,27 @@ fileprivate struct ReaderWebViewInternal: View {
                 (ebookURLSchemeHandler, "ebook"),
             ] + schemeHandlers,
             onNavigationCommitted: { state in
+                nativeViewProvider?.navigationEvent(
+                    .committed(state.pageURL, httpStatus: state.mainFrameHTTPStatusCode), resolvedWebsiteDataStore
+                )
                 callbackRelay.handler?.onNavigationCommitted(state: state)
             },
             onNavigationFinished: { state in
                 callbackRelay.handler?.onNavigationFinished(state: state)
             },
             onNavigationFailedWithDisposition: { state, disposition in
+                nativeViewProvider?.navigationEvent(
+                    .failed(preservingDocument: disposition == .preservedCommittedDocument), resolvedWebsiteDataStore
+                )
                 callbackRelay.handler?.onNavigationFailed(
                     state: state,
                     disposition: disposition
                 )
             },
             onDocumentContextInvalidated: { state, reason in
+                if reason != .navigationCommitted {
+                    nativeViewProvider?.navigationEvent(.invalidated, resolvedWebsiteDataStore)
+                }
                 callbackRelay.handler?.onDocumentContextInvalidated(
                     state: state,
                     reason: reason
