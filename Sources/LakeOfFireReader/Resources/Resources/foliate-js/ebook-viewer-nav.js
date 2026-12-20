@@ -181,6 +181,8 @@ export class NavigationHUD {
         this._explicitRelocateHistoryMutationSequence = 0;
         this.relocateSequence = 0;
         this.samePageSwipeSequence = 0;
+        this.navigationPaintID = null;
+        this.navigationPaintSequence = 0;
         this.scrubSession = null;
         this.pendingReleasedScrubDescriptor = null;
         this.pendingRelocateJump = null;
@@ -366,6 +368,13 @@ export class NavigationHUD {
         const previous = this.hideNavigationDueToScroll;
         const next = !!shouldHide;
         const previousClass = this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false;
+        // A fresh relocation owns fresh paint even when the logical
+        // visibility is unchanged. Echoes keep the current identity.
+        if ((source === 'relocate.page-turn' && !context?.bridgeSource)
+            || (previous !== next && (next || globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay !== true))) {
+            this.navigationPaintID = globalThis.crypto?.randomUUID?.()
+                ?? String(++this.navigationPaintSequence);
+        }
         if (!next && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) {
             this.onHideNavigationDueToScrollChange?.(this.hideNavigationDueToScroll, {
                 source,
@@ -856,7 +865,8 @@ export class NavigationHUD {
             return;
         }
 
-        const direction = reportedDirection;
+        const direction = detail.swipeDirection === 'forward' || detail.swipeDirection === 'backward'
+            ? detail.swipeDirection : reportedDirection;
         const shouldHide = direction === 'forward';
         const now = Date.now();
         if (shouldHide) {
@@ -871,27 +881,15 @@ export class NavigationHUD {
         } else if (direction === 'backward') {
             globalThis.__manabiLastBackwardPageTurnRevealAtMs = now;
         }
-        if (shouldHide) {
-            this.setHideNavigationDueToScroll(true, 'relocate.page-turn', {
-                direction,
-                reportedDirection,
-                isRTL: this.isRTL,
-                reason: detail?.reason ?? null,
-                sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
-                pageNumber: this.rendererPageSnapshot?.current ?? null,
-                pageCount: this.rendererPageSnapshot?.total ?? null,
-            });
-        } else {
-            this.setHideNavigationDueToScroll(false, 'relocate.page-turn', {
-                direction,
-                reportedDirection,
-                isRTL: this.isRTL,
-                reason: detail?.reason ?? null,
-                sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
-                pageNumber: this.rendererPageSnapshot?.current ?? null,
-                pageCount: this.rendererPageSnapshot?.total ?? null,
-            });
-        }
+        this.setHideNavigationDueToScroll(shouldHide, 'relocate.page-turn', {
+            direction,
+            reportedDirection,
+            isRTL: this.isRTL,
+            reason: detail?.reason ?? null,
+            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+            pageNumber: this.rendererPageSnapshot?.current ?? null,
+            pageCount: this.rendererPageSnapshot?.total ?? null,
+        });
         // A preserved Mark Read destination can veto a reveal through
         // display. Its callback already published the actual live state.
         if (this.hideNavigationDueToScroll !== shouldHide
@@ -900,6 +898,7 @@ export class NavigationHUD {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
                 hideNavigationDueToScroll: shouldHide,
                 source: 'relocate.page-turn',
+                navigationPaintID: this.navigationPaintID,
                 direction,
                 reportedDirection,
                 isRTL: this.isRTL,
@@ -1020,6 +1019,7 @@ export class NavigationHUD {
                 isLoading: document.body?.classList?.contains?.('loading') === true,
                 percentLabel,
                 hideNavigationDueToScroll,
+                navigationPaintID: this.navigationPaintID,
                 titleLocationLabel,
                 titleLocationVisible,
                 bookTitleLabel,

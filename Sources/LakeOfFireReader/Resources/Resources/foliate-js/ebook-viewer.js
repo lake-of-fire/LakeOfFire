@@ -1677,12 +1677,15 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
     let changed = previousHidden !== nextHidden;
     const immediate = isPageTurnNavigationState && options.deferUntilHydration !== true;
     const pending = body.__manabiPendingEbookNavigationTransition;
+    const navigationPaintID = options.navigationPaintID;
+    const replacesStage = pending && isPageTurnNavigationState
+        && navigationPaintID != null && pending.navigationPaintID !== navigationPaintID;
     // A scheduled commit is still painting its source until the chapter
     // reports the final frame. An echo cannot advance that paint boundary.
     const paintedHidden = pending?.toHidden === previousHidden ? pending.fromHidden : previousHidden;
     const needsTransition = isPageTurnNavigationState && changed
         && typeof paintedHidden === 'boolean' && paintedHidden !== nextHidden;
-    if (immediate || changed) {
+    if (immediate || changed || replacesStage) {
         pending?.cancel?.();
         body.__manabiPendingEbookNavigationTransition = null;
         body.__manabiPreviousNavigationHiddenDueToScroll = needsTransition ? paintedHidden : nextHidden;
@@ -1716,10 +1719,10 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
     }
     const doc = body.ownerDocument;
     const frame = doc?.defaultView;
-    const refresh = cancelTransitionStage => {
+    const refresh = (cancelTransitionStage, snap = false) => {
         try {
             const result = frame?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHidden, {
-                source: reason, cancelTransitionStage,
+                source: reason, cancelTransitionStage, snap,
             });
             if (result?.mutatedCount > 0) changed = true;
         } catch {}
@@ -1727,6 +1730,7 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
     if (needsTransition) {
         let timer;
         const transition = {
+            navigationPaintID,
             fromHidden: paintedHidden,
             toHidden: nextHidden,
             cancel: () => { if (timer != null) clearTimeout(timer); },
@@ -1737,7 +1741,7 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
             body.__manabiPendingEbookNavigationTransition = null;
             if ((doc && doc.body !== body) || body.__manabiNavigationHiddenDueToScroll !== nextHidden) return;
             body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
-            if (snap) refresh(true);
+            if (snap) refresh(true, true);
             options.onPaint?.(nextHidden);
         };
         body.__manabiPendingEbookNavigationTransition = transition;
@@ -1765,8 +1769,8 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
             }
         } catch {}
         finish(true);
-    } else if (immediate || (previousHidden !== null && previousHidden !== nextHidden)) {
-        refresh(true);
+    } else if (immediate || replacesStage || (previousHidden !== null && previousHidden !== nextHidden)) {
+        refresh(true, !!pending && isPageTurnNavigationState);
         options.onPaint?.(nextHidden);
     } else if (refreshPaint && !body.__manabiPendingEbookNavigationTransition) {
         refresh(false);
@@ -6532,6 +6536,7 @@ class Reader {
         }
         this.pendingBookContentHideNavigationDueToScroll = null;
         const generation = this.#lifecycleGeneration;
+        const navigationPaintID = this.navHUD?.navigationPaintID;
         const primary = getPrimaryRendererContent(this.view?.renderer)?.doc;
         for (const content of this.view?.renderer?.getContents?.() || []) {
             const doc = content?.doc;
@@ -6539,15 +6544,17 @@ class Reader {
             if (!body) continue;
             applyNavigationHiddenVisualStateToEbookBody(body, hidden, {
                 reason,
+                navigationPaintID,
                 deferUntilHydration: deferUntilHydration && doc === primary,
                 refreshPaint: !reason.includes('relocate.page-turn'),
                 onPaint: doc !== primary ? null : paintedHidden => {
                     if (!this.#isLifecycleCurrent(generation) || globalThis.reader !== this || doc.body !== body
+                        || this.navHUD?.navigationPaintID !== navigationPaintID
                         || getPrimaryRendererContent(this.view?.renderer)?.doc !== doc
                         || body.__manabiNavigationHiddenDueToScroll !== hidden) return;
                     try {
                         window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
-                            navigationPaintOnly: true, targetHidden: hidden, paintedHidden,
+                            navigationPaintOnly: true, navigationPaintID, targetHidden: hidden, paintedHidden,
                         });
                     } catch {}
                 },
@@ -6645,6 +6652,7 @@ class Reader {
                     `navHUD.visibilityChange.${details?.source || 'unknown'}`,
                     {
                         previous: details?.previous ?? null,
+                        navigationPaintID: this.navHUD?.navigationPaintID,
                         direction: details?.context?.direction ?? null,
                         context: details?.context ?? null,
                     }
@@ -11661,7 +11669,7 @@ class Reader {
         // Document identity alone remains unchanged during that navigation gap.
         this.#didDisplaySequence += 1;
         this.#retireDisplayImages();
-        this.#loadingNavigation = goToDetail;
+        this.#loadingNavigation = { navigation: goToDetail, source: this.#currentPageTrackingDocument() };
         this.#clearVisiblePageReadChrome('goTo');
         this.#invalidateVisiblePageSegmentSnapshot('renderer.goTo');
         requestLookupCloseForPageMotion('renderer.goTo', {
@@ -11670,11 +11678,18 @@ class Reader {
         this.setLoadingIndicator(true, 'renderer.goTo');
     }
     #onGoToFailed({ detail }) {
-        const navigation = detail?.navigation;
-        if (!navigation || this.#closed || this.#loadingNavigation !== navigation) return;
+        const pending = this.#loadingNavigation;
+        if (!pending || this.#closed || pending.navigation !== detail?.navigation) return;
         const clearIfCurrent = () => {
-            if (this.#closed || this.#loadingNavigation !== navigation) return;
+            if (this.#closed || this.#loadingNavigation !== pending) return;
+            this.#loadingNavigation = null;
             this.setLoadingIndicator(false, 'renderer.goToFailed', { terminal: true });
+            // A rollback has no destination relocation or didDisplay. The
+            // original page needs new targets and a fresh read-state sample.
+            if (this.#closed || this.#loadingNavigation || !pending.source
+                || this.#currentPageTrackingDocument() !== pending.source) return;
+            this.#scheduleNativeLookupHitTargetRefreshSettle('navigation-rollback', pending.source);
+            this.#schedulePageTrackingSync('navigation-rollback', pending.source, 2);
         };
         // The successor may be a no-op. Give it a frame to claim the cover,
         // then release the failed request's cover if nothing replaced it.

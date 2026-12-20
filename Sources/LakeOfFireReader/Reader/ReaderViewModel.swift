@@ -101,7 +101,10 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
     private var latestMarkReadReceiptSequence: UInt64 = 0
+    private var navigationPaintID: String?
+    private var latestPaintOwnerSequence: UInt64 = 0
     private var latestNavigationPaintSequence: UInt64 = 0
+    private var latestLoadingSequence: UInt64 = 0
     private var latestOverlaySequence: UInt64 = 0
     private var navigationPaintExpiry: Task<Void, Never>?
     @Published private var ebookNavigationPaint: (target: Bool, painted: Bool)?
@@ -157,8 +160,20 @@ public class ReaderViewModel: NSObject, ObservableObject {
         return paint.painted
     }
 
-    public func setEbookNavigationPaint(target: Bool, painted: Bool, receiptSequence: UInt64) {
-        guard receiptSequence > latestNavigationPaintSequence else { return }
+    // Visibility and label callbacks can arrive before the paint message
+    // posted immediately before them. Keep that message admissible only
+    // for the same turn, even across hidden → visible → hidden bursts.
+    public func observeEbookPaintOwner(_ id: String, receiptSequence: UInt64) {
+        guard receiptSequence > latestPaintOwnerSequence, !id.isEmpty else { return }
+        latestPaintOwnerSequence = receiptSequence
+        guard navigationPaintID != id else { return }
+        clearEbookNavigationPaint()
+        navigationPaintID = id
+    }
+
+    public func setEbookNavigationPaint(id: String, target: Bool, painted: Bool, receiptSequence: UInt64) {
+        observeEbookPaintOwner(id, receiptSequence: receiptSequence)
+        guard navigationPaintID == id, receiptSequence > latestNavigationPaintSequence else { return }
         latestNavigationPaintSequence = receiptSequence
         navigationPaintExpiry?.cancel()
         ebookNavigationPaint = (target, painted)
@@ -173,11 +188,16 @@ public class ReaderViewModel: NSObject, ObservableObject {
         }
     }
 
-    @MainActor
-    private func resetEbookNativeMarkReadStateForDocumentChange() {
+    private func clearEbookNavigationPaint() {
+        navigationPaintID = nil
         navigationPaintExpiry?.cancel()
         navigationPaintExpiry = nil
         if ebookNavigationPaint != nil { ebookNavigationPaint = nil }
+    }
+
+    @MainActor
+    private func resetEbookNativeMarkReadStateForDocumentChange() {
+        clearEbookNavigationPaint()
         transientMarkReadExpiryTask?.cancel()
         transientMarkReadExpiryTask = nil
         if ebookNativeMarkReadAvailable {
@@ -246,7 +266,13 @@ public class ReaderViewModel: NSObject, ObservableObject {
         }
     }
 
-    public func setEbookViewerIsLoading(_ isLoading: Bool) {
+    public func setEbookViewerIsLoading(_ isLoading: Bool, receiptSequence: UInt64? = nil) {
+        // A loading-only update cannot supersede labels, but it must fence
+        // the loading bit of an older complete overlay snapshot (and vice versa).
+        if let receiptSequence {
+            guard receiptSequence > latestLoadingSequence else { return }
+            latestLoadingSequence = receiptSequence
+        }
         if ebookViewerIsLoading != isLoading {
             ebookViewerIsLoading = isLoading
         }

@@ -265,12 +265,15 @@ test('view relocation preserves its range and receipt when progress geometry is 
         const relocate = (range, geometry, relocationID) => renderer.dispatchEvent(new CustomEvent('relocate', {
             detail: { index: 1, reason: 'navigation', range, ...geometry, relocationID },
         }))
-        relocate(measuredRange, { fraction: 0.75, size: 0.5 }, 'measured')
+        relocate(measuredRange, { fraction: 0.75, size: 0.5,
+            pageTurnDirection: 'forward', swipeDirection: 'backward' }, 'measured')
         relocate(unmeasuredRange, { fraction: Number.NaN, size: 0.5 }, 'projection-rejected')
         relocate(unmeasuredRange, { fraction: 0.1, size: 0.3, progressUnavailable: true }, 'renderer-rejected')
 
         assert.equal(relocations.length, 3)
         const [measured, unmeasured, rendererRejected] = relocations
+        assert.equal(measured.pageTurnDirection, 'forward')
+        assert.equal(measured.swipeDirection, 'backward')
         assert.equal(measured.fraction, 1)
         assert.equal(measured.location.next, 2)
         assert.equal(measured.progressUnavailable, undefined)

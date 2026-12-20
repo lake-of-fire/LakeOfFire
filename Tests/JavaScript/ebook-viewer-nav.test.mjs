@@ -494,6 +494,36 @@ test('a same-page reversal owns visibility while delayed metrics still publish t
     assert.equal(visibility.length, 1)
 })
 
+test('a real turn advances the paint identity on both native channels while an echo preserves it', () => {
+    const original = globalThis.window
+    const visibility = [], overlays = []
+    try {
+        globalThis.window = { webkit: { messageHandlers: {
+            ebookNavigationVisibility: { postMessage: value => visibility.push(value) },
+            ebookNativeOverlayState: { postMessage: value => overlays.push(value) },
+        } } }
+        const hud = new NavigationHUD()
+        hud.hideNavigationDueToScroll = false
+        for (const index of [0, 1]) {
+            hud._applyPageTurnNavigationVisibility({ reason: 'page', pageTurnDirection: 'backward' })
+            const id = visibility[index]?.navigationPaintID
+            assert.ok(id)
+            hud.setHideNavigationDueToScroll(false, 'relocate.page-turn', { bridgeSource: 'relocate.page-turn' })
+            hud._postNativeOverlayState('echo')
+            assert.equal(overlays.at(-1).navigationPaintID, id)
+        }
+        assert.notEqual(visibility[0].navigationPaintID, visibility[1].navigationPaintID)
+    } finally { globalThis.window = original }
+})
+
+test('a partial reversal controls visibility without changing the physical page direction', () => {
+    const hud = new NavigationHUD()
+    const calls = []
+    hud.setHideNavigationDueToScroll = (hidden, source, context) => calls.push([hidden, context.direction, context.reportedDirection])
+    hud._applyPageTurnNavigationVisibility({ reason: 'page', pageTurnDirection: 'forward', swipeDirection: 'backward' })
+    assert.deepEqual(calls, [[false, 'backward', 'forward']])
+})
+
 test('a preserved Mark Read destination cannot send a conflicting same-page reveal', () => {
     const originalWindow = globalThis.window
     const previous = globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay

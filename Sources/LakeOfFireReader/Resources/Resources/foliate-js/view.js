@@ -477,6 +477,7 @@ export class View extends HTMLElement {
         size,
         progressUnavailable,
         pageTurnDirection,
+        swipeDirection,
         relocationID,
     }) {
         if (!Number.isInteger(index) || index < 0 || index >= (this.book?.sections?.length ?? 0)) return
@@ -498,6 +499,7 @@ export class View extends HTMLElement {
             range,
             reason,
             pageTurnDirection,
+            swipeDirection,
             relocationID,
         }
         if (reason === 'snap' || reason === 'page' || reason === 'scroll')

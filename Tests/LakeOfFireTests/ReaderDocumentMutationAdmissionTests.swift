@@ -289,12 +289,15 @@ extension ReaderDocumentMutationAdmissionTests {
             await receive(WebViewMessage(
                 frameInfo: frame, uuid: UUID(), name: "ebookNavigationVisibility",
                 body: ["source": "relocate.page-turn", "direction": hidden ? "forward" : "backward",
-                       "hideNavigationDueToScroll": hidden],
+                       "hideNavigationDueToScroll": hidden, "navigationPaintID": "turn-\(sequence)"],
                 receiptSequence: sequence, javaScriptBindingToken: binding
             ))
         }
+        handlers.readerViewModel.setEbookNavigationPaint(id: "turn-1", target: true, painted: false, receiptSequence: 1)
         await send(true, 6, retired)
+        XCTAssertEqual(handlers.readerViewModel.ebookPaintedNavigationHidden(for: true), false)
         await send(false, 4, current)
+        XCTAssertNil(handlers.readerViewModel.ebookPaintedNavigationHidden(for: true))
         await send(true, 3, current)
         await send(true, 5, current)
         XCTAssertEqual(changes, [false, true])
@@ -305,21 +308,52 @@ extension ReaderDocumentMutationAdmissionTests {
         let url = URL(string: "ebook://fixture/current.epub")!
         let (handlers, _, _) = try receiptFixture(url: url)
         let model = handlers.readerViewModel
-        model.setEbookNavigationPaint(target: true, painted: false, receiptSequence: 1)
+        model.setEbookNavigationPaint(id: "first", target: true, painted: false, receiptSequence: 1)
         XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
         XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
         XCTAssertTrue(model.acceptEbookOverlayReceipt(5))
         XCTAssertFalse(model.acceptEbookOverlayReceipt(3))
-        model.setEbookNavigationPaint(target: true, painted: true, receiptSequence: 4)
-        model.setEbookNavigationPaint(target: true, painted: false, receiptSequence: 2)
+        model.setEbookNavigationPaint(id: "first", target: true, painted: true, receiptSequence: 4)
+        model.setEbookNavigationPaint(id: "first", target: true, painted: false, receiptSequence: 2)
         XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), true)
-        model.setEbookNavigationPaint(target: false, painted: true, receiptSequence: 8)
-        model.setEbookNavigationPaint(target: true, painted: true, receiptSequence: 7)
+        model.setEbookNavigationPaint(id: "back", target: false, painted: true, receiptSequence: 8)
+        model.setEbookNavigationPaint(id: "first", target: true, painted: true, receiptSequence: 7)
         XCTAssertEqual(model.ebookPaintedNavigationHidden(for: false), true)
         XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
         XCTAssertFalse(model.ebookNativeOverlayNavigationHidden)
-        model.clearEbookNativeOverlayState(source: "replacement")
+        // The final visibility callback runs before its own earlier paint
+        // message. Neither earlier turn can furnish this hold.
+        model.observeEbookPaintOwner("third", receiptSequence: 12)
+        model.setEbookNavigationPaint(id: "back", target: false, painted: false, receiptSequence: 9)
         XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
+        model.setEbookNavigationPaint(id: "third", target: true, painted: false, receiptSequence: 11)
+        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
+        model.setEbookNavigationPaint(id: "third", target: true, painted: true, receiptSequence: 13)
+        model.observeEbookPaintOwner("fourth", receiptSequence: 16)
+        model.setEbookNavigationPaint(id: "third", target: true, painted: true, receiptSequence: 14)
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
+        model.setEbookNavigationPaint(id: "fourth", target: true, painted: false, receiptSequence: 15)
+        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
+        model.clearEbookNativeOverlayState(source: "replacement")
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
+    }
+
+    @MainActor
+    func testLoadingOnlyAndLabelReceiptsCannotReopenAnOlderCover() throws {
+        let (handlers, _, _) = try receiptFixture(url: URL(string: "ebook://fixture/current.epub")!)
+        let model = handlers.readerViewModel
+        model.setEbookViewerIsLoading(false, receiptSequence: 4)
+        XCTAssertTrue(model.acceptEbookOverlayReceipt(3))
+        model.setEbookViewerIsLoading(true, receiptSequence: 3)
+        XCTAssertFalse(model.ebookViewerIsLoading)
+        XCTAssertTrue(model.ebookViewerHasClearedLoading)
+        XCTAssertTrue(model.acceptEbookOverlayReceipt(6))
+        model.setEbookViewerIsLoading(true, receiptSequence: 6)
+        model.setEbookViewerIsLoading(false, receiptSequence: 5)
+        XCTAssertTrue(model.ebookViewerIsLoading)
+        model.setEbookViewerIsLoading(false, receiptSequence: 7)
+        XCTAssertFalse(model.ebookViewerIsLoading)
     }
 
     @MainActor

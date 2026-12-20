@@ -1780,6 +1780,26 @@ test('endcap hides the last read page marker and relinquishes page controls', ()
     assert.equal(f.packets.at(-1).available, false)
 })
 
+test('reversing a chapter load resamples the retained page after withdrawing its controls', async () => {
+    const f = fixture()
+    const frames = []
+    f.context.requestAnimationFrame = callback => frames.push(callback)
+    f.context.requestLookupCloseForPageMotion = () => {}
+    f.reader.setLoadingIndicator = () => {}
+    f.seedPage('before', true)
+    const navigation = { index: 1, willLoadNewIndex: true }
+    f.reader.testGoTo(navigation)
+    assert.equal(f.packets.at(-1).available, false)
+    f.reader.testGoToFailed({ navigation, reason: 'swipeReversed' })
+    assert.equal(f.reader.pendingNativeLookupHitTargetRefresh?.reason, 'navigation-rollback')
+    f.installPage('fresh', false)
+    for (let i = 0; i < 2; ++i) frames.splice(0).forEach(run => run())
+    assert.equal(f.packets.at(-1).available, true)
+    assert.equal(f.packets.at(-1).isRead, false)
+    await f.reader.markVisiblePageAsRead()
+    assert.deepEqual(Array.from(f.requests[0].message.stableSegmentIDs), ['fresh-segment'])
+})
+
 test('a failed chapter load releases its own cover without clearing a same-index successor', () => {
     const f = fixture()
     const loading = [], frames = []

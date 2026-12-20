@@ -2119,6 +2119,7 @@ export class Paginator extends HTMLElement {
     #prefetchTimer = null
     #prefetchCache = new Map()
     #pendingPageTurnDirection = null
+    #pendingSwipeDirection = null
     #pendingPageTurnStep = null
     #pendingPageTurnQueueAllowed = false
     #pendingPageTurnRequestedPage = null
@@ -4514,7 +4515,9 @@ export class Paginator extends HTMLElement {
         if (!touch) return;
         const surface = e.currentTarget;
         const inHost = surface === this && this.#container.contains(touch.target);
-        const inIframe = surface === this.#view?.document && touch.target.ownerDocument === surface;
+        // A provisional chapter can already own layout while the old
+        // document is still on screen. Only the visible page owns contact.
+        const inIframe = surface === this.#displayedView?.document && touch.target.ownerDocument === surface;
         if (!inHost && !inIframe) return;
 
         const state = this.#touchState;
@@ -4622,6 +4625,21 @@ export class Paginator extends HTMLElement {
         // touchmove. Separate contacts can arrive before the frame commits.
         const active = this.#swipeTurn
         if (active && this.#locked) {
+            if (active.crossing && active.document === this.#displayedView?.document
+                && this.#isLifecycleCurrent(active.generation)) {
+                const { owner, direction, origin } = active.crossing
+                if (!owner.cancelled) {
+                    if (step === direction || !this.#cancelDirectNavigation(owner, 'swipeReversed')) return
+                    // Reversing a single edge contact stays on the source.
+                    // A longer burst can still have a valid local destination.
+                    active.target = Math.abs(active.requested - origin) === 1
+                        ? origin : this.#projectSwipe(active.requested, step, active.pages)
+                } else {
+                    active.target = this.#projectSwipe(active.target, step, active.pages)
+                }
+                active.lastProjectedStep = step
+                return
+            }
             if (active.document !== this.#view?.document || active.index !== this.#index
                 || this.#queuedPageTurn || !this.#isLifecycleCurrent(active.generation)) return
             if (this.#pendingPageTurnRequestedPage == null) {
@@ -4649,9 +4667,14 @@ export class Paginator extends HTMLElement {
         try {
             do {
                 const moved = step > 0 ? await this.next(undefined, turn) : await this.prev(undefined, turn)
-                if (moved !== true || this.#swipeTurn !== turn || this.navigationInFlight
+                if (this.#swipeTurn !== turn || this.navigationInFlight
                     || this.scrolled || !this.#isLifecycleCurrent(turn.generation)
                     || turn.document !== this.#view?.document || turn.index !== this.#index) return
+                if (moved?.reason === 'swipeReversed' && turn.crossing) {
+                    // The cancelled display has completed its rollback.
+                    turn.requested = turn.crossing.origin
+                    turn.crossing = null
+                } else if (moved !== true) return
                 if (turn.target === turn.requested) {
                     if (turn.lastProjectedStep) this.#publishSamePageSwipe(turn, turn.lastProjectedStep)
                     return
@@ -5396,6 +5419,9 @@ export class Paginator extends HTMLElement {
         }
         if ((reason === 'page' || reason === 'navigation') && this.#pendingPageTurnDirection) {
             detail.pageTurnDirection = this.#pendingPageTurnDirection;
+            // The net displacement still owns progress and page counts.
+            // A final reversal within the burst owns only chrome visibility.
+            if (this.#pendingSwipeDirection) detail.swipeDirection = this.#pendingSwipeDirection
         }
         const metrics = knownMetrics || await this.pageMetrics()
         requireCurrent?.()
@@ -7005,8 +7031,8 @@ export class Paginator extends HTMLElement {
             let requestedPage = chained ? swipe.target
                 : Number.isFinite(beforeMetrics?.page) ? beforeMetrics.page + dir : null
             if (swipe && beforeMetrics) {
+                let lastStep = swipe.lastProjectedStep ?? dir
                 if (swipe.unmeasuredSteps.length && !this.scrolled) {
-                    let lastStep = null
                     for (const step of swipe.unmeasuredSteps) {
                         // Keep a real terminal-edge request (including the
                         // book endcap) until a contact changes its direction.
@@ -7024,6 +7050,7 @@ export class Paginator extends HTMLElement {
                     this.#pendingPageTurnStep = dir
                 }
                 swipe.unmeasuredSteps.length = 0
+                this.#pendingSwipeDirection = lastStep > 0 ? 'forward' : 'backward'
                 swipe.lastProjectedStep = null
                 swipe.requested = swipe.target = requestedPage
                 swipe.pages = beforeMetrics.pages
@@ -7078,14 +7105,22 @@ export class Paginator extends HTMLElement {
             let attemptedMovement = scrollDecision?.attemptedMovement === true
             if (shouldGo && Number.isInteger(beforeAdjacentIndex)) {
                 attemptedMovement = true
-                await this.#waitForNavigationBoundary(
-                    null,
-                    () => this.#goTo({
-                        index: beforeAdjacentIndex,
-                        anchor: prev ? () => 1 : () => 0,
-                    }),
-                    { lifecycleGeneration }
-                )
+                // Only a touch-owned handoff can be reversed. Use the same
+                // cancellation and late-reference cleanup as a direct jump.
+                const owner = swipe && !this.scrolled ? this.#beginDirectNavigation() : null
+                if (owner) swipe.crossing = { owner, direction: dir, origin: beforeMetrics.page }
+                try {
+                    await this.#waitForNavigationBoundary(
+                        null,
+                        () => this.#goTo({
+                            index: beforeAdjacentIndex,
+                            anchor: prev ? () => 1 : () => 0,
+                        }, owner),
+                        { lifecycleGeneration }
+                    )
+                } finally {
+                    if (owner) this.#finishDirectNavigation(owner)
+                }
                 this.#requireLifecycleCurrent(lifecycleGeneration)
             }
             const cachedFinalMetrics = this.#pageMetricsCache
@@ -7216,6 +7251,7 @@ export class Paginator extends HTMLElement {
                 : manabiRound(manabiPerfNow() - this.#lockedAt, 1)
             this.#queuedPageTurn = null
             this.#pendingPageTurnDirection = null
+            this.#pendingSwipeDirection = null
             this.#pendingPageTurnStep = null
             this.#pendingPageTurnQueueAllowed = false
             this.#pendingPageTurnRequestedPage = null

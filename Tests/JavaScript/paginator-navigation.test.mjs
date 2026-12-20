@@ -628,6 +628,98 @@ for (const measured of [false, true]) {
     }
 }
 
+for (const measured of [false, true]) {
+    for (const forward of [false, true]) {
+        test('partial reversal keeps the last swipe direction for chrome, measured=' + measured + ', forward=' + forward, async () => {
+            await withSwipePages(async (paginator, doc) => {
+                await paginator.goTo({ index: 0, localPage: 3 })
+                const burst = () => {
+                    swipePage(doc, forward)
+                    swipePage(doc, forward)
+                    swipePage(doc, !forward)
+                }
+                const moves = []
+                paginator.addEventListener('relocate', ({ detail }) => {
+                    if (detail.reason !== 'page') return
+                    moves.push([detail.pageTurnDirection, detail.swipeDirection])
+                    if (measured && moves.length === 1) burst()
+                })
+                if (measured) swipePage(doc, forward)
+                else burst()
+                await waitForTurn(paginator)
+                assert.equal((await paginator.pageMetrics()).page, 4 + (forward ? 1 : -1) * (measured ? 2 : 1))
+                assert.equal(moves.length, measured ? 2 : 1)
+                assert.deepEqual(moves.at(-1), forward ? ['forward', 'backward'] : ['backward', 'forward'])
+            })
+        })
+    }
+}
+
+for (const forward of [true, false]) {
+    test('reversing a pending chapter load retains the source and releases the late section, forward=' + forward,
+        { timeout: 5000 }, async () => {
+        const doc = makeLayoutDocument(), nextDoc = makeLayoutDocument()
+        await withProgressPaginator({ doc, nextDoc }, async paginator => {
+            const from = forward ? 0 : 1
+            assert.equal(await paginator.goTo({ index: from, anchor: forward ? 1 : 0 }), true)
+            const source = paginator.getContents()[0].doc
+            const destination = paginator.sections[1 - from]
+            let release, started, unloaded = 0
+            const loading = new Promise(resolve => { started = resolve })
+            const load = destination.load
+            destination.load = () => new Promise(resolve => { release = resolve; started() })
+            destination.unload = () => unloaded++
+            const events = [], commits = [], failures = []
+            paginator.addEventListener('samePageSwipe', e => events.push(e.detail.direction))
+            paginator.addEventListener('document-committed', e => commits.push(e.detail.index))
+            paginator.addEventListener('goToFailed', e => failures.push(e.detail.reason))
+            swipePage(source, forward)
+            await loading
+            swipePage(source, forward)
+            swipePage(source, !forward)
+            await waitForTurn(paginator)
+            assert.deepEqual(events, [forward ? 'backward' : 'forward'])
+            assert.deepEqual(failures, ['swipeReversed'])
+            assert.equal((await paginator.pageMetrics()).index, from)
+            assert.equal(paginator.getContents()[0].doc, source)
+            release('late-section')
+            await new Promise(resolve => setImmediate(resolve))
+            assert.equal(unloaded, 1)
+            assert.deepEqual(commits, [])
+            destination.load = load
+            swipePage(source, forward)
+            await waitForTurn(paginator)
+            assert.deepEqual(commits, [1 - from])
+        })
+    })
+}
+
+test('a projected crossing can reverse back into the source while the next chapter loads',
+    { timeout: 5000 }, async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        const destination = paginator.sections[1]
+        let release, started, unloaded = 0
+        const loading = new Promise(resolve => { started = resolve })
+        destination.load = () => new Promise(resolve => { release = resolve; started() })
+        destination.unload = () => unloaded++
+        const moves = []
+        paginator.addEventListener('relocate', ({ detail }) => {
+            moves.push([detail.pageTurnDirection, detail.swipeDirection])
+        })
+        for (let i = 0; i < initial.pages; i++) swipePage(doc)
+        await loading
+        swipePage(doc, false)
+        await waitForTurn(paginator)
+        const final = await paginator.pageMetrics()
+        assert.equal(final.index, 0)
+        assert.equal(final.page, initial.pages - 3)
+        assert.deepEqual(moves, [['forward', 'backward']])
+        release('late-section')
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(unloaded, 1)
+    })
+})
+
 test('reversing an uncommitted chapter crossing discards overshoot at the measured edge', async () => {
     await withSwipePages(async (paginator, doc, initial) => {
         paginator.addEventListener('relocate', () => {

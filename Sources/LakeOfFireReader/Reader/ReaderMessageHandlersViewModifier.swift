@@ -798,6 +798,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 if let sequence = message.receiptSequence {
                     if let lastEBookVisibilitySequence, sequence <= lastEBookVisibilitySequence { return }
                     lastEBookVisibilitySequence = sequence
+                    if message.frameInfo.isMainFrame, let id = payload["navigationPaintID"] as? String {
+                        readerViewModel.observeEbookPaintOwner(id, receiptSequence: sequence)
+                    }
                 }
                 if source == "toolbar.blankTap" {
                     navigationVisibilityWillChangeHandler?(
