@@ -222,6 +222,8 @@ final class ReaderContentSelectionDispatchTests: XCTestCase {
         row.url = page
         let selection = Selection(row.compoundKey)
         XCTAssertNil(refresh(contents: [row], page: page, selection: selection))
+        let fragment = URL(string: "https://example.invalid/visible#section-2")!
+        XCTAssertNil(refresh(contents: [row], page: fragment, selection: selection))
         XCTAssertNil(refresh(contents: [], page: page, provisional: true, selection: selection))
         XCTAssertNil(refresh(contents: [], page: URL(string: "internal://local/load/reader")!, selection: selection))
         XCTAssertEqual(selection.key, row.compoundKey)

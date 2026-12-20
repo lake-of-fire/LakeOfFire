@@ -78,7 +78,12 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
     }
 
     var body: some View {
+        if !content.isInvalidated { liveCard }
+    }
+
+    private var liveCard: some View {
         Button {
+            guard !content.isInvalidated else { return }
             let selection = content.compoundKey
             let currentPageURL = readerContent.pageURL
             contentSelection.wrappedValue = selection
@@ -93,6 +98,7 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
             }
             contentSelectionNavigationHint?(content.url, selection)
             Task { @MainActor in
+                guard !content.isInvalidated, contentSelection.wrappedValue == selection else { return }
                 do {
                     try await navigator.openReaderContentSelection(
                         content,
@@ -148,23 +154,24 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
         .tint(.secondary)
         .environmentObject(cloudDriveSyncStatusModel)
         .task { @MainActor in
-            if let item = content as? ContentFile {
+            if !content.isInvalidated, let item = content as? ContentFile {
                 await cloudDriveSyncStatusModel.refreshAsync(item: item)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: ReaderFileManager.readerBackingStatusRefreshRequestedNotification)) { notification in
-            guard let contentFile = content as? ContentFile,
+            guard !content.isInvalidated, let contentFile = content as? ContentFile,
                   let requestedURLString = notification.object as? String,
                   let readerBackingURL = ReaderFileManager.shared.canonicalReaderBackingURL(for: contentFile.url),
                   readerBackingURL.absoluteString == requestedURLString else {
                 return
             }
             Task { @MainActor in
+                guard !contentFile.isInvalidated else { return }
                 await cloudDriveSyncStatusModel.refreshAsync(item: contentFile)
             }
         }
         .onPreferenceChange(ReaderContentBookCoverRenderedWidthPreferenceKey.self) { width in
-            guard content.isPhysicalMedia, width > 0 else { return }
+            guard !content.isInvalidated, content.isPhysicalMedia, width > 0 else { return }
             guard let measuredPhysicalCoverWidth else {
                 self.measuredPhysicalCoverWidth = width
                 return

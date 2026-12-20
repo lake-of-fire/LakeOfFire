@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 import RealmSwift
 @testable import LakeOfFireContent
@@ -154,6 +155,122 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         )
         XCTAssertEqual(viewModel.filteredContents.count, 2)
         XCTAssertEqual(viewModel.filteredContentIDs.count, 2)
+    }
+
+    func testHasIdenticalLiveBackingChecksLiveRealmIdentityFrozenAndInvalidatedStates() throws {
+        var configA = Realm.Configuration()
+        configA.inMemoryIdentifier = UUID().uuidString
+        configA.objectTypes = [ContentFile.self]
+
+        var configB = Realm.Configuration()
+        configB.inMemoryIdentifier = UUID().uuidString
+        configB.objectTypes = [ContentFile.self]
+
+        let realmA = try Realm(configuration: configA)
+        let realmB = try Realm(configuration: configB)
+
+        let fileA1 = contentFile(path: "shared.epub")
+        let fileA2 = contentFile(path: "other.epub")
+        let fileB1 = contentFile(path: "shared.epub")
+
+        try realmA.write {
+            realmA.add([fileA1, fileA2])
+        }
+        try realmB.write {
+            realmB.add(fileB1)
+        }
+
+        let fileA1Alias = try XCTUnwrap(
+            realmA.object(ofType: ContentFile.self, forPrimaryKey: fileA1.compoundKey)
+        )
+        let frozenA1 = fileA1.freeze()
+
+        XCTAssertTrue(ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA1]))
+        XCTAssertTrue(ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA1Alias]))
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileA2]),
+            "Distinct managed rows in the same live Realm must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [fileB1]),
+            "Same compoundKey across different Realms must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA1], [frozenA1]),
+            "Live and frozen instances must not match"
+        )
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([frozenA1], [frozenA1]),
+            "Frozen instances do not have live backing"
+        )
+
+        try realmA.write {
+            realmA.delete(fileA2)
+        }
+        XCTAssertTrue(fileA2.isInvalidated)
+        XCTAssertFalse(
+            ReaderContentListViewModel<ContentFile>.hasIdenticalLiveBacking([fileA2], [fileA2]),
+            "Invalidated Realm objects must never match"
+        )
+    }
+
+    func testViewModelFiltersInvalidatedManagedObjectsOnInitAndLoad() async throws {
+        var config = Realm.Configuration()
+        config.inMemoryIdentifier = UUID().uuidString
+        config.objectTypes = [ContentFile.self]
+
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
+        let kept = contentFile(path: "kept.epub")
+        let deleted = contentFile(path: "deleted.epub")
+        try realm.write {
+            realm.add([kept, deleted])
+        }
+        let initial = ReaderContentListViewModel(initialContents: [deleted, kept])
+        try realm.write {
+            realm.delete(deleted)
+        }
+        XCTAssertTrue(deleted.isInvalidated)
+        let rows = readerContentIdentifiedItems(contents: initial.filteredContents, ids: initial.filteredContentIDs)
+        XCTAssertEqual(rows.map(\.id), [kept.compoundKey])
+        XCTAssertEqual(rows.map(\.offset), [0])
+        let section = ReaderContentGroupingSection(id: "s", title: "", items: [deleted, kept], itemIDs: ["old", "new"])
+        XCTAssertEqual(section.itemIDs, ["new"])
+        XCTAssertTrue(section.items.first === kept)
+
+        let viewModel = ReaderContentListViewModel(
+            initialContents: [kept, deleted],
+            sortOrder: .publicationDate
+        )
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+
+        try await viewModel.load(contents: [deleted, kept], sortOrder: .providedOrder)
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+
+        try await viewModel.load(contents: [deleted, kept], sortOrder: .title)
+        XCTAssertEqual(viewModel.filteredContentIDs, [kept.compoundKey])
+        XCTAssertEqual(viewModel.filteredContents.count, 1)
+    }
+
+    func testSelectionQueuedBeforeRealmDeletionSkipsInvalidatedObject() async throws {
+        var config = Realm.Configuration()
+        config.inMemoryIdentifier = UUID().uuidString
+        config.objectTypes = [ContentFile.self]
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
+        let file = contentFile(path: "pending.epub")
+        try realm.write { realm.add(file) }
+        let id = file.compoundKey
+        let owner = UUID()
+        var opened = false
+        let task = try XCTUnwrap(ReaderContentSelectionDispatch.dispatch(
+            selectedContent: file, selectedKey: id, capturedGeneration: owner,
+            selection: .constant(id), currentGeneration: { owner },
+            onSelectionSynchronously: nil, deferred: { opened = true }
+        ))
+        try realm.write { realm.delete(file) }
+        await task.value
+        XCTAssertFalse(opened)
     }
 
     func testUnmanagedContentLimitKeepsValuesAndIDsAligned() async throws {

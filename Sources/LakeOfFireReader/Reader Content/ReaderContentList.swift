@@ -40,8 +40,18 @@ public struct ReaderContentGroupingSection<C: ReaderContentProtocol>: Identifiab
     public init(id: String, title: String, items: [C], itemIDs: [String]? = nil, initiallyExpanded: Bool = true) {
         self.id = id
         self.title = title
-        self.items = items
-        self.itemIDs = itemIDs ?? items.map(\.compoundKey)
+        var rows = [C]()
+        var ids = [String]()
+        for (index, item) in items.enumerated() where !item.isInvalidated {
+            rows.append(item)
+            if let itemIDs, itemIDs.indices.contains(index) {
+                ids.append(itemIDs[index])
+            } else {
+                ids.append(item.compoundKey)
+            }
+        }
+        self.items = rows
+        self.itemIDs = ids
         self.initiallyExpanded = initiallyExpanded
     }
 }
@@ -57,9 +67,12 @@ func readerContentIdentifiedItems<C: ReaderContentProtocol>(
     ids: [String]
 ) -> [ReaderContentIdentifiedItem<C>] {
     assert(ids.count == contents.count, "Reader content IDs and values must remain aligned")
-    return contents.indices.map { index in
-        ReaderContentIdentifiedItem(id: ids[index], content: contents[index], offset: index)
+    var rows: [ReaderContentIdentifiedItem<C>] = []
+    rows.reserveCapacity(contents.count)
+    for (content, id) in zip(contents, ids) where !content.isInvalidated {
+        rows.append(.init(id: id, content: content, offset: rows.count))
     }
+    return rows
 }
 
 @globalActor
@@ -90,7 +103,7 @@ public enum ReaderContentListDeleteDialog: Identifiable {
     public var id: String {
         switch self {
         case .confirm(let items, let title, let message, let actionTitle):
-            let itemIDs = items.map { $0.compoundKey }.joined(separator: "|")
+            let itemIDs = items.compactMap { $0.isInvalidated ? nil : $0.compoundKey }.joined(separator: "|")
             return "confirm:\(title)|\(message)|\(actionTitle)|\(itemIDs)"
         case .error(let title, let message):
             return "error:\(title)|\(message)"
@@ -117,6 +130,7 @@ public class ReaderContentListModalsModel: ObservableObject {
 
     public func presentDeleteConfirmation(for items: [any DeletableReaderContent]) {
         deleteDialogGeneration = UUID()
+        let items = items.filter { !$0.isInvalidated }
         guard let first = items.first else {
             deleteDialog = nil
             return
@@ -148,7 +162,7 @@ public class ReaderContentListModalsModel: ObservableObject {
         let generation = generation ?? deleteDialogGeneration
         do {
             try await preflightDeleteBatch(items)
-            for item in items {
+            for item in items where !item.isInvalidated {
                 try await item.delete()
             }
             if generation == deleteDialogGeneration {
@@ -204,7 +218,7 @@ struct ReaderContentListSheetsModifier: ViewModifier {
 
 @MainActor
 private func preflightDeleteBatch(_ items: [any DeletableReaderContent]) async throws {
-    for case let contentFile as ContentFile in items {
+    for case let contentFile as ContentFile in items where !contentFile.isInvalidated {
         guard let readerBackingURL = ReaderFileManager.shared.canonicalReaderBackingURL(for: contentFile.url) else {
             continue
         }
@@ -326,6 +340,7 @@ enum ReaderContentSelectionDispatch {
         onSelectionSynchronously: ((C) -> Void)?,
         deferred: @escaping @MainActor () async -> Void
     ) -> Task<Void, Never>? {
+        guard !selectedContent.isInvalidated else { return nil }
         if let onSelectionSynchronously {
             guard currentGeneration() == capturedGeneration,
                   selection.wrappedValue == selectedKey else { return nil }
@@ -338,7 +353,7 @@ enum ReaderContentSelectionDispatch {
 
         return Task { @MainActor in
             guard !Task.isCancelled, currentGeneration() == capturedGeneration,
-                  selection.wrappedValue == selectedKey else { return }
+                  selection.wrappedValue == selectedKey, !selectedContent.isInvalidated else { return }
             await deferred()
         }
     }
@@ -356,14 +371,13 @@ enum ReaderContentSelectionDispatch {
     ) -> Task<Void, Error>? {
         guard !Task.isCancelled, !isReaderProvisionallyNavigating,
               let selectedKey else { return nil }
-        let rows = contents.map { (key: $0.compoundKey, url: $0.url) }
-        let selectedURL = rows.first(where: { $0.key == selectedKey })?.url
+        let rows = contents.lazy.filter { !$0.isInvalidated }
+        let selectedURL = rows.first(where: { $0.compoundKey == selectedKey })?.url
         let shouldClear: Bool
-        if !readerPageURL.isNativeReaderView, let selectedURL,
-           !selectedURL.matchesReaderURL(readerPageURL) {
-            shouldClear = true
+        if !readerPageURL.isNativeReaderView, let selectedURL {
+            shouldClear = !selectedURL.matchesReaderURL(readerPageURL)
         } else {
-            shouldClear = (readerPageURL.isNativeReaderView || !rows.contains(where: { $0.url == readerPageURL }))
+            shouldClear = (readerPageURL.isNativeReaderView || !rows.contains(where: { $0.url.matchesReaderURL(readerPageURL) }))
                 && !readerPageURL.absoluteString.hasPrefix("internal://local/load")
         }
         guard shouldClear else { return nil }
@@ -404,7 +418,7 @@ private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: Vie
                 selectionLoadGeneration = loadGeneration
                 guard oldValue != itemSelection,
                       let itemSelection,
-                      let selectedContent = viewModel.filteredContents.first(where: { $0.compoundKey == itemSelection })
+                      let selectedContent = viewModel.filteredContents.first(where: { !$0.isInvalidated && $0.compoundKey == itemSelection })
                 else {
                     return
                 }
@@ -561,7 +575,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
     }
 
     public init(initialContents contents: [C], sortOrder: ReaderContentSortOrder? = nil) {
-        let initialContents = Self.initialDisplayContents(from: contents, sortOrder: sortOrder)
+        let initialContents = Array(Self.sortedContents(contents, sortOrder: sortOrder).prefix(10_000))
         filteredContentSnapshot = FilteredContentSnapshot(
             contents: initialContents,
             ids: initialContents.map(\.compoundKey)
@@ -585,7 +599,8 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         !hasLoadedBefore || isLoading
     }
 
-    private static func initialDisplayContents(from contents: [C], sortOrder: ReaderContentSortOrder?) -> [C] {
+    nonisolated private static func sortedContents(_ input: [C], sortOrder: ReaderContentSortOrder?) -> [C] {
+        let contents = input.filter { !$0.isInvalidated }
         guard let sortOrder else { return contents }
 
         switch sortOrder {
@@ -631,9 +646,21 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         }
     }
 
+    static func hasIdenticalLiveBacking(_ lhs: [C], _ rhs: [C]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { left, right in
+            !left.isInvalidated && !right.isInvalidated && !left.isFrozen && !right.isFrozen
+                && left.realm != nil && right.realm != nil && left.isSameObject(as: right)
+        }
+    }
+
     @MainActor
     private func applyFilteredContents(_ contents: [C], ids: [String]) {
         assert(ids.count == contents.count, "Reader content IDs and values must remain aligned")
+        if hasLoadedBefore, filteredContentSnapshot.ids == ids,
+           Self.hasIdenticalLiveBacking(filteredContentSnapshot.contents, contents) {
+            return
+        }
         let updateState = {
             // SwiftUI can render synchronously from `objectWillChange`.
             // Publish IDs and managed values as one snapshot so no render can
@@ -685,22 +712,20 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         let loadID = UUID()
         currentLoadID = loadID
         loadContentsTask = nil
-        let contentIDs = contents.map(\.compoundKey)
-
-        if sortOrder == nil && contentFilter == nil && postSortTransform == nil {
-            applyFilteredContents(
-                contents,
-                ids: contentIDs
-            )
+        let contents = contents.filter { !$0.isInvalidated }
+        if (sortOrder == nil || sortOrder == .providedOrder) && contentFilter == nil && postSortTransform == nil {
+            let rows = Array(contents.prefix(10_000))
+            applyFilteredContents(rows, ids: rows.map(\.compoundKey))
             return
         }
 
+        let contentIDs = contents.map(\.compoundKey)
         if !hasLoadedBefore,
            filteredContents.isEmpty,
            !contents.isEmpty,
            contentFilter == nil,
            postSortTransform == nil {
-            let initialContents = Self.initialDisplayContents(from: contents, sortOrder: sortOrder)
+            let initialContents = Array(Self.sortedContents(contents, sortOrder: sortOrder).prefix(10_000))
             applyFilteredContents(initialContents, ids: initialContents.map(\.compoundKey))
         }
 
@@ -714,6 +739,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
                 let resolvedContents = contentIDs.compactMap { realm.object(ofType: C.self, forPrimaryKey: $0) }
                 for (idx, content) in resolvedContents.enumerated() {
                     try Task.checkCancellation()
+                    guard !content.isInvalidated else { continue }
                     if try await contentFilter?(idx, content) ?? true {
                         filtered.append(content)
                     }
@@ -721,63 +747,21 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
             } else {
                 for (idx, content) in contents.enumerated() {
                     try Task.checkCancellation()
+                    guard !content.isInvalidated else { continue }
                     if try await contentFilter?(idx, content) ?? true {
                         filtered.append(content)
                     }
                 }
             }
 
-            if let sortOrder {
-                switch sortOrder {
-                case .providedOrder:
-                    break
-                case .publicationDate:
-                    filtered = filtered.sorted { lhs, rhs in
-                        switch (lhs.publicationDate, rhs.publicationDate) {
-                        case let (l?, r?):
-                            if l != r { return l > r }
-                            return lhs.createdAt > rhs.createdAt
-                        case (nil, nil):
-                            return lhs.createdAt > rhs.createdAt
-                        case (nil, _?):
-                            return false
-                        case (_?, nil):
-                            return true
-                        }
-                    }
-                case .createdAt:
-                    filtered = filtered.sorted(using: [KeyPathComparator(\.createdAt, order: .reverse)])
-                case .lastVisitedAt:
-                    if let filteredHistoryRecords = filtered as? [HistoryRecord] {
-                        filtered = filteredHistoryRecords.sorted(using: [KeyPathComparator(\.lastVisitedAt, order: .reverse)]) as? [C] ?? []
-                    } else {
-                        print("ERROR No sorting for lastVisitedAt unless HistoryRecord")
-                    }
-                case .title:
-                    filtered = filtered.sorted { lhs, rhs in
-                        if lhs.title != rhs.title {
-                            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-                        }
-                        return lhs.createdAt > rhs.createdAt
-                    }
-                case .urlAddress:
-                    filtered = filtered.sorted { lhs, rhs in
-                        let l = lhs.url.absoluteString
-                        let r = rhs.url.absoluteString
-                        if l != r {
-                            return l.localizedCaseInsensitiveCompare(r) == .orderedAscending
-                        }
-                        return lhs.createdAt > rhs.createdAt
-                    }
-                }
-            }
-
+            // A filter can suspend while the Realm advances past a deletion.
+            filtered = Self.sortedContents(filtered, sortOrder: sortOrder)
             if let postSortTransform {
                 filtered = postSortTransform(filtered)
             }
             try Task.checkCancellation()
 
-            let publicationContents = Array(filtered.prefix(10_000))
+            let publicationContents = Array(filtered.lazy.filter { !$0.isInvalidated }.prefix(10_000))
             let ids = publicationContents.map(\.compoundKey)
             try await { @MainActor [weak self] in
                 guard let self else { return }
@@ -855,6 +839,7 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
 
     @MainActor
     private func selectContent() {
+        guard !content.isInvalidated else { return }
         entrySelection = content.compoundKey
     }
 
@@ -913,6 +898,10 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     }
 
     var body: some View {
+        if !content.isInvalidated { liveRow }
+    }
+
+    private var liveRow: some View {
         VStack(spacing: 0) {
             if #available(iOS 16.0, *) {
                 rowContent(item: content)
@@ -949,10 +938,11 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
 #if os(iOS)
         .deleteDisabled((content as? any DeletableReaderContent) == nil || isDeleteBlockedByStatus)
         .swipeActions {
-            if let deletable = content as? any DeletableReaderContent {
+            if !content.isInvalidated, let deletable = content as? any DeletableReaderContent {
                 Button {
                     if let onRequestDelete {
                         Task { @MainActor in
+                            guard !self.content.isInvalidated else { return }
                             do {
                                 try await onRequestDelete(self.content)
                             } catch {
@@ -972,13 +962,14 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
 #endif
 #if os(macOS)
         .contextMenu(menuItems: {
-            if let customMenuOptions {
+            if !content.isInvalidated, let customMenuOptions {
                 customMenuOptions(content)
             }
-            if let deletable = content as? any DeletableReaderContent {
+            if !content.isInvalidated, let deletable = content as? any DeletableReaderContent {
                 Button(role: .destructive) {
                     if let onRequestDelete {
                         Task { @MainActor in
+                            guard !self.content.isInvalidated else { return }
                             do {
                                 try await onRequestDelete(self.content)
                             } catch {
@@ -1012,7 +1003,7 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
         }
         .environmentObject(cloudDriveSyncStatusModel)
         .task { @MainActor in
-            onContentAppear?(content)
+            if !content.isInvalidated { onContentAppear?(content) }
         }
         .modifier(ReaderFileStatusRefreshModifier(
             item: content as? ContentFile,
@@ -1150,7 +1141,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             return true
         }
         let selectedContentFiles = viewModel.filteredContents.compactMap { content -> ContentFile? in
-            guard multiSelection.contains(content.compoundKey) else { return nil }
+            guard !content.isInvalidated, multiSelection.contains(content.compoundKey) else { return nil }
             return content as? ContentFile
         }
         guard !selectedContentFiles.isEmpty else {
@@ -1175,7 +1166,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
 #if DEBUG
     private var selectedVideoMakerContents: [C] {
         viewModel.filteredContents.filter {
-            multiSelection.contains($0.compoundKey) && $0.hasTranscriptTracerVideoSource
+            !$0.isInvalidated && multiSelection.contains($0.compoundKey) && $0.hasTranscriptTracerVideoSource
         }
     }
 
@@ -1286,7 +1277,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                     useDefaultRowInsets: useDefaultRowInsets || (!useCardBackground && !clearRowBackground),
                     zeroHorizontalRowInsets: clearRowBackground
                 )
-                .id(readerContentListSeparatedRowScrollAnchorID(content.compoundKey))
+                .id(readerContentListSeparatedRowScrollAnchorID(item.id))
             }
         } header: {
             if !showEmptyState || rendersHeaderViewInSectionHeader {
@@ -1330,7 +1321,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 }
                 .headerProminence(.increased)
             )
-            .id(readerContentListSeparatedRowScrollAnchorID(content.compoundKey))
+            .id(readerContentListSeparatedRowScrollAnchorID(item.id))
         }
 #endif
     }
@@ -1338,7 +1329,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     private func refreshDeleteEligibilityCache() {
         deleteEligibilityRefreshTask?.cancel()
         let selectedContentFiles = viewModel.filteredContents.compactMap { content -> ContentFile? in
-            guard multiSelection.contains(content.compoundKey) else { return nil }
+            guard !content.isInvalidated, multiSelection.contains(content.compoundKey) else { return nil }
             return content as? ContentFile
         }
         guard !selectedContentFiles.isEmpty else {
@@ -1347,7 +1338,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
         }
         deleteEligibilityRefreshTask = Task { @MainActor in
             var nextEligibility = [String: ReaderFileDeleteEligibility]()
-            for contentFile in selectedContentFiles {
+            for contentFile in selectedContentFiles where !contentFile.isInvalidated {
                 guard let readerBackingURL = ReaderFileManager.shared.canonicalReaderBackingURL(for: contentFile.url) else {
                     continue
                 }
@@ -1355,6 +1346,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 if Task.isCancelled {
                     return
                 }
+                guard !contentFile.isInvalidated else { continue }
                 nextEligibility[contentFile.compoundKey] = eligibility
             }
             deleteEligibilityByContentKey = nextEligibility
@@ -1541,7 +1533,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     private var deletionToolbarButtonView: some View {
         if showDeletionToolbarButton {
             Button(role: .destructive) {
-                let selected = viewModel.filteredContents.filter { multiSelection.contains($0.compoundKey) }
+                let selected = viewModel.filteredContents.filter { !$0.isInvalidated && multiSelection.contains($0.compoundKey) }
                 if let onDelete {
                     Task { @MainActor in
                         do {
@@ -2339,7 +2331,7 @@ private extension ReaderContentList {
             sectionExpanded = [:]
             return
         }
-        let newGroups = customGrouping(viewModel.filteredContents)
+        let newGroups = customGrouping(viewModel.filteredContents.filter { !$0.isInvalidated })
         var nextExpanded = sectionExpanded
         for group in newGroups where nextExpanded[group.id] == nil {
             nextExpanded[group.id] = group.initiallyExpanded
