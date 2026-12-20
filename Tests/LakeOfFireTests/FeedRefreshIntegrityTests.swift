@@ -422,12 +422,17 @@ final class FeedRefreshIntegrityTests: XCTestCase {
     }
 
     @MainActor
+    func testPlaybackPreferenceDoesNotStrandAnInterruptedMetadataUpdate() async throws {
+        try await interruptMirrorCommit(replaceEntry: false, editPlayback: true)
+    }
+
+    @MainActor
     func testInterruptedMirrorCommitCannotAdvanceAReplacementSourceRow() async throws {
         try await interruptMirrorCommit(replaceEntry: true)
     }
 
     @MainActor
-    private func interruptMirrorCommit(replaceEntry: Bool) async throws {
+    private func interruptMirrorCommit(replaceEntry: Bool, editPlayback: Bool = false) async throws {
         try await withFeed(fileBacked: true) { config, source, feed, entry in
             let recovery = LocalFeedMirrorTransition.configuration(for: config)
             let destination = configuration(fileBacked: true)
@@ -476,6 +481,13 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             let journal = try XCTUnwrap(mirrors.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID))
             XCTAssertEqual(journal.changedAt, bookmark.modifiedAt)
             let initialChange = journal.changedAt
+            if editPlayback {
+                try source.write {
+                    entry.autoOpenMediaPlayer = true
+                    try entry.refreshChangeMetadataThrowing(explicitlyModified: true,
+                                                           at: entry.modifiedAt.addingTimeInterval(3))
+                }
+            }
             if replaceEntry {
                 // Same primary key, URL, metadata, body and date. Only the
                 // physical row can distinguish this cache replacement.
@@ -500,6 +512,7 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             await source.asyncRefresh()
             await mirrors.asyncRefresh()
             XCTAssertEqual(source.objects(FeedEntry.self).first?.title, "C")
+            if editPlayback { XCTAssertTrue(entry.autoOpenMediaPlayer) }
             let expected = replaceEntry ? "B" : "C"
             XCTAssertEqual(bookmark.title, expected)
             XCTAssertEqual(bookmark.author, "By " + expected)
@@ -513,6 +526,31 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         }
     }
 #endif
+
+    func testMirrorIdentitySurvivesInPlaceSchemaMigrationButRejectsAReplacedFile() throws {
+        var config = configuration(fileBacked: true)
+        config.deleteRealmIfMigrationNeeded = false
+        config.migrationBlock = { _, _ in }
+        defer { _ = try? Realm.deleteFiles(for: config) }
+        func openAndIdentify(_ config: Realm.Configuration) throws -> Data {
+            try autoreleasepool {
+                let realm = try Realm(configuration: config)
+                defer { realm.invalidate() }
+                return try XCTUnwrap(LocalFeedMirrorTransition.physicalIdentity(for: [config]))
+            }
+        }
+        let initial = try openAndIdentify(config)
+        config.schemaVersion += 1
+        XCTAssertEqual(try openAndIdentify(config), initial)
+        // Move the closed test store aside and reopen the same path.
+        let original = try XCTUnwrap(config.fileURL)
+        let moved = original.appendingPathExtension("retired")
+        try FileManager.default.moveItem(at: original, to: moved)
+        var retired = config
+        retired.fileURL = moved
+        defer { _ = try? Realm.deleteFiles(for: retired) }
+        XCTAssertNotEqual(try openAndIdentify(config), initial)
+    }
 
     @MainActor
     func testAtomRefreshAdvancesFeedAndSeparateMirrorStoreTogether() async throws {
@@ -602,8 +640,7 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             config.inMemoryIdentifier = UUID().uuidString
         }
         config.objectTypes = (config.objectTypes ?? []) + [
-            Feed.self, FeedEntry.self, FeedEntryCollection.self, Bookmark.self, ContentFile.self,
-            ContentPackageFile.self, HistoryRecord.self
+            Bookmark.self, ContentFile.self, ContentPackageFile.self, HistoryRecord.self
         ]
         configureLakeOfFireMutationTrackingForTesting(&config)
         return config

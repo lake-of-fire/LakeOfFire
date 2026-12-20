@@ -2833,6 +2833,33 @@ final class LocalFeedMirrorTransition: Object {
     @Persisted var generation: UUID
     @Persisted var transition: Data
 
+    // A schema migration can change the actor cache key without replacing
+    // the file. Keep durable identity separate from live open admission.
+    static func physicalIdentity(for configurations: [Realm.Configuration]) throws -> Data? {
+        var keys = [String]()
+        for configuration in configurations {
+            let key = configuration.encryptionKey.map { Data(SHA256.hash(data: $0)).base64EncodedString() } ?? "plain"
+            if let memory = configuration.inMemoryIdentifier {
+                keys.append("memory:\(key):\(memory)")
+                continue
+            }
+            guard let url = configuration.fileURL else { return nil }
+            let attributes: [FileAttributeKey: Any]
+            do {
+                attributes = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return nil
+            }
+            guard let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber,
+                  let created = attributes[.creationDate] as? Date else {
+                throw RealmBackgroundActorError.realmFileChangedDuringOpen
+            }
+            keys.append("file:\(key):\(device):\(inode):\(created.timeIntervalSinceReferenceDate.bitPattern)")
+        }
+        return Data(SHA256.hash(data: try JSONEncoder().encode(keys)))
+    }
+
     static func configuration(for source: Realm.Configuration) -> Realm.Configuration {
         var result = Realm.Configuration()
         result.objectTypes = [LocalFeedMirrorTransition.self]
@@ -2860,6 +2887,7 @@ enum FeedMirrorTestHooks {
 
 private struct FeedMirrorTransition: Codable {
     let storage: Data
+    let physicalStorage: Data?
     let feedRow: UInt64
     let feedURL: String
     let entryKey: String
@@ -2871,23 +2899,29 @@ private struct FeedMirrorTransition: Codable {
     let next: FeedMirrorMetadata
     let mirrorRows: [String: UInt64]
 
-    static func storageIdentity(_ owner: FeedFetchOwner) -> Data {
-        // Capture the materialized file identities, including stores that
-        // were first created during discovery. A replaced store cannot inherit
-        // a pending comparison just because its path and primary keys match.
-        let actor = RealmBackgroundActor.shared
+    static func configurations(_ owner: FeedFetchOwner) -> [Realm.Configuration] {
         let storage = owner.discoveryStorage
-        let keys = [owner.configuration, storage.bookmarkConfiguration, storage.historyConfiguration]
-            .map { actor.realmCacheKey(for: $0) }
+        return [owner.configuration, storage.bookmarkConfiguration, storage.historyConfiguration]
+    }
+
+    // Preserve decoding and downgrade compatibility with the first v1 receipts.
+    static func storageIdentity(_ owner: FeedFetchOwner) -> Data {
+        let keys = configurations(owner).map { RealmBackgroundActor.shared.realmCacheKey(for: $0) }
         return Data(SHA256.hash(data: Data(keys.joined(separator: "\u{0}").utf8)))
     }
 
-    func replay(in source: Realm, owner: FeedFetchOwner) -> FeedEntryPayload? {
+    func replay(in source: Realm, owner: FeedFetchOwner) throws -> FeedEntryPayload? {
+        if let physicalStorage {
+            guard try LocalFeedMirrorTransition.physicalIdentity(for: Self.configurations(owner)) == physicalStorage
+            else { return nil }
+        } else if storage != Self.storageIdentity(owner) { return nil }
+        // Opening the media player can advance modifiedAt without changing
+        // the comparison. Capture the live timestamp in the replay payload
+        // so subsequent edits during writer admission still cancel the write.
         guard feedRow == owner.feedRowKey, feedURL.utf8.elementsEqual(owner.expectedRSSURL.absoluteString.utf8),
-              storage == Self.storageIdentity(owner),
               let entry = source.object(ofType: FeedEntry.self, forPrimaryKey: entryKey),
               !entry.isDeleted, entry.feedID == owner.feedID, feedRefreshRowKey(entry) == entryRow,
-              entry.url.absoluteString.utf8.elementsEqual(entryURL.utf8), entry.modifiedAt == modifiedAt,
+              entry.url.absoluteString.utf8.elementsEqual(entryURL.utf8),
               previous.matches(entry), entry.content.map({ Data(SHA256.hash(data: $0)) }) == contentDigest
         else { return nil }
         return FeedEntryPayload(entry: entry, containsFullContent: false, previous: previous, pendingMetadata: next)
@@ -2926,7 +2960,7 @@ private func resumeFeedMirrorIfNeeded(owner: FeedFetchOwner) async throws {
     if !source.isInWriteTransaction { await source.asyncRefresh() }
     let snapshot = source.isInWriteTransaction ? source.freeze() : source
     try checkFeedRefreshIsCurrent(in: snapshot, owner: owner)
-    if let payload = transition.replay(in: snapshot, owner: owner) {
+    if let payload = try transition.replay(in: snapshot, owner: owner) {
         try await syncRelatedReaderContent(with: payload, sourceRealm: source, owner: owner,
                                            replayRows: transition.mirrorRows)
     }
@@ -2975,8 +3009,12 @@ fileprivate func syncRelatedReaderContent(
                 try target.reference.validateStorage()
                 rows[target.reference.contentType.className()] = feedRefreshRowKey(target.object)
             }
+            guard let physicalStorage = try LocalFeedMirrorTransition.physicalIdentity(
+                for: FeedMirrorTransition.configurations(owner)
+            ) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
             let transition = FeedMirrorTransition(
-                storage: FeedMirrorTransition.storageIdentity(owner), feedRow: owner.feedRowKey,
+                storage: FeedMirrorTransition.storageIdentity(owner), physicalStorage: physicalStorage,
+                feedRow: owner.feedRowKey,
                 feedURL: owner.expectedRSSURL.absoluteString, entryKey: payload.sourceKey, entryRow: row,
                 entryURL: payload.url.absoluteString, modifiedAt: payload.sourceModifiedAt,
                 contentDigest: payload.content.map { Data(SHA256.hash(data: $0)) },
