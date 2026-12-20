@@ -2545,7 +2545,26 @@ test('postNativeSlideStateReady reports hasHorizontalNestedScrollers accurately 
         styleSheets: [],
         defaultView: {},
     }
-    const docs = new Set([plainDoc, tableScrollerDoc, importScrollerDoc, crossOriginDoc, logicalScrollerDoc, incompleteDoc])
+    const mixedOverflowDoc = {
+        body: { querySelector: () => null },
+        styleSheets: [{ cssRules: [{ selectorText: '.mixed-box', style: { overflowX: 'hidden', overflowBlock: 'auto' } }] }],
+        defaultView: {},
+    }
+    const mixedOverscrollDoc = {
+        body: { querySelector: () => null },
+        styleSheets: [{ cssRules: [{ selectorText: '.overscroll-box', style: { overscrollBehaviorX: 'auto', overscrollBehaviorInline: 'contain' } }] }],
+        defaultView: {},
+    }
+    const docs = new Set([
+        plainDoc,
+        tableScrollerDoc,
+        importScrollerDoc,
+        crossOriginDoc,
+        logicalScrollerDoc,
+        incompleteDoc,
+        mixedOverflowDoc,
+        mixedOverscrollDoc,
+    ])
     f.context.isDocumentLike = candidate => docs.has(candidate)
 
     reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
@@ -2582,4 +2601,18 @@ test('postNativeSlideStateReady reports hasHorizontalNestedScrollers accurately 
     reader.testPostNativeSlideStateReady('incomplete-doc')
     assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
     assert.equal(incompleteDoc.__manabiHasHorizontalNestedScrollers, undefined, 'must not cache incomplete document fallback')
+
+    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
+    reader.testPostNativeSlideStateReady('plain-reset-5')
+    reader.view.renderer.getContents = () => [{ index: 0, doc: mixedOverflowDoc }]
+    reader.testPostNativeSlideStateReady('mixed-overflow')
+    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
+    assert.equal(reader.getNativeSlideHasHorizontalNestedScrollers(mixedOverflowDoc), true)
+
+    reader.view.renderer.getContents = () => [{ index: 0, doc: plainDoc }]
+    reader.testPostNativeSlideStateReady('plain-reset-6')
+    reader.view.renderer.getContents = () => [{ index: 0, doc: mixedOverscrollDoc }]
+    reader.testPostNativeSlideStateReady('mixed-overscroll')
+    assert.equal(slideMessages.at(-1)?.hasHorizontalNestedScrollers, true)
+    assert.equal(reader.getNativeSlideHasHorizontalNestedScrollers(mixedOverscrollDoc), true)
 })

@@ -10433,12 +10433,24 @@ class Reader {
                     for (let index = 0; index < rules.length; index += 1) {
                         const rule = rules[index];
                         if (rule?.style && !isRootOnlySelector(rule.selectorText)) {
-                            const overflowX = rule.style.overflowX || rule.style.overflow
-                                || rule.style.overflowInline || rule.style.overflowBlock || '';
-                            if (/\b(auto|scroll|overlay)\b/i.test(overflowX)) return true;
-                            const overscrollX = rule.style.overscrollBehaviorX || rule.style.overscrollBehavior
-                                || rule.style.overscrollBehaviorInline || rule.style.overscrollBehaviorBlock || '';
-                            if (/\b(contain|none)\b/i.test(overscrollX)) return true;
+                            const overflowValues = [
+                                rule.style.overflowX,
+                                rule.style.overflow,
+                                rule.style.overflowInline,
+                                rule.style.overflowBlock,
+                            ];
+                            if (overflowValues.some(value => typeof value === 'string' && /\b(auto|scroll|overlay)\b/i.test(value))) {
+                                return true;
+                            }
+                            const overscrollValues = [
+                                rule.style.overscrollBehaviorX,
+                                rule.style.overscrollBehavior,
+                                rule.style.overscrollBehaviorInline,
+                                rule.style.overscrollBehaviorBlock,
+                            ];
+                            if (overscrollValues.some(value => typeof value === 'string' && /\b(contain|none)\b/i.test(value))) {
+                                return true;
+                            }
                         }
                         if (rule?.styleSheet && checkSheet(rule.styleSheet)) return true;
                         if (rule?.cssRules && checkRules(rule.cssRules)) return true;
