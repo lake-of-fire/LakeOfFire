@@ -282,6 +282,48 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             XCTAssertEqual(session.committed.map(\.path),
                            ["/first", "/book.pdf", "/next", "/book.pdf", "/first", "/book.pdf", "/next"])
             XCTAssertEqual(session.pdfDocumentIDs.count, 3)
+            // Add a second history item at the identical URL, now serving
+            // HTML. Revisit both items through the intervening /next page.
+            session.history.servesPDF = false
+            webView.load(URLRequest(url: base.appendingPathComponent("book.pdf")))
+            try await waitForCommit("/book.pdf")
+            let htmlItem = try XCTUnwrap(webView.backForwardList.currentItem)
+            XCTAssertNotNil(webView.goBack())
+            try await waitForCommit("/next")
+            session.history.servesPDF = true
+            XCTAssertNotNil(webView.goBack())
+            try await waitForCommit("/book.pdf")
+            let pdfItem = try XCTUnwrap(webView.backForwardList.currentItem)
+            XCTAssertFalse(pdfItem === htmlItem)
+            XCTAssertNotNil(webView.goForward())
+            try await waitForCommit("/next")
+            session.history.servesPDF = false
+            XCTAssertNotNil(webView.goForward())
+            try await waitForCommit("/book.pdf")
+            XCTAssertTrue(webView.backForwardList.currentItem === htmlItem)
+            XCTAssertEqual(session.pdfDocumentIDs.count, 4)
+
+            // Exercise a cache hit deterministically even on WebKit versions
+            // that reload this custom scheme on every traversal.
+            var documents = WebViewMainFrameDocuments()
+            for (item, mime) in [(pdfItem, "application/pdf"), (htmlItem, "text/html")] {
+                let navigation = NSObject()
+                documents.allow(URLRequest(url: item.url), type: .other)
+                documents.start(navigation)
+                documents.respond(URLResponse(url: item.url, mimeType: mime,
+                                              expectedContentLength: 10, textEncodingName: nil))
+                _ = documents.commit(navigation, url: item.url, item: item)
+            }
+            for (item, expected) in [(htmlItem, "text/html"), (pdfItem, "application/pdf")] {
+                let navigation = NSObject()
+                documents.allow(URLRequest(url: item.url), type: .backForward)
+                documents.start(navigation)
+                guard case let .committed(_, _, request, _, mime, _) =
+                    documents.commit(navigation, url: item.url, item: item)
+                else { return XCTFail("Missing cached history commit") }
+                XCTAssertEqual(request?.url, item.url)
+                XCTAssertEqual(mime, expected)
+            }
             webView.load(URLRequest(url: base.appendingPathComponent("login.pdf")))
             try await waitForCommit("/login.pdf")
         }
@@ -2872,9 +2914,11 @@ private typealias ReaderMountedPlatformView = NSView
 
 @MainActor
 private final class ReaderHistoryScheme: NSObject, WKURLSchemeHandler {
+    var servesPDF = true
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url else { return task.didFailWithError(URLError(.badURL)) }
-        let pdf = url.path == "/book.pdf"
+        let pdf = servesPDF && url.path == "/book.pdf"
         let bytes: Data
         if pdf {
             let data = NSMutableData()
@@ -2927,8 +2971,8 @@ private struct ReaderMountedSessionView: View {
                         XCTAssertTrue(store === session.store)
                         if url.path == "/book.pdf" {
                             XCTAssertEqual(request?.url, url)
-                            XCTAssertEqual(mime, "application/pdf")
-                            session.pdfDocumentIDs.insert(id)
+                            XCTAssertEqual(mime, session.history.servesPDF ? "application/pdf" : "text/html")
+                            if mime == "application/pdf" { session.pdfDocumentIDs.insert(id) }
                         } else if url.path == "/login.pdf" {
                             XCTAssertEqual(mime, "text/html")
                         }
