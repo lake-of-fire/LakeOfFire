@@ -478,6 +478,7 @@ public struct ReaderWebView: View {
     let darkModeTheme: DarkModeTheme
     
     @EnvironmentObject private var readerFileManager: ReaderFileManager
+    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
     @State private var ebookURLSchemeHandler = EbookURLSchemeHandler()
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
@@ -588,6 +589,7 @@ public struct ReaderWebView: View {
         let handler = makeHandler()
         let _ = callbackRelay.handler = handler
         let ebookURLSchemeHandler = configuredEBookURLSchemeHandler()
+        let resolvedWebsiteDataStore = readerWebViewDataStore ?? WKWebsiteDataStore.default()
         ReaderWebViewInternal(
             persistentWebViewID: persistentWebViewID,
             obscuredInsets: obscuredInsets,
@@ -613,7 +615,8 @@ public struct ReaderWebView: View {
             ebookURLSchemeHandler: ebookURLSchemeHandler,
             readerFileURLSchemeHandler: readerFileURLSchemeHandler,
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
-            callbackRelay: callbackRelay
+            callbackRelay: callbackRelay,
+            resolvedWebsiteDataStore: resolvedWebsiteDataStore
         )
         .task(id: ObjectIdentifier(navigator)) { @MainActor in
             navigator.shouldLoadFallbackOnAttach = false
@@ -625,6 +628,9 @@ public struct ReaderWebView: View {
         .onDisappear {
             navigationTaskManager.cancelNavigationWork()
         }
+        // WKWebView binds its store at construction. Replace the host and
+        // its prewarmer together so a callback cannot use a different store.
+        .id(ObjectIdentifier(resolvedWebsiteDataStore))
     }
 }
 
@@ -664,6 +670,7 @@ fileprivate struct ReaderWebViewInternal: View {
     var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
     let sharedReaderFontAsset: SharedReaderFontAsset?
     let callbackRelay: ReaderWebViewCallbackRelay
+    let resolvedWebsiteDataStore: WKWebsiteDataStore
 
     @State private var internalURLSchemeHandler = InternalURLSchemeHandler()
     @State private var transcriptURLSchemeHandler = TranscriptURLSchemeHandler()
@@ -679,7 +686,6 @@ fileprivate struct ReaderWebViewInternal: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.readerWebViewConfigurationTransform) private var readerWebViewConfigurationTransform
     @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
-    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
     @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
     @Environment(\.readerWebViewMessageHandlersTransform) private var readerWebViewMessageHandlersTransform
     @Environment(\.webViewMessageHandlers) private var webViewMessageHandlers
@@ -740,7 +746,6 @@ fileprivate struct ReaderWebViewInternal: View {
             hasReaderRenderReady: state.hasReaderRenderReady
         )
         let readerAppearance: DarkModeSetting = colorScheme == .dark ? .darkModeOverride : .alwaysLightMode
-        let resolvedWebsiteDataStore = readerWebViewDataStore ?? WKWebsiteDataStore.default()
         WebView(
             config: readerWebViewConfigurationTransform(WebViewConfig(
                 dataDetectorsEnabled: false,
