@@ -785,7 +785,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private let schemeTaskCompletionOwnership = URLSchemeTaskCompletionOwnership()
     private let sectionProcessingDeduper = EBookSectionProcessingDeduper()
-    @EbookURLSchemeActor private var activePackageURL: URL?
+    @MainActor private var activePackageURL: URL?
     
     enum CustomSchemeHandlerError: Error {
         case fileNotFound
@@ -890,6 +890,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             failActiveTask(urlSchemeTask, error: error)
             return
         }
+        // WebKit starts tasks in navigation order. Detached package reads can
+        // run in any order, so only a top-level start may change this binding.
+        if let packageURL = ebookValidatedSourceURL(url, readerFileManager: readerFileManager),
+           request.mainDocumentURL == nil || request.mainDocumentURL.flatMap({
+               ebookValidatedSourceURL($0, readerFileManager: readerFileManager)
+           }) == packageURL {
+            activePackageURL = packageURL
+        }
         let ebookProcessedTextCacheReader = self.ebookProcessedTextCacheReader
         let ebookProcessedTextCacheWriter = self.ebookProcessedTextCacheWriter
         let ebookTextProcessor = self.ebookTextProcessor
@@ -906,22 +914,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let workTask = Task.detached(priority: ebookURLSchemeTaskPriority(for: url)) { @EbookURLSchemeActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled else { return }
-            if let requestedPackageURL = ebookValidatedSourceURL(
-                url,
-                readerFileManager: readerFileManager
-            ) {
-                let mainDocumentPackageURL = request.mainDocumentURL.flatMap {
-                    ebookValidatedSourceURL($0, readerFileManager: readerFileManager)
-                }
-                if request.mainDocumentURL == nil
-                    || mainDocumentPackageURL == requestedPackageURL {
-                    // This handler belongs to one WebView. Only a top-level
-                    // package navigation may replace its package binding.
-                    self.activePackageURL = requestedPackageURL
-                }
-            }
             if let packageRead, packageRead.lease == nil,
-               self.validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
+               await self.validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
                 != packageRead.sourceURL {
                 await { @MainActor in
                     self.failActiveTask(urlSchemeTask, error: CustomSchemeHandlerError.fileNotFound)
@@ -1336,6 +1330,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }.first
     }
 
+    @MainActor
     private func capturePackageRead(
         _ request: URLRequest,
         readerFileManager: ReaderFileManager
@@ -1383,14 +1378,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         // physical path disappears. Legacy requests retain file-manager and
         // main-document authorization before any asynchronous source lookup.
         if sessionID == nil {
-            guard ebookAuthorizedMainDocumentURL(for: request, readerFileManager: readerFileManager)
+            guard validatedMainDocumentURL(for: request, readerFileManager: readerFileManager)
                     == sourceURL else { throw CustomSchemeHandlerError.fileNotFound }
         }
         return .init(access: try packageSessionBinding.capture(
             sourceURL: sourceURL, sessionID: sessionID, generationID: generationID))
     }
 
-    @EbookURLSchemeActor
+    @MainActor
     private func validatedMainDocumentURL(
         for request: URLRequest,
         readerFileManager: ReaderFileManager

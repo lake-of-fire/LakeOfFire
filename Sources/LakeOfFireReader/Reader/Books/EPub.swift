@@ -31,11 +31,7 @@ struct EPub {
         if relativePath.isEmpty {
             folderURL = directoryURL
         } else {
-            guard let relativeFolderURL = URL(string: relativePath, relativeTo: directoryURL) else {
-                print("Could not create a URL for folder at \(relativePath)")
-                return
-            }
-            folderURL = relativeFolderURL
+            folderURL = directoryURL.appendingPathComponent(relativePath, isDirectory: true)
         }
         do {
             let contents = try FileManager.default.contentsOfDirectory(
@@ -43,7 +39,7 @@ struct EPub {
                 includingPropertiesForKeys: nil,
                 options: .skipsHiddenFiles)
             for entry in contents {
-                if entry.lastPathComponent == "mimetype" { continue }
+                if relativePath.isEmpty && entry.lastPathComponent == "mimetype" { continue }
                 let newRelPath = joinPaths(path1: relativePath, path2: entry.lastPathComponent)
                 if entry.hasDirectoryPath {
                     addEpubFolder(archive: archive, directoryURL: directoryURL, relativePath: newRelPath)
@@ -79,9 +75,6 @@ struct EPub {
         }
         if path2 == "" || path2 == " " {
             return path1
-        }
-        if path2.starts(with: path1) {
-            return path2
         }
         var e1 = path1.endIndex
         if path1.hasSuffix("/") {

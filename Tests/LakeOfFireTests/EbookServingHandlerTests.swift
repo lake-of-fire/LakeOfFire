@@ -103,6 +103,28 @@ final class EbookServingHandlerTests: XCTestCase {
     }
 
     @MainActor
+    func testNewTopLevelNavigationRejectsOldLegacyResourcesBeforeDetachedReadsRun() throws {
+        let handler = EbookURLSchemeHandler()
+        handler.readerFileManager = ReaderFileManager()
+        let webView = WKWebView()
+        let replacement = try XCTUnwrap(URL(string: "ebook://ebook/load/local/Books/replacement.epub"))
+        let first = ServingSchemeTask(URLRequest(url: sourceURL))
+        let second = ServingSchemeTask(URLRequest(url: replacement))
+        var embeddedRequest = URLRequest(url: sourceURL)
+        embeddedRequest.mainDocumentURL = replacement
+        let embedded = ServingSchemeTask(embeddedRequest)
+        let stale = ServingSchemeTask(request(session: nil))
+        let tasks = [first, second, embedded, stale]
+        defer { for task in tasks { handler.webView(webView, stop: task) } }
+        for task in tasks { handler.webView(webView, start: task) }
+        // No suspension between starts. A nested request for the original book
+        // cannot undo the replacement, even when its work runs out of order.
+        XCTAssertEqual(stale.failures.count, 1)
+        XCTAssertTrue(stale.responses.isEmpty)
+        XCTAssertEqual(stale.finishCount, 0)
+    }
+
+    @MainActor
     func testDirectSectionServesDeclaredExtensionlessStylesheetsAndRelativeImports() async throws {
         let chapter = "OPS/Text/chapter.xhtml"
         let outerReference = "../Styles/outer?rev=7#theme"

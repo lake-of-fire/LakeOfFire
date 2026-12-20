@@ -3023,6 +3023,33 @@ extension EbookURLSchemeHandlerTests {
         XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs("<!DOCTYPE package>" + manifest).navHref)
     }
 
+    func testResolveOPFRelativeHrefHandlesQueriesLeadingSlashAndPercentEncoding() {
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/ch1.xhtml?v=2#sec1", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/ch1.xhtml", relativeTo: "./OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("../../../../ch1.xhtml", relativeTo: "OEBPS/Text/content.opf"),
+            "ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("/OEBPS/Text/ch1.xhtml", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/ch1.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("../Shared/ch%201%3F%23.xhtml?query=1#frag", relativeTo: "OEBPS/Text/content.opf"),
+            "OEBPS/Shared/ch 1?#.xhtml"
+        )
+        XCTAssertEqual(
+            EbookURLSchemeHandler.resolveOPFRelativeHref("Text/%2e%2e/ch1.xhtml", relativeTo: "OEBPS/content.opf"),
+            "OEBPS/Text/../ch1.xhtml"
+        )
+    }
+
     func testParseOPFNavigationDocumentHrefsExtractsNavAndNCX() {
         let epub3OPF = """
         <?xml version="1.0" encoding="utf-8"?>
