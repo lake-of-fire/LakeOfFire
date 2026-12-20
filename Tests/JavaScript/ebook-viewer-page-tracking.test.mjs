@@ -1,3 +1,4 @@
+import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
 import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
 import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
 import assert from 'node:assert/strict'
@@ -174,7 +175,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         getCurrentRendererDocument: renderer => renderer?.getContents?.()[0]?.doc ?? null,
         getPrimaryRendererContent: renderer => renderer?.getContents?.()[0] ?? null,
         visibleRangeForNavigationHUDDocument: () => visibleRange,
-        NativeSlidePaintGate, statusHydrationRadius,
+        NativeSlidePaintGate, statusHydrationRadius, committedNativeEbookSection,
         visiblePageSegmentCollectionOptions: (_mode, options) => options,
         visibleTrackingSignatureForResult: (_doc, result) => result.signature,
         buildVisiblePageTrackingStates: (_doc, _progress, _range, result) => ({
