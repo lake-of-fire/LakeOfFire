@@ -62,7 +62,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         didSet { if oldValue != isMediaPlayerPresented { playbackInteractionRevision &+= 1 } }
     }
     @Published public var audioURLs = [URL]()
-    @Published public var isPlaying = false
+    @Published public var isPlaying = false {
+        didSet {
+            if isPlaying && playbackSource == .aiTextToSpeech { canStartSpeechOnForward = false }
+        }
+    }
+    /// A prepared queue may start on Next until playback or an explicit pause
+    /// consumes that choice, even if the controls are remounted before didStart.
+    public private(set) var canStartSpeechOnForward = false
     @Published public private(set) var hasStartedPlaybackForCurrentContent = false
     @Published public var isTemporarilySuspendedForLoading = false
     @Published public private(set) var isRecordedAudioSuspendedForLookup = false {
@@ -618,6 +625,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             return false
         }
         stopAITTSPlayback(clearQueue: true)
+        canStartSpeechOnForward = true
         ttsQueueGeneration &+= 1
         didPublishCompletionForCurrentQueue = false
         ttsUtterances = normalized
@@ -745,6 +753,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func pauseAITTS() {
+        canStartSpeechOnForward = false
         playbackInteractionRevision &+= 1
         // Pause withdraws an outstanding section/initial preparation even when
         // no utterance is speaking yet. Its late result must not autoplay.
