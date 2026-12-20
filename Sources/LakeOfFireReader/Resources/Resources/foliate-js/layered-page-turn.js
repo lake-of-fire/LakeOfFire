@@ -196,7 +196,7 @@ export function pageTurnDirectionForSpine(bookDirection) {
     return bookDirection === 'rtl' ? 'rtl' : 'ltr'
 }
 
-// The unchanged Instant wheel path in paginator.js retains this historical sign.
+// The Instant wheel path in paginator.js uses this historical horizontal sign.
 export const horizontalWheelPageDelta = deltaX => -deltaX
 
 export function wheelPageDistance(x, y, mode, width) {
@@ -254,7 +254,7 @@ function nestedScrollOwnership(path, doc, horizontal, directions) {
     return owned & directions
 }
 
-function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
+export function nestedScrollOwnsInput(path, doc, deltaX, deltaY) {
     const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
     const delta = horizontal ? deltaX : deltaY
     return nestedScrollOwnership(path, doc, horizontal, delta < 0 ? SCROLL_TOWARD_MIN : SCROLL_TOWARD_MAX) !== 0

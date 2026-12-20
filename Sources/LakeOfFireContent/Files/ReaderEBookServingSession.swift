@@ -65,6 +65,11 @@ public final class ReaderEBookServingPackage: Sendable {
     /// random capability or the private snapshot's ephemeral ownership token.
     public var fileVersionToken: String { fingerprint.packageSHA256 }
 
+    /// Look up the literal ZIP name without reading or normalizing its bytes.
+    public func containsEntry(subpath: String) -> Bool {
+        resources[Data(subpath.utf8)] != nil
+    }
+
     fileprivate func validate() throws {
         try snapshot.validateObservation(snapshot.observationToken)
     }

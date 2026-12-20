@@ -1,5 +1,5 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
-import { makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
+import { committedNativeEbookSection, makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
 import { installEbookViewerInitialization } from './ebook-viewer-initialization.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
@@ -6337,6 +6337,7 @@ class Reader {
     #globalBindingCleanups = new Set();
     #documentScopes = new Map();
     #documentScopeSequence = 0;
+    #nativePackageSource = null
     #lastPublishedCurrentContentPageKey = null;
     #postInitialOpenWorkHandle = null;
     #sidebarCloseHandle = null;
@@ -6466,10 +6467,14 @@ class Reader {
     }
     #publishCurrentContentPage(reason = 'unspecified', explicitDoc = null) {
         if (this.#closed) return false;
-        const doc = explicitDoc ?? getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        const primaryContent = getPrimaryRendererContent(this.view?.renderer)
+        const doc = explicitDoc ?? primaryContent?.doc ?? null
         if (!isDocumentLike(doc)) return false;
         let currentPageURL = doc.location?.href ?? null;
-        if (typeof currentPageURL === 'string' && currentPageURL.startsWith('blob:')) {
+        const nativeEbookSection = committedNativeEbookSection(
+            this.#nativePackageSource, this.view?.book?.sections, primaryContent, doc
+        )
+        if (!this.#nativePackageSource?.packageSessionID && currentPageURL?.startsWith('blob:')) {
             const sourceHref = doc.body?.dataset?.mnbSourceHref?.trim?.() || '';
             if (sourceHref) {
                 currentPageURL = processedSectionURLForHref(window.top.location.href, sourceHref) ?? currentPageURL;
@@ -6483,6 +6488,7 @@ class Reader {
             topWindowURL: window.top.location.href,
             currentPageURL,
             reason,
+            ...(nativeEbookSection ? { nativeEbookSection } : {}),
         });
         return true;
     }
@@ -6688,6 +6694,7 @@ class Reader {
         this.#finishNavButtonOperations();
         this.navHUD?.destroy?.();
         this.#releaseAllDocumentScopes(`reader-closed:${reason}`);
+        this.#nativePackageSource = null
         this.#lastPublishedCurrentContentPageKey = null;
         this.#removeOwnedListenersAndBindings();
         resetReaderTransientState(globalThis, {
@@ -11978,6 +11985,7 @@ class Reader {
         this.#resetInitialDisplaySettledPromise();
         this.lastCFIPersistenceObservation = null;
         this.unstableCFIs.clear();
+        this.#nativePackageSource = null
         this.#lastPublishedCurrentContentPageKey = null;
         this.nativeLookupPublishedFrameKey = null;
         if (this.initialPaginatorSettleHandle) {
@@ -11985,6 +11993,7 @@ class Reader {
             this.initialPaginatorSettleHandle = null;
         }
         this.hasSettledInitialPaginatorLayout = false;
+        if (file?.kind === 'native') this.#nativePackageSource = file
         const view = await getView(file, {
             isCurrent,
             onViewCreated: candidate => {

@@ -351,6 +351,85 @@ test('destroy and reopen own one exact host input lifecycle', () => {
     paginator.destroy()
 })
 
+test('normalized wheel gestures can page again after a failed turn and quiet cooldown', async () => {
+    const originalSetTimeout = globalThis.setTimeout
+    const originalClearTimeout = globalThis.clearTimeout
+    const cooldowns = []
+    globalThis.setTimeout = (callback, delay) => {
+        const token = { callback, delay }
+        if (delay === 100) cooldowns.push(token)
+        return token
+    }
+    globalThis.clearTimeout = () => {}
+    const flushTurn = () => new Promise(resolve => setImmediate(resolve))
+
+    try {
+        for (const dir of ['ltr', 'rtl']) {
+            const paginator = new Paginator()
+            const container = paginator.shadowRoot.nodes.get('container')
+            container.clientWidth = 800
+            container.clientHeight = 1000
+            paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+            paginator.open({ dir, sections: [] })
+            const turns = []
+            let finishTurn
+            paginator.next = async () => {
+                turns.push('forward')
+                return await new Promise(resolve => { finishTurn = resolve })
+            }
+            paginator.prev = async () => { turns.push('backward'); return false }
+            const wheel = (deltaX, deltaY, deltaMode = 0, { ctrlKey = false, consumed = false } = {}) => {
+                const event = new Event('wheel', { cancelable: true })
+                Object.assign(event, { deltaX, deltaY, deltaMode, ctrlKey })
+                if (consumed) event.preventDefault()
+                paginator.dispatchEvent(event)
+                return event.defaultPrevented
+            }
+            const expireCooldown = async () => {
+                const count = cooldowns.length
+                await flushTurn()
+                assert.equal(cooldowns.length, count + 1)
+                cooldowns.at(-1).callback()
+            }
+            try {
+                assert.equal(wheel(-50, 0, 0, { ctrlKey: true }), false)
+                wheel(-50, 0, 0, { consumed: true })
+                assert.equal(wheel(0, 0), false)
+                assert.deepEqual(turns, [])
+
+                assert.equal(wheel(-1, 0, 1), true, 'horizontal line paging preserves direction')
+                wheel(-30, 0)
+                assert.deepEqual(turns, ['forward'], 'pending navigation owns trailing input')
+                finishTurn(false)
+                await flushTurn()
+
+                const priorCooldown = cooldowns.at(-1)
+                wheel(-30, 0)
+                const latestCooldown = cooldowns.at(-1)
+                assert.notEqual(latestCooldown, priorCooldown)
+                priorCooldown.callback()
+                wheel(-30, 0)
+                assert.deepEqual(turns, ['forward'], 'superseded cooldown cannot rearm wheel paging')
+                cooldowns.at(-1).callback()
+
+                assert.equal(wheel(0, -1, 2), true, 'a vertical page delta turns backward')
+                assert.deepEqual(turns, ['forward', 'backward'])
+                await expireCooldown()
+
+                assert.equal(wheel(3, 30), true, 'the dominant vertical axis turns forward')
+                assert.deepEqual(turns, ['forward', 'backward', 'forward'])
+                finishTurn(false)
+                await expireCooldown()
+            } finally {
+                paginator.destroy()
+            }
+        }
+    } finally {
+        globalThis.setTimeout = originalSetTimeout
+        globalThis.clearTimeout = originalClearTimeout
+    }
+})
+
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {
     const paginator = new Paginator()
     const container = paginator.shadowRoot.nodes.get('container')
