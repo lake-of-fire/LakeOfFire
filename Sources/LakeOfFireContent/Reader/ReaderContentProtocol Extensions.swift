@@ -3,10 +3,25 @@ import LakeOfFireCore
 import RealmSwift
 import RealmSwiftGaps
 
+public enum ReaderRecordedAudioFormat {
+    public static func isPlaybackCandidate(_ url: URL) -> Bool {
+        // Extensionless streams still need the player's normal format probing.
+        switch url.pathExtension.lowercased() {
+        case "ogg", "oga": return false
+        default: return true
+        }
+    }
+}
+
 public extension ReaderContentProtocol {
+    /// The authored URLs stay available in `resolvedVoiceAudioURLs`.
+    var playableVoiceAudioURLs: [URL] {
+        resolvedVoiceAudioURLs.filter(ReaderRecordedAudioFormat.isPlaybackCandidate)
+    }
+
 #if DEBUG
     var hasTranscriptTracerVideoSource: Bool {
-        contentSubtitleURL != nil && !resolvedVoiceAudioURLs.isEmpty
+        contentSubtitleURL != nil && !playableVoiceAudioURLs.isEmpty
     }
 #endif
 

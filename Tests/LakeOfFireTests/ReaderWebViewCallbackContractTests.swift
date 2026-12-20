@@ -1126,13 +1126,20 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             media.beginCommittedPlaybackLoad(at: url, navigator: navigator)
             try await media.onNavigationCommitted(content: record, newState: state)
             XCTAssertFalse(media.isMediaPlayerPresented)
+            record.voiceAudioURL = URL(string: "https://example.invalid/late.OGG?download=1")!
+            try await media.onNavigationCommitted(content: record, newState: state, startsNewDocument: false)
+            XCTAssertTrue(media.audioURLs.isEmpty)
+            XCTAssertFalse(media.isMediaPlayerPresented)
             if action == "dismiss" { media.closePlaybackPresentation() }
             if action == "select" { allowsPresentation = false }
             if action == "replace" { media.beginCommittedPlaybackLoad(at: url, navigator: navigator) }
 
-            record.voiceAudioURLs.append(try XCTUnwrap(URL(string: "https://example.invalid/late.mp3")))
+            let fallbackURL = try XCTUnwrap(URL(string: "https://example.invalid/late.mp3"))
+            record.voiceAudioURLs.append(fallbackURL)
             try await media.onNavigationCommitted(content: record, newState: state, startsNewDocument: false)
+            XCTAssertEqual(media.audioURLs, [fallbackURL])
             XCTAssertEqual(media.isMediaPlayerPresented, action == "continue", action)
+            XCTAssertFalse(media.shouldShowMinimizedPlaybackControls)
             XCTAssertNil(media.autoplayRequestToken)
             XCTAssertFalse(media.isPlaying)
         }

@@ -189,12 +189,16 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         NotificationCenter.default.removeObserver(self)
     }
 
+    public var shouldShowMinimizedPlaybackControls: Bool {
+        isMediaPlayerPresented && hasStartedPlaybackForCurrentContent
+    }
+
     public var hasAnyPlayableMedia: Bool {
-        !audioURLs.isEmpty || hasPreparedAITTS
+        hasRecordedAudio || hasPreparedAITTS
     }
 
     public var hasRecordedAudio: Bool {
-        !audioURLs.isEmpty
+        audioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
     }
 
     public var isPreparingReadAloud: Bool {
@@ -351,9 +355,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         switch playbackSource {
         case .recordedAudio:
             return hasLoadedRecordedMedia
-                || currentRecordedMediaURL != nil
+                || currentRecordedMediaURL.map(ReaderRecordedAudioFormat.isPlaybackCandidate) == true
                 || hasRecordedAudio
-                || !contentVoiceAudioURLs.isEmpty
+                || contentVoiceAudioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
         case .aiTextToSpeech:
             return hasPreparedAITTS
         }
@@ -417,11 +421,21 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         try Task.checkCancellation()
         automaticRefreshPlayback = nil
         let incomingContentKey = content.compoundKey
-        let voiceAudioURLs = content.resolvedVoiceAudioURLs
+        let voiceAudioURLs = content.playableVoiceAudioURLs
         if !startsNewDocument, currentContentKey == incomingContentKey {
             if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) { return }
-            // Internal rendering stages may temporarily omit media metadata.
-            if !voiceAudioURLs.isEmpty, voiceAudioURLs != audioURLs { audioURLs = voiceAudioURLs }
+            // A rendering stage may temporarily omit metadata. An explicit
+            // unsupported-only replacement must retire the previous recording.
+            if !voiceAudioURLs.isEmpty {
+                if voiceAudioURLs != audioURLs { audioURLs = voiceAudioURLs }
+            } else if content.voiceAudioURL != nil || !content.voiceAudioURLs.isEmpty {
+                if !audioURLs.isEmpty { audioURLs = [] }
+                if playbackSource == .recordedAudio {
+                    cancelAutoplayRequest(reason: "navigation.unsupportedRecordedAudio")
+                    isPlaying = false
+                    isMediaPlayerPresented = false
+                }
+            }
             return
         }
         if currentContentKey != nil { invalidatePlaybackForDocumentLoad() }
@@ -682,7 +696,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func playAITTS(allowInterruptionRecovery: Bool) {
+    public func playAITTS(allowInterruptionRecovery: Bool) {
         playbackInteractionRevision &+= 1
         if isReadAloudAudioInterruptionActive {
             guard allowInterruptionRecovery else {

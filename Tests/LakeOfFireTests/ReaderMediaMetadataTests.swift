@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import SwiftUIWebView
 @testable import LakeOfFireCore
 import Combine
 import RealmSwift
@@ -123,6 +124,66 @@ final class ReaderMediaMetadataTests: XCTestCase {
         XCTAssertTrue(recordedArticle.hasRecordedAudio)
         XCTAssertFalse(recordedArticle.canReadAloud)
         XCTAssertTrue(recordedArticle.hasAnyPlayableAudio)
+
+        let unsupportedURL = URL(string: "https://example.com/audio.OGG?download=1")!
+        let unsupportedRecording = ReaderAudioAvailabilitySnapshot(
+            contentURL: articleURL,
+            pageURL: articleURL,
+            isReaderModeContent: true,
+            recordedAudioURLs: [unsupportedURL],
+            currentRecordedMediaURL: unsupportedURL
+        )
+        XCTAssertFalse(unsupportedRecording.hasRecordedAudio)
+        XCTAssertTrue(unsupportedRecording.canReadAloud)
+        XCTAssertTrue(unsupportedRecording.hasAnyPlayableAudio)
+    }
+
+    @MainActor
+    func testRecordedAutoOpenAndMinimizedControlsRequirePlayableAudioAndCurrentPlayback() async throws {
+        let model = ReaderMediaPlayerViewModel()
+        let entry = FeedEntry()
+        entry.url = URL(string: "https://example.com/article")!
+        entry.updateCompoundKey()
+        entry.voiceAudioURL = URL(string: "https://example.com/audio.oga")!
+        entry.autoOpenMediaPlayer = true
+        var state = WebViewState.empty
+        state.pageURL = entry.url
+
+        try await model.onNavigationCommitted(content: entry, newState: state)
+        XCTAssertTrue(model.audioURLs.isEmpty)
+        XCTAssertFalse(model.isMediaPlayerPresented)
+
+        let fallbackURL = URL(string: "https://example.com/audio.m4a")!
+        entry.voiceAudioURLs.append(fallbackURL)
+        try await model.onNavigationCommitted(content: entry, newState: state)
+        let firstLoad = model.currentContentLoadID
+        XCTAssertEqual(model.audioURLs, [fallbackURL])
+        XCTAssertTrue(model.isMediaPlayerPresented)
+        XCTAssertFalse(model.shouldShowMinimizedPlaybackControls)
+        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: firstLoad)
+        model.isPlaying = false
+        XCTAssertTrue(model.shouldShowMinimizedPlaybackControls)
+
+        model.closePlaybackPresentation()
+        try await model.onNavigationCommitted(content: entry, newState: state, startsNewDocument: false)
+        XCTAssertFalse(model.isMediaPlayerPresented)
+        XCTAssertFalse(model.shouldShowMinimizedPlaybackControls)
+
+        try await model.onNavigationCommitted(content: entry, newState: state)
+        XCTAssertTrue(model.isMediaPlayerPresented)
+        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: firstLoad)
+        XCTAssertFalse(model.shouldShowMinimizedPlaybackControls)
+        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: model.currentContentLoadID)
+        XCTAssertTrue(model.shouldShowMinimizedPlaybackControls)
+
+        entry.voiceAudioURLs.removeAll()
+        entry.voiceAudioURL = nil
+        try await model.onNavigationCommitted(content: entry, newState: state, startsNewDocument: false)
+        XCTAssertEqual(model.audioURLs, [fallbackURL], "A rendering stage can omit metadata")
+        entry.voiceAudioURL = URL(string: "https://example.com/new.ogg")
+        try await model.onNavigationCommitted(content: entry, newState: state, startsNewDocument: false)
+        XCTAssertTrue(model.audioURLs.isEmpty)
+        XCTAssertFalse(model.isMediaPlayerPresented)
     }
 
     @MainActor
@@ -281,13 +342,13 @@ final class ReaderMediaMetadataTests: XCTestCase {
     func testCopyReaderMediaStatePromotesFirstListAudioURLAndCopiesSubtitles() {
         let source = FeedEntry()
         let voiceFrameURL = URL(string: "https://example.com/frame")!
-        let firstAudioURL = URL(string: "https://example.com/audio-1.m4a")!
+        let firstAudioURL = URL(string: "https://example.com/audio-1.OGG?download=1")!
         let secondAudioURL = URL(string: "https://example.com/audio-2.m4a")!
+        let extensionlessURL = URL(string: "https://example.com/stream?filename=audio.ogg")!
         let subtitleURL = URL(string: "https://example.com/subtitles.vtt")!
 
         source.voiceFrameUrl = voiceFrameURL
-        source.voiceAudioURLs.append(firstAudioURL)
-        source.voiceAudioURLs.append(secondAudioURL)
+        source.voiceAudioURLs.append(objectsIn: [firstAudioURL, secondAudioURL, extensionlessURL])
         source.audioSubtitlesURL = subtitleURL
 
         let bookmark = Bookmark()
@@ -299,7 +360,8 @@ final class ReaderMediaMetadataTests: XCTestCase {
 
         XCTAssertEqual(bookmark.voiceFrameUrl, voiceFrameURL)
         XCTAssertEqual(bookmark.voiceAudioURL, firstAudioURL)
-        XCTAssertEqual(Array(bookmark.voiceAudioURLs), [firstAudioURL, secondAudioURL])
+        XCTAssertEqual(bookmark.resolvedVoiceAudioURLs, [firstAudioURL, secondAudioURL, extensionlessURL])
+        XCTAssertEqual(bookmark.playableVoiceAudioURLs, [secondAudioURL, extensionlessURL])
         XCTAssertEqual(bookmark.audioSubtitlesURL, subtitleURL)
         XCTAssertEqual(bookmark.audioSubtitlesRole, .content)
         XCTAssertEqual(bookmark.contentSubtitleURL, subtitleURL)
@@ -366,10 +428,19 @@ final class ReaderMediaMetadataTests: XCTestCase {
     func testHasPlayableMediaForCurrentSourceRecognizesResolvedVoiceAudioURLLists() {
         let viewModel = ReaderMediaPlayerViewModel()
         viewModel.playbackSource = .recordedAudio
+        let unsupportedURL = URL(string: "https://example.com/audio.oga")!
+        let supportedURL = URL(string: "https://example.com/audio-only-in-list.m4a")!
 
+        XCTAssertFalse(
+            viewModel.hasPlayableMediaForCurrentSource(
+                contentVoiceAudioURLs: [unsupportedURL],
+                hasLoadedRecordedMedia: false,
+                currentRecordedMediaURL: unsupportedURL
+            )
+        )
         XCTAssertTrue(
             viewModel.hasPlayableMediaForCurrentSource(
-                contentVoiceAudioURLs: [URL(string: "https://example.com/audio-only-in-list.m4a")!],
+                contentVoiceAudioURLs: [unsupportedURL, supportedURL],
                 hasLoadedRecordedMedia: false,
                 currentRecordedMediaURL: nil
             )
