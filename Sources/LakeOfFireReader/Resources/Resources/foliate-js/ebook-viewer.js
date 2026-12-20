@@ -5058,14 +5058,20 @@ const buildVisiblePageTrackingStates = (
             }) || [];
             const visibleStableIDs = new Set(visibleSidecarMetadata.map((metadata) => metadata.sid));
             const offerStableIDs = recentPageMarkUndoOffer.stableSegmentIDSet;
-            if (offerStableIDs?.size > 0 && visibleStableIDs.size === offerStableIDs.size) {
-                matchesRecentOffer = true;
-                for (const id of offerStableIDs) {
-                    if (!visibleStableIDs.has(id)) {
-                        matchesRecentOffer = false;
-                        break;
-                    }
+            if (offerStableIDs?.size > 0 && visibleStableIDs.size > 0) {
+                // A new layout can clip an edge or expose a little more of
+                // this page. Require the hotfix's 85% overlap both for the
+                // command and for the full page (including older support).
+                // A small selection must still match exactly. Never rewrite
+                // the native command to match the clipped viewport.
+                let overlap = 0;
+                for (const id of visibleStableIDs) {
+                    if (offerStableIDs.has(id)) overlap++;
                 }
+                const marked = recentPageMarkUndoOffer.segments;
+                const visibleMarks = marked.filter(item => visibleStableIDs.has(item.stableSegmentID)).length;
+                matchesRecentOffer = overlap >= Math.max(offerStableIDs.size, visibleStableIDs.size) * 0.85
+                    && visibleMarks >= marked.length * 0.85;
             }
         }
         const canUnmark = canUnmarkBase && matchesRecentOffer;

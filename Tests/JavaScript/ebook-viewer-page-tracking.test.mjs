@@ -1696,6 +1696,82 @@ test('terminal unavailability supersedes an identical transient page invalidatio
     assert.equal(f.packets.at(-1).reason, 'sync-empty:invalidation:renderer.relocate')
 })
 
+for (const clipped of ['older support', 'new mark', 'the only new mark']) {
+    test('Undo after reflow clips one edge with ' + clipped + ' but keeps the exact command', async t => {
+        const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
+        t.after(() => book.runtime.close())
+        f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
+        Object.assign(f.context, { nativeMarkReadCommandMessage, visibleMarkReadSidecarSelection,
+            visibleMarkReadSegmentIsRead, segmentEntryIDsForMetadata: () => [7] })
+        evaluateViewerDeclarations(f.context, ['const buildVisiblePageTrackingStates = ', 'const isZip = '])
+        const page = Array.from({ length: 8 }, (_, i) => 'edge-' + i)
+        const older = clipped === 'older support' ? [page[0]]
+            : clipped === 'the only new mark' ? page.slice(1) : []
+        const marked = page.filter(id => !older.includes(id))
+        const neighbor = page.map(id => 'other-' + id)
+        const sample = async ids => {
+            f.reader.testInvalidate()
+            f.installPage(ids.join(','))
+            Object.assign(f.reader.visiblePageSegmentSnapshot.result, {
+                visibleSegments: ids.map(segmentIdentifier => ({ segmentIdentifier })),
+                segmentMetadataBootstrap: {
+                    byID: new Map(ids.map(sid => [sid, { i: sid, sid, sentenceID: 'sentence', s: '猫' }])),
+                    segmentIDsBySentenceID: new Map([['sentence', ids]]),
+                },
+            })
+            return f.reader.testSample()
+        }
+        const publish = (revision, ids) => {
+            const reply = book.response(revision, '1:1', [...ids, ...neighbor])
+            Object.assign(reply.state, { manualSupportRevision: 'rev-' + revision,
+                manualOverlayUnmarkEnabled: true, ownedManualSegmentIDs: ids, ownedManualSentenceIDs: [] })
+            book.runtime.state.refresh()
+            assert.equal(book.runtime.state.apply(book.requests.at(-1).requestID, reply), true)
+        }
+        const complete = (message, revision) => f.reader.applyMarkSectionAsReadResult({
+            requestID: message.requestID, sectionId: message.sectionId, success: true,
+            manualReadPendingProtocol: 1, manualReadPendingState: 'finished',
+            manualReadPendingObservationToken: message.manualReadPendingObservationToken,
+            stateSnapshotSequence: revision, manualSupportRevision: 'rev-' + revision,
+            recentMarkUndoAvailable: revision === 3, recentMarkUndoRemainingMilliseconds: 9000,
+        })
+        publish(2, older)
+        assert.equal((await sample(page)).isRead, false)
+        const mark = f.reader.markVisiblePageAsRead('page', '1:1')
+        await new Promise(resolve => setImmediate(resolve))
+        const first = f.requests[0].message
+        assert.deepEqual(Array.from(first.stableSegmentIDs), marked)
+        assert.equal(complete(first, 3), true)
+        assert.equal(await mark, true)
+        publish(3, page)
+        for (const ids of [neighbor, page.slice(2), [page[7], ...neighbor]]) {
+            const unrelated = await sample(ids)
+            assert.equal(unrelated.isRead, true)
+            assert.equal(unrelated.canUnmark, false)
+        }
+        assert.equal((await sample(page.slice(1))).canUnmark, clipped !== 'the only new mark')
+        // Reflow may also expose one previously read subject. A large
+        // adjacent read region cannot borrow this receipt via a shared edge.
+        assert.equal((await sample([...page, ...neighbor])).canUnmark, false)
+        assert.equal((await sample([...page, neighbor[0]])).canUnmark, true)
+        if (clipped !== 'the only new mark') assert.equal((await sample(page.slice(1))).canUnmark, true)
+        const undo = f.reader.unmarkVisiblePageAsRead('page', '1:1')
+        await new Promise(resolve => setImmediate(resolve))
+        const second = f.requests[1].message
+        assert.equal(second.desiredState, 'unmarked')
+        assert.equal(second.expectedManualSupportRevision, 'rev-3')
+        assert.deepEqual(Array.from(second.stableSegmentIDs), marked)
+        assert.equal(complete(second, 4), true)
+        assert.equal(await undo, true)
+        publish(4, older)
+        const after = await sample(page)
+        assert.equal(after.isRead, false)
+        assert.deepEqual(Array.from(after.payload.segments, item => item.stableSegmentID), marked)
+        assert.equal(f.packets.at(-1).requestAction, 'unmark')
+        assert.equal(f.packets.at(-1).requestOutcome, 'committed')
+    })
+}
+
 for (const interruption of [
     'none', 'expired', 'retired', 'retired before reply', 'replaced account',
     'temporary sync', 'blocked publication', 'chapter return', 'missing catalog',
