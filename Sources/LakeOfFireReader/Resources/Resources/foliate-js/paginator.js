@@ -4512,6 +4512,21 @@ export class Paginator extends HTMLElement {
             })
         })
     }
+    // A terminal pull stretches against the bound edge instead of exposing a
+    // full blank page. Settled geometry is a visual hint only. The ordinary
+    // release path still decides movement from fresh measurements.
+    pageDragPresentationOffset(displacement) {
+        const metrics = this.#pageMetricsCache
+        if (!displacement || !metrics || metrics.index !== this.#index || metrics.scrolled
+            || metrics.vertical !== this.#vertical || metrics.rtl !== this.#rtl) return displacement
+        const backward = this.#logicalDirectionForSwipeDelta(displacement) === 'backward'
+        const terminal = backward
+            ? metrics.page <= 1 && this.#adjacentIndex(-1) == null
+            : !this.bookEndcap && metrics.page >= metrics.pages - 2 && this.#adjacentIndex(1) == null
+        return terminal
+            ? Math.sign(displacement) * 0.14 * (1 - Math.exp(-Math.abs(displacement) * 3))
+            : displacement
+    }
     #turnPresentation = null
     #retireTurnPresentation() {
         this.#turnPresentation?.('retire', 0, 0)
@@ -4607,7 +4622,7 @@ export class Paginator extends HTMLElement {
             state.triggered = true
             this.#retireTurnPresentation()
             if (!this.#isCacheWarmer && !this.navigationInFlight && !this.bookEndcap?.visible) {
-                state.presentation = beginPageTurnPresentation(state.initialY)
+                state.presentation = beginPageTurnPresentation(state.initialY, this)
             }
         }
         state.presentation?.('drag', dx / state.width, touch.clientY)
@@ -4860,7 +4875,7 @@ export class Paginator extends HTMLElement {
             });
             this.#retireTurnPresentation()
             const presentation = !this.#isCacheWarmer && !this.navigationInFlight
-                ? beginPageTurnPresentation(e.clientY ?? 0) : null
+                ? beginPageTurnPresentation(e.clientY ?? 0, this) : null
             const sign = (this.bookDir === 'rtl' ? -1 : 1) * Math.sign(e.deltaX)
             presentation?.('release', sign * 0.08, e.clientY ?? 0)
             await this.#presentTurn(presentation, async () =>

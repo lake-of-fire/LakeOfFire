@@ -970,6 +970,21 @@ for (const [scenario, dragX, releaseX, releaseTime, expected] of [
     })
 }
 
+for (const dir of ['ltr', 'rtl']) {
+    test('terminal slide resists only the bound edge in ' + dir, async () => {
+        await withSwipePages(async paginator => {
+            paginator.bookDir = dir
+            const pull = dir === 'rtl' ? -0.8 : 0.8
+            const offset = paginator.pageDragPresentationOffset(pull)
+            assert.equal(Math.sign(offset), Math.sign(pull))
+            assert.ok(Math.abs(offset) > 0 && Math.abs(offset) < 0.14)
+            assert.equal(paginator.pageDragPresentationOffset(-pull), -pull)
+            assert.equal(await paginator.next(), true)
+            assert.equal(paginator.pageDragPresentationOffset(pull), pull)
+        })
+    })
+}
+
 for (const interruption of ['cancel without changed touches', 'height-only resize', 'jump']) {
     test('a stale release cannot move the chapter after ' + interruption, async () => {
         const doc = makeLayoutDocument()

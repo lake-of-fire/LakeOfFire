@@ -9643,7 +9643,7 @@ class Reader {
         if (!state.triggered && horizontal) {
             state.triggered = true;
             if (!state.endcap && !isCacheWarmerDocument(state.document) && !rendererNavigationInFlight(state.renderer)) {
-                state.presentation = beginPageTurnPresentation(state.initialY);
+                state.presentation = beginPageTurnPresentation(state.initialY, state.renderer);
             }
         }
         state.presentation?.('drag', dx / state.width, touch.clientY);
