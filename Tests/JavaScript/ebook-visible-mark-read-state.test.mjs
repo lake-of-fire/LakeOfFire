@@ -181,3 +181,49 @@ test('a partial page matches all its visible subjects while Undo targets only th
     assert.deepEqual(Array.from(state.unmarkPayload.segments, item => item.stableSegmentID), [nameB.sid])
     assert.equal(page([nameB], progress, { offer }).canUnmark, false)
 })
+
+// A Foliate range or expanded seed can span several columns. Run the actual
+// window measurement and state builder with each of those columns in view.
+const measureWindow = vm.runInNewContext(
+    source.slice(source.indexOf('const rectHasPositiveFiniteSize = '), source.indexOf('const viewportBoundsForReaderDocument = '))
+        + source.slice(source.indexOf('const measureVisibleSegmentsInWindow = '), source.indexOf('const mergeMeasuredVisibleSegments = '))
+        + '\nmeasureVisibleSegmentsInWindow', {
+        performance, manabiReaderSentenceSelector: 'm-s',
+        segmentMetadataForNode: node => node.metadata,
+        segmentIdentifierForNode: node => node.metadata.sid,
+        segmentIdentifierAliasesForNode: node => [node.metadata.i, node.metadata.sid],
+        sentenceIdentifierForNode: () => null,
+    }
+)
+const box = (left, width = 20) => ({ left, right: left + width, top: 20, bottom: 40, width, height: 20 })
+const fragment = (metadata, ...rects) => ({
+    metadata, closest: () => null,
+    getClientRects: () => rects,
+    getBoundingClientRect: () => box(rects[0].left, rects.at(-1).right - rects[0].left),
+})
+const column = left => ({ left, right: left + 320, top: 0, bottom: 400 })
+
+for (const includeClientRects of [true, false]) {
+    test(`page Mark excludes expanded neighbors and leaves the next column unread (rects ${includeClientRects})`, () => {
+        const nodes = [fragment(nameA, box(10)), fragment(nameB, box(50)), fragment(word, box(330))]
+        const visible = left => Array.from(measureWindow(nodes, null, column(left), {
+            assumeInVisibleRange: true, includeClientRects,
+        }).visibleSegments, item => item.segmentMetadata)
+        assert.deepEqual(visible(0), [nameA, nameB])
+        assert.deepEqual(visible(320), [word])
+        assert.deepEqual(visible(-320), [])
+        const marked = page(visible(0), {})
+        const progress = { readSegmentIdentifiers: Array.from(marked.payload.segments, segment => segment.stableSegmentID) }
+        assert.equal(page(visible(320), progress).isRead, false)
+        assert.equal(page(visible(0), progress).isRead, true)
+    })
+    test(`a split inline cannot mark the empty column between its fragments (rects ${includeClientRects})`, () => {
+        const node = fragment(word, box(-60), box(350))
+        const visible = bounds => measureWindow([node], null, bounds, {
+            assumeInVisibleRange: true, includeClientRects,
+        }).visibleSegments
+        assert.equal(visible(column(0)).length, 0)
+        assert.equal(visible(column(320))[0].rect.left, 350)
+        assert.equal(visible(null).length, 0)
+    })
+}

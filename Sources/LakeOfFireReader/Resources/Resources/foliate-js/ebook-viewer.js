@@ -2942,55 +2942,35 @@ const positiveBoundingClientRectForNode = (node) => {
     return rect && rect.width > 0 && rect.height > 0 ? rect : null;
 };
 
-const positiveClientRectsForNode = (node, {
-    includeBoundingFallback = true,
-} = {}) => {
-    if (typeof node?.getClientRects === 'function') {
-        const rects = Array.from(node.getClientRects()).filter((rect) => rect && rect.width > 0 && rect.height > 0);
-        if (rects.length > 0) {
-            return rects;
-        }
-    }
-    if (!includeBoundingFallback) {
-        return [];
-    }
-    const boundingRect = positiveBoundingClientRectForNode(node);
-    return boundingRect ? [boundingRect] : [];
-};
-
-const visibleClientRectsForNode = (node, bounds, measuredBoundingRect = null) => {
-    const clientRects = positiveClientRectsForNode(node, { includeBoundingFallback: false });
-    const visibleRects = clientRects.filter((rect) => rectIntersectsBounds(rect, bounds));
-    if (visibleRects.length > 0) {
-        return visibleRects;
-    }
-    const boundingRect = measuredBoundingRect || positiveBoundingClientRectForNode(node);
-    return rectIntersectsBounds(boundingRect, bounds) ? [boundingRect] : [];
-};
-
+// A sentinel, a nearby DOM node or a sampled caret is only a candidate.
+// Foliate can put the rest of that range in an adjacent offscreen column.
 const measuredVisibleRectsForSegmentNode = (segmentNode, visibleBounds, {
-    assumeInVisibleRange = false,
     includeClientRects = true,
     measuredBoundingRect = null,
 } = {}) => {
-    if (includeClientRects) {
-        const rects = assumeInVisibleRange
-            ? positiveClientRectsForNode(segmentNode)
-            : visibleClientRectsForNode(segmentNode, visibleBounds, measuredBoundingRect);
-        return {
-            rect: rects[0] ?? null,
-            rects,
-        };
+    const empty = { rect: null, rects: [] };
+    if (!visibleBounds) return empty;
+    if (!includeClientRects || measuredBoundingRect) {
+        measuredBoundingRect ??= positiveBoundingClientRectForNode(segmentNode);
+        if (!rectIntersectsBounds(measuredBoundingRect, visibleBounds)) return empty;
+        // Avoid a second layout read for a tracking-only box wholly on page.
+        if (!includeClientRects
+            && measuredBoundingRect.left >= visibleBounds.left && measuredBoundingRect.right <= visibleBounds.right
+            && measuredBoundingRect.top >= visibleBounds.top && measuredBoundingRect.bottom <= visibleBounds.bottom) {
+            return { rect: measuredBoundingRect, rects: [] };
+        }
     }
-    const boundingRect = measuredBoundingRect || positiveBoundingClientRectForNode(segmentNode);
-    const rect = (assumeInVisibleRange && !!boundingRect)
-        || rectIntersectsBounds(boundingRect, visibleBounds)
-        ? boundingRect
-        : null;
-    return {
-        rect,
-        rects: [],
-    };
+    const fragments = segmentNode.getClientRects?.();
+    if (fragments?.length) {
+        // A bounding rectangle can bridge two distinct fragments without
+        // any text on this page. Never replace a negative fragment test.
+        const rects = Array.from(fragments).filter(rect => rectIntersectsBounds(rect, visibleBounds));
+        return { rect: rects[0] ?? null, rects: includeClientRects ? rects : [] };
+    }
+    const rect = measuredBoundingRect || positiveBoundingClientRectForNode(segmentNode);
+    return rectIntersectsBounds(rect, visibleBounds)
+        ? { rect, rects: includeClientRects ? [rect] : [] }
+        : empty;
 };
 
 const viewportBoundsForReaderDocument = (doc) => {
@@ -3552,7 +3532,6 @@ const measureVisibleSegmentsInWindow = (segmentNodes, visibleRange, visibleBound
             }
         }
         const { rect, rects } = measuredVisibleRectsForSegmentNode(segmentNode, visibleBounds, {
-            assumeInVisibleRange,
             includeClientRects,
             measuredBoundingRect,
         });
@@ -3724,7 +3703,7 @@ const collectExpandedRangeSegments = (doc, visibleRange, visibleBounds, {
     includeClientRects = true,
     bootstrap = null,
 } = {}) => {
-    if (!visibleRange || visibleRange.collapsed === true) {
+    if (!visibleBounds || !visibleRange || visibleRange.collapsed === true) {
         return null;
     }
     const isEbookDoc = isEbookContentDocument(doc);
@@ -4123,7 +4102,6 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
             }
         }
         const { rect, rects } = measuredVisibleRectsForSegmentNode(segmentNode, visibleBounds, {
-            assumeInVisibleRange: shouldTrustEbookViewportSample,
             includeClientRects,
             measuredBoundingRect,
         });
@@ -4149,7 +4127,7 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
                 }
             })()
             : (useViewportFallback && !!rect);
-        if (!isInVisibleRange) {
+        if (!rect || !isInVisibleRange) {
             outOfViewportCount += 1;
             continue;
         }
