@@ -200,6 +200,10 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     } }
     const Reader = vm.runInContext(`${readerClass}
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
+        testSetVisibleBusy(busy) {
+            if (busy) this.#markReadBusyOwners.set('visible-screen', this.#markReadOwner({ document: this.view.renderer.getContents()[0].doc }))
+            else this.#markReadBusyOwners.delete('visible-screen')
+        }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testStartChapterTurn() { this.#onGoTo({ detail: { willLoadNewIndex: true } }) }
         testInvalidate(reason = 'renderer.relocate') { this.#invalidateVisiblePageSegmentSnapshot(reason) }
@@ -2068,12 +2072,12 @@ test('Mark completion holds the green marker while the same card is resampled', 
     f.seedPage('current-card')
     assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
     writes.length = 0
-    f.reader.pageTrackingBusyStateIDs.add('visible-screen')
+    f.reader.testSetVisibleBusy(true)
     f.reader.lastNativeMarkReadRequestOutcome = 'pending'
     f.reader.testRender('mark-read-busy')
     f.seedPage('current-card', true)
     f.reader.testInvalidate('renderer.relocate')
-    f.reader.pageTrackingBusyStateIDs.delete('visible-screen')
+    f.reader.testSetVisibleBusy(false)
     f.reader.lastNativeMarkReadRequestOutcome = 'committed'
     f.reader.testRender('mark-read-finished')
     assert.equal(f.reader.pageTrackingStates.length, 0)
@@ -2220,9 +2224,9 @@ for (const phase of ['during', 'after', 'account', 'expired', 'layout', 'neighbo
 }
 
 for (const route of [
-    'page', 'page-expired', 'timer-delayed', 'tap-before-repaint', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
+    'early-read', 'early-layout', 'early-neighbor', 'page', 'page-expired', 'timer-delayed', 'tap-before-repaint', 'peek-expired', 'neighbor-revoked', 'sync', 'sync-support-change', 'sync-account-change', 'sync-expired', 'failure',
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
-    'chapter', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
+    'chapter', 'chapter-url-only', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
     'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
 ]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
@@ -2264,7 +2268,7 @@ for (const route of [
             return reader.testRefreshState()
         }
         f.seedPage('marked')
-        if (route.startsWith('chapter')) {
+        if (route.startsWith('chapter') && route !== 'chapter-url-only') {
             f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'chapter-one' }
             reader.pageTrackingStates[0].payload.nativeSidecarContentFingerprint = 'chapter-one'
         }
@@ -2280,12 +2284,42 @@ for (const route of [
         runtime.state.refresh()
         publish(3)
         assert.equal((await samplePage()).canUnmark, false)
+        if (route.startsWith('early-')) {
+            const packet = f.packets.at(-1)
+            assert.equal(packet.isRead, true)
+            assert.equal(packet.isBusy, true, 'a progress publication cannot finish the pending command')
+            assert.equal(packet.canUnmark, false, 'Undo still requires the native receipt')
+            if (route !== 'early-read') {
+                reader.testInvalidate('layout-change')
+                assert.equal(f.packets.at(-1).isRead, true)
+                assert.equal(f.packets.at(-1).isBusy, true)
+                assert.equal(f.packets.at(-1).canUnmark, false)
+                if (route === 'early-neighbor') {
+                    metrics.page += 1
+                    reader.testInvalidate('renderer.relocate')
+                    f.seedPage('neighbor', true)
+                    assert.equal(f.packets.at(-1).isBusy, false, 'a different page must not inherit the pending state')
+                } else {
+                    await samplePage()
+                    assert.equal(f.packets.at(-1).isBusy, true)
+                }
+            }
+        }
         acknowledge({ stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
             recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
         assert.equal(await mark, true)
+        if (route === 'early-neighbor') {
+            assert.equal(f.packets.at(-1).canUnmark, false)
+            return
+        }
+        if (route.startsWith('early-')) {
+            assert.equal(f.packets.at(-1).isBusy, false)
+            assert.equal(f.packets.at(-1).canUnmark, true, 'no extra animation frame is required')
+            assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, true)
+            return
+        }
         if (route === 'tap-before-repaint') {
-            // A full read projection beat Mark's reply. Its cached Read
-            // state still has no Undo payload when the tap arrives.
+            // A full read projection beat Mark's reply. Tap before the next frame.
             const undo = reader.unmarkVisiblePageAsRead()
             await Promise.resolve()
             assert.equal(f.requests.length, 2)
@@ -2403,7 +2437,7 @@ for (const route of [
             f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'chapter-one'
         }
         const state = await samplePage()
-        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-late-sidecar', 'chapter-no-catalog'].includes(route)
+        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-url-only', 'chapter-late-sidecar', 'chapter-no-catalog'].includes(route)
         assert.equal(state.canUnmark, eligible)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, eligible)
         assert.equal(f.packets.at(-1).canUnmark, eligible)
@@ -2418,3 +2452,24 @@ for (const route of [
         assert.equal(await undo, true)
     })
 }
+
+test('a chapter projection before relocation detaches Undo and requires a verified return document', () => {
+    const scope = { articleProgressID: 'book', articleEpochID: 'pass', chapterKey: 'one', chapterEpochID: 'visit' }
+    const progress = { ...scope, scope, manualOverlayUnmarkEnabled: true, manualSupportRevision: 'support' }
+    const doc = href => ({ location: { href } })
+    const receipt = { document: doc('ebook://fixture/one.xhtml#a'), scope, accountPresentation: '1:1',
+        manualSupportRevision: 'support', segments: [{ stableSegmentID: 'seg' }] }
+    const accept = (offer, state, document) => offer.acceptProjection(state, { accountPresentation: '1:1', document })
+    for (const [href, accepted] of [['ebook://fixture/one.xhtml#b', true], ['ebook://fixture/two.xhtml', false],
+        [undefined, false], ['about:blank', false]]) {
+        const offer = new PageMarkUndoOffer(receipt, 10000)
+        assert.equal(accept(offer, { ...progress, scope: { ...scope, chapterKey: 'two' } }, doc('ebook://fixture/two.xhtml')), true)
+        assert.equal(offer.document, null)
+        const returning = doc(href)
+        assert.equal(accept(offer, progress, returning), accepted)
+        assert.equal(offer.document, accepted ? returning : null)
+        assert.equal(offer.expiresAtMs, 10000)
+    }
+    const blank = new PageMarkUndoOffer({ ...receipt, document: doc('about:blank') }, 10000)
+    assert.equal(blank.retainOnInvalidation({ chapterTransition: true }), false)
+})

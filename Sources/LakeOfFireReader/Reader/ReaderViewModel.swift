@@ -112,6 +112,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadIsRead: Bool = false
     @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
+    private var latestMarkReadReceiptSequence: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
     @Published public private(set) var ebookNativeMarkReadRequestOutcome: String = "none"
@@ -312,6 +313,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    @discardableResult
     public func setEbookNativeMarkReadState(
         available: Bool,
         isRead: Bool,
@@ -319,8 +321,16 @@ public class ReaderViewModel: NSObject, ObservableObject {
         isBusy: Bool,
         reason: String,
         requestOutcome: String = "none",
-        requestErrorCode: String = ""
-    ) {
+        requestErrorCode: String = "",
+        receiptSequence: UInt64? = nil
+    ) -> Bool {
+        // WebKit reserves a process-wide sequence before scheduling each
+        // callback. A late relocation invalidation must not erase the sample
+        // that followed it, or a late sample restore an expired Undo.
+        if let receiptSequence {
+            guard receiptSequence > latestMarkReadReceiptSequence else { return false }
+            latestMarkReadReceiptSequence = receiptSequence
+        }
         ebookNativeMarkReadStateVersion &+= 1
         ebookNativeMarkReadStateReason = reason
         ebookNativeMarkReadRequestOutcome = requestOutcome
@@ -363,6 +373,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         if ebookNativeMarkReadIsBusy != isBusy {
             ebookNativeMarkReadIsBusy = isBusy
         }
+        return true
     }
     
     public convenience init(

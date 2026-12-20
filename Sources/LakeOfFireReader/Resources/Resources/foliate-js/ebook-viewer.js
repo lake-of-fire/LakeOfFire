@@ -6838,7 +6838,16 @@ class Reader {
     }
     articleReadingProgress = normalizeArticleReadingProgress();
     pageTrackingStates = [];
-    pageTrackingBusyStateIDs = new Set();
+    // Progress can publish before the reply. A layout invalidation retires
+    // tap authority, but the same displayed page may still await its receipt.
+    #isPageTrackingBusy(stateID) {
+        const owner = this.#markReadBusyOwners.get(stateID);
+        if (!owner) return false;
+        if (this.#isMarkReadOwnerCurrent(owner)) return true;
+        const metrics = this.#displayedPageReadMetrics();
+        return !!owner.pendingPage && owner.pendingPage.index === metrics?.index
+            && owner.pendingPage.page === metrics?.page && this.#ownsSubmittedMarkReceipt(owner);
+    }
     pageTrackingAnimateReadStateIDs = new Set();
     optimisticReadSegmentIdentifiers = new Set();
     optimisticSentenceIdentifiersRead = new Set();
@@ -7924,7 +7933,14 @@ class Reader {
         // acknowledgement. It will not publish again just to expose Undo.
         this.pageTrackingStatesGeneration = -1;
         if (this.#bookReadPublicationReconciling) return;
-        this.#schedulePageTrackingSync('undo-offered', entry.document);
+        if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
+            this.#schedulePageTrackingSync('undo-offered', entry.document);
+        } else if (this.articleReadingProgress?.manualSupportRevision === entry.manualSupportRevision) {
+            // The read projection won the race. Sample its receipt before
+            // releasing the busy button or starting the next card.
+            void this.#ensureVisiblePageTrackingState('undo-offered', entry.document)
+                .catch(error => console.error(error));
+        }
         this.#postNativeSlideStateReady('undo-offered');
     }
     #retireRecentPageMarkUndoOffer(reason = 'retired', refreshUI = true) {
@@ -8089,7 +8105,6 @@ class Reader {
                 doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
         }
-        this.pageTrackingBusyStateIDs.clear();
         // Finish waits for native progress to acknowledge the state change. A
         // restart owns renderer navigation until its own promise settles.
         if (this.completionAction?.type === 'finish') {
@@ -8835,18 +8850,16 @@ class Reader {
             );
         }
         if (!this.#undoOfferForPageState(doc, pageTrackingState)) return reject('unmarkUnavailable');
-        const busyOwner = {};
-        this.#markReadBusyOwners.set(stateID, busyOwner);
-        this.pageTrackingBusyStateIDs.add(stateID);
-        this.#renderPageTrackingButtons('unmark-read-busy');
+        const owner = this.#markReadOwner({
+            document: doc,
+            requireVisibleGeneration: true,
+            bookReadingScope: bookEvent?.scope ?? null,
+        });
+        owner.diagnosticGeneration = diagnosticGeneration;
+        owner.bookEvent = bookEvent;
+        this.#markReadBusyOwners.set(stateID, owner);
         try {
-            const owner = this.#markReadOwner({
-                document: doc,
-                requireVisibleGeneration: true,
-                bookReadingScope: bookEvent?.scope ?? null,
-            });
-            owner.diagnosticGeneration = diagnosticGeneration;
-            owner.bookEvent = bookEvent;
+            this.#renderPageTrackingButtons('unmark-read-busy');
             const result = await this.#submitMarkReadPayload(pageTrackingState.unmarkPayload, {
                 sectionID: `ebook-page-unmark:${stateID}:${this.visiblePageCollectionGeneration}`,
                 owner,
@@ -8858,9 +8871,8 @@ class Reader {
             });
             return result.success === true;
         } finally {
-            if (this.#markReadBusyOwners.get(stateID) === busyOwner) {
+            if (this.#markReadBusyOwners.get(stateID) === owner) {
                 this.#markReadBusyOwners.delete(stateID);
-                this.pageTrackingBusyStateIDs.delete(stateID);
                 if (!this.#closed && globalThis.reader === this) {
                     this.#renderPageTrackingButtons('unmark-read-finished');
                 }
@@ -8902,14 +8914,16 @@ class Reader {
         advanceOwner.diagnosticGeneration = diagnosticGeneration;
         advanceOwner.bookEvent = bookEvent;
         advanceOwner.capturesUndoOffer = true;
+        const metrics = this.#displayedPageReadMetrics();
+        if (Number.isInteger(metrics?.index) && Number.isInteger(metrics.page)) {
+            advanceOwner.pendingPage = { index: metrics.index, page: metrics.page };
+        }
         advanceOwner.navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
         this.lastNativeMarkReadRequestOutcome = 'pending';
         this.lastNativeMarkReadRequestErrorCode = '';
-        const busyOwner = {};
-        this.#markReadBusyOwners.set(stateID, busyOwner);
-        this.pageTrackingBusyStateIDs.add(stateID);
-        this.#renderPageTrackingButtons('mark-read-busy');
+        this.#markReadBusyOwners.set(stateID, advanceOwner);
         try {
+            this.#renderPageTrackingButtons('mark-read-busy');
             const result = await this.#submitMarkReadPayload(pageTrackingState.payload, {
                 sectionID: `ebook-page:${stateID}:${this.visiblePageCollectionGeneration}`,
                 owner: advanceOwner,
@@ -8928,9 +8942,8 @@ class Reader {
             }
             return true;
         } finally {
-            if (this.#markReadBusyOwners.get(stateID) === busyOwner) {
+            if (this.#markReadBusyOwners.get(stateID) === advanceOwner) {
                 this.#markReadBusyOwners.delete(stateID);
-                this.pageTrackingBusyStateIDs.delete(stateID);
                 if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons('mark-read-finished');
             }
         }
@@ -9089,7 +9102,7 @@ class Reader {
         else if (!producerReady && mayShowPage && visibleState) reason = 'producer-unavailable';
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
-            : this.pageTrackingBusyStateIDs.has(nativeMarkReadState?.id);
+            : this.#isPageTrackingBusy(holdSamePageAppearance ? 'visible-screen' : nativeMarkReadState?.id);
         const renderSignature = JSON.stringify({
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
@@ -9107,7 +9120,7 @@ class Reader {
                 hasAnyMarkedReadContent: !!state.hasAnyMarkedReadContent,
                 shortLabel: state.shortLabel,
                 fullLabel: state.fullLabel,
-                busy: this.pageTrackingBusyStateIDs.has(state.id),
+                busy: this.#isPageTrackingBusy(state.id),
                 animate: this.pageTrackingAnimateReadStateIDs.has(state.id),
             })),
             native: {
@@ -9193,10 +9206,10 @@ class Reader {
         postNativeMarkReadState(
             !!visibleState,
             visibleState,
-            this.pageTrackingBusyStateIDs.has('visible-screen')
+            this.#isPageTrackingBusy('visible-screen')
         );
         buttonHost.innerHTML = pageTrackingStates.map((state) => {
-            const isBusy = this.pageTrackingBusyStateIDs.has(state.id);
+            const isBusy = this.#isPageTrackingBusy(state.id);
             const readState = isBusy ? 'pending' : (state.isRead ? 'complete' : 'ready');
             const shouldAnimateRead = this.pageTrackingAnimateReadStateIDs.has(state.id)
                 && state.id === 'visible-screen'
