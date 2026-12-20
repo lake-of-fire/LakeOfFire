@@ -572,7 +572,7 @@ test('a partial reversal controls visibility without changing the physical page 
     assert.deepEqual(calls, [[false, 'backward', 'forward']])
 })
 
-test('a preserved Mark Read destination cannot send a conflicting same-page reveal', () => {
+test('a preserved Mark Read destination reports accepted hidden state after a same-page reveal veto', () => {
     const originalWindow = globalThis.window
     const previous = globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay
     const messages = []
@@ -585,7 +585,9 @@ test('a preserved Mark Read destination cannot send a conflicting same-page reve
         globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = true
         hud.handleSamePageSwipe('backward')
         assert.equal(hud.hideNavigationDueToScroll, true)
-        assert.equal(messages.length, 0)
+        assert.equal(messages.length, 1)
+        assert.equal(messages[0].hideNavigationDueToScroll, true)
+        assert.equal(messages[0].navigationPaintID, hud.navigationPaintID)
     } finally {
         globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = previous
         globalThis.window = originalWindow

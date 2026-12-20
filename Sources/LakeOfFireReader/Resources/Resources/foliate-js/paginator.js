@@ -2079,6 +2079,7 @@ export class Paginator extends HTMLElement {
     #viewDocumentDetails = new WeakMap()
     #documentInputCleanups = new Map()
     #hostInputRegistrations = []
+    #hostLifetimeRegistrations = []
     #pendingProvisionalRelocation = null
     #destroyed = false
     #containerScrollListener = null
@@ -2432,8 +2433,25 @@ export class Paginator extends HTMLElement {
             this.addEventListener(type, listener, options)
         }
         this.#hostInputRegistrations = registrations
+        const hostDocument = this.ownerDocument ?? globalThis.document
+        const hostWindow = hostDocument?.defaultView ?? globalThis.window
+        const clearOnHidden = own(() => {
+            if (hostDocument?.hidden) this.#finishTouch()
+        })
+        const clearOnPageHide = own(() => this.#finishTouch())
+        this.#hostLifetimeRegistrations = [
+            [hostDocument, 'visibilitychange', clearOnHidden],
+            [hostWindow, 'pagehide', clearOnPageHide],
+        ]
+        for (const [target, type, listener] of this.#hostLifetimeRegistrations) {
+            target?.addEventListener?.(type, listener)
+        }
     }
     #releaseHostInputHandlers() {
+        for (const [target, type, listener] of this.#hostLifetimeRegistrations) {
+            target?.removeEventListener?.(type, listener)
+        }
+        this.#hostLifetimeRegistrations = []
         for (const [type, listener, options] of this.#hostInputRegistrations) {
             this.removeEventListener(type, listener, options)
         }
@@ -7038,7 +7056,7 @@ export class Paginator extends HTMLElement {
                     dir,
                     distance,
                     navigationSource,
-                    options,
+                    options: { supersededTouch: this.#touchState, ...options },
                     resolve,
                     reject,
                 }
@@ -7062,6 +7080,15 @@ export class Paginator extends HTMLElement {
             return await queuedPromise
         }
 
+        // An admitted command supersedes a drag that began before it. A
+        // released swipe has already retired its own contact. Queued commands
+        // carry the contact captured at admission so they cannot cancel a newer
+        // finger that arrived while the previous turn settled.
+        const supersededTouch = Object.prototype.hasOwnProperty.call(options, 'supersededTouch')
+            ? options.supersededTouch : this.#touchState
+        if (options !== this.#swipeTurn && supersededTouch && this.#touchState === supersededTouch) {
+            this.#finishTouch()
+        }
         this.#locked = true
         // Once a physical turn owns the renderer, an older deferred anchor
         // correction must not observe or mutate the user's resulting page.

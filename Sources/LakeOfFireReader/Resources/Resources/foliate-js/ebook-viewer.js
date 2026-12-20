@@ -5649,6 +5649,7 @@ const navSpinnerMaximumMs = 1200;
 class Reader {
     #closed = false;
     #pageLifetime = {};
+    #turnLifetime = {};
     #successfulBookReadPublication = null;
     #pendingMarkReadAdvance = null;
     #markReadProducerReadiness = null;
@@ -6602,7 +6603,14 @@ class Reader {
     }
     constructor() {
         applyStoredChromeInsets('reader.constructor');
+        this.#listen(document, 'visibilitychange', () => {
+            if (document.hidden) {
+                this.#turnLifetime = {};
+                this.#cancelMainDocumentSwipe();
+            }
+        });
         this.#listen(window, 'pagehide', () => {
+            this.#cancelMainDocumentSwipe();
             this.#pageLifetime = {};
             this.#retireMarkReadAdvance();
             this.#retireRecentPageMarkUndoOffer('pagehide', false);
@@ -8412,11 +8420,24 @@ class Reader {
                 message: error?.message || String(error),
             });
         }
-        postEbookNavigationVisibilityToNative?.(shouldHide, source, {
+        postEbookNavigationVisibilityToNative?.(this.navHUD?.hideNavigationDueToScroll ?? shouldHide, source, {
+            navigationPaintID: this.navHUD?.navigationPaintID,
+            webNavigationVisibilityID: this.navHUD?.webNavigationVisibilityID,
             direction,
             isRTL: this.isRTL,
             ...details,
         });
+    }
+    #capturePageTurnOwner() {
+        const generation = this.#lifecycleGeneration;
+        const view = this.view, renderer = view?.renderer;
+        const lifetime = this.#pageLifetime, turnLifetime = this.#turnLifetime;
+        const runtime = this.bookReadingRuntime;
+        const account = runtime?.state?.accountPresentation;
+        return () => this.#isRendererLifecycleCurrent(generation, renderer)
+            && this.view === view && this.#pageLifetime === lifetime
+            && this.#turnLifetime === turnLifetime && this.bookReadingRuntime === runtime
+            && runtime?.state?.accountPresentation === account;
     }
     async #runPageTurn({
         stage,
@@ -8424,11 +8445,10 @@ class Reader {
         move,
         complete = null,
         markInputSource = null,
-        clearReadChromeReason = 'page-turn-start',
-        deferVisiblePageResetUntilMovement = false,
         ignoreIfPageTurnInFlight = false,
         ignoreIfRendererNavigationInFlight = false,
         serializedContinuation = false,
+        ownsTurn = this.#capturePageTurnOwner(),
         details = {},
         producerOwner = this.#captureProducerEvidence(),
     }) {
@@ -8438,18 +8458,14 @@ class Reader {
         if (typeof move !== 'function') {
             return { ignored: true, reason: 'missingMoveHandler' };
         }
-        // Revoke even while a native turn is preparing or waiting in the
-        // existing queue: its intent already supersedes optional Mark advance.
-        this.#retireMarkReadAdvance();
-        const frame = this.#currentPageTrackingDocument()?.defaultView;
-        try { frame?.manabiObserveAutomaticScrollNavigation?.(); } catch (_) {}
-        const turnOriginScope = this.bookReadingRuntime?.state.state?.scope;
-        const turnOrigin = turnOriginScope ? {
-            lifecycleGeneration: this.#lifecycleGeneration,
-            renderer: this.view?.renderer,
-            accountPresentation: this.bookReadingRuntime.state.accountPresentation,
-            scope: { ...turnOriginScope },
-        } : null;
+        // Admission supersedes the current optional Mark advance and contact.
+        // Draining the queue must never revoke a newer page's input.
+        if (!serializedContinuation) {
+            this.#retireMarkReadAdvance();
+            this.#cancelMainDocumentSwipe();
+            const frame = this.#currentPageTrackingDocument()?.defaultView;
+            try { frame?.manabiObserveAutomaticScrollNavigation?.(); } catch (_) {}
+        }
         if (this.#pageTurnInFlight && !serializedContinuation) {
             if (ignoreIfPageTurnInFlight) {
                 return { ignored: true, reason: 'pageTurnInFlight' };
@@ -8465,12 +8481,11 @@ class Reader {
                     move,
                     complete,
                     markInputSource,
-                    clearReadChromeReason,
-                    deferVisiblePageResetUntilMovement,
                     ignoreIfPageTurnInFlight,
                     ignoreIfRendererNavigationInFlight,
                     details,
                     producerOwner,
+                    ownsTurn,
                     resolve,
                     reject,
                 };
@@ -8480,9 +8495,7 @@ class Reader {
         const startedAt = performanceNowMs();
         this.#pageTurnInFlight = true;
         let result = null;
-        let restoredUncommittedTargets = false;
         let moveStarted = false;
-        let visibleResetAttempted = false;
         let completionPublished = false;
         const publishCompletion = (value) => {
             if (completionPublished || typeof complete !== 'function') return;
@@ -8508,17 +8521,29 @@ class Reader {
                 movementUncertain:
                     movementDisposition === PAGE_TURN_MOVEMENT_DISPOSITION.unknown,
                 movementDisposition,
-                ...(restoredUncommittedTargets
-                    ? { restoredUncommittedTargets: true }
-                    : {}),
             };
         };
+        // Repeated keys can start from the previous key's destination. A
+        // lookup may only turn from the relocation that requested it.
+        const ownsSource = () => ownsTurn() && (details.lookupRelocateSequence == null
+            || details.lookupRelocateSequence === this.#relocateSequence);
+        const staleTurn = () => ({ ignored: true, reason: 'pageTurnOriginReplaced',
+            moved: false, movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned });
         try {
+            const turnOriginScope = this.bookReadingRuntime?.state.state?.scope;
+            const turnOrigin = turnOriginScope ? {
+                lifecycleGeneration: this.#lifecycleGeneration,
+                renderer: this.view?.renderer,
+                accountPresentation: this.bookReadingRuntime.state.accountPresentation,
+                scope: { ...turnOriginScope },
+            } : null;
             const rendererOwnershipRefusedBeforeSetup =
                 ignoreIfRendererNavigationInFlight
                 && rendererNavigationInFlight(this.view?.renderer);
             let preparedMove;
-            if (rendererOwnershipRefusedBeforeSetup) {
+            if (!ownsSource()) {
+                result = staleTurn();
+            } else if (rendererOwnershipRefusedBeforeSetup) {
                 result = {
                     ignored: true,
                     reason: 'rendererNavigationInFlight',
@@ -8533,6 +8558,8 @@ class Reader {
                     : undefined;
                 if (this.#closed) {
                     result = this.#readerClosedPageTurnResult('after-prepare');
+                } else if (!ownsSource()) {
+                    result = staleTurn();
                 } else {
                     const rendererOwnershipRefused =
                         ignoreIfRendererNavigationInFlight
@@ -8550,9 +8577,10 @@ class Reader {
                             if (this.#closed) {
                                 return this.#readerClosedPageTurnResult('before-renderer-attempt');
                             }
+                            if (!ownsSource()) return staleTurn();
                             // runWithNavigationIntent enters through a promise boundary.
                             // Recheck renderer ownership inside that boundary before the
-                            // destructive reset and renderer call become one attempt.
+                            // renderer call takes ownership of the turn.
                             if (
                                 ignoreIfRendererNavigationInFlight
                                 && rendererNavigationInFlight(this.view?.renderer)
@@ -8563,10 +8591,8 @@ class Reader {
                                     rendererOwnershipPhase: 'renderer-attempt',
                                 };
                             }
-                            if (!deferVisiblePageResetUntilMovement) {
-                                visibleResetAttempted = true;
-                                this.#clearVisiblePageReadChrome(clearReadChromeReason);
-                            }
+                            // A requested turn can still hit an edge or lose
+                            // ownership. Relocation withdraws the source page.
                             // Errors before this point are safe, authoritative no-ops.
                             // Once the renderer is invoked, a throw can follow visible
                             // mutation or relocation and must remain ambiguous.
@@ -8586,6 +8612,8 @@ class Reader {
             }
             if (this.#closed) {
                 result = this.#readerClosedPageTurnResult('after-renderer-attempt');
+            } else if (!ownsTurn()) {
+                result = staleTurn();
             }
             const movementDisposition = pageTurnMovementDisposition(result);
             if (shouldRequestConfirmedPageTurnProgress(movementDisposition)) {
@@ -8593,36 +8621,17 @@ class Reader {
                 // The callback may run after a frame or chapter-pass change.
                 this.#postConfirmedPageTurnProgress(producerOwner, turnOrigin);
             }
-            if (
-                movementDisposition === PAGE_TURN_MOVEMENT_DISPOSITION.noMove
-                && !deferVisiblePageResetUntilMovement
-            ) {
-                this.#restoreNativeLookupTargetsAfterUncommittedPageTurn(
-                    `${stage}.no-move`
-                );
-                restoredUncommittedTargets = true;
-            }
-            // A tentative lookup turn never commits its reset here. A real move
-            // emits renderer relocation, whose normal invalidation is the single
-            // destructive commit point. This avoids clearing freshly collected
-            // destination geometry if relocation settled before this promise.
             let returnValue;
             if (result && typeof result === 'object') {
                 returnValue = {
                     ...result,
                     movementDisposition,
-                    ...(restoredUncommittedTargets
-                        ? { restoredUncommittedTargets: true }
-                        : {}),
                 };
             } else if (result === true || result === false) {
                 returnValue = result;
             } else {
                 returnValue = {
                     movementDisposition,
-                    ...(restoredUncommittedTargets
-                        ? { restoredUncommittedTargets: true }
-                        : {}),
                 };
             }
             publishCompletion(completionValue(returnValue, movementDisposition));
@@ -8632,6 +8641,11 @@ class Reader {
                 const closedResult = this.#readerClosedPageTurnResult('turn-error');
                 publishCompletion(closedResult);
                 return closedResult;
+            }
+            if (!ownsTurn() || (!moveStarted && !ownsSource())) {
+                const stale = staleTurn();
+                publishCompletion(stale);
+                return stale;
             }
             if (!moveStarted) {
                 const rendererOwnershipRefused =
@@ -8650,14 +8664,6 @@ class Reader {
                     publishCompletion(setupOwnershipResult);
                     return setupOwnershipResult;
                 }
-                if (visibleResetAttempted) {
-                    try {
-                        this.#restoreNativeLookupTargetsAfterUncommittedPageTurn(
-                            `${stage}.setup-error`
-                        );
-                        restoredUncommittedTargets = true;
-                    } catch (_restoreError) {}
-                }
                 manabiTimelineMark('pageTurn.reader.run.setupError', {
                     stage,
                     markInputSource,
@@ -8670,9 +8676,6 @@ class Reader {
                     movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.noMove,
                     failureReason: 'pageTurnSetupError',
                     error: error?.message || String(error),
-                    ...(restoredUncommittedTargets
-                        ? { restoredUncommittedTargets: true }
-                        : {}),
                 };
                 publishCompletion(setupErrorResult);
                 return setupErrorResult;
@@ -8711,14 +8714,6 @@ class Reader {
                 this.#pageTurnInFlight = false;
             }
         }
-    }
-    #restoreNativeLookupTargetsAfterUncommittedPageTurn(reason) {
-        this.#scheduleNativeLookupHitTargetRefreshSettle(
-            `page-turn-uncommitted:${reason}`
-        );
-        postNativeLookupPageTurnDisplayReady(
-            `page-turn-uncommitted:${reason}`
-        );
     }
     #pageReadMarkerTransitionMode(reason = 'unspecified') {
         const value = String(reason || '').replace(/^lazy:/, '');
@@ -8797,11 +8792,6 @@ class Reader {
         document.body?.setAttribute?.('data-page-read-marker-axis', isVertical ? 'block' : 'inline');
     }
     #clearVisiblePageReadChrome(reason = 'unspecified') {
-        const isPageTurnStart = reason === 'page-turn-start';
-        if (isPageTurnStart) {
-            this.#invalidateVisiblePageSegmentSnapshot(reason);
-            this.pageReadMarkerAwaitingPageState = true;
-        }
         document.body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
         document.body?.setAttribute?.('data-page-read-marker-read', 'false');
     }
@@ -9642,6 +9632,7 @@ class Reader {
             width: window.innerWidth,
             height: window.innerHeight,
             renderer,
+            ownsTurn: this.#capturePageTurnOwner(),
             document: getCurrentRendererDocument(renderer),
             generation: this.visiblePageCollectionGeneration,
             endcap: this.bookEndcap?.visible === true,
@@ -9650,7 +9641,7 @@ class Reader {
         };
     }
     #ownsMainDocumentSwipe(state) {
-        return !this.#closed && window.manabiNativePageTurnOwnsDrag !== true
+        return state.ownsTurn() && window.manabiNativePageTurnOwnsDrag !== true
             && state.renderer === this.view?.renderer && (state.endcap || !state.renderer.scrolled)
             && state.width > 0 && state.width === window.innerWidth && state.height === window.innerHeight
             && state.generation === this.visiblePageCollectionGeneration
@@ -9745,7 +9736,6 @@ class Reader {
             const result = await this.#runPageTurn({
                 stage: 'pageTurn.mainDocumentSwipe',
                 markInputSource: `pageTurn.mainDocumentSwipe.${logicalDirection}`,
-                clearReadChromeReason: 'page-turn-swipe-intent',
                 ignoreIfRendererNavigationInFlight: true,
                 details: { dx, dy: touch.screenY - state.startY, progress: Math.min(1, Math.abs(dx) / state.width),
                     logicalDirection, chevronSide, swipedLeft: dx < 0, isRTL: this.isRTL },
@@ -11099,8 +11089,6 @@ class Reader {
         }
 
         const ignoreIfPageTurnInFlight = navigationDetails.ignoreIfPageTurnInFlight === true;
-        const deferVisiblePageResetUntilMovement =
-            navigationDetails.deferVisiblePageResetUntilMovement === true;
         const rendererBusyResult = (phase) => detailedResult({
             movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned,
             failureReason: 'rendererNavigationInFlight',
@@ -11109,7 +11097,6 @@ class Reader {
         const turnResult = await this.#runPageTurn({
             stage: 'pageTurn.keydown',
             markInputSource: `pageTurn.keydown.${k}`,
-            deferVisiblePageResetUntilMovement,
             ignoreIfPageTurnInFlight,
             ignoreIfRendererNavigationInFlight: true,
             complete: publishSerializedCompletion,
@@ -11119,16 +11106,7 @@ class Reader {
                 isRTL,
                 ...navigationDetails,
             },
-            // Renderer ownership is checked on both sides of the asynchronous
-            // metrics read. Once the second check succeeds, target invalidation
-            // and renderer invocation run synchronously in the same task.
             prepare: async () => {
-                if (rendererNavigationInFlight(renderer)) {
-                    return {
-                        skipMove: true,
-                        result: rendererBusyResult('before-position-snapshot'),
-                    };
-                }
                 const positionBeforeTurn = await this.#physicalPagePositionSnapshot();
                 if (rendererNavigationInFlight(renderer)) {
                     return {
@@ -11300,7 +11278,7 @@ class Reader {
         const detailedTurnResult = await this.#handlePhysicalArrowKeyDetailed(
             physicalDirection,
             {
-                deferVisiblePageResetUntilMovement: true,
+                lookupRelocateSequence: this.#relocateSequence,
                 ignoreIfPageTurnInFlight: true,
                 allowBookEndcap: false,
             },
@@ -11315,7 +11293,6 @@ class Reader {
                 if (
                     pageTurnMovementDisposition(result)
                         === PAGE_TURN_MOVEMENT_DISPOSITION.noMove
-                    && result?.restoredUncommittedTargets !== true
                 ) {
                     postNativeLookupPageTurnDisplayReady(
                         'lookup-navigation.terminal-edge'

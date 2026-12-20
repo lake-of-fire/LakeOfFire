@@ -892,13 +892,9 @@ export class NavigationHUD {
             pageNumber: this.rendererPageSnapshot?.current ?? null,
             pageCount: this.rendererPageSnapshot?.total ?? null,
         });
-        // A preserved Mark Read destination can veto a reveal through
-        // display. Its callback already published the actual live state.
-        if (this.hideNavigationDueToScroll !== shouldHide
-            && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) return;
         try {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
-                hideNavigationDueToScroll: shouldHide,
+                hideNavigationDueToScroll: this.hideNavigationDueToScroll,
                 source: 'relocate.page-turn',
                 navigationPaintID: this.navigationPaintID,
                 webNavigationVisibilityID: this.webNavigationVisibilityID,

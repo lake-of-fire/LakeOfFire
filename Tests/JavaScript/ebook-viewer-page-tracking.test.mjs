@@ -233,6 +233,8 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         performance: { now: () => 0 },
         performanceNowMs: () => 0,
         document: {
+            addEventListener: lifecycle.addEventListener.bind(lifecycle),
+            removeEventListener: lifecycle.removeEventListener.bind(lifecycle),
             body: { dataset: {}, setAttribute: (key, value) => attributes.set(key, value) },
             getElementById: () => null, querySelector: () => null,
         },
@@ -343,12 +345,13 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
         testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
+        testNewRelocation() { ++this.#relocateSequence }
+        testKeydown() { return this.#handleKeydownDetailed({ key: 'ArrowRight' }) }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
         testRetireOffer(cutoff) { return this.#retireRecentPageMarkUndoOfferIfAtOrBefore(cutoff) }
         testRunPageTurn(prepare) {
             return this.#runPageTurn({ stage: 'fixture-native-turn', prepare,
-                move: () => { throw new Error('held turn must skip movement') },
-                deferVisiblePageResetUntilMovement: true })
+                move: () => { throw new Error('held turn must skip movement') } })
         }
         testCommitDocumentScope(doc) {
             return this.#commitDocumentScope(this.#beginDocumentScope({ doc, index: 0 }), 'fixture-document-committed')
@@ -388,10 +391,10 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
 }
 
-for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', 'resize',
+for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', 'resize', 'pagehide', 'account', 'command',
     'second finger', 'control', 'endcap cancel', 'endcap back', 'rtl forward', 'forward']) {
     test('main document swipe waits for release: ' + scenario, async () => {
-        const { reader, context, moves } = fixture()
+        const { reader, context, moves, lifecycle } = fixture()
         const endcap = scenario.startsWith('endcap')
         reader.bookEndcap = { visible: endcap }
         reader.isRTL = scenario === 'rtl forward'
@@ -420,6 +423,11 @@ for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', '
         await send('touchmove', x, 85)
         assert.deepEqual(moves, [])
         if (scenario === 'resize') context.innerWidth = 700
+        if (scenario === 'account') reader.bookReadingRuntime = { state: { accountPresentation: 'b' } }
+        if (scenario === 'command') {
+            await reader.testRunPageTurn(() => ({ skipMove: true, result: false }))
+        }
+        if (scenario === 'pagehide') lifecycle.dispatchEvent(new Event('pagehide'))
         if (scenario === 'replacement') reader.view.renderer = { ...reader.view.renderer }
         await send(scenario.endsWith('cancel') ? 'touchcancel' : 'touchend',
             scenario === 'reverse' ? 600 : x, 350)
@@ -427,6 +435,81 @@ for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', '
         assert.deepEqual(moves, expected)
         assert.deepEqual(messages, endcap || ['control', 'second finger'].includes(scenario) ? [] :
             expected.length ? ['drag', 'release', 'commit'] : ['drag', 'cancel'])
+    })
+}
+
+for (const replacement of ['relocation', 'account', 'pagehide', 'renderer', 'intent', 'edge', 'keyboard']) {
+    test('page turn keeps the original visible page until movement: ' + replacement, async () => {
+        const f = fixture()
+        const attempts = [], ready = [], resets = []
+        const { reader, context } = f
+        Object.assign(context, {
+            rendererNavigationInFlight, pageTurnMovementDisposition, PAGE_TURN_MOVEMENT_DISPOSITION,
+            markRestorePositionSavePageTurnInput() {},
+            postNativeLookupPageTurnAttemptStarted: (_, token) => attempts.push(token),
+            postNativeLookupPageTurnDisplayReady: reason => ready.push(reason),
+        })
+        reader.bookReadingRuntime = { state: { accountPresentation: 'a' } }
+        reader.isRTL = false
+        f.seedPage('origin', true)
+        const original = reader.visiblePageSegmentSnapshot
+        context.webkit.messageHandlers.nativeLookupHitTargetsUpdated.postMessage = message => resets.push(message)
+        reader.view.renderer.pageMetrics = async () => {
+            if (replacement === 'relocation') reader.testNewRelocation()
+            if (replacement === 'account') reader.bookReadingRuntime.state.accountPresentation = 'b'
+            if (replacement === 'pagehide') f.lifecycle.dispatchEvent(new Event('pagehide'))
+            if (replacement === 'renderer') reader.view.renderer = { ...reader.view.renderer }
+            return { page: 1, start: 0 }
+        }
+        if (replacement === 'intent') {
+            context.runWithNavigationIntent = async (_, operation) => {
+                reader.testNewRelocation()
+                return operation()
+            }
+        }
+        reader.view.goRight = async () => { f.moves.push('right'); return false }
+        const keyboard = replacement === 'keyboard'
+        const result = keyboard ? await reader.testKeydown()
+            : await reader.performLookupNavigationPageTurn({ navigationToken: 'origin' })
+        const edge = keyboard || replacement === 'edge'
+        assert.equal(result.movementDisposition, edge ? 'no-move' : 'not-owned')
+        assert.deepEqual(f.moves, edge ? ['right'] : [])
+        assert.deepEqual(attempts, keyboard ? [] : ['origin'])
+        assert.deepEqual(ready, replacement === 'edge' ? ['lookup-navigation.terminal-edge'] : [])
+        assert.deepEqual(resets, [])
+        assert.equal(reader.visiblePageSegmentSnapshot, original)
+        assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    })
+}
+
+for (const replacement of ['view', 'runtime', 'account', 'pagehide', 'background', 'relocation']) {
+    test('queued commands retain the original viewer and release the queue after ' + replacement, async () => {
+        const { reader, context, lifecycle, moves } = fixture()
+        Object.assign(context, { queueMicrotask, rendererNavigationInFlight, pageTurnMovementDisposition,
+            PAGE_TURN_MOVEMENT_DISPOSITION, markRestorePositionSavePageTurnInput() {} })
+        reader.bookReadingRuntime = { state: { accountPresentation: 'a' } }
+        let release, measurements = 0
+        reader.view.renderer.pageMetrics = async () => ({ page: ++measurements })
+        const held = reader.testRunPageTurn(() => new Promise(resolve => { release = resolve }))
+        const queued = reader.testKeydown()
+        if (replacement === 'view') reader.view = { ...reader.view }
+        if (replacement === 'runtime') reader.bookReadingRuntime = { ...reader.bookReadingRuntime }
+        if (replacement === 'account') reader.bookReadingRuntime.state.accountPresentation = 'b'
+        if (replacement === 'pagehide') lifecycle.dispatchEvent(new Event('pagehide'))
+        if (replacement === 'background') {
+            context.document.hidden = true
+            lifecycle.dispatchEvent(new Event('visibilitychange'))
+            context.document.hidden = false
+        }
+        if (replacement === 'relocation') reader.testNewRelocation()
+        release({ skipMove: true, result: false })
+        await held
+        const allowed = replacement === 'relocation'
+        assert.equal((await queued).movementDisposition, allowed ? 'moved' : 'not-owned')
+        assert.equal(measurements, allowed ? 1 : 0)
+        assert.deepEqual(moves, allowed ? ['right'] : [])
+        assert.equal((await reader.testKeydown()).moved, true)
+        assert.equal(moves.length, allowed ? 2 : 1)
     })
 }
 

@@ -573,6 +573,62 @@ test('a missing saved range cannot commit a chapter start or a false restore rec
     })
 })
 
+for (const eventType of ['visibilitychange', 'pagehide']) {
+    test(`host ${eventType} retires an unreleased drag without canceling a dispatched turn`, async () => {
+        const hostWindow = new EventTarget()
+        const oldWindow = document.defaultView
+        const oldHidden = document.hidden
+        document.defaultView = hostWindow
+        try {
+            await withSwipePages(async (paginator, doc) => {
+                const target = { ownerDocument: doc }
+                const start = touchAt(target, 1, 100)
+                const end = touchAt(target, 1, 30)
+                const hide = () => {
+                    if (eventType === 'visibilitychange') {
+                        document.hidden = true
+                        document.dispatchEvent(new Event(eventType))
+                        document.hidden = false
+                    } else hostWindow.dispatchEvent(new Event(eventType))
+                }
+                sendTouch(doc, 'touchstart', [start])
+                sendTouch(doc, 'touchmove', [end])
+                hide()
+                sendTouch(doc, 'touchend', [end], [])
+                await waitForTurn(paginator)
+                assert.equal((await paginator.pageMetrics()).page, 1)
+
+                swipePage(doc)
+                hide()
+                await waitForTurn(paginator)
+                assert.equal((await paginator.pageMetrics()).page, 2)
+            })
+        } finally {
+            document.defaultView = oldWindow
+            document.hidden = oldHidden
+        }
+    })
+}
+
+test('an admitted physical command retires only the drag it superseded', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        const target = { ownerDocument: doc }
+        const start = touchAt(target, 1, 100)
+        const end = touchAt(target, 1, 30)
+        sendTouch(doc, 'touchstart', [start])
+        sendTouch(doc, 'touchmove', [end])
+        assert.equal(await paginator.next(undefined, { navigationSource: 'keyboard' }), true)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+        sendTouch(doc, 'touchend', [end], [])
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 3)
+    })
+})
+
 test('distinct fast swipes advance once per contact without admitting a duplicate command', async () => {
     await withSwipePages(async (paginator, doc) => {
         swipePage(doc)
