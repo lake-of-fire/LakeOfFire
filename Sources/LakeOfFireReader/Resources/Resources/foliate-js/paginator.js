@@ -4599,6 +4599,9 @@ export class Paginator extends HTMLElement {
             await this.#turnFromContact(direction === 'forward' ? 1 : -1)
         }
     }
+    #projectSwipe(page, step, pages) {
+        return Math.max(1, Math.min(pages - 2, page + step))
+    }
     async #turnFromContact(step) {
         // A contact triggers once, regardless of how often WebKit reports
         // touchmove. Separate contacts can arrive before the frame commits.
@@ -4607,19 +4610,19 @@ export class Paginator extends HTMLElement {
             if (active.document !== this.#view?.document || active.index !== this.#index
                 || this.#queuedPageTurn || !this.#isLifecycleCurrent(active.generation)) return
             if (this.#pendingPageTurnRequestedPage == null) {
-                // Keep a net offset, never a backlog of stale DOM events.
-                active.unmeasuredSteps += step
+                // Store just the directions until the first measurement.
+                // At an edge, an overshoot followed by a reversal is not zero.
+                active.unmeasuredSteps.push(step)
                 return
             }
             if (!this.#pendingPageTurnQueueAllowed) return
-            const target = active.target + step
-            if (target > 0 && target < active.pages - 1) active.target = target
+            active.target = this.#projectSwipe(active.target, step, active.pages)
             return
         }
         if (this.navigationInFlight || this.#destroyed) return
         const turn = {
             navigationSource: 'paginator.touchmove',
-            unmeasuredSteps: 0,
+            unmeasuredSteps: [],
             index: this.#index,
             document: this.#view?.document,
             generation: this.#lifecycleGeneration,
@@ -6963,7 +6966,6 @@ export class Paginator extends HTMLElement {
             }
             this.#requireLifecycleCurrent(lifecycleGeneration)
             const beforeIndex = this.#index
-            const beforeAdjacentIndex = this.#adjacentIndex(dir)
             const swipe = options === this.#swipeTurn ? options : null
             const chained = swipe?.base != null
             // Recheck the actual commit and layout before using a projected
@@ -6972,9 +6974,19 @@ export class Paginator extends HTMLElement {
                 || this.#view?.document !== swipe.document || beforeMetrics.page !== swipe.base
                 || beforeMetrics.pages !== swipe.pages || beforeMetrics.size !== swipe.size
                 || beforeMetrics.rtl !== swipe.rtl || beforeMetrics.vertical !== swipe.vertical)) return false
-            const requestedPage = chained ? swipe.target
+            let requestedPage = chained ? swipe.target
                 : Number.isFinite(beforeMetrics?.page) ? beforeMetrics.page + dir : null
             if (swipe && beforeMetrics) {
+                if (swipe.unmeasuredSteps.length && requestedPage > 0 && requestedPage < beforeMetrics.pages - 1) {
+                    for (const step of swipe.unmeasuredSteps) {
+                        requestedPage = this.#projectSwipe(requestedPage, step, beforeMetrics.pages)
+                    }
+                    if (requestedPage === beforeMetrics.page) return false
+                    dir = Math.sign(requestedPage - beforeMetrics.page)
+                    this.#pendingPageTurnDirection = dir > 0 ? 'forward' : 'backward'
+                    this.#pendingPageTurnStep = dir
+                }
+                swipe.unmeasuredSteps.length = 0
                 swipe.requested = swipe.target = requestedPage
                 swipe.pages = beforeMetrics.pages
                 swipe.size = beforeMetrics.size
@@ -6990,19 +7002,16 @@ export class Paginator extends HTMLElement {
                 Number.isFinite(requestedPage)
                 && Number.isFinite(beforeMetrics?.pages)
                 && !expectedCrossSection
-            if (swipe && this.#pendingPageTurnQueueAllowed && swipe.unmeasuredSteps) {
-                swipe.target = Math.max(1, Math.min(swipe.pages - 2, requestedPage + swipe.unmeasuredSteps))
-                swipe.unmeasuredSteps = 0
-            }
             // A failed pre-turn measurement occurs before any scroll or
             // relocation starts, so it is a proved no-op rather than an
             // ambiguous renderer failure.
             if (!beforeMetrics) return false
+            const beforeAdjacentIndex = this.#adjacentIndex(dir)
             const prev = dir === -1
             const scrollDecision = await this.#waitForNavigationBoundary(
                 null,
                 async () => {
-                    if (chained) {
+                    if (swipe && this.#pendingPageTurnQueueAllowed && Math.abs(requestedPage - beforeMetrics.page) > 1) {
                         await this.#scrollToPage(requestedPage, 'page', false, beforeMetrics, requireCurrent)
                         return { attemptedMovement: true }
                     }

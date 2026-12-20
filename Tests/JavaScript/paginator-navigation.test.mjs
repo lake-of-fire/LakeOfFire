@@ -602,11 +602,37 @@ test('touch bursts stay within the measured chapter even when the next one is av
 
 test('distinct contacts arriving before the first measurement wait for a bounded target', async () => {
     await withSwipePages(async (paginator, doc) => {
+        const relocations = []
+        paginator.addEventListener('relocate', ({ detail }) => relocations.push(detail.pageTurnDirection))
         swipePage(doc)
         swipePage(doc)
         swipePage(doc)
         await waitForTurn(paginator)
         assert.equal((await paginator.pageMetrics()).page, 4)
+        assert.deepEqual(relocations, ['forward'])
+    })
+})
+
+test('unmeasured swipes discard overshoot before applying the reversal', async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        for (let i = 1; i < initial.pages - 3; i++) {
+            swipePage(doc)
+            await waitForTurn(paginator)
+        }
+        const relocations = []
+        paginator.addEventListener('relocate', ({ detail }) => relocations.push(detail.pageTurnDirection))
+        swipePage(doc)
+        swipePage(doc)
+        swipePage(doc, false)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, initial.pages - 3)
+        assert.deepEqual(relocations, [])
+        swipePage(doc)
+        swipePage(doc, false)
+        swipePage(doc, false)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, initial.pages - 4)
+        assert.deepEqual(relocations, ['backward'])
     })
 })
 
