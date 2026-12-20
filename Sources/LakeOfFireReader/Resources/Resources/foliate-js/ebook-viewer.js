@@ -6198,16 +6198,21 @@ async function runNativeSlideCommitWithTelemetry(
         committed
         && kind === 'sameSection'
         && result?.ok === true
-        && result?.moved !== true
+        && result.committed === true
+        && result.moved === false
         && result?.supersededByChainedJump !== true
         && typeof direction === 'number'
         && direction !== 0
         && typeof reader?.applySamePageNativeSlideNavigationVisibility === 'function'
     ) {
-        didSyncSamePageNav = await reader.applySamePageNativeSlideNavigationVisibility(
+        const outcome = await reader.applySamePageNativeSlideNavigationVisibility(
             direction,
-            { sourceNavHidden }
-        ) === true;
+            { sourceNavHidden, renderer }
+        );
+        if (outcome === 'superseded') {
+            return { ok: true, committed: false, moved: false, reason: 'paintSuperseded' };
+        }
+        didSyncSamePageNav = outcome === 'staged';
     }
     const relocateDoneAt = nowMs();
     if (result && typeof result === 'object') {
@@ -11308,7 +11313,7 @@ class Reader {
         this.#pendingNativeChainedSourceNavHidden = typeof value === 'boolean' ? value : null;
     }
 
-    clearPendingSlideHighlights(doc = null, targetHidden = null) {
+    clearPendingSlideHighlights(doc = null, targetHidden = null, { suppressTransition = true } = {}) {
         const pending = this.#pendingSlideHighlights;
         if (!pending) return false;
         this.#pendingSlideHighlights = null;
@@ -11319,78 +11324,72 @@ class Reader {
             : this.#liveNavigationHiddenState();
         targetDoc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(resolvedHidden, {
             source: 'native-slide-clear-pending',
-            suppressTransition: true,
+            suppressTransition,
             cancelTransitionStage: true,
         });
         return true;
     }
 
-    async applySamePageNativeSlideNavigationVisibility(direction, { sourceNavHidden = null } = {}) {
-        if (this.#closed || !this.navHUD || typeof this.navHUD.hideNavigationDueToScroll !== 'boolean') {
-            return false;
+    async applySamePageNativeSlideNavigationVisibility(direction, { sourceNavHidden, renderer }) {
+        if (this.#closed || renderer !== this.view?.renderer) return 'superseded';
+        if (typeof this.navHUD?.hideNavigationDueToScroll !== 'boolean') {
+            return 'unchanged';
         }
-        const normalizedDir = direction < 0 ? -1 : 1;
-        const desiredHidden = normalizedDir > 0;
-        const previousHidden = this.navHUD.hideNavigationDueToScroll === true;
-        const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
-        if (previousHidden === desiredHidden) {
-            if (this.#pendingSlideHighlights != null) {
-                this.clearPendingSlideHighlights(doc, desiredHidden);
-                await this.#waitForAnimationFrames(2);
-                if (!this.#closed) {
-                    doc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
-                        this.#liveNavigationHiddenState(),
-                        {
-                            source: 'native-slide-same-page.restore-flag',
-                            suppressTransition: false,
-                        }
-                    );
-                }
-            }
-            return false;
+        const desiredHidden = direction > 0;
+        const previousHidden = this.#liveNavigationHiddenState();
+        if (previousHidden !== desiredHidden) {
+            const logicalDirection = desiredHidden ? 'forward' : 'backward';
+            recordPageTurnNavigationIntent(logicalDirection, 'native-slide.same-page');
+            this.navHUD.setHideNavigationDueToScroll(desiredHidden, 'relocate.page-turn', {
+                direction: logicalDirection,
+                reportedDirection: logicalDirection,
+                isRTL: this.navHUD.isRTL,
+                reason: 'page',
+            });
         }
-        const logicalDirection = desiredHidden ? 'forward' : 'backward';
-        recordPageTurnNavigationIntent(logicalDirection, 'native-slide.same-page');
-        this.navHUD.setHideNavigationDueToScroll(desiredHidden, 'relocate.page-turn', {
-            direction: logicalDirection,
-            reportedDirection: logicalDirection,
-            isRTL: this.navHUD.isRTL,
-            reason: 'page',
-        });
-        if (isDocumentLike(doc) && doc.body) {
-            const docWin = doc.defaultView ?? null;
-            doc.body.__manabiPendingEbookNavigationTransition = null;
-            doc.body.__manabiPreviousNavigationHiddenDueToScroll = desiredHidden;
-            doc.body.__manabiNavigationHiddenDueToScroll = desiredHidden;
-            const stageFromHidden = typeof sourceNavHidden === 'boolean'
-                ? sourceNavHidden
-                : previousHidden;
-            const staged = this.stageNativeSlideHighlights(doc, stageFromHidden, desiredHidden);
-            if (staged) {
-                await this.#waitForAnimationFrames(2);
-            } else {
-                const cleared = this.clearPendingSlideHighlights(doc, desiredHidden);
-                let previousTransitionSuppressed = cleared ? false : null;
-                if (!cleared) {
-                    const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(desiredHidden, {
-                        source: 'native-slide-same-page',
-                        suppressTransition: true,
-                        cancelTransitionStage: true,
-                    });
-                    if (typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
-                        previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
-                    }
-                }
-                await this.#waitForAnimationFrames(2);
-                if (!this.#closed && typeof previousTransitionSuppressed === 'boolean') {
-                    docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(this.#liveNavigationHiddenState(), {
-                        source: 'native-slide-same-page.restore-flag',
-                        suppressTransition: previousTransitionSuppressed,
-                    });
-                }
-            }
+
+        // A deferred card can differ from WebKit's page, and the HUD can veto a reveal.
+        // Animate from the card the user saw to the visibility the HUD actually accepted.
+        const fromHidden = typeof sourceNavHidden === 'boolean' ? sourceNavHidden : previousHidden;
+        const toHidden = this.#liveNavigationHiddenState();
+        if (previousHidden === toHidden && fromHidden === toHidden && !this.#pendingSlideHighlights) {
+            return 'unchanged';
         }
-        return true;
+        const sequence = this.#relocateSequence;
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if (!isDocumentLike(doc) || !doc.body) return 'unchanged';
+        doc.body.__manabiPendingEbookNavigationTransition = null;
+        doc.body.__manabiPreviousNavigationHiddenDueToScroll = toHidden;
+        doc.body.__manabiNavigationHiddenDueToScroll = toHidden;
+        const staged = this.stageNativeSlideHighlights(doc, fromHidden, toHidden);
+        let previousTransitionSuppressed;
+        if (!staged) {
+            previousTransitionSuppressed = this.clearPendingSlideHighlights(doc, toHidden) ? false
+                : doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(toHidden, {
+                    source: 'native-slide-same-page',
+                    suppressTransition: true,
+                    cancelTransitionStage: true,
+                })?.previousTransitionSuppressed;
+        }
+
+        // The paginator has released its lock. A relocation or a newer paint stage
+        // owns the page if it arrived while these frames were being drawn.
+        const pending = this.#pendingSlideHighlights;
+        await this.#waitForAnimationFrames(2);
+        if (this.#closed || pending !== this.#pendingSlideHighlights) return 'superseded';
+        const sameDocument = renderer === this.view?.renderer && doc === getPrimaryRendererContent(renderer)?.doc;
+        const liveHidden = this.#liveNavigationHiddenState();
+        if (sameDocument && typeof previousTransitionSuppressed === 'boolean') {
+            doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
+                source: 'native-slide-same-page.restore-flag',
+                suppressTransition: previousTransitionSuppressed,
+            });
+        }
+        if (!sameDocument || sequence !== this.#relocateSequence || toHidden !== liveHidden) {
+            if (pending) this.clearPendingSlideHighlights(doc, liveHidden, { suppressTransition: false });
+            return 'superseded';
+        }
+        return staged ? 'staged' : 'unchanged';
     }
 
     // Native commit can overlap the spring. The incoming page must keep

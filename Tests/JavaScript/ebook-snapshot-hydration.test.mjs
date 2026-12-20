@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
+import { NavigationHUD } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
 import { visibleMarkReadSegmentIsRead, visibleMarkReadSidecarSelection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 
 const source = readFileSync(
@@ -2199,7 +2200,7 @@ test('native highlight paint waits for cover release and ignores a superseded re
     assert.equal(doc.body.__manabiNavigationTransitionUntilMs, 480)
 })
 
-test('same-page chained commit updates navHUD visibility and stages highlight transition when reversed to base page', async () => {
+function loadSamePageChainedCommit() {
     const { reader, doc, context } = loadReaderForHarvest()
     const helpersStart = source.indexOf('window.manabiCompleteNativeSlideTurn =')
     const helpersEnd = source.indexOf('class Reader {', helpersStart)
@@ -2241,6 +2242,11 @@ test('same-page chained commit updates navHUD visibility and stages highlight tr
         totalPages: 8,
     })
 
+    return { reader, doc, context, navCalls, stagedEvents, refreshCalls }
+}
+
+test('same-page chained commit updates navHUD visibility and stages highlight transition when reversed to base page', async () => {
+    const { reader, context, navCalls, stagedEvents, refreshCalls } = loadSamePageChainedCommit()
     // Reversing p1(navHidden=true) -> p2(deferred) -> p1(direction=-1, sourceNavHidden=true)
     // lands on p1 (moved=false) and must reveal navHUD and stage true->false highlights.
     const result = await context.window.manabiCommitNativeChainedTurn({
@@ -2278,4 +2284,99 @@ test('same-page chained commit updates navHUD visibility and stages highlight tr
     assert.equal(reader.pendingSlideHighlightTransition, null)
     assert.equal(refreshCalls.some(call => call.options?.cancelTransitionStage === true), true)
     assert.equal(refreshCalls.at(-1)?.options?.suppressTransition, false)
+})
+
+test('a deferred reversal animates from the outgoing card even when the HUD already matches the landing page', async () => {
+    for (const hidden of [false, true]) {
+        const { reader, doc, context, navCalls, stagedEvents } = loadSamePageChainedCommit()
+        reader.navHUD.hideNavigationDueToScroll = hidden
+        const result = await context.window.manabiCommitNativeChainedTurn({
+            sectionIndex: 0, targetPage: 1, direction: hidden ? 1 : -1, seq: -2, sourceNavHidden: !hidden,
+        })
+        assert.equal(navCalls.length, 0)
+        assert.equal(result.liveNavHidden, hidden)
+        assert.deepEqual(stagedEvents, [[!hidden, hidden]])
+        assert.equal(doc.body.__manabiNavigationHiddenDueToScroll, hidden)
+        assert.equal(result.highlightTransition, reader.pendingSlideHighlightID)
+        assert.equal(result.highlightTransitionFromHidden, !hidden)
+        assert.equal(result.highlightTransitionToHidden, hidden)
+    }
+})
+
+test('a rejected turn from another section leaves the current chapter and its pending reveal alone', async () => {
+    const { reader, doc, context, navCalls, stagedEvents, refreshCalls } = loadSamePageChainedCommit()
+    reader.stageNativeSlideHighlights(doc, false, true)
+    const currentToken = reader.pendingSlideHighlightID
+    reader.view.renderer.commitNativeChainedTurn = async () => ({
+        ok: true, committed: false, moved: false, reason: 'sectionChanged', sectionIndex: 1, pageIndex: 1,
+    })
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: true,
+    })
+    assert.equal(result.liveNavHidden, true)
+    assert.equal(result.highlightTransition, undefined)
+    assert.equal(reader.pendingSlideHighlightID, currentToken)
+    assert.deepEqual(stagedEvents, [[false, true]])
+    assert.deepEqual(navCalls, [])
+    assert.deepEqual(refreshCalls, [])
+})
+
+test('preserving hidden navigation on a backward turn keeps highlight paint consistent with the HUD', async t => {
+    const { reader, doc, context, stagedEvents } = loadSamePageChainedCommit()
+    const flag = '__manabiPreserveHiddenNavigationThroughNextDisplay'
+    const previous = Object.getOwnPropertyDescriptor(globalThis, flag)
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, flag, previous)
+        else delete globalThis[flag]
+    })
+    globalThis[flag] = true
+    reader.navHUD = Object.assign(Object.create(NavigationHUD.prototype), { hideNavigationDueToScroll: true })
+    doc.body.__manabiNavigationHiddenDueToScroll = true
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: true,
+    })
+    assert.equal(result.liveNavHidden, true)
+    assert.equal(doc.body.__manabiNavigationHiddenDueToScroll, true)
+    assert.deepEqual(stagedEvents, [])
+    assert.equal(result.highlightTransition, undefined)
+})
+
+test('a new chapter and reveal during the paint wait supersede the old same-page reply', async () => {
+    const { reader, doc, context } = loadSamePageChainedCommit()
+    const nextDoc = { body: {}, defaultView: doc.defaultView }
+    let replacement
+    context.requestAnimationFrame = callback => {
+        if (!replacement) {
+            reader.advanceRelocation()
+            reader.view.renderer.settledSlideMetricsSnapshot = { index: 2, page: 1, pages: 8 }
+            context.getPrimaryRendererContent = () => ({ doc: nextDoc })
+            reader.stageNativeSlideHighlights(nextDoc, false, true)
+            replacement = reader.pendingSlideHighlightID
+        }
+        callback()
+    }
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: true,
+    })
+    assert.ok(replacement)
+    assert.equal(result.committed, false)
+    assert.equal(result.sectionIndex, undefined)
+    assert.equal(result.highlightTransition, undefined)
+    assert.equal(reader.pendingSlideHighlightID, replacement)
+})
+
+test('a relocation without a replacement stage retires only the obsolete reveal', async () => {
+    const { reader, context, refreshCalls } = loadSamePageChainedCommit()
+    context.requestAnimationFrame = callback => {
+        reader.advanceRelocation()
+        callback()
+    }
+    const result = await context.window.manabiCommitNativeChainedTurn({
+        sectionIndex: 0, targetPage: 1, direction: -1, seq: -2, sourceNavHidden: true,
+    })
+    assert.equal(result.committed, false)
+    assert.equal(result.highlightTransition, undefined)
+    assert.equal(reader.pendingSlideHighlightID, undefined)
+    assert.equal(refreshCalls.at(-1).options.cancelTransitionStage, true)
+    assert.equal(refreshCalls.at(-1).options.suppressTransition, false)
 })
