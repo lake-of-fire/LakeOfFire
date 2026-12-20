@@ -4600,7 +4600,12 @@ export class Paginator extends HTMLElement {
         }
     }
     #projectSwipe(page, step, pages) {
-        return Math.max(1, Math.min(pages - 2, page + step))
+        // Only the adjacent chapter's entry edge is known. Do not project
+        // into its unmeasured pages or accumulate overshoot on reversal.
+        const base = Math.max(1, Math.min(pages - 2, page))
+        const next = base + step
+        if (next > 0 && next < pages - 1) return next
+        return this.#adjacentIndex(step) == null ? base : next
     }
     async #turnFromContact(step) {
         // A contact triggers once, regardless of how often WebKit reports
@@ -6977,8 +6982,11 @@ export class Paginator extends HTMLElement {
             let requestedPage = chained ? swipe.target
                 : Number.isFinite(beforeMetrics?.page) ? beforeMetrics.page + dir : null
             if (swipe && beforeMetrics) {
-                if (swipe.unmeasuredSteps.length && requestedPage > 0 && requestedPage < beforeMetrics.pages - 1) {
+                if (swipe.unmeasuredSteps.length && !this.scrolled) {
                     for (const step of swipe.unmeasuredSteps) {
+                        // Keep a real terminal-edge request (including the
+                        // book endcap) until a contact changes its direction.
+                        if ((requestedPage <= 0 && step < 0) || (requestedPage >= beforeMetrics.pages - 1 && step > 0)) continue
                         requestedPage = this.#projectSwipe(requestedPage, step, beforeMetrics.pages)
                     }
                     if (requestedPage === beforeMetrics.page) return false
@@ -7011,7 +7019,14 @@ export class Paginator extends HTMLElement {
             const scrollDecision = await this.#waitForNavigationBoundary(
                 null,
                 async () => {
-                    if (swipe && this.#pendingPageTurnQueueAllowed && Math.abs(requestedPage - beforeMetrics.page) > 1) {
+                    if (swipe && !this.scrolled && Math.abs(requestedPage - beforeMetrics.page) > 1) {
+                        // Take the ordinary section handoff once, without
+                        // scrolling to a sentinel or publishing a false stop.
+                        if (expectedCrossSection) {
+                            return Number.isInteger(beforeAdjacentIndex)
+                                ? { shouldGoToAdjacentSection: true }
+                                : { authoritativeNoMove: true }
+                        }
                         await this.#scrollToPage(requestedPage, 'page', false, beforeMetrics, requireCurrent)
                         return { attemptedMovement: true }
                     }

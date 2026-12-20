@@ -586,7 +586,7 @@ for (const [scenario, directions, expected, commits] of [
     })
 }
 
-test('touch bursts stay within the measured chapter even when the next one is available', async () => {
+test('reversing an uncommitted chapter crossing discards overshoot at the measured edge', async () => {
     await withSwipePages(async (paginator, doc, initial) => {
         paginator.addEventListener('relocate', () => {
             for (let i = 0; i < initial.pages; i++) swipePage(doc)
@@ -688,10 +688,100 @@ test('a lookup-owned physical turn cannot acquire a queued touch continuation', 
     })
 })
 
-test('a fresh swipe at the confirmed edge can enter the adjacent chapter once', async () => {
+for (const timing of ['before measurement', 'during relocation']) {
+    test('a rapid burst can enter the next chapter once ' + timing, async () => {
+        await withSwipePages(async (paginator, doc, initial) => {
+            const moves = []
+            const finish = () => {
+                for (let i = 0; i < initial.pages; i++) swipePage(doc)
+            }
+            paginator.addEventListener('relocate', ({ detail }) => {
+                moves.push(detail.index)
+                if (timing === 'during relocation' && moves.length === 1) finish()
+            })
+            swipePage(doc)
+            if (timing === 'before measurement') finish()
+            await waitForTurn(paginator)
+            const final = await paginator.pageMetrics()
+            assert.equal(final.index, 1)
+            assert.equal(final.page, 1)
+            assert.deepEqual(moves, timing === 'before measurement' ? [1] : [0, 1])
+        })
+    })
+}
+
+test('a burst ending exactly one contact beyond the edge crosses in RTL reading order', async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        paginator.bookDir = 'rtl'
+        for (let i = 1; i < initial.pages - 1; i++) swipePage(doc, false)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).index, 1)
+    })
+})
+
+test('a projected crossing loses admission when the chapter layout changes', async () => {
     await withSwipePages(async (paginator, doc, initial) => {
         paginator.addEventListener('relocate', () => {
             for (let i = 0; i < initial.pages; i++) swipePage(doc)
+            const measure = paginator.pageMetrics.bind(paginator)
+            paginator.pageMetrics = async () => ({ ...await measure(), size: initial.size + 30 })
+        }, { once: true })
+        swipePage(doc)
+        await waitForTurn(paginator)
+        const settled = await paginator.pageMetrics()
+        assert.equal(settled.index, 0)
+        assert.equal(settled.page, 2)
+    })
+})
+
+test('a burst cannot enter a synthetic endcap from an uncommitted page', async () => {
+    const doc = makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
+    await withProgressPaginator({ doc }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const initial = await paginator.pageMetrics()
+        let entered = 0
+        paginator.bookEndcap = { visible: false, enter() { entered++; return true } }
+        for (let i = 0; i < initial.pages; i++) swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, initial.pages - 2)
+        assert.equal(entered, 0)
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal(entered, 1)
+    })
+})
+
+test('a backwards burst stops on the last readable page of the preceding chapter', async () => {
+    const longPage = () => makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
+    const doc = longPage()
+    await withProgressPaginator({ doc, nextDoc: longPage() }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+        swipePage(doc, false)
+        swipePage(doc, false)
+        swipePage(doc, false)
+        await waitForTurn(paginator)
+        const final = await paginator.pageMetrics()
+        assert.equal(final.index, 0)
+        assert.equal(final.page, final.pages - 2)
+    })
+})
+
+test('a blocked first swipe does not consume a distinct reversal before measurement', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        swipePage(doc, false)
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+    })
+})
+
+test('a fresh swipe at the confirmed edge can enter the adjacent chapter once', async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        paginator.addEventListener('relocate', () => {
+            for (let i = 2; i < initial.pages - 2; i++) swipePage(doc)
         }, { once: true })
         swipePage(doc)
         await waitForTurn(paginator)
