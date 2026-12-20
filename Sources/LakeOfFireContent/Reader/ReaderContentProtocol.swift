@@ -201,8 +201,13 @@ public extension ReaderContentProtocol {
         voiceAudioURL != nil || !voiceAudioURLs.isEmpty || (audioSubtitlesURL != nil && audioSubtitlesRole != .media)
     }
 
+    /// Headphone badges describe recordings the player can try. Keep subtitle
+    /// and unsupported recording metadata available through hasContentAudio.
     var hasAudio: Bool {
-        hasContentAudio
+        if let voiceAudioURL, ReaderRecordedAudioFormat.isPlaybackCandidate(voiceAudioURL) {
+            return true
+        }
+        return voiceAudioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
     }
 
     var hasPrimaryMedia: Bool {

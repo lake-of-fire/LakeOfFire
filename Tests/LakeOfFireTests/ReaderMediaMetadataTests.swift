@@ -327,6 +327,7 @@ final class ReaderMediaMetadataTests: XCTestCase {
         subtitleOnlyEntry.audioSubtitlesURL = URL(string: "https://example.com/subtitles.vtt")!
         subtitleOnlyEntry.audioSubtitlesRoleRawValue = AudioSubtitlesRole.content.rawValue
         XCTAssertTrue(subtitleOnlyEntry.hasContentAudio)
+        XCTAssertFalse(subtitleOnlyEntry.hasAudio)
         XCTAssertEqual(
             subtitleOnlyEntry.contentSubtitleURL,
             URL(string: "https://example.com/subtitles.vtt")!
@@ -337,6 +338,23 @@ final class ReaderMediaMetadataTests: XCTestCase {
         mediaSubtitleEntry.audioSubtitlesRoleRawValue = AudioSubtitlesRole.media.rawValue
         XCTAssertFalse(mediaSubtitleEntry.hasContentAudio)
         XCTAssertNil(mediaSubtitleEntry.contentSubtitleURL)
+    }
+
+    func testAudioBadgeRequiresAPlaybackCandidateAndPreservesAuthoredMetadata() {
+        let entry = FeedEntry()
+        let first = URL(string: "https://example.com/audio.OGG?download=1")!
+        let second = URL(string: "https://example.com/audio.oga")!
+        entry.voiceAudioURL = first
+        entry.voiceAudioURLs.append(second)
+        entry.audioSubtitlesURL = URL(string: "https://example.com/subtitles.vtt")
+        XCTAssertTrue(entry.hasContentAudio)
+        XCTAssertFalse(entry.hasAudio)
+        XCTAssertEqual(entry.resolvedVoiceAudioURLs, [first, second])
+
+        let stream = URL(string: "https://example.com/stream")!
+        entry.voiceAudioURLs.append(stream)
+        XCTAssertTrue(entry.hasAudio)
+        XCTAssertEqual(entry.playableVoiceAudioURLs, [stream])
     }
 
     func testCopyReaderMediaStatePromotesFirstListAudioURLAndCopiesSubtitles() {
