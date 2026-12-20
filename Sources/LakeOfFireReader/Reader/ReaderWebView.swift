@@ -779,28 +779,20 @@ fileprivate struct ReaderWebViewInternal: View {
                 (readerFileURLSchemeHandler, "reader-file"),
                 (ebookURLSchemeHandler, "ebook"),
             ] + schemeHandlers,
+            onMainFrameDocument: nativeViewProvider?.navigationEvent,
             onNavigationCommitted: { state in
-                nativeViewProvider?.navigationEvent(
-                    .committed(state.pageURL, httpStatus: state.mainFrameHTTPStatusCode), resolvedWebsiteDataStore
-                )
                 callbackRelay.handler?.onNavigationCommitted(state: state)
             },
             onNavigationFinished: { state in
                 callbackRelay.handler?.onNavigationFinished(state: state)
             },
             onNavigationFailedWithDisposition: { state, disposition in
-                nativeViewProvider?.navigationEvent(
-                    .failed(preservingDocument: disposition == .preservedCommittedDocument), resolvedWebsiteDataStore
-                )
                 callbackRelay.handler?.onNavigationFailed(
                     state: state,
                     disposition: disposition
                 )
             },
             onDocumentContextInvalidated: { state, reason in
-                if reason != .navigationCommitted {
-                    nativeViewProvider?.navigationEvent(.invalidated, resolvedWebsiteDataStore)
-                }
                 callbackRelay.handler?.onDocumentContextInvalidated(
                     state: state,
                     reason: reason

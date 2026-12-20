@@ -281,6 +281,9 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             try await waitForCommit("/next")
             XCTAssertEqual(session.committed.map(\.path),
                            ["/first", "/book.pdf", "/next", "/book.pdf", "/first", "/book.pdf", "/next"])
+            XCTAssertEqual(session.pdfDocumentIDs.count, 3)
+            webView.load(URLRequest(url: base.appendingPathComponent("login.pdf")))
+            try await waitForCommit("/login.pdf")
         }
     }
 
@@ -2903,6 +2906,7 @@ private final class ReaderMountedSession: ObservableObject {
     var callbackStores: [WKWebsiteDataStore] = []
     let history = ReaderHistoryScheme()
     var committed: [URL] = []
+    var pdfDocumentIDs = Set<UUID>()
     let content = ReaderContent()
     let reader = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
     let mode = ReaderModeViewModel()
@@ -2919,8 +2923,15 @@ private struct ReaderMountedSessionView: View {
             .readerNativeViewProvider(ReaderNativeViewProvider(
                 canHandle: { _ in false }, makeView: { _ in nil },
                 navigationEvent: { event, store in
-                    if case let .committed(url, _) = event, url.scheme == "readerhistory" {
+                    if case let .committed(id, url, request, _, mime, _) = event, url.scheme == "readerhistory" {
                         XCTAssertTrue(store === session.store)
+                        if url.path == "/book.pdf" {
+                            XCTAssertEqual(request?.url, url)
+                            XCTAssertEqual(mime, "application/pdf")
+                            session.pdfDocumentIDs.insert(id)
+                        } else if url.path == "/login.pdf" {
+                            XCTAssertEqual(mime, "text/html")
+                        }
                         session.committed.append(url)
                     }
                 }

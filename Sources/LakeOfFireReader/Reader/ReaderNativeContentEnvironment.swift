@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftUIWebView
 @preconcurrency import WebKit
 
 public typealias ReaderNavigationActionHandler = @Sendable (WKNavigationAction) async -> WKNavigationActionPolicy?
@@ -42,23 +43,17 @@ public struct ReaderNativeViewContext {
     }
 }
 
-/// The main document owns the native overlay. A failed provisional load
-/// can leave the previous document (and its overlay) mounted.
-public enum ReaderNativeNavigationEvent: Sendable {
-    case committed(URL, httpStatus: Int?)
-    case failed(preservingDocument: Bool)
-    case invalidated
-}
+public typealias ReaderNativeNavigationEvent = WebViewMainFrameEvent
 
 public struct ReaderNativeViewProvider: @unchecked Sendable {
-    let navigationEvent: @MainActor @Sendable (ReaderNativeNavigationEvent, WKWebsiteDataStore) -> Void
+    let navigationEvent: WebViewMainFrameHandler?
     private let canHandleURL: @MainActor @Sendable (URL) -> Bool
     private let makeView: @MainActor @Sendable (ReaderNativeViewContext) -> AnyView?
 
     public init(
         canHandle: @escaping @MainActor @Sendable (URL) -> Bool,
         makeView: @escaping @MainActor @Sendable (ReaderNativeViewContext) -> AnyView?,
-        navigationEvent: @escaping @MainActor @Sendable (ReaderNativeNavigationEvent, WKWebsiteDataStore) -> Void = { _, _ in }
+        navigationEvent: WebViewMainFrameHandler? = nil
     ) {
         self.navigationEvent = navigationEvent
         self.canHandleURL = canHandle
