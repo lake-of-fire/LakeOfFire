@@ -315,12 +315,42 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             later.url = try XCTUnwrap(URL(string: "https://example.com/news/0"))
             later.updateCompoundKey()
             let laterKey = later.compoundKey
+            later.title = "Old title"
+            later.author = "Old author"
+            later.imageUrl = URL(string: "https://example.com/old.jpg")
+            let bookmark = Bookmark()
+            let history = HistoryRecord()
+            for mirror in [bookmark, history] {
+                mirror.url = later.url
+                mirror.updateCompoundKey()
+                mirror.title = later.title
+                mirror.author = later.author
+                mirror.imageUrl = later.imageUrl
+            }
+            let edited = FeedEntry()
+            edited.feedID = feed.id
+            edited.url = try XCTUnwrap(URL(string: "https://example.com/news/4"))
+            edited.updateCompoundKey()
+            edited.title = "Old title"
+            let custom = Bookmark()
+            custom.url = edited.url
+            custom.updateCompoundKey()
+            custom.title = "Personal title"
             try realm.write {
+                realm.add(edited)
+                realm.add(custom)
+                realm.add(bookmark)
+                realm.add(history)
                 feed.lastFetchedRSSURL = feed.rssUrl
                 feed.lastFetchedETag = "old"
                 realm.add(later)
             }
-            let items = (0..<130).map { "<item><title>Article \($0)</title><link>\($0)</link></item>" }.joined()
+            let items = (0..<130).map { index in
+                let extra = index == 0
+                    ? "<author>New author</author><enclosure type='image/jpeg' url='https://example.com/new.jpg' length='20'/>"
+                    : ""
+                return "<item><title>Article \(index)</title><link>\(index)</link>\(extra)</item>"
+            }.joined()
             let duplicate = "<item><title>Superseded</title><link>0</link></item>"
             let rss = "<rss version='2.0'><channel><title>Feed</title>\(items)\(duplicate)</channel></rss>"
             RefreshIntegrityURLProtocol.response = (Data(rss.utf8), ["ETag": "new", "Content-Type": "application/rss+xml"])
@@ -340,6 +370,9 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             XCTAssertNil(feed.lastFetchedETag)
             XCTAssertNil(feed.lastFetchedRSSURL)
             XCTAssertEqual(realm.objects(FeedEntry.self).count, 129)
+            XCTAssertEqual(bookmark.title, "Old title")
+            XCTAssertEqual(history.title, "Old title")
+            try realm.write { history.author = "Personal author" }
 
             // Delete a pending member between commits. A new snapshot for
             // the second chunk would incorrectly bring this entry back.
@@ -361,7 +394,55 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             XCTAssertTrue(cached.isDeleted)
             XCTAssertFalse(realm.objects(FeedEntry.self).contains { $0.url.lastPathComponent == "1" })
             XCTAssertEqual(realm.object(ofType: FeedEntry.self, forPrimaryKey: laterKey)?.title, "Article 0")
+            XCTAssertEqual(bookmark.title, "Article 0")
+            XCTAssertEqual(history.title, "Article 0")
+            XCTAssertEqual(bookmark.author, "New author")
+            XCTAssertEqual(history.author, "Personal author")
+            XCTAssertEqual(bookmark.imageUrl?.absoluteString, "https://example.com/new.jpg")
+            XCTAssertEqual(history.imageUrl, bookmark.imageUrl)
+            XCTAssertEqual(custom.title, "Personal title")
+            XCTAssertEqual(edited.title, "Article 4")
             XCTAssertEqual(feed.lastFetchedETag, "new")
+        }
+    }
+
+    @MainActor
+    func testAtomRefreshAdvancesFeedAndSeparateMirrorStoreTogether() async throws {
+        try await withFeed { config, realm, feed, entry in
+            let mirrorConfig = configuration()
+            ReaderContentLoader.bookmarkRealmConfiguration = mirrorConfig
+            ReaderContentLoader.historyRealmConfiguration = mirrorConfig
+            let mirrors = try await Realm(configuration: mirrorConfig, actor: MainActor.shared)
+            let bookmark = Bookmark()
+            let history = HistoryRecord()
+            try realm.write { entry.title = "Earlier" }
+            try mirrors.write {
+                for mirror in [bookmark, history] {
+                    mirror.url = entry.url
+                    mirror.updateCompoundKey()
+                    mirror.title = entry.title
+                }
+                history.author = "My attribution"
+                mirrors.add(bookmark)
+                mirrors.add(history)
+            }
+            for revision in ["Next", "Final"] {
+                let atom = """
+                <feed xmlns="http://www.w3.org/2005/Atom"><title>News</title>
+                <entry><id>urn:news:older</id><title>\(revision)</title>
+                <link href="https://example.com/older"/><author><name>By \(revision)</name></author>
+                </entry></feed>
+                """
+                RefreshIntegrityURLProtocol.response = (Data(atom.utf8), ["Content-Type": "application/atom+xml"])
+                try await feed.freeze().fetch(realmConfiguration: config)
+                await realm.asyncRefresh()
+                await mirrors.asyncRefresh()
+                XCTAssertEqual(entry.title, revision)
+                XCTAssertEqual(bookmark.title, revision)
+                XCTAssertEqual(history.title, revision)
+                XCTAssertEqual(bookmark.author, "By \(revision)")
+                XCTAssertEqual(history.author, "My attribution")
+            }
         }
     }
 

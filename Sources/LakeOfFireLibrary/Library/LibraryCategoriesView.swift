@@ -305,8 +305,18 @@ struct LibraryCategoriesView: View {
     @State private var exportViewRegistrationID = UUID()
     
 #if os(macOS)
-    @State private var savePanel: NSSavePanel?
     @State private var window: NSWindow?
+
+    // WindowAccessor may not have delivered a window yet when export is ready.
+    @MainActor
+    static func presentExport(window: NSWindow?, key: NSWindow?, main: NSWindow?,
+                              sheet: (NSWindow) -> Void, standalone: () -> Void) {
+        if let parent = window ?? key ?? main {
+            sheet(parent)
+        } else {
+            standalone()
+        }
+    }
 #endif
     
     private var isUserLibraryEmpty: Bool {
@@ -355,33 +365,29 @@ struct LibraryCategoriesView: View {
         }
 #if os(macOS)
         Button {
-            guard let exportedXML = libraryManagerViewModel.exportedOPML?.xml else { return }
-            savePanel = savePanel ?? NSSavePanel()
-            guard let savePanel = savePanel else { return }
-            savePanel.allowedContentTypes = [UTType(exportedAs: "public.opml")]
-            savePanel.allowsOtherFileTypes = false
-            savePanel.prompt = "Export OPML"
-            savePanel.title = "Export OPML"
-            savePanel.nameFieldLabel = "Export to:"
-            savePanel.message = "Choose a location for the exported OPML file."
-            savePanel.isExtensionHidden = false
-            savePanel.nameFieldStringValue = "ManabiReaderUserLibrary.opml"
-            guard let window = window else { return }
-            savePanel.beginSheetModal(for: window) { result in
-                if result == NSApplication.ModalResponse.OK, let url = savePanel.url {
-                    Task { @MainActor in
-                        //                                    let filename = url.lastPathComponent
-                        do {
-                            try exportedXML.write(to: url, atomically: true, encoding: String.Encoding.utf8)
-                        }
-                        catch let error as NSError {
-                            NSApplication.shared.presentError(error)
-                        }
-                    }
+            guard let xml = libraryManagerViewModel.exportedOPML?.xml else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [UTType(exportedAs: "public.opml", conformingTo: .xml)]
+            panel.allowsOtherFileTypes = false
+            panel.prompt = "Export OPML"
+            panel.title = "Export OPML"
+            panel.nameFieldLabel = "Export to:"
+            panel.message = "Choose a location for the exported OPML file."
+            panel.isExtensionHidden = false
+            panel.nameFieldStringValue = "ManabiReaderUserLibrary.opml"
+            let complete: @MainActor @Sendable (NSApplication.ModalResponse) -> Void = { result in
+                guard result == .OK, let url = panel.url else { return }
+                do {
+                    try xml.write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    NSApplication.shared.presentError(error)
                 }
             }
+            Self.presentExport(window: window, key: NSApp.keyWindow, main: NSApp.mainWindow,
+                sheet: { panel.beginSheetModal(for: $0, completionHandler: complete) },
+                standalone: { panel.begin(completionHandler: complete) })
         } label: {
-            Label("Export My Library…", systemImage: "square.and.arrow.down")
+            Label("Export My Library…", systemImage: "square.and.arrow.up")
                 .frame(maxWidth: .infinity)
         }
         .background(WindowAccessor(for: $window))

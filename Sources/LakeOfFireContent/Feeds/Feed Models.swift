@@ -1859,7 +1859,8 @@ public extension Feed {
             guard rssItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }
             let isComplete = feedEntries.count == rssItems.count
             let batch = FeedEntryRefreshBatch(entries: feedEntries, feedID: feedID,
-                                              deleteOrphans: deleteOrphans && isComplete, in: realm)
+                                              deleteOrphans: deleteOrphans && isComplete, in: realm,
+                                              deferMirrorMetadata: true)
             await realm.asyncRefresh()
             let payloads = try await batch.persistRSS(
                 in: realm, owner: owner, containsFullContent: containsFullContent
@@ -2034,7 +2035,8 @@ public extension Feed {
             guard atomItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }
             let isComplete = feedEntries.count == atomItems.count
             let batch = FeedEntryRefreshBatch(entries: feedEntries, feedID: feedID,
-                                              deleteOrphans: deleteOrphans && isComplete, in: realm)
+                                              deleteOrphans: deleteOrphans && isComplete, in: realm,
+                                              deferMirrorMetadata: true)
             await realm.asyncRefresh()
             let payloads = try await realm.asyncWritePreservingOwnership {
                 try checkFeedRefreshIsCurrent(in: realm, owner: owner)
@@ -2333,9 +2335,12 @@ struct FeedEntryRefreshBatch {
 
     private let incoming: [Incoming]
     private let orphanCandidates: [String: FeedRefreshRowVersion]
+    private let deferMirrorMetadata: Bool
 
-    init(entries: [FeedEntry], feedID: UUID, deleteOrphans: Bool, in realm: Realm) {
+    init(entries: [FeedEntry], feedID: UUID, deleteOrphans: Bool, in realm: Realm,
+         deferMirrorMetadata: Bool = false) {
         self.feedID = feedID
+        self.deferMirrorMetadata = deferMirrorMetadata
         let parsed = entries.map { entry in
             precondition(entry.realm == nil && entry.feedID == feedID)
             let body = entry.url.canUseHTMLForReaderContentKey ? entry.html : nil
@@ -2506,6 +2511,18 @@ struct FeedEntryRefreshBatch {
             }
         }
         let mirrorMetadata = existing.mapValues { FeedMirrorMetadata(entry: $0) }
+        // Saved and History can be in a separate Realm. Keep the last
+        // comparison values durable until both mirrors have accepted this
+        // transition. If a chunk or mirror write is interrupted, a retry can
+        // still distinguish feed-owned values from a reader's edits.
+        var pendingMetadata = [String: FeedMirrorMetadata]()
+        if deferMirrorMetadata {
+            for entry in resolved {
+                guard let prior = mirrorMetadata[entry.compoundKey], !prior.matches(entry) else { continue }
+                pendingMetadata[entry.compoundKey] = FeedMirrorMetadata(entry: entry)
+                prior.assign(to: entry)
+            }
+        }
         let changes = filterEntriesToPersist(entries: resolved, existingEntriesDict: existing)
         realm.add(changes, update: .modified)
         // A prior attempt may have committed this body but failed to mirror it.
@@ -2515,7 +2532,8 @@ struct FeedEntryRefreshBatch {
             }
             return FeedEntryPayload(
                 entry: stored, containsFullContent: containsFullContent,
-                previous: mirrorMetadata[entry.compoundKey] ?? FeedMirrorMetadata(entry: nil)
+                previous: mirrorMetadata[entry.compoundKey] ?? FeedMirrorMetadata(entry: nil),
+                pendingMetadata: pendingMetadata[entry.compoundKey]
             )
         }
     }
@@ -2605,11 +2623,23 @@ struct FeedMirrorMetadata: Sendable {
         author = entry?.author ?? ""
         imageURL = entry?.imageUrl
     }
+
+    func matches(_ entry: FeedEntry) -> Bool {
+        title.utf8.elementsEqual(entry.title.utf8) && author.utf8.elementsEqual(entry.author.utf8)
+            && imageURL == entry.imageUrl
+    }
+
+    func assign(to entry: FeedEntry) {
+        entry.title = title
+        entry.author = author
+        entry.imageUrl = imageURL
+    }
 }
 
 struct FeedEntryPayload: Sendable {
     let sourceKey: String
-    var previous: FeedMirrorMetadata
+    let previous: FeedMirrorMetadata
+    let pendingMetadata: FeedMirrorMetadata?
     private let sourceRow: UInt64?
     private let sourceModifiedAt: Date
     let url: URL
@@ -2639,19 +2669,23 @@ struct FeedEntryPayload: Sendable {
         }
         return feedRefreshRowKey(entry) == sourceRow && !entry.isDeleted && entry.feedID == feedID
             && entry.modifiedAt == sourceModifiedAt && entry.content == content
+            && (pendingMetadata == nil || previous.matches(entry))
             && entry.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8)
     }
 
-    init(entry: FeedEntry, containsFullContent: Bool, previous: FeedMirrorMetadata = FeedMirrorMetadata(entry: nil)) {
+    init(entry: FeedEntry, containsFullContent: Bool, previous: FeedMirrorMetadata = FeedMirrorMetadata(entry: nil),
+         pendingMetadata: FeedMirrorMetadata? = nil) {
         self.previous = previous
+        self.pendingMetadata = pendingMetadata
         sourceKey = entry.compoundKey
         sourceRow = entry.realm == nil ? nil : feedRefreshRowKey(entry)
         sourceModifiedAt = entry.modifiedAt
         self.containsFullContent = containsFullContent
         url = entry.url
-        title = entry.title
-        author = entry.author
-        imageUrl = entry.imageUrl
+        let metadata = pendingMetadata ?? FeedMirrorMetadata(entry: entry)
+        title = metadata.title
+        author = metadata.author
+        imageUrl = metadata.imageURL
         sourceIconURL = entry.sourceIconURL
         publicationDate = entry.publicationDate
         readerContentKindRawValue = entry.readerContentKindRawValue
@@ -2705,12 +2739,12 @@ func applyPayload(
 ) -> Bool {
     var didChange = false
     let canRefreshTitle = previous.map { content.title.utf8.elementsEqual($0.title.utf8) } ?? true
-    if content.title != payload.title, !payload.title.isEmpty, content.title.isEmpty || canRefreshTitle {
+    if !payload.title.isEmpty, content.title.isEmpty || canRefreshTitle, !content.title.utf8.elementsEqual(payload.title.utf8) {
         content.title = payload.title
         didChange = true
     }
     let canRefreshAuthor = previous.map { content.author.utf8.elementsEqual($0.author.utf8) } ?? true
-    if content.author != payload.author, !payload.author.isEmpty, content.author.isEmpty || canRefreshAuthor {
+    if !payload.author.isEmpty, content.author.isEmpty || canRefreshAuthor, !content.author.utf8.elementsEqual(payload.author.utf8) {
         content.author = payload.author
         didChange = true
     }
@@ -2793,23 +2827,44 @@ fileprivate func syncRelatedReaderContent(
     )
     await sourceRealm.asyncRefresh()
     try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
-    let timestamp = Date()
+    // Write all mirrors sharing a store together. If the source also lives
+    // there, advance its comparison values in that same transaction, last.
+    typealias Mirror = (object: Object & ReaderContentProtocol,
+                        reference: ReaderContentLoader.ContentReference, realm: Realm)
+    var targets = [Mirror]()
+    var stores = [Realm]()
     for case let object as (Object & ReaderContentProtocol) in mirrors {
-        guard let reference = owner.discoveryStorage.reference(for: object),
-              let realm = object.realm else { continue }
+        guard !object.isInvalidated, let realm = object.realm,
+              let reference = owner.discoveryStorage.reference(for: object) else { continue }
+        targets.append((object, reference, realm))
+        if realm != sourceRealm && !stores.contains(realm) { stores.append(realm) }
+    }
+    if payload.pendingMetadata != nil || targets.contains(where: { $0.realm == sourceRealm }) {
+        stores.append(sourceRealm)
+    }
+    for realm in stores {
         try await realm.asyncWritePreservingOwnership {
-            // The mirror may live in a different Realm, and acquiring its write
-            // can suspend after the source refresh above.
             if sourceRealm != realm { sourceRealm.refresh() }
             try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
-            try reference.validateStorage()
             guard payload.isCurrent(in: sourceRealm, feedID: owner.feedID) else { throw CancellationError() }
-            guard !object.isInvalidated, !object.isDeleted,
-                  object.url.absoluteString.utf8.elementsEqual(payload.url.absoluteString.utf8),
-                  !payload.url.canUseHTMLForReaderContentKey || object.content == payload.content else { return }
-            if applyPayload(payload, to: object, previous: payload.previous) {
-                try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            let timestamp = Date()
+            for target in targets where target.realm == realm {
+                try target.reference.validateStorage()
+                let object = target.object
+                guard !object.isInvalidated, !object.isDeleted,
+                      object.url.absoluteString.utf8.elementsEqual(payload.url.absoluteString.utf8),
+                      !payload.url.canUseHTMLForReaderContentKey || object.content == payload.content else { continue }
+                if applyPayload(payload, to: object, previous: payload.previous) {
+                    try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+                }
             }
+            if realm == sourceRealm, let metadata = payload.pendingMetadata {
+                guard let entry = realm.object(ofType: FeedEntry.self, forPrimaryKey: payload.sourceKey)
+                else { throw CancellationError() }
+                metadata.assign(to: entry)
+                try entry.refreshChangeMetadataThrowing(explicitlyModified: false, at: timestamp)
+            }
+            try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
         }
     }
 }

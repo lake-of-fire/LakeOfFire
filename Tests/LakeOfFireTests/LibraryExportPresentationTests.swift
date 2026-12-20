@@ -16,6 +16,21 @@ import XCTest
 @MainActor
 final class LibraryExportPresentationTests: XCTestCase {
 #if os(macOS)
+    func testExportBeforeWindowCaptureStillPresentsExactlyOnce() {
+        let fallback = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        fallback.isReleasedWhenClosed = false
+        defer { fallback.close() }
+        var sheets = [NSWindow]()
+        var standalone = 0
+        let cases: [(NSWindow?, NSWindow?)] = [(fallback, nil), (nil, fallback), (nil, nil)]
+        for (key, main) in cases {
+            LibraryCategoriesView.presentExport(window: nil, key: key, main: main,
+                sheet: { sheets.append($0) }, standalone: { standalone += 1 })
+        }
+        XCTAssertEqual(sheets, [fallback, fallback])
+        XCTAssertEqual(standalone, 1)
+    }
+
     func testFailedFileWriteExposesRetryAndOnlySharesPreparedOPML() async throws {
         let previous = LibraryDataManager.realmConfiguration
         let configuration = makeLibraryRealmConfiguration()
