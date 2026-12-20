@@ -6187,6 +6187,9 @@ async function runNativeSlideCommitWithTelemetry(
             result.trackingSignature = reader.getNativeSlideTrackingSignature();
         }
         const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if (typeof reader?.getNativeSlideHasHorizontalNestedScrollers === 'function') {
+            result.hasHorizontalNestedScrollers = reader.getNativeSlideHasHorizontalNestedScrollers(primaryDoc);
+        }
         if (result.moved && reader?.pendingSlideHighlightID != null) {
             result.highlightTransition = reader.pendingSlideHighlightID;
         }
@@ -10392,12 +10395,68 @@ class Reader {
     getNativeSlideTrackingSignature() {
         return this.#nativeSlideTrackingSignature();
     }
+    getNativeSlideHasHorizontalNestedScrollers(doc = null) {
+        const targetDoc = doc ?? getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        return this.#documentHasHorizontalNestedScrollers(targetDoc);
+    }
     notifyNativeSlideStateReady(reason = 'manual') {
         this.#postNativeSlideStateReady(reason);
     }
     resetNativeSlideStateDedupe() {
         this.#lastPostedNativeSlideStateKey = null;
         this.#lastPostedNativeSlideTrackingState = null;
+    }
+    #documentHasHorizontalNestedScrollers(doc) {
+        if (!doc) return true;
+        if (typeof doc.__manabiHasHorizontalNestedScrollers === 'boolean') {
+            return doc.__manabiHasHorizontalNestedScrollers;
+        }
+        if (typeof doc.body?.querySelector !== 'function' || !doc.styleSheets) {
+            return true;
+        }
+        let found = false;
+        try {
+            if (doc.body.querySelector('[style*="overflow" i], [style*="overscroll" i]')) {
+                found = true;
+            }
+            if (!found) {
+                const isRootOnlySelector = (selector) => typeof selector === 'string'
+                    && /^(html|body|:root)(\s*,\s*(html|body|:root))*$/i.test(selector.trim());
+                const visitedSheets = new Set();
+                const checkSheet = (sheet) => {
+                    if (!sheet || visitedSheets.has(sheet)) return false;
+                    visitedSheets.add(sheet);
+                    return checkRules(sheet.cssRules);
+                };
+                const checkRules = (rules) => {
+                    if (!rules) return false;
+                    for (let index = 0; index < rules.length; index += 1) {
+                        const rule = rules[index];
+                        if (rule?.style && !isRootOnlySelector(rule.selectorText)) {
+                            const overflowX = rule.style.overflowX || rule.style.overflow
+                                || rule.style.overflowInline || rule.style.overflowBlock || '';
+                            if (/\b(auto|scroll|overlay)\b/i.test(overflowX)) return true;
+                            const overscrollX = rule.style.overscrollBehaviorX || rule.style.overscrollBehavior
+                                || rule.style.overscrollBehaviorInline || rule.style.overscrollBehaviorBlock || '';
+                            if (/\b(contain|none)\b/i.test(overscrollX)) return true;
+                        }
+                        if (rule?.styleSheet && checkSheet(rule.styleSheet)) return true;
+                        if (rule?.cssRules && checkRules(rule.cssRules)) return true;
+                    }
+                    return false;
+                };
+                for (let index = 0; index < doc.styleSheets.length; index += 1) {
+                    if (checkSheet(doc.styleSheets[index])) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        } catch (_error) {
+            found = true;
+        }
+        doc.__manabiHasHorizontalNestedScrollers = found;
+        return found;
     }
     #postNativeSlideStateReady(reason = 'unknown') {
         const bridge = typeof getNativeSlideControllerBridge === 'function'
@@ -10452,6 +10511,7 @@ class Reader {
         const currentPageIsRead = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
         const pageUndoSequence = this.#livePageUndoOffer()?.stateSnapshotSequence ?? 0;
         const currentPageCanUnmark = currentPageIsRead && this.#hasCurrentPageUndoAppearance();
+        const hasHorizontalNestedScrollers = this.#documentHasHorizontalNestedScrollers(primaryDoc);
         const forcePost = reason === 'didDisplay'
             || reason === 'navHiddenTransitionSettled'
             || reason === 'pageTurnStyleSlide'
@@ -10472,6 +10532,7 @@ class Reader {
             currentPageIsRead ? '1' : '0',
             currentPageCanUnmark ? '1' : '0',
             pageUndoSequence,
+            hasHorizontalNestedScrollers ? '1' : '0',
         ].join('\u001f');
         if (!forcePost && this.#lastPostedNativeSlideStateKey === stateKey) {
             return;
@@ -10505,6 +10566,7 @@ class Reader {
                 currentPageIsRead,
                 currentPageCanUnmark,
                 pageUndoSequence,
+                hasHorizontalNestedScrollers,
             });
         } catch (_error) {}
     }
@@ -10595,6 +10657,7 @@ class Reader {
             liveNavHidden: this.#liveNavigationHiddenState(),
             presentationSignature: this.#nativeSlidePresentationSignature(),
             trackingSignature: this.#nativeSlideTrackingSignature(),
+            hasHorizontalNestedScrollers: this.#documentHasHorizontalNestedScrollers(doc),
             themeBackground: this.#nativeSlideThemeBackground(),
             reading: metrics.reading ?? renderer.pageTurnDirection,
             hasPrevSection: metrics.hasPrevSection === true,
