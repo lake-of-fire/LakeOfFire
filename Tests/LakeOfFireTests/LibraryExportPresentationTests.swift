@@ -79,7 +79,7 @@ final class LibraryExportPresentationTests: XCTestCase {
         }
         XCTAssertNil(accessibilityElement(in: exportWindow.contentView, identifier: "library-opml-share"))
         let retry = try XCTUnwrap(accessibilityElement(in: exportWindow.contentView, identifier: "library-opml-retry"))
-        XCTAssertTrue(retry.accessibilityPerformPress())
+        XCTAssertTrue(retry.accessibilityPerformPress?() == true)
 
         let preparedResult = await waitForExport(manager, containing: "Retry export entry")
         let preparedURL = try XCTUnwrap(preparedResult)
@@ -1106,22 +1106,25 @@ final class LibraryExportPresentationTests: XCTestCase {
     }
 
 #if os(macOS)
-    private func accessibilityElement(in root: NSView?, identifier: String) -> NSAccessibilityProtocol? {
+    private func accessibilityElement(in root: NSView?, identifier: String) -> AnyObject? {
         guard let root else { return nil }
         root.layoutSubtreeIfNeeded()
         // SwiftUI can elide the hosting view, and List can vend separate
         // row hosts. Search both trees, without revisiting shared ancestors.
         var visited = Set<ObjectIdentifier>()
-        var pending: [NSAccessibilityProtocol] = [root]
+        // SwiftUI exposes some accessibility objects through the AppKit
+        // selectors without declaring NSAccessibilityProtocol conformance.
+        var pending: [NSObject] = [root]
         if let window = root.window { pending.append(window) }
-        while let element = pending.popLast() {
-            guard visited.insert(ObjectIdentifier(element as AnyObject)).inserted else { continue }
-            if element.accessibilityIdentifier() == identifier { return element }
-            if let view = element as? NSView {
-                pending.append(contentsOf: view.subviews.map { $0 as NSAccessibilityProtocol })
+        while let object = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { continue }
+            let element: AnyObject = object
+            if element.accessibilityIdentifier?() == identifier { return element }
+            if let view = object as? NSView {
+                pending.append(contentsOf: view.subviews)
             }
-            pending.append(contentsOf: (element.accessibilityChildren() ?? []).compactMap {
-                $0 as? NSAccessibilityProtocol
+            pending.append(contentsOf: (element.accessibilityChildren?() ?? []).compactMap {
+                $0 as? NSObject
             })
         }
         return nil
