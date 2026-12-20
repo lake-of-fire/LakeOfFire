@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import LakeOfFireCore
+import LakeOfFireContent
 
 public enum ReaderPlaybackSource: String, Sendable {
     case recordedAudio
@@ -102,8 +103,8 @@ public struct ReaderAudioAvailabilitySnapshot: Equatable, Sendable {
         currentRecordedMediaURL: URL? = nil
     ) {
         hasRecordedAudio = hasLoadedRecordedMedia
-            || currentRecordedMediaURL != nil
-            || !recordedAudioURLs.isEmpty
+            || currentRecordedMediaURL.map(ReaderRecordedAudioFormat.isPlaybackCandidate) == true
+            || recordedAudioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
         canReadAloud = ReaderReadAloudAvailability.isAvailable(
             contentURL: contentURL,
             pageURL: pageURL,

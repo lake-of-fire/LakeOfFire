@@ -197,12 +197,20 @@ public extension ReaderContentProtocol {
         set { audioSubtitlesRoleRawValue = newValue?.rawValue }
     }
 
-    var hasContentAudio: Bool {
-        voiceAudioURL != nil || !voiceAudioURLs.isEmpty || (audioSubtitlesURL != nil && audioSubtitlesRole != .media)
+    var hasAuthoredVoiceAudio: Bool {
+        voiceAudioURL != nil || !voiceAudioURLs.isEmpty
     }
 
+    var hasContentAudio: Bool {
+        hasAuthoredVoiceAudio || (audioSubtitlesURL != nil && audioSubtitlesRole != .media)
+    }
+
+    /// Headphone badges describe recordings the player can try.
     var hasAudio: Bool {
-        hasContentAudio
+        if let voiceAudioURL, ReaderRecordedAudioFormat.isPlaybackCandidate(voiceAudioURL) {
+            return true
+        }
+        return voiceAudioURLs.contains(where: ReaderRecordedAudioFormat.isPlaybackCandidate)
     }
 
     var hasPrimaryMedia: Bool {
