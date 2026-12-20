@@ -438,7 +438,7 @@ for (const scenario of ['held short drag', 'cancel', 'reverse', 'replacement', '
     })
 }
 
-for (const replacement of ['relocation', 'account', 'pagehide', 'renderer', 'intent', 'edge', 'keyboard']) {
+for (const replacement of ['relocation', 'account', 'pagehide', 'renderer', 'intent', 'late edge', 'late account', 'edge', 'keyboard']) {
     test('page turn keeps the original visible page until movement: ' + replacement, async () => {
         const f = fixture()
         const attempts = [], ready = [], resets = []
@@ -467,13 +467,18 @@ for (const replacement of ['relocation', 'account', 'pagehide', 'renderer', 'int
                 return operation()
             }
         }
-        reader.view.goRight = async () => { f.moves.push('right'); return false }
+        reader.view.goRight = async () => {
+            f.moves.push('right')
+            if (replacement === 'late edge') reader.testNewRelocation()
+            if (replacement === 'late account') reader.bookReadingRuntime.state.accountPresentation = 'b'
+            return false
+        }
         const keyboard = replacement === 'keyboard'
         const result = keyboard ? await reader.testKeydown()
             : await reader.performLookupNavigationPageTurn({ navigationToken: 'origin' })
         const edge = keyboard || replacement === 'edge'
         assert.equal(result.movementDisposition, edge ? 'no-move' : 'not-owned')
-        assert.deepEqual(f.moves, edge ? ['right'] : [])
+        assert.deepEqual(f.moves, edge || replacement.startsWith('late ') ? ['right'] : [])
         assert.deepEqual(attempts, keyboard ? [] : ['origin'])
         assert.deepEqual(ready, replacement === 'edge' ? ['lookup-navigation.terminal-edge'] : [])
         assert.deepEqual(resets, [])

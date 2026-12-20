@@ -8614,7 +8614,10 @@ class Reader {
             }
             if (this.#closed) {
                 result = this.#readerClosedPageTurnResult('after-renderer-attempt');
-            } else if (!ownsTurn()) {
+            } else if (!ownsTurn() || (!ownsSource()
+                && pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.noMove)) {
+                // A late edge receipt cannot declare a successor relocation
+                // ready. A successful turn is itself expected to relocate.
                 result = staleTurn();
             }
             const movementDisposition = pageTurnMovementDisposition(result);
