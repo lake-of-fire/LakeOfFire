@@ -22,6 +22,31 @@ const historyHUD = onJumpRequest => {
     return hud
 }
 
+test('backward page relocation reports preserved hidden navigation to native after a reveal veto', async () => {
+    const hud = historyHUD()
+    delete hud._applyPageTurnNavigationVisibility
+    hud.hideNavigationDueToScroll = true
+    const messages = []
+    const flag = '__manabiPreserveHiddenNavigationThroughNextDisplay'
+    const previousWindow = globalThis.window
+    const previousFlag = globalThis[flag]
+    try {
+        globalThis.window = { webkit: { messageHandlers: {
+            ebookNavigationVisibility: { postMessage: message => messages.push(message) },
+        } } }
+        globalThis[flag] = true
+        await hud.handleRelocate({ sectionIndex: 0, reason: 'page', pageTurnDirection: 'backward' })
+        assert.equal(hud.hideNavigationDueToScroll, true)
+        assert.equal(messages.length, 1)
+        assert.equal(messages[0].hideNavigationDueToScroll, true)
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window
+        else globalThis.window = previousWindow
+        if (previousFlag === undefined) delete globalThis[flag]
+        else globalThis[flag] = previousFlag
+    }
+})
+
 test('unavailable chapter measurements leave history anchored by CFI alone', async () => {
     for (const pageMetrics of [async () => null, async () => { throw new Error('renderer detached') }]) {
         const hud = historyHUD()

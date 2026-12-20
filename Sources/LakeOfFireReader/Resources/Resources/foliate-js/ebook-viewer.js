@@ -6120,9 +6120,11 @@ window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) =>
     if (options?.clearDeferredSwipe === true) {
         renderer.clearDeferredSlideSwipe?.({ suppressActivePointer: false });
     }
-    return runNativeSlideCommitWithTelemetry(reader, renderer, {
+    return runNativeSlideCommitWithPaint(reader, renderer, {
         seq,
-        kind: 'sameSection',
+        sourceNavHidden: committed ? options?.sourceNavHidden : null,
+        kind: options?.kind ?? 'sameSection',
+        direction: typeof options?.direction === 'number' ? options.direction : null,
         committed: Boolean(committed),
         runCommit: () => renderer.completeNativeSlideTurn(seq, committed, options),
     });
@@ -6134,28 +6136,28 @@ window.manabiCommitNativeChainedTurn = async (payload = {}) => {
     if (!renderer || typeof renderer.commitNativeChainedTurn !== 'function') {
         return { ok: false, committed: false, moved: false };
     }
-    const sourceNavHidden = typeof payload?.sourceNavHidden === 'boolean'
-        ? payload.sourceNavHidden
-        : null;
-    const previousSourceNavHidden = reader?.pendingNativeChainedSourceNavHidden ?? null;
-    if (reader) {
-        reader.pendingNativeChainedSourceNavHidden = sourceNavHidden;
-    }
-    try {
-        return await runNativeSlideCommitWithTelemetry(reader, renderer, {
-            seq: payload?.seq ?? null,
-            kind: payload?.kind ?? 'sameSection',
-            direction: typeof payload?.direction === 'number' ? payload.direction : null,
-            sourceNavHidden,
-            committed: true,
-            runCommit: () => renderer.commitNativeChainedTurn(payload),
-        });
-    } finally {
-        if (reader) {
-            reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
-        }
-    }
+    return runNativeSlideCommitWithPaint(reader, renderer, {
+        seq: payload?.seq ?? null,
+        kind: payload?.kind ?? 'sameSection',
+        direction: typeof payload?.direction === 'number' ? payload.direction : null,
+        sourceNavHidden: payload?.sourceNavHidden,
+        committed: true,
+        runCommit: () => renderer.commitNativeChainedTurn(payload),
+    });
 };
+
+async function runNativeSlideCommitWithPaint(reader, renderer, options) {
+    if (options.kind !== 'sameSection' || typeof options.sourceNavHidden !== 'boolean' || !reader) {
+        return runNativeSlideCommitWithTelemetry(reader, renderer, options);
+    }
+    const previousSourceNavHidden = reader.pendingNativeChainedSourceNavHidden ?? null;
+    reader.pendingNativeChainedSourceNavHidden = options.sourceNavHidden;
+    try {
+        return await runNativeSlideCommitWithTelemetry(reader, renderer, options);
+    } finally {
+        reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
+    }
+}
 
 async function runNativeSlideCommitWithTelemetry(
     reader,
@@ -11379,13 +11381,8 @@ class Reader {
         if (this.#closed) return 'superseded';
         const sameDocument = renderer === this.view?.renderer && doc === getPrimaryRendererContent(renderer)?.doc;
         const liveHidden = this.#liveNavigationHiddenState();
-        if (sameDocument
-            && typeof previousTransitionSuppressed === 'boolean'
-            && this.#pendingSlideHighlights?.doc !== doc) {
-            doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
-                source: 'native-slide-same-page.restore-flag',
-                suppressTransition: previousTransitionSuppressed,
-            });
+        if (sameDocument && !staged) {
+            this.#restoreNativeSlideTransitionSuppression(doc, previousTransitionSuppressed, 'native-slide-same-page.restore-flag');
         }
         if (pending !== this.#pendingSlideHighlights) return 'superseded';
         if (!sameDocument || sequence !== this.#relocateSequence || toHidden !== liveHidden) {
@@ -11393,6 +11390,24 @@ class Reader {
             return 'superseded';
         }
         return staged ? 'staged' : 'unchanged';
+    }
+
+    #restoreNativeSlideTransitionSuppression(doc, previous, source) {
+        const renderer = this.view?.renderer;
+        // Tracking can invalidate its geometry while the same document still
+        // owns the paint flag. Only a new stage or document replaces that owner.
+        if (this.#closed || typeof previous !== 'boolean' || !doc
+            || doc !== getPrimaryRendererContent(renderer)?.doc
+            || this.#pendingSlideHighlights?.doc === doc) return;
+        if (renderer?.snapshotPeekActive === true) {
+            // The peek sampled our temporary suppression. Pass it the original
+            // baseline without changing any pixels while it is being captured.
+            if (!previous) this.#snapshotPeekSavedTransitionSuppressed = false;
+            return;
+        }
+        doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+            this.#liveNavigationHiddenState(), { source, suppressTransition: previous }
+        );
     }
 
     // Native commit can overlap the spring. The incoming page must keep
@@ -15388,21 +15403,13 @@ class Reader {
             }
             handedOffNativeSlidePaintGate = true;
             void this.#waitForAnimationFrames((needsNavPaintTransitionSuppression || didChangeReadMarkerAttr) ? 2 : 1).then(() => {
-                if (
-                    !this.#closed
-                    && relocateVisibleTargetGeneration === this.visiblePageCollectionGeneration
-                    && this.view?.renderer?.snapshotPeekActive !== true
-                    && !staged && typeof previousTransitionSuppressed === 'boolean'
-                ) {
-                    docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(
-                        this.#liveNavigationHiddenState(),
-                        {
-                            source: `native-slide-commit.restore-flag.${reason ?? 'unknown'}`,
-                            suppressTransition: previousTransitionSuppressed,
-                        }
+                if (!staged) {
+                    this.#restoreNativeSlideTransitionSuppression(
+                        doc, previousTransitionSuppressed, `native-slide-commit.restore-flag.${reason ?? 'unknown'}`
                     );
                 }
-                if (this.view?.renderer?.snapshotPeekActive !== true) {
+                if (!this.#closed && this.view?.renderer?.snapshotPeekActive !== true
+                    && doc === getPrimaryRendererContent(this.view?.renderer)?.doc) {
                     document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
                 }
                 if (!this.#closed) {
@@ -15505,25 +15512,16 @@ class Reader {
                 const previousTransitionSuppressed = typeof snapRefresh?.previousTransitionSuppressed === 'boolean'
                     ? snapRefresh.previousTransitionSuppressed
                     : null;
+                const restoreSuppression = () => this.#restoreNativeSlideTransitionSuppression(
+                    relocatedDocument, previousTransitionSuppressed, `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`
+                );
                 if ((snapRefresh?.mutatedCount ?? 0) > 0 && typeof previousTransitionSuppressed === 'boolean') {
                     handedOffNativeSlidePaintGate = true;
-                    void this.#waitForAnimationFrames(2).then(() => {
-                        if (
-                            !this.#closed
-                            && relocateVisibleTargetGeneration === this.visiblePageCollectionGeneration
-                            && this.view?.renderer?.snapshotPeekActive !== true
-                        ) {
-                            docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(
-                                this.#liveNavigationHiddenState(),
-                                {
-                                    source: `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`,
-                                    suppressTransition: previousTransitionSuppressed,
-                                }
-                            );
-                        }
-                    }).finally(() => {
+                    void this.#waitForAnimationFrames(2).then(restoreSuppression).finally(() => {
                         releaseNativeSlidePaintGate?.();
                     });
+                } else {
+                    restoreSuppression();
                 }
             }
         }

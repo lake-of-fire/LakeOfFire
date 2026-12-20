@@ -1093,11 +1093,21 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal(peekBusy.ok, false)
         assert.equal(peekBusy.moved, false)
         assert.equal(peekBusy.reason, 'busy')
+        assert.equal(paginator.preparePageTurnSync(1), null)
+        assert.equal(await paginator.preparePageTurn(1), null)
+        assert.equal(paginator.snapshotPeekActive, true)
         paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false })
 
         // Active slide preview must also cause commitNativeChainedTurn to refuse as busy.
-        globalThis.webkit = { messageHandlers: { ebookSlideController: { postMessage() {} } } }
-        const activeTurn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.1 })
+        let nativeBegin
+        globalThis.webkit = { messageHandlers: { ebookSlideController: {
+            postMessage(message) { if (message.action === 'begin') nativeBegin = message },
+        } } }
+        const activeTurn = paginator.preparePageTurnSync(1, {
+            deferredTouchFlick: true, touchStartEpochMs: 1_800_000_000_000, progress: 0.1,
+        })
+        assert.equal(nativeBegin.deferredTouchFlick, true)
+        assert.equal(nativeBegin.touchStartEpochMs, 1_800_000_000_000)
         assert.ok(activeTurn)
         const previewBusy = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
         assert.equal(previewBusy.ok, false)
@@ -1142,6 +1152,44 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), true)
         paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false, skipScrollRestore: false })
         assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(1, 'sameSection'), false)
+
+        // A stale native reply must leave the newer jump intact. A later
+        // turn, however, must actually move back even with matching metrics.
+        assert.equal(paginator.beginSnapshotPeek(3, { liveSlideJumpSeq: -9 }).ok, true)
+        paginator.endSnapshotPeek({ skipScrollRestore: true })
+        const back = { sectionIndex: 0, targetPage: 2, direction: -1 }
+        const older = await paginator.commitNativeChainedTurn({ ...back, seq: -8 })
+        assert.equal(older.supersededByChainedJump, true)
+        assert.equal(older.pageIndex, 3)
+        const foreign = await paginator.commitNativeChainedTurn({ ...back, seq: -10, sectionIndex: 1 })
+        assert.equal(foreign.reason, 'sectionChanged')
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-8), true)
+        const newer = await paginator.commitNativeChainedTurn({ ...back, seq: -10 })
+        assert.equal(newer.moved, true)
+        assert.equal(container.scrollLeft, page2ScrollLeft)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-8), false)
+
+        // Native and JS sequence numbers do not share a clock. A jump
+        // acknowledged twice across a JS turn's creation is still older.
+        let jsSeq
+        globalThis.webkit = { messageHandlers: { ebookSlideController: {
+            postMessage(message) { if (message.action === 'begin') jsSeq = message.seq },
+        } } }
+        paginator.setLiveSlideJumpTarget(1, 2)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-11), false)
+        paginator.setLiveSlideJumpTarget(-11, 2)
+        assert.ok(paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.1 }))
+        assert.ok(jsSeq > 0)
+        paginator.setLiveSlideJumpTarget(-11, 2)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(jsSeq), false)
+        paginator.setLiveSlideJumpTarget(-12, 3)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(jsSeq), true)
+        assert.equal((await paginator.completeNativeSlideTurn(jsSeq, true)).supersededByChainedJump, true)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-11), true)
+        assert.ok(paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.1 }))
+        assert.equal((await paginator.completeNativeSlideTurn(jsSeq, true)).moved, true)
+        assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-11), false)
+        delete globalThis.webkit
 
         // Cross-chapter chained commit succeeding must report moved: true and updated sectionIndex.
         failCh3Load = true
@@ -2244,6 +2292,36 @@ function loadSamePageChainedCommit() {
 
     return { reader, doc, context, navCalls, stagedEvents, refreshCalls }
 }
+
+test('initial native completion applies same-page direction only for a same-section turn', async () => {
+    const { reader, context, navCalls, stagedEvents } = loadSamePageChainedCommit()
+    const renderer = reader.view.renderer
+    renderer.completeNativeSlideTurn = renderer.commitNativeChainedTurn
+    const kinds = []
+    renderer.isNativeSlideTurnSupersededByLiveJump = (_, kind) => { kinds.push(kind); return false }
+    const complete = context.window.manabiCompleteNativeSlideTurn
+    await complete(1, true, { kind: 'crossChapter', direction: -1 })
+    assert.deepEqual(kinds, ['crossChapter'])
+    assert.equal(navCalls.length, 0)
+    const result = await complete(2, true, { kind: 'sameSection', direction: -1, sourceNavHidden: true })
+    assert.equal(navCalls.length, 1)
+    assert.equal(result.liveNavHidden, false)
+    assert.deepEqual(stagedEvents, [[true, false]])
+    assert.equal(reader.pendingNativeChainedSourceNavHidden, null)
+})
+
+test('initial native completion stages from the visible card even when live navigation is already correct', async () => {
+    const { reader, context, stagedEvents } = loadSamePageChainedCommit()
+    reader.view.renderer.completeNativeSlideTurn = async () => {
+        assert.equal(reader.pendingNativeChainedSourceNavHidden, false)
+        return { ok: true, committed: true, moved: false }
+    }
+    await context.window.manabiCompleteNativeSlideTurn(3, true, {
+        kind: 'sameSection', direction: 1, sourceNavHidden: false,
+    })
+    assert.deepEqual(stagedEvents, [[false, true]])
+    assert.equal(reader.pendingNativeChainedSourceNavHidden, null)
+})
 
 test('same-page chained commit updates navHUD visibility and stages highlight transition when reversed to base page', async () => {
     const { reader, context, navCalls, stagedEvents, refreshCalls } = loadSamePageChainedCommit()

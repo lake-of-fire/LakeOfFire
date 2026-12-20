@@ -819,30 +819,18 @@ export class NavigationHUD {
         } else if (direction === 'backward') {
             globalThis.__manabiLastBackwardPageTurnRevealAtMs = now;
         }
-        if (shouldHide) {
-            this.setHideNavigationDueToScroll(true, 'relocate.page-turn', {
-                direction,
-                reportedDirection,
-                isRTL: this.isRTL,
-                reason: detail?.reason ?? null,
-                sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
-                pageNumber: this.rendererPageSnapshot?.current ?? null,
-                pageCount: this.rendererPageSnapshot?.total ?? null,
-            });
-        } else {
-            this.setHideNavigationDueToScroll(false, 'relocate.page-turn', {
-                direction,
-                reportedDirection,
-                isRTL: this.isRTL,
-                reason: detail?.reason ?? null,
-                sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
-                pageNumber: this.rendererPageSnapshot?.current ?? null,
-                pageCount: this.rendererPageSnapshot?.total ?? null,
-            });
-        }
+        this.setHideNavigationDueToScroll(shouldHide, 'relocate.page-turn', {
+            direction,
+            reportedDirection,
+            isRTL: this.isRTL,
+            reason: detail?.reason ?? null,
+            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+            pageNumber: this.rendererPageSnapshot?.current ?? null,
+            pageCount: this.rendererPageSnapshot?.total ?? null,
+        });
         try {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
-                hideNavigationDueToScroll: shouldHide,
+                hideNavigationDueToScroll: this.hideNavigationDueToScroll,
                 source: 'relocate.page-turn',
                 direction,
                 reportedDirection,

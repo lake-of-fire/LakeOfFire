@@ -223,6 +223,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testSuccessfulPublication() { return this.#successfulBookReadPublication }
         testDispatchUpdateReadingProgress(message) { return this.#dispatchUpdateReadingProgressMessage(message) }
         testPostUpdateReadingProgress(message) { return this.#postUpdateReadingProgressMessage(message) }
+        testAdvanceRelocation() { this.#relocateSequence++ }
         testOnRelocate(detail) { return this.#onRelocate({ detail }) }
         testIsBookPositionRefreshNeeded() { return this.#bookPositionRefreshNeeded }
     }; Reader`, context)
@@ -1819,6 +1820,68 @@ test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument
     assert.equal(visibleRangeCalls, 1)
     assert.equal(progressPosts.length, 1)
     assert.equal(progressPosts[0].ebookLocationObservationOnly, true)
+})
+
+async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrupt } = {}) {
+    const f = fixture()
+    const suppression = []
+    Object.assign(f.context, {
+        safeRound: value => value,
+        requestLookupCloseForPageMotion() {},
+        pageTurnSentinelSegmentSeedNodes: () => [],
+        postNativeLookupPageTurnDisplayReady() {},
+        visibleRenderableContentStateForDocument: () => ({ hasVisibleJapaneseText: true }),
+        removeSVGImageFailureRecovery() {},
+        requestAnimationFrame: callback => setImmediate(callback),
+    })
+    f.reader.view.renderer.nativeSlideCommitActive = true
+    f.reader.navHUD = {
+        hideNavigationDueToScroll: false,
+        async handleRelocate() { this.hideNavigationDueToScroll = true },
+        refreshAuxiliaryLayout() {},
+    }
+    f.reader.visiblePageSegmentResult = () => null
+    f.doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = (_, options) => {
+        const previousTransitionSuppressed = suppression.at(-1) ?? false
+        suppression.push(options.suppressTransition)
+        return { previousTransitionSuppressed, mutatedCount }
+    }
+    f.reader.clearLoadingForRelocatedVisibleContent = async () => {
+        f.reader.testInvalidate()
+        interrupt?.(f)
+        f.reader.testAdvanceRelocation()
+    }
+    await f.reader.testOnRelocate({ reason, index: 0, fraction: 0.5, location: { current: 2, total: 6 } })
+    await f.reader.waitForPendingNativeSlideRelocatePaint()
+    return { ...f, suppression }
+}
+
+test('native relocation releases paint suppression despite tracking invalidation', async () => {
+    assert.deepEqual((await nativeRelocatePaint()).suppression, [true, true, false])
+    for (const mutatedCount of [0, 1]) {
+        const result = await nativeRelocatePaint({ reason: 'relocate', mutatedCount })
+        assert.deepEqual(result.suppression, [true, false])
+    }
+})
+
+test('an intervening peek inherits the original suppression baseline until it ends', async () => {
+    const f = await nativeRelocatePaint({ interrupt: f => { f.reader.view.renderer.snapshotPeekActive = true } })
+    assert.deepEqual(f.suppression, [true, true])
+    f.reader.view.renderer.snapshotPeekActive = false
+    f.reader.cleanupPendingPeekTransitionSuppression()
+    assert.deepEqual(f.suppression, [true, true, false])
+})
+
+test('native relocation leaves the next stage or replacement document alone', async () => {
+    const staged = await nativeRelocatePaint({ interrupt: f => {
+        f.doc.defaultView.manabi_prepareEbookTrackingPaintNavigationTransition = () => ({ staged: true, token: 3 })
+        assert.equal(f.reader.stageNativeSlideHighlights(f.doc, true, false), true)
+    } })
+    assert.deepEqual(staged.suppression, [true, true])
+    const replaced = await nativeRelocatePaint({ interrupt: f => {
+        f.reader.view.renderer.getContents = () => [{ index: 1, doc: {} }]
+    } })
+    assert.deepEqual(replaced.suppression, [true, true])
 })
 
 test('a peek interrupting relocation defers the live page control until the snapshot is restored', async () => {

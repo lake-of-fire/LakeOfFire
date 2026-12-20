@@ -2215,6 +2215,37 @@ test('clearDeferredSwipe({ suppressActivePointer: true }) suppresses already-cla
     controller.destroy()
 })
 
+test('wheel and explicit turns during a peek preserve the original deferred touch for async preparation', async () => {
+    const { controller, renderer, env, pointer, wheel, turns, flush, frame } = fixture({ reduced: true })
+    renderer.snapshotPeekActive = true
+    let now = 1_800_000_000_000
+    env.Date = { now: () => now }
+    let prepared
+    const prepare = renderer.preparePageTurn
+    renderer.preparePageTurn = (direction, meta) => {
+        prepared = meta
+        return prepare(direction)
+    }
+    pointer('pointerdown', 700, 200, { timeStamp: 0 })
+    now += 25
+    pointer('pointermove', 620, 200, { timeStamp: 15 })
+    pointer('pointerup', 540, 200, { timeStamp: 25 })
+    assert.equal(wheel(-900, 0).defaultPrevented, false)
+    const ignored = await controller.turn(-1, {}, () => assert.fail('direct navigation during a peek'))
+    assert.equal(ignored.ignored, true)
+    assert.equal(turns.length, 0)
+    renderer.snapshotPeekActive = false
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    await frame()
+    assert.equal(turns.length, 1)
+    assert.equal(turns[0].direction, 1)
+    assert.equal(prepared.deferredTouchFlick, true)
+    assert.equal(prepared.touchStartEpochMs, now - 25)
+    assert.deepEqual(turns[0].commits, [{}])
+    controller.destroy()
+})
+
 test('deferred touch flick replay tags preparePageTurnSync with deferredTouchFlick', async () => {
     const { controller, renderer, pointer, flush } = fixture()
     renderer.snapshotPeekActive = true
@@ -2408,6 +2439,7 @@ test('explicit turn() clears stale queuedDeferredFlickDirection and stale clearD
     assert.equal(preparedTurns.length, 1)
     assert.equal(preparedTurns[0].direction, 1)
     assert.equal(preparedTurns[0].meta?.deferredTouchFlick, true)
+    assert.equal(preparedTurns[0].meta.touchStartEpochMs, touch1Epoch + 300)
     preparedTurns[0].resolveFinish(true)
     await flush()
 

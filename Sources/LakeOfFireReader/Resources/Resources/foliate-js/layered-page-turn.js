@@ -780,7 +780,7 @@ export class LayeredPageTurnController {
         target.addEventListener('wheel', event => {
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
                 || this.selected() || (this.pointer && !this.pointer.suppressedByNativeChain)
-                || this.explicitTurn || this.committing
+                || this.explicitTurn || this.committing || this.renderer.snapshotPeekActive === true
                 || this.renderer.scrolled || this.renderer.navigationInFlight
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             if (this.pointer?.suppressedByNativeChain) this.releasePointer()
@@ -816,14 +816,20 @@ export class LayeredPageTurnController {
             }
         }, { signal, passive: false })
     }
-    move(signed, { isTouch = false, deferredTouchFlick = false, allowBookEndcap = true } = {}) {
+    #preparationMetadata({ isTouch = false, deferredTouchFlick = false, touchStartEpochMs, allowBookEndcap = true }) {
+        const meta = { isTouch, deferredTouchFlick, progress: this.progress }
+        if (deferredTouchFlick && Number.isFinite(touchStartEpochMs)) meta.touchStartEpochMs = touchStartEpochMs
+        if (!allowBookEndcap) meta.allowBookEndcap = false
+        return meta
+    }
+    move(signed, options = {}) {
+        const { isTouch = false } = options
         const direction = signed < 0 ? -1 : 1
         if (direction !== this.direction) this.resetTurn()
         this.direction = direction
         this.progress = Math.min(1, Math.abs(signed))
         if (!this.pending && !this.prepared) {
-            const prepMeta = { isTouch, deferredTouchFlick, progress: this.progress }
-            if (!allowBookEndcap) prepMeta.allowBookEndcap = false
+            const prepMeta = this.#preparationMetadata(options)
             const syncTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
             if (syncTurn) {
                 this.prepared = syncTurn
@@ -854,8 +860,7 @@ export class LayeredPageTurnController {
                 this.resetTurn()
                 this.direction = direction
                 this.progress = targetProgress
-                const prepMeta = { isTouch, deferredTouchFlick, progress: this.progress }
-                if (!allowBookEndcap) prepMeta.allowBookEndcap = false
+                const prepMeta = this.#preparationMetadata(options)
                 const retryTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
                 if (retryTurn) {
                     this.prepared = retryTurn
@@ -955,11 +960,13 @@ export class LayeredPageTurnController {
         const queuedDirection = this.queuedDeferredFlickDirection
         const queuedIsTouch = this.queuedDeferredFlickIsTouch === true
         if (queuedDirection === 1 || queuedDirection === -1) {
+            const touchStartEpochMs = this.queuedDeferredFlickStartEpochMs
             this.queuedDeferredFlickDirection = null
             this.queuedDeferredFlickIsTouch = false
             this.queuedDeferredFlickStartEpochMs = null
             if (!this.pointer && !this.explicitTurn) {
-                void this.turn(queuedDirection, queuedIsTouch ? { __deferredTouchFlick: true } : {}).catch(() => {})
+                const options = queuedIsTouch ? { __deferredTouchFlick: true, touchStartEpochMs } : {}
+                void this.turn(queuedDirection, options).catch(() => {})
             }
         }
     }
@@ -977,6 +984,9 @@ export class LayeredPageTurnController {
         this.resolveFinish = null
     }
     async turn(direction, options = {}, direct) {
+        // Peeks temporarily scroll the real viewport. Keep the user's queued
+        // flick intact for snapshotpeekend, including for direct/reduced motion.
+        if (this.renderer.snapshotPeekActive === true) return { ignored: true, reason: 'snapshotPeekActive' }
         const isDeferredTouchFlick = options?.__deferredTouchFlick === true
         if (!isDeferredTouchFlick) {
             this.queuedDeferredFlickDirection = null
@@ -996,11 +1006,18 @@ export class LayeredPageTurnController {
             return direct()
         }
         const cleanTurnOptions = isDeferredTouchFlick ? { ...options } : options
-        if (isDeferredTouchFlick) delete cleanTurnOptions.__deferredTouchFlick
+        if (isDeferredTouchFlick) {
+            delete cleanTurnOptions.__deferredTouchFlick
+            delete cleanTurnOptions.touchStartEpochMs
+        }
         // Lookup boundary turns retain the selection until movement is proven.
         this.explicitTurn = true
         try {
-            this.move(direction * 0.001, { deferredTouchFlick: isDeferredTouchFlick, allowBookEndcap: options?.allowBookEndcap })
+            this.move(direction * 0.001, {
+                deferredTouchFlick: isDeferredTouchFlick,
+                touchStartEpochMs: isDeferredTouchFlick ? options.touchStartEpochMs : null,
+                allowBookEndcap: options?.allowBookEndcap,
+            })
             return await this.finish(true, cleanTurnOptions, null)
         } finally { this.explicitTurn = false }
     }
