@@ -2109,6 +2109,7 @@ export class Paginator extends HTMLElement {
     #styleMap = new WeakMap()
     #scrollBounds
     #touchState
+    #swipeTurn = null
     #isCacheWarmer = false
     #wheelArmed = true // Hysteresis-based horizontal wheel paging
     #wheelCooldown = false
@@ -4589,16 +4590,56 @@ export class Paginator extends HTMLElement {
 
         if (!state.triggered && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > minSwipe) {
             state.triggered = true;
-            this.#dispatchForegroundPageTurnActivity(this.#logicalDirectionForSwipeDelta(dx, 'touch'), {
+            const direction = this.#logicalDirectionForSwipeDelta(dx, 'touch')
+            this.#dispatchForegroundPageTurnActivity(direction, {
                 input: 'touch',
                 source: 'paginator.touchmove',
             });
 
-            if (dx < 0) {
-                (this.bookDir === 'rtl') ? await this.prev() : await this.next();
-            } else {
-                (this.bookDir === 'rtl') ? await this.next() : await this.prev();
+            await this.#turnFromContact(direction === 'forward' ? 1 : -1)
+        }
+    }
+    async #turnFromContact(step) {
+        // A contact triggers once, regardless of how often WebKit reports
+        // touchmove. Separate contacts can arrive before the frame commits.
+        const active = this.#swipeTurn
+        if (active && this.#locked) {
+            if (active.document !== this.#view?.document || active.index !== this.#index
+                || this.#queuedPageTurn || !this.#isLifecycleCurrent(active.generation)) return
+            if (this.#pendingPageTurnRequestedPage == null) {
+                // Keep a net offset, never a backlog of stale DOM events.
+                active.unmeasuredSteps += step
+                return
             }
+            if (!this.#pendingPageTurnQueueAllowed) return
+            const target = active.target + step
+            if (target > 0 && target < active.pages - 1) active.target = target
+            return
+        }
+        if (this.navigationInFlight || this.#destroyed) return
+        const turn = {
+            navigationSource: 'paginator.touchmove',
+            unmeasuredSteps: 0,
+            index: this.#index,
+            document: this.#view?.document,
+            generation: this.#lifecycleGeneration,
+            base: null,
+        }
+        this.#swipeTurn = turn
+        try {
+            do {
+                const moved = step > 0 ? await this.next(undefined, turn) : await this.prev(undefined, turn)
+                if (moved !== true || this.#swipeTurn !== turn || this.navigationInFlight
+                    || this.scrolled || !this.#isLifecycleCurrent(turn.generation)
+                    || turn.document !== this.#view?.document || turn.index !== this.#index
+                    || turn.target === turn.requested) return
+                // Commit just the final destination. A reversal cancels only
+                // the unpainted part of the burst, never the settled turn.
+                turn.base = turn.requested
+                step = Math.sign(turn.target - turn.base)
+            } while (step)
+        } finally {
+            if (this.#swipeTurn === turn) this.#swipeTurn = null
         }
     }
     #onTouchEnd(e) {
@@ -6923,9 +6964,23 @@ export class Paginator extends HTMLElement {
             this.#requireLifecycleCurrent(lifecycleGeneration)
             const beforeIndex = this.#index
             const beforeAdjacentIndex = this.#adjacentIndex(dir)
-            const requestedPage = Number.isFinite(beforeMetrics?.page)
-                ? beforeMetrics.page + dir
-                : null
+            const swipe = options === this.#swipeTurn ? options : null
+            const chained = swipe?.base != null
+            // Recheck the actual commit and layout before using a projected
+            // page. Neither ordinary commands nor lookup turns own this token.
+            if (chained && (!beforeMetrics || this.scrolled || this.#index !== swipe.index
+                || this.#view?.document !== swipe.document || beforeMetrics.page !== swipe.base
+                || beforeMetrics.pages !== swipe.pages || beforeMetrics.size !== swipe.size
+                || beforeMetrics.rtl !== swipe.rtl || beforeMetrics.vertical !== swipe.vertical)) return false
+            const requestedPage = chained ? swipe.target
+                : Number.isFinite(beforeMetrics?.page) ? beforeMetrics.page + dir : null
+            if (swipe && beforeMetrics) {
+                swipe.requested = swipe.target = requestedPage
+                swipe.pages = beforeMetrics.pages
+                swipe.size = beforeMetrics.size
+                swipe.rtl = beforeMetrics.rtl
+                swipe.vertical = beforeMetrics.vertical
+            }
             const expectedCrossSection = Number.isFinite(requestedPage) && Number.isFinite(beforeMetrics?.pages)
                 ? (dir < 0 ? requestedPage <= 0 : requestedPage >= beforeMetrics.pages - 1)
                 : false
@@ -6935,6 +6990,10 @@ export class Paginator extends HTMLElement {
                 Number.isFinite(requestedPage)
                 && Number.isFinite(beforeMetrics?.pages)
                 && !expectedCrossSection
+            if (swipe && this.#pendingPageTurnQueueAllowed && swipe.unmeasuredSteps) {
+                swipe.target = Math.max(1, Math.min(swipe.pages - 2, requestedPage + swipe.unmeasuredSteps))
+                swipe.unmeasuredSteps = 0
+            }
             // A failed pre-turn measurement occurs before any scroll or
             // relocation starts, so it is a proved no-op rather than an
             // ambiguous renderer failure.
@@ -6942,9 +7001,15 @@ export class Paginator extends HTMLElement {
             const prev = dir === -1
             const scrollDecision = await this.#waitForNavigationBoundary(
                 null,
-                () => prev
-                    ? this.#scrollPrev(distance, beforeMetrics, beforeAdjacentIndex, requireCurrent)
-                    : this.#scrollNext(distance, beforeMetrics, beforeAdjacentIndex, requireCurrent),
+                async () => {
+                    if (chained) {
+                        await this.#scrollToPage(requestedPage, 'page', false, beforeMetrics, requireCurrent)
+                        return { attemptedMovement: true }
+                    }
+                    return prev
+                        ? this.#scrollPrev(distance, beforeMetrics, beforeAdjacentIndex, requireCurrent)
+                        : this.#scrollNext(distance, beforeMetrics, beforeAdjacentIndex, requireCurrent)
+                },
                 { lifecycleGeneration }
             )
             requireCurrent()

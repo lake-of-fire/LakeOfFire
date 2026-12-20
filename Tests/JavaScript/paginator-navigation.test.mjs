@@ -523,6 +523,161 @@ const sendTouch = (surface, type, changedTouches, touches = changedTouches) => {
     return event.defaultPrevented
 }
 
+const swipePage = (doc, forward = true) => {
+    const target = { ownerDocument: doc }
+    // WebKit can reuse an identifier after the corresponding touchend.
+    const start = touchAt(target, 1, 100)
+    const end = touchAt(target, 1, forward ? 30 : 170)
+    sendTouch(doc, 'touchstart', [start])
+    sendTouch(doc, 'touchmove', [end])
+    sendTouch(doc, 'touchmove', [end])
+    sendTouch(doc, 'touchend', [end], [])
+}
+
+const waitForTurn = async paginator => {
+    const deadline = performance.now() + 2000
+    do {
+        await new Promise(resolve => setTimeout(resolve, 1))
+        assert.ok(performance.now() < deadline, 'page turn did not settle')
+    } while (paginator.navigationInFlight)
+}
+
+const withSwipePages = async run => {
+    const doc = makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
+    await withProgressPaginator({ doc, nextDoc: makeLayoutDocument() }, async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const initial = await paginator.pageMetrics()
+        assert.equal(initial.page, 1)
+        assert.ok(initial.pages >= 7)
+        await run(paginator, doc, initial)
+    })
+}
+
+test('distinct fast swipes advance once per contact without admitting a duplicate command', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+        assert.equal((await paginator.next()).reason, 'pageTurnDuplicateAfterSettle')
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 3)
+    })
+})
+
+for (const [scenario, directions, expected, commits] of [
+    ['forward burst', [true, true, true], 5, 2],
+    ['reversal', [true, true, false], 3, 2],
+    ['cancelled continuation', [true, false], 2, 1],
+    ['reverse past the base', [true, false, false], 1, 2],
+]) {
+    test('swipes during an uncommitted frame coalesce: ' + scenario, async () => {
+        await withSwipePages(async (paginator, doc) => {
+            let relocations = 0
+            paginator.addEventListener('relocate', ({ detail }) => {
+                if (detail.reason !== 'page' || ++relocations !== 1) return
+                for (const forward of directions) swipePage(doc, forward)
+            })
+            swipePage(doc)
+            await waitForTurn(paginator)
+            assert.equal((await paginator.pageMetrics()).page, expected)
+            assert.equal(relocations, commits)
+        })
+    })
+}
+
+test('touch bursts stay within the measured chapter even when the next one is available', async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        paginator.addEventListener('relocate', () => {
+            for (let i = 0; i < initial.pages; i++) swipePage(doc)
+            swipePage(doc, false)
+        }, { once: true })
+        swipePage(doc)
+        await waitForTurn(paginator)
+        const final = await paginator.pageMetrics()
+        assert.equal(final.index, 0)
+        assert.equal(final.page, initial.pages - 3)
+    })
+})
+
+test('distinct contacts arriving before the first measurement wait for a bounded target', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        swipePage(doc)
+        swipePage(doc)
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 4)
+    })
+})
+
+test('a layout change before the next commit discards the projected swipe destination', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        let relocations = 0
+        paginator.addEventListener('relocate', ({ detail }) => {
+            if (detail.reason !== 'page' || ++relocations !== 1) return
+            swipePage(doc)
+            swipePage(doc)
+            const metrics = paginator.pageMetrics.bind(paginator)
+            paginator.pageMetrics = async () => {
+                const measured = await metrics()
+                return { ...measured, size: measured.size + 30 }
+            }
+        })
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+        assert.equal(relocations, 1)
+    })
+})
+
+test('rapid RTL swipes use book direction, with no replay of a partial drag', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        paginator.bookDir = 'rtl'
+        const target = { ownerDocument: doc }
+        paginator.addEventListener('relocate', () => {
+            swipePage(doc, false)
+            sendTouch(doc, 'touchstart', [touchAt(target, 1, 100)])
+            sendTouch(doc, 'touchmove', [touchAt(target, 1, 120)])
+            sendTouch(doc, 'touchcancel', [touchAt(target, 1, 120)], [])
+        }, { once: true })
+        swipePage(doc, false)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 3)
+    })
+})
+
+test('a lookup-owned physical turn cannot acquire a queued touch continuation', async () => {
+    await withSwipePages(async (paginator, doc) => {
+        paginator.addEventListener('relocate', () => {
+            swipePage(doc, false)
+            swipePage(doc, false)
+        }, { once: true })
+        assert.equal(await paginator.next(undefined, {
+            navigationSource: 'lookup',
+            ignoreIfPageTurnInFlight: true,
+            allowBookEndcap: false,
+        }), true)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, 2)
+    })
+})
+
+test('a fresh swipe at the confirmed edge can enter the adjacent chapter once', async () => {
+    await withSwipePages(async (paginator, doc, initial) => {
+        paginator.addEventListener('relocate', () => {
+            for (let i = 0; i < initial.pages; i++) swipePage(doc)
+        }, { once: true })
+        swipePage(doc)
+        await waitForTurn(paginator)
+        assert.equal((await paginator.pageMetrics()).page, initial.pages - 2)
+        swipePage(doc)
+        await waitForTurn(paginator)
+        const final = await paginator.pageMetrics()
+        assert.equal(final.index, 1)
+        assert.equal(final.page, 1)
+    })
+})
+
 test('nested scrolling owns the entire contact even after reaching the edge', async () => {
     const doc = makeLayoutDocument()
     const box = { ownerDocument: doc, nodeType: 1, scrollLeft: 0, scrollWidth: 400, clientWidth: 200 }
