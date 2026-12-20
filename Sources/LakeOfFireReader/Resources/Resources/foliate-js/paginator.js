@@ -4550,6 +4550,9 @@ export class Paginator extends HTMLElement {
         this.#turnPresentation?.('retire', 0, 0)
         this.#turnPresentation = null
     }
+    // Expose just an opaque token. A queued keyboard command must not
+    // retain a chapter document or supersede a later contact.
+    get pageTurnContact() { return this.#touchState?.token ?? null }
     #onTouchStart(e) {
         const touch = e.changedTouches?.[0];
         if (!touch) return;
@@ -4572,6 +4575,7 @@ export class Paginator extends HTMLElement {
         if (e.touches.length !== 1) return;
 
         this.#touchState = {
+            token: {},
             surface,
             identifier: touch.identifier,
             startX: touch.screenX,
@@ -7056,7 +7060,7 @@ export class Paginator extends HTMLElement {
                     dir,
                     distance,
                     navigationSource,
-                    options: { supersededTouch: this.#touchState, ...options },
+                    options: { supersededTouch: this.pageTurnContact, ...options },
                     resolve,
                     reject,
                 }
@@ -7084,9 +7088,8 @@ export class Paginator extends HTMLElement {
         // released swipe has already retired its own contact. Queued commands
         // carry the contact captured at admission so they cannot cancel a newer
         // finger that arrived while the previous turn settled.
-        const supersededTouch = Object.prototype.hasOwnProperty.call(options, 'supersededTouch')
-            ? options.supersededTouch : this.#touchState
-        if (options !== this.#swipeTurn && supersededTouch && this.#touchState === supersededTouch) {
+        const { supersededTouch = this.pageTurnContact } = options
+        if (options !== this.#swipeTurn && supersededTouch && this.pageTurnContact === supersededTouch) {
             this.#finishTouch()
         }
         this.#locked = true

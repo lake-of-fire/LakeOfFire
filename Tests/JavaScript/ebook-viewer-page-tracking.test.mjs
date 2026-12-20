@@ -489,9 +489,17 @@ for (const replacement of ['view', 'runtime', 'account', 'pagehide', 'background
             PAGE_TURN_MOVEMENT_DISPOSITION, markRestorePositionSavePageTurnInput() {} })
         reader.bookReadingRuntime = { state: { accountPresentation: 'a' } }
         let release, measurements = 0
+        const firstContact = {}, newerContact = {}, contacts = []
+        reader.view.renderer.pageTurnContact = firstContact
+        reader.view.goRight = async options => {
+            contacts.push(options.supersededTouch)
+            moves.push('right')
+            return true
+        }
         reader.view.renderer.pageMetrics = async () => ({ page: ++measurements })
         const held = reader.testRunPageTurn(() => new Promise(resolve => { release = resolve }))
         const queued = reader.testKeydown()
+        reader.view.renderer.pageTurnContact = newerContact
         if (replacement === 'view') reader.view = { ...reader.view }
         if (replacement === 'runtime') reader.bookReadingRuntime = { ...reader.bookReadingRuntime }
         if (replacement === 'account') reader.bookReadingRuntime.state.accountPresentation = 'b'
@@ -510,6 +518,8 @@ for (const replacement of ['view', 'runtime', 'account', 'pagehide', 'background
         assert.deepEqual(moves, allowed ? ['right'] : [])
         assert.equal((await reader.testKeydown()).moved, true)
         assert.equal(moves.length, allowed ? 2 : 1)
+        if (allowed) assert.equal(contacts[0], firstContact)
+        assert.equal(contacts.at(-1), newerContact)
     })
 }
 

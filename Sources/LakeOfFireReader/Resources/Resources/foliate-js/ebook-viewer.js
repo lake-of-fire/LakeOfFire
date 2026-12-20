@@ -8449,6 +8449,7 @@ class Reader {
         ignoreIfRendererNavigationInFlight = false,
         serializedContinuation = false,
         ownsTurn = this.#capturePageTurnOwner(),
+        supersededTouch = this.view?.renderer?.pageTurnContact ?? null,
         details = {},
         producerOwner = this.#captureProducerEvidence(),
     }) {
@@ -8486,6 +8487,7 @@ class Reader {
                     details,
                     producerOwner,
                     ownsTurn,
+                    supersededTouch,
                     resolve,
                     reject,
                 };
@@ -8597,7 +8599,7 @@ class Reader {
                             // Once the renderer is invoked, a throw can follow visible
                             // mutation or relocation and must remain ambiguous.
                             moveStarted = true;
-                            return await move(preparedMove);
+                            return await move(preparedMove, supersededTouch);
                         };
                         result = markInputSource
                             ? await runWithNavigationIntent({
@@ -9739,9 +9741,9 @@ class Reader {
                 ignoreIfRendererNavigationInFlight: true,
                 details: { dx, dy: touch.screenY - state.startY, progress: Math.min(1, Math.abs(dx) / state.width),
                     logicalDirection, chevronSide, swipedLeft: dx < 0, isRTL: this.isRTL },
-                move: async () => logicalDirection === 'forward'
-                    ? await this.view?.next?.(undefined, { ignoreIfNavigationInFlight: true })
-                    : await this.view?.prev?.(undefined, { ignoreIfNavigationInFlight: true }),
+                move: async (_, supersededTouch) => logicalDirection === 'forward'
+                    ? await this.view?.next?.(undefined, { ignoreIfNavigationInFlight: true, supersededTouch })
+                    : await this.view?.prev?.(undefined, { ignoreIfNavigationInFlight: true, supersededTouch }),
             });
             moved = pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.moved;
         } finally {
@@ -9951,9 +9953,9 @@ class Reader {
                     method,
                     eventType,
                 },
-                move: async () => method === 'goLeft'
-                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true })
-                    : await this.view.goRight({ ignoreIfNavigationInFlight: true }),
+                move: async (_, supersededTouch) => method === 'goLeft'
+                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true, supersededTouch })
+                    : await this.view.goRight({ ignoreIfNavigationInFlight: true, supersededTouch }),
             });
         };
         const leftSideBtn = document.getElementById('btn-scroll-left');
@@ -11122,8 +11124,9 @@ class Reader {
             move: async ({
                 positionBeforeTurn,
                 displaySettledSequenceBeforeTurn,
-            } = {}) => {
+            } = {}, supersededTouch) => {
                 const turnOptions = {
+                    supersededTouch,
                     ignoreIfPageTurnInFlight,
                     ignoreIfNavigationInFlight: true,
                     allowBookEndcap: navigationDetails.allowBookEndcap !== false,
