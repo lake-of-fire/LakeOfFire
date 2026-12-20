@@ -180,6 +180,7 @@ export class NavigationHUD {
         this._explicitRelocateHistoryMutations = new Map();
         this._explicitRelocateHistoryMutationSequence = 0;
         this.relocateSequence = 0;
+        this.samePageSwipeSequence = 0;
         this.scrubSession = null;
         this.pendingReleasedScrubDescriptor = null;
         this.pendingRelocateJump = null;
@@ -695,9 +696,18 @@ export class NavigationHUD {
         return { detail, source, signal, descriptor: this._makeLocationDescriptor(detail, { usePageSnapshot: false }) };
     }
 
+    handleSamePageSwipe(direction) {
+        if (this.destroyed || (direction !== 'forward' && direction !== 'backward')) return;
+        // Retire only the earlier visibility decision. Its measured location
+        // and any explicit history receipt still need to be published.
+        this.samePageSwipeSequence += 1;
+        this._applyPageTurnNavigationVisibility({ pageTurnDirection: direction, reason: 'same-page-swipe' });
+    }
+
     async handleRelocate(detail) {
         if (this.destroyed || !detail) return;
         const relocateSequence = ++this.relocateSequence;
+        const swipeSequence = this.samePageSwipeSequence;
         // A relocation is a new renderer-snapshot publication boundary. Cancel a
         // callback that has not started and invalidate any older refresh already
         // awaiting renderer metrics before it can publish over this relocation.
@@ -775,7 +785,9 @@ export class NavigationHUD {
         // Still publish the latest measurements and chapter label.
         const historyConsumed = this.#pendingLink() !== link;
         this.#linkAwaitingMetrics = null;
-        this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
+        if (swipeSequence === this.samePageSwipeSequence) {
+            this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
+        }
         const detailHasPosition = !!detail.cfi || Number.isFinite(detail.fraction);
         const effectiveDetail = (link?.detail && link.detail !== detail && !detailHasPosition)
             ? {
@@ -880,6 +892,10 @@ export class NavigationHUD {
                 pageCount: this.rendererPageSnapshot?.total ?? null,
             });
         }
+        // A preserved Mark Read destination can veto a reveal through
+        // display. Its callback already published the actual live state.
+        if (this.hideNavigationDueToScroll !== shouldHide
+            && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) return;
         try {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
                 hideNavigationDueToScroll: shouldHide,

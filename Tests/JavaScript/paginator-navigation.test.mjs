@@ -605,6 +605,29 @@ for (const [scenario, directions, expected, commits] of [
     })
 }
 
+for (const measured of [false, true]) {
+    for (const forward of [false, true]) {
+        test('same-page swipe only updates chrome for a real reversal, measured=' + measured + ', forward=' + forward, async () => {
+            await withSwipePages(async (paginator, doc) => {
+                await paginator.goTo({ index: 0, localPage: 2 })
+                const events = []
+                let relocations = 0
+                const reverse = () => { swipePage(doc, forward); swipePage(doc, !forward) }
+                paginator.addEventListener('samePageSwipe', event => events.push(event.detail.direction))
+                paginator.addEventListener('relocate', ({ detail }) => {
+                    if (detail.reason === 'page' && ++relocations === 1 && measured) reverse()
+                })
+                if (measured) swipePage(doc)
+                else reverse()
+                await waitForTurn(paginator)
+                assert.equal((await paginator.pageMetrics()).page, measured ? 4 : 3)
+                assert.equal(relocations, measured ? 1 : 0)
+                assert.deepEqual(events, [forward ? 'backward' : 'forward'])
+            })
+        })
+    }
+}
+
 test('reversing an uncommitted chapter crossing discards overshoot at the measured edge', async () => {
     await withSwipePages(async (paginator, doc, initial) => {
         paginator.addEventListener('relocate', () => {

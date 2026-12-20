@@ -4607,6 +4607,16 @@ export class Paginator extends HTMLElement {
         if (next > 0 && next < pages - 1) return next
         return this.#adjacentIndex(step) == null ? base : next
     }
+    #publishSamePageSwipe(turn, step) {
+        if (this.#isCacheWarmer || this.#swipeTurn !== turn || this.scrolled
+            || !this.#isLifecycleCurrent(turn.generation) || this.#index !== turn.index
+            || this.#view?.document !== turn.document) return
+        // There is no relocation to carry this reversal. Do not manufacture
+        // one: position, lookup and history still belong to the settled page.
+        this.dispatchEvent(new CustomEvent('samePageSwipe', {
+            detail: { direction: step > 0 ? 'forward' : 'backward' },
+        }))
+    }
     async #turnFromContact(step) {
         // A contact triggers once, regardless of how often WebKit reports
         // touchmove. Separate contacts can arrive before the frame commits.
@@ -4621,7 +4631,9 @@ export class Paginator extends HTMLElement {
                 return
             }
             if (!this.#pendingPageTurnQueueAllowed) return
-            active.target = this.#projectSwipe(active.target, step, active.pages)
+            const next = this.#projectSwipe(active.target, step, active.pages)
+            if (next !== active.target) active.lastProjectedStep = step
+            active.target = next
             return
         }
         if (this.navigationInFlight || this.#destroyed) return
@@ -4639,8 +4651,11 @@ export class Paginator extends HTMLElement {
                 const moved = step > 0 ? await this.next(undefined, turn) : await this.prev(undefined, turn)
                 if (moved !== true || this.#swipeTurn !== turn || this.navigationInFlight
                     || this.scrolled || !this.#isLifecycleCurrent(turn.generation)
-                    || turn.document !== this.#view?.document || turn.index !== this.#index
-                    || turn.target === turn.requested) return
+                    || turn.document !== this.#view?.document || turn.index !== this.#index) return
+                if (turn.target === turn.requested) {
+                    if (turn.lastProjectedStep) this.#publishSamePageSwipe(turn, turn.lastProjectedStep)
+                    return
+                }
                 // Commit just the final destination. A reversal cancels only
                 // the unpainted part of the burst, never the settled turn.
                 turn.base = turn.requested
@@ -6991,18 +7006,25 @@ export class Paginator extends HTMLElement {
                 : Number.isFinite(beforeMetrics?.page) ? beforeMetrics.page + dir : null
             if (swipe && beforeMetrics) {
                 if (swipe.unmeasuredSteps.length && !this.scrolled) {
+                    let lastStep = null
                     for (const step of swipe.unmeasuredSteps) {
                         // Keep a real terminal-edge request (including the
                         // book endcap) until a contact changes its direction.
                         if ((requestedPage <= 0 && step < 0) || (requestedPage >= beforeMetrics.pages - 1 && step > 0)) continue
-                        requestedPage = this.#projectSwipe(requestedPage, step, beforeMetrics.pages)
+                        const next = this.#projectSwipe(requestedPage, step, beforeMetrics.pages)
+                        if (next !== requestedPage) lastStep = step
+                        requestedPage = next
                     }
-                    if (requestedPage === beforeMetrics.page) return false
+                    if (requestedPage === beforeMetrics.page) {
+                        if (lastStep) this.#publishSamePageSwipe(swipe, lastStep)
+                        return false
+                    }
                     dir = Math.sign(requestedPage - beforeMetrics.page)
                     this.#pendingPageTurnDirection = dir > 0 ? 'forward' : 'backward'
                     this.#pendingPageTurnStep = dir
                 }
                 swipe.unmeasuredSteps.length = 0
+                swipe.lastProjectedStep = null
                 swipe.requested = swipe.target = requestedPage
                 swipe.pages = beforeMetrics.pages
                 swipe.size = beforeMetrics.size

@@ -212,6 +212,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     }
 
     private var lastNavigationVisibilityEvent: NavigationVisibilityEvent?
+    private var lastEBookVisibilitySequence: UInt64?
     private var lastNonEBookReaderProgress: (url: URL, fractionalCompletion: Float)?
     private let trackingSizeHistoryLimit = 10
     let objectWillChange = ObservableObjectPublisher()
@@ -789,6 +790,14 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         direction: direction
                     )
                     return
+                }
+                // WebKit reserves this sequence before dispatching asynchronous
+                // handlers. A delayed forward turn cannot overtake a reversal.
+                guard !Task.isCancelled, let binding = message.javaScriptBindingToken,
+                      scriptCaller.currentJavaScriptBindingToken == binding else { return }
+                if let sequence = message.receiptSequence {
+                    if let lastEBookVisibilitySequence, sequence <= lastEBookVisibilitySequence { return }
+                    lastEBookVisibilitySequence = sequence
                 }
                 if source == "toolbar.blankTap" {
                     navigationVisibilityWillChangeHandler?(
@@ -1380,6 +1389,8 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
             || self.readerViewModel !== readerViewModel || self.readerModeViewModel !== readerModeViewModel
             || self.navigator !== navigator
         if didReplaceOwner {
+            lastNavigationVisibilityEvent = nil
+            lastEBookVisibilitySequence = nil
             readabilityOwnerLifetime.withdraw()
             readabilityOwnerLifetime = ReaderReadabilityOwnerLifetime()
             ebookInitializationAttempts.invalidate()

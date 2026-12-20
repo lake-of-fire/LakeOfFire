@@ -273,6 +273,34 @@ extension ReaderDocumentMutationAdmissionTests {
     }
 
     @MainActor
+    func testDelayedForwardVisibilityCannotOvertakeAReversalOrReplaceTheBinding() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/rapid-swipes")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        let caller = handlers.scriptCaller
+        let retired = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        installReceiptBinding(on: caller, probe: probe)
+        let current = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        let receive = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["ebookNavigationVisibility"])
+        var changes = [Bool]()
+        handlers.navigationVisibilityWillChangeHandler = { changes.append($0.shouldHide) }
+        func send(_ hidden: Bool, _ sequence: UInt64, _ binding: WebViewScriptCaller.JavaScriptBindingToken) async {
+            await receive(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "ebookNavigationVisibility",
+                body: ["source": "relocate.page-turn", "direction": hidden ? "forward" : "backward",
+                       "hideNavigationDueToScroll": hidden],
+                receiptSequence: sequence, javaScriptBindingToken: binding
+            ))
+        }
+        await send(true, 6, retired)
+        await send(false, 4, current)
+        await send(true, 3, current)
+        await send(true, 5, current)
+        XCTAssertEqual(changes, [false, true])
+    }
+
+    @MainActor
     private func receiptFixture(url: URL) throws -> (ReaderMessageHandlers, HistoryRecord, ReadabilityReceiptScriptProbe) {
         let reader = ReaderContent()
         let row = HistoryRecord()

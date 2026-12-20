@@ -475,6 +475,45 @@ test('a refused newer relocation does not erase an older in-flight owner', () =>
     assert.equal(hud._explicitRelocateHistoryMutations.size, 0)
 })
 
+test('a same-page reversal owns visibility while delayed metrics still publish the original location', async () => {
+    const hud = new NavigationHUD()
+    const visibility = [], history = []
+    let release
+    hud.setHideNavigationDueToScroll = (hidden, source, context) => visibility.push([hidden, source, context.reason])
+    hud._refreshRendererSnapshot = () => new Promise(resolve => { release = resolve })
+    hud._updatePrimaryLine = hud._toggleCompletionStack = hud._updateRelocateButtons = () => {}
+    hud._updateSectionProgress = async () => {}
+    hud._handleRelocateHistory = detail => history.push(detail.sectionIndex)
+    const original = hud.handleRelocate({ index: 2, pageTurnDirection: 'forward', reason: 'page' })
+    hud.handleSamePageSwipe('backward')
+    release(null)
+    await original
+    assert.deepEqual(history, [2])
+    assert.deepEqual(visibility, [[false, 'relocate.page-turn', 'same-page-swipe']])
+    hud.handleSamePageSwipe('invalid')
+    assert.equal(visibility.length, 1)
+})
+
+test('a preserved Mark Read destination cannot send a conflicting same-page reveal', () => {
+    const originalWindow = globalThis.window
+    const previous = globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay
+    const messages = []
+    try {
+        globalThis.window = { webkit: { messageHandlers: {
+            ebookNavigationVisibility: { postMessage: message => messages.push(message) },
+        } } }
+        const hud = new NavigationHUD()
+        hud.hideNavigationDueToScroll = true
+        globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = true
+        hud.handleSamePageSwipe('backward')
+        assert.equal(hud.hideNavigationDueToScroll, true)
+        assert.equal(messages.length, 0)
+    } finally {
+        globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = previous
+        globalThis.window = originalWindow
+    }
+})
+
 test('an older asynchronous relocate cannot publish after a newer relocate', async () => {
     let resolveFirstRefresh
     let markFirstRefreshStarted

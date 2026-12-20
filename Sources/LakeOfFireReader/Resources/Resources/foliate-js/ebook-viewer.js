@@ -1675,14 +1675,18 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
         : null;
     const nextHidden = !!hidden;
     let changed = previousHidden !== nextHidden;
-    if (isPageTurnNavigationState && previousHidden !== null && previousHidden !== nextHidden) {
-        body.__manabiPendingEbookNavigationTransition = {
-            fromHidden: previousHidden,
-            toHidden: nextHidden,
-            reason,
-        };
+    const samePage = reason === 'relocate.page-turn.same-page';
+    const pending = body.__manabiPendingEbookNavigationTransition;
+    // If the previous turn has not hydrated yet, the page is still painted
+    // in its original state. A native echo must not flash the target early.
+    const paintedHidden = pending?.toHidden === previousHidden ? pending.fromHidden : previousHidden;
+    const needsTransition = isPageTurnNavigationState && typeof paintedHidden === 'boolean'
+        && paintedHidden !== nextHidden && !(samePage && previousHidden === nextHidden);
+    if (samePage || changed) {
+        body.__manabiPendingEbookNavigationTransition = needsTransition && !samePage
+            ? { fromHidden: paintedHidden, toHidden: nextHidden, reason } : null;
     }
-    body.__manabiPreviousNavigationHiddenDueToScroll = previousHidden ?? nextHidden;
+    body.__manabiPreviousNavigationHiddenDueToScroll = needsTransition && !samePage ? paintedHidden : nextHidden;
     body.__manabiNavigationHiddenDueToScroll = nextHidden;
     // Keep bookkeeping on the body object rather than in attributes or classes.
     // Either DOM mutation makes WebKit reconsider broad body selectors across the
@@ -1710,19 +1714,28 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
             changed = true;
         }
     }
-    let refreshResult = null;
-    if (refreshPaint) {
+    const cancelledTurn = previousHidden !== null && previousHidden !== nextHidden && !needsTransition;
+    if (samePage || cancelledTurn || (refreshPaint && !body.__manabiPendingEbookNavigationTransition)) {
         try {
-            refreshResult = body.ownerDocument?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(hidden, {
+            const frame = body.ownerDocument?.defaultView;
+            // A coalesced reversal has no deferred relocation pass. Stage and
+            // commit here, or snap if the final state is already visible.
+            if (samePage && needsTransition) {
+                const stage = frame?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
+                    fromHidden: paintedHidden, toHidden: nextHidden, reason,
+                });
+                if (stage?.staged && frame.manabi_commitEbookTrackingPaintNavigationTransition?.(stage.token)?.committed) {
+                    return true;
+                }
+            }
+            const refreshResult = frame?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHidden, {
                 source: reason,
+                cancelTransitionStage: samePage || cancelledTurn,
             });
             if (refreshResult?.mutatedCount > 0) {
                 changed = true;
             }
         } catch (_error) {}
-    }
-    if (!isPageTurnNavigationState) {
-        body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
     }
     return changed;
 };
@@ -6570,7 +6583,9 @@ class Reader {
             getRenderer: () => this.view?.renderer,
             onJumpRequest: (descriptor, options) => this._goToDescriptor(descriptor, options),
             onHideNavigationDueToScrollChange: (hidden, details = {}) => {
-                this.#applyHideNavigationDueToScrollToBookContent(hidden, details?.source || 'navHUD.visibilityChange');
+                const paintReason = details?.context?.reason === 'same-page-swipe'
+                    ? 'relocate.page-turn.same-page' : details?.source || 'navHUD.visibilityChange';
+                this.#applyHideNavigationDueToScrollToBookContent(hidden, paintReason);
                 if (details?.context?.bridgeSource) {
                     return;
                 }
@@ -6579,6 +6594,7 @@ class Reader {
                     `navHUD.visibilityChange.${details?.source || 'unknown'}`,
                     {
                         previous: details?.previous ?? null,
+                        direction: details?.context?.direction ?? null,
                         context: details?.context ?? null,
                     }
                 );
@@ -9719,6 +9735,11 @@ class Reader {
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
         this.#listen(this.view.renderer, 'goToFailed', this.#onGoToFailed.bind(this))
         this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
+        this.#listen(this.view.renderer, 'samePageSwipe', event => {
+            if (!this.#closed && event.currentTarget === this.view?.renderer) {
+                this.navHUD?.handleSamePageSwipe(event.detail?.direction);
+            }
+        })
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))

@@ -23,6 +23,49 @@ const classStart = source.indexOf('class Reader {')
 const classEnd = source.indexOf('\n}\n', classStart)
 const readerClass = source.slice(classStart, classEnd)
 
+test('a reversed burst drops unpainted transitions and an equal final state retires old frames', () => {
+    const context = vm.createContext({})
+    evaluateViewerDeclarations(context, ['const applyNavigationHiddenVisualStateToEbookBody =',
+        'const applyNavigationHiddenStateToEbookDocument ='])
+    const apply = vm.runInContext('applyNavigationHiddenVisualStateToEbookBody', context)
+    const changes = []
+    const body = { style: { getPropertyValue() {} }, __manabiNavigationHiddenDueToScroll: false,
+        ownerDocument: { defaultView: {
+            manabi_prepareEbookTrackingPaintNavigationTransition({ fromHidden, toHidden }) {
+                changes.push(['prepare', fromHidden, toHidden])
+                return { staged: true, token: 7 }
+            },
+            manabi_commitEbookTrackingPaintNavigationTransition(token) {
+                changes.push(['commit', token])
+                return { committed: true }
+            },
+            manabi_refreshEbookTrackingPaintNavigationState(hidden, options) {
+                changes.push(['refresh', hidden, options.cancelTransitionStage])
+            },
+        } } }
+    const turn = { reason: 'relocate.page-turn', refreshPaint: false }
+    const same = { ...turn, reason: 'relocate.page-turn.same-page' }
+    apply(body, true, turn)
+    apply(body, true, { reason: 'native-bridge' })
+    assert.deepEqual(changes, [])
+    apply(body, false, same)
+    assert.equal(body.__manabiPendingEbookNavigationTransition, null)
+    assert.deepEqual(changes, [['refresh', false, true]])
+    apply(body, true, same)
+    assert.deepEqual(changes.slice(-2), [['prepare', false, true], ['commit', 7]])
+    apply(body, true, same)
+    assert.deepEqual(changes.at(-1), ['refresh', true, true])
+    assert.equal(body.__manabiPreviousNavigationHiddenDueToScroll, true)
+    apply(body, false, turn)
+    apply(body, false, same)
+    assert.deepEqual(changes.at(-1), ['refresh', false, true])
+    assert.equal(body.__manabiPendingEbookNavigationTransition, null)
+    apply(body, true, turn)
+    apply(body, false, turn)
+    assert.equal(body.__manabiPreviousNavigationHiddenDueToScroll, false)
+    assert.equal(body.__manabiPendingEbookNavigationTransition, null)
+})
+
 function evaluateViewerDeclarations(context, ...boundaries) {
     for (const [from, to] of boundaries) {
         const start = source.indexOf(from)
