@@ -2183,13 +2183,17 @@ test('native highlight paint waits for cover release and ignores a superseded re
         return { committed: true }
     }
     assert.equal(reader.stageNativeSlideHighlights(doc, false, false), false)
+    assert.equal(reader.pendingSlideHighlightTransition, null)
     assert.equal(reader.stageNativeSlideHighlights(doc, false, true), true)
     const first = reader.pendingSlideHighlightID
+    assert.deepEqual({ ...reader.pendingSlideHighlightTransition }, { id: first, fromHidden: false, toHidden: true })
     assert.deepEqual(events, [[false, true]])
     assert.equal(reader.stageNativeSlideHighlights(doc, true, false), true)
     const second = reader.pendingSlideHighlightID
+    assert.deepEqual({ ...reader.pendingSlideHighlightTransition }, { id: second, fromHidden: true, toHidden: false })
     assert.equal(reader.revealNativeSlideHighlights(first), false)
     assert.equal(reader.revealNativeSlideHighlights(second), true)
+    assert.equal(reader.pendingSlideHighlightTransition, null)
     assert.equal(reader.revealNativeSlideHighlights(second), false)
     assert.deepEqual(events, [[false, true], [true, false], 2])
     assert.equal(doc.body.__manabiNavigationTransitionUntilMs, 480)

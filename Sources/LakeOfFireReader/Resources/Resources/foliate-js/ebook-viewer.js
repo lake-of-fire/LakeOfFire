@@ -6189,6 +6189,11 @@ async function runNativeSlideCommitWithTelemetry(
         const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
         if (result.moved && reader?.pendingSlideHighlightID != null) {
             result.highlightTransition = reader.pendingSlideHighlightID;
+            const transition = reader.pendingSlideHighlightTransition;
+            if (transition) {
+                result.highlightTransitionFromHidden = transition.fromHidden;
+                result.highlightTransitionToHidden = transition.toHidden;
+            }
         }
         result.traceScrollMs = Math.round((scrollDoneAt - startedAt) * 10) / 10;
         result.traceRelocateWaitMs = Math.round((relocateDoneAt - scrollDoneAt) * 10) / 10;
@@ -11255,6 +11260,15 @@ class Reader {
         }
     }
     get pendingSlideHighlightID() { return this.#pendingSlideHighlights?.id }
+    get pendingSlideHighlightTransition() {
+        const pending = this.#pendingSlideHighlights;
+        if (!pending) return null;
+        return {
+            id: pending.id,
+            fromHidden: pending.fromHidden,
+            toHidden: pending.toHidden,
+        };
+    }
 
     // Native commit can overlap the spring. The incoming page must keep
     // the same paint as its snapshot until the cover actually comes off.
@@ -11266,7 +11280,7 @@ class Reader {
         if (!stage?.staged) return false;
         clearTimeout(this.#pendingSlideHighlights?.fallback);
         const id = ++this.#highlightSerial;
-        const pending = { doc, id, token: stage.token };
+        const pending = { doc, id, token: stage.token, fromHidden, toHidden };
         this.#pendingSlideHighlights = pending;
         // A terminated native animation must not leave paint suppression latched.
         pending.fallback = setTimeout(() => this.revealNativeSlideHighlights(id), 1000);
