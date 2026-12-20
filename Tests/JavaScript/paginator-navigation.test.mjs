@@ -1349,6 +1349,23 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
         assert.equal(clearCalls.length, 1)
         assert.deepEqual(clearCalls[0], { suppressActivePointer: false })
         assert.equal(clearCountWhenFinishResolved, 1)
+
+        // A later contact may be queued while the previous commit awaits layout.
+        const next = paginator.preparePageTurnSync(-1, { isTouch: true, progress: 0.05 })
+        assert.ok(next)
+        const seq = messages.filter(m => m.action === 'begin').at(-1).seq
+        const clearedThrough = 1_800_000_000_010
+        const keyed = await paginator.completeNativeSlideTurn(seq, true, {
+            clearDeferredSwipe: true, maxTouchStartEpochMs: clearedThrough,
+        })
+        assert.equal(keyed.moved, true)
+        assert.deepEqual(clearCalls.at(-1), { suppressActivePointer: false, maxTouchStartEpochMs: clearedThrough })
+        const chained = await paginator.commitNativeChainedTurn({
+            sectionIndex: 0, targetPage: 3, direction: 1, seq: -1, maxTouchStartEpochMs: clearedThrough,
+        })
+        assert.equal(chained.moved, true)
+        assert.equal(clearCalls.length, 3)
+        assert.deepEqual(clearCalls.at(-1), { suppressActivePointer: false, maxTouchStartEpochMs: clearedThrough })
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit
@@ -1434,7 +1451,9 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
             caughtError = err
         })
 
-        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true, { clearDeferredSwipe: true })
+        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true, {
+            clearDeferredSwipe: true, maxTouchStartEpochMs: 1010,
+        })
         await finishPromise
 
         assert.equal(outcome.ok, false)
@@ -1443,7 +1462,7 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
         assert.equal(outcome.error, 'crossChapterLoadFailed')
         assert.equal(caughtError?.message, 'crossChapterLoadFailed')
         assert.equal(clearCalls.length, 1)
-        assert.deepEqual(clearCalls[0], { suppressActivePointer: false })
+        assert.deepEqual(clearCalls[0], { suppressActivePointer: false, maxTouchStartEpochMs: 1010 })
         assert.equal(clearCountWhenFinishRejected, 1)
     } finally {
         paginator.destroy()

@@ -2246,6 +2246,22 @@ test('wheel and explicit turns during a peek preserve the original deferred touc
     controller.destroy()
 })
 
+test('cancelling while native paint is pending discards the queued contact', async () => {
+    const { controller, renderer, pointer, flush, turns } = fixture()
+    const finishCommit = controller.beginNativeSlideCommit()
+    pointer('pointerdown', 700, 200, { timeStamp: 0 })
+    pointer('pointermove', 620, 200, { timeStamp: 15 })
+    pointer('pointerup', 540, 200, { timeStamp: 25 })
+    assert.equal(controller.queuedDeferredFlickDirection, 1)
+    controller.cancel()
+    finishCommit()
+    renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(turns.length, 0)
+    assert.equal(controller.queuedDeferredFlickDirection, null)
+    controller.destroy()
+})
+
 test('deferred touch flick replay tags preparePageTurnSync with deferredTouchFlick', async () => {
     const { controller, renderer, pointer, flush } = fixture()
     renderer.snapshotPeekActive = true
@@ -2432,9 +2448,18 @@ test('explicit turn() clears stale queuedDeferredFlickDirection and stale clearD
     assert.equal(controller.queuedDeferredFlickDirection, 1)
     assert.equal(controller.queuedDeferredFlickStartEpochMs, touch1Epoch + 300)
 
-    // Peek ends: Touch #2's preserved deferred flick replays once.
+    // A committed peek ends before the native turn updates the page.
+    // Replaying inside snapshotpeekend would prepare from the old page.
+    const finishCommit = controller.beginNativeSlideCommit()
     renderer.snapshotPeekActive = false
     renderer.dispatchEvent(new Event('snapshotpeekend'))
+    await flush()
+    assert.equal(preparedTurns.length, 0)
+    assert.equal(controller.queuedDeferredFlickStartEpochMs, touch1Epoch + 300)
+    const explicit = controller.turn(-1, {}, () => assert.fail('direct turn during commit handoff'))
+    assert.equal(controller.queuedDeferredFlickStartEpochMs, touch1Epoch + 300)
+    assert.equal((await explicit).ignored, true)
+    finishCommit()
     await flush()
     assert.equal(preparedTurns.length, 1)
     assert.equal(preparedTurns[0].direction, 1)

@@ -1630,9 +1630,23 @@ test('beginLiveSlideMissJump jumps with allowDuringCovering and finalizePeekForC
     reader.notifyNativeSlideStateReady('didDisplay')
     assert.equal(posted.length, 2, 'explicit recovery reasons must bypass stateReady dedupe')
 
+    // The previous card is still painted visible even though the HUD is hidden.
+    // Jumping to the HUD's *same* state must replace that stage immediately.
+    const paints = []
+    doc.defaultView.manabi_prepareEbookTrackingPaintNavigationTransition = () => ({ staged: true, token: 8 })
+    doc.defaultView.manabi_refreshEbookTrackingPaintNavigationState = (hidden, opts) => {
+        paints.push({ hidden, opts })
+        return { previousTransitionSuppressed: true }
+    }
+    reader.stageNativeSlideHighlights(doc, false, true)
+    const previousID = reader.pendingSlideHighlightID
     // 2. beginLiveSlideMissJump passes allowDuringCovering=true, awaits outer rAF, and records live jump target.
     const jump = await reader.beginLiveSlideMissJump({ seq: -5, page: 4, simulatedNavHidden: true })
     assert.equal(jump.ok, true)
+    assert.equal(reader.pendingSlideHighlightID, undefined)
+    assert.equal(reader.revealNativeSlideHighlights(previousID), false)
+    assert.equal(paints.at(-1)?.hidden, true)
+    assert.equal(paints.at(-1)?.opts?.cancelTransitionStage, true)
     assert.equal(lastBeginOpts?.allowDuringCovering, true)
     assert.deepEqual(lastJumpTarget, { seq: -5, page: 4 })
     assert.equal(outerRafCalls, 1, 'live miss jump must sync outer #container rAF before revealing live WebView')
@@ -2293,6 +2307,29 @@ function loadSamePageChainedCommit() {
     return { reader, doc, context, navCalls, stagedEvents, refreshCalls }
 }
 
+test('commit cleanup protects later touch input before ending a peek', async () => {
+    for (const chained of [false, true]) {
+        const { reader, context } = loadSamePageChainedCommit()
+        const renderer = reader.view.renderer
+        const events = []
+        renderer.snapshotPeekActive = true
+        renderer.beginNativeSlideCommit = () => {
+            events.push(['start'])
+            return () => events.push(['finish'])
+        }
+        renderer.clearDeferredSlideSwipe = options => events.push(['clear', options.maxTouchStartEpochMs])
+        reader.finalizePeekForCommittedTurn = () => {
+            events.push(['end'])
+            renderer.snapshotPeekActive = false
+        }
+        renderer.completeNativeSlideTurn = renderer.commitNativeChainedTurn
+        const options = { kind: 'sameSection', direction: 1, maxTouchStartEpochMs: 1010 }
+        if (chained) await context.window.manabiCommitNativeChainedTurn({ ...options, seq: -2 })
+        else await context.window.manabiCompleteNativeSlideTurn(1, true, { ...options, clearDeferredSwipe: true })
+        assert.deepEqual(events, [['clear', 1010], ['start'], ['end'], ['finish']])
+    }
+})
+
 test('initial native completion applies same-page direction only for a same-section turn', async () => {
     const { reader, context, navCalls, stagedEvents } = loadSamePageChainedCommit()
     const renderer = reader.view.renderer
@@ -2417,6 +2454,36 @@ test('preserving hidden navigation on a backward turn keeps highlight paint cons
     assert.equal(doc.body.__manabiNavigationHiddenDueToScroll, true)
     assert.deepEqual(stagedEvents, [])
     assert.equal(result.highlightTransition, undefined)
+})
+
+test('a live jump owns paint even when it begins during an older commit or its frame wait', async () => {
+    for (const phase of ['commit', 'relocate', 'samePage']) {
+        const { reader, doc, context, navCalls } = loadSamePageChainedCommit()
+        const renderer = reader.view.renderer
+        let replacement
+        const jump = () => {
+            if (replacement) return
+            renderer.snapshotPeekActive = true
+            reader.stageNativeSlideHighlights(doc, false, true)
+            replacement = reader.pendingSlideHighlightID
+        }
+        renderer.isNativeSlideTurnSupersededByLiveJump = seq => seq === -2 && !!replacement
+        renderer.commitNativeChainedTurn = async () => {
+            if (phase === 'commit') jump()
+            return { ok: true, committed: true, moved: phase === 'relocate' }
+        }
+        reader.waitForPendingNativeSlideRelocatePaint = async () => jump()
+        context.requestAnimationFrame = callback => { jump(); callback() }
+        const receipt = await context.window.manabiCommitNativeChainedTurn({
+            seq: -2, sectionIndex: 0, targetPage: 1, direction: -1, sourceNavHidden: true,
+        })
+        assert.ok(replacement, phase)
+        assert.equal(receipt.supersededByChainedJump, true, phase)
+        assert.equal(receipt.highlightTransition, undefined, phase)
+        assert.equal(receipt.liveNavHidden, undefined, phase)
+        assert.equal(reader.pendingSlideHighlightID, replacement, phase)
+        assert.equal(navCalls.length, phase === 'samePage' ? 1 : 0, phase)
+    }
 })
 
 test('a new chapter and reveal during the paint wait supersede the old same-page reply', async () => {

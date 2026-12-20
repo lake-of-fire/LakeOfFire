@@ -6118,7 +6118,9 @@ window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) =>
         return { ok: false, moved: false };
     }
     if (options?.clearDeferredSwipe === true) {
-        renderer.clearDeferredSlideSwipe?.({ suppressActivePointer: false });
+        renderer.clearDeferredSlideSwipe?.({
+            suppressActivePointer: false, maxTouchStartEpochMs: options.maxTouchStartEpochMs,
+        });
     }
     return runNativeSlideCommitWithPaint(reader, renderer, {
         seq,
@@ -6136,6 +6138,13 @@ window.manabiCommitNativeChainedTurn = async (payload = {}) => {
     if (!renderer || typeof renderer.commitNativeChainedTurn !== 'function') {
         return { ok: false, committed: false, moved: false };
     }
+    // Ending a peek can synchronously resume a queued gesture. Consume only
+    // the native-owned contact before allowing that handoff.
+    if (Number.isFinite(payload?.maxTouchStartEpochMs)) {
+        renderer.clearDeferredSlideSwipe?.({
+            suppressActivePointer: false, maxTouchStartEpochMs: payload.maxTouchStartEpochMs,
+        });
+    }
     return runNativeSlideCommitWithPaint(reader, renderer, {
         seq: payload?.seq ?? null,
         kind: payload?.kind ?? 'sameSection',
@@ -6147,15 +6156,15 @@ window.manabiCommitNativeChainedTurn = async (payload = {}) => {
 };
 
 async function runNativeSlideCommitWithPaint(reader, renderer, options) {
-    if (options.kind !== 'sameSection' || typeof options.sourceNavHidden !== 'boolean' || !reader) {
-        return runNativeSlideCommitWithTelemetry(reader, renderer, options);
-    }
-    const previousSourceNavHidden = reader.pendingNativeChainedSourceNavHidden ?? null;
-    reader.pendingNativeChainedSourceNavHidden = options.sourceNavHidden;
+    const hasSourcePaint = reader && options.kind === 'sameSection' && typeof options.sourceNavHidden === 'boolean';
+    const previousSourceNavHidden = reader?.pendingNativeChainedSourceNavHidden ?? null;
+    const finishInput = options.committed ? renderer.beginNativeSlideCommit?.() : null;
     try {
+        if (hasSourcePaint) reader.pendingNativeChainedSourceNavHidden = options.sourceNavHidden;
         return await runNativeSlideCommitWithTelemetry(reader, renderer, options);
     } finally {
-        reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
+        if (hasSourcePaint) reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
+        finishInput?.();
     }
 }
 
@@ -6180,20 +6189,25 @@ async function runNativeSlideCommitWithTelemetry(
     }
     const result = await runCommit();
     const scrollDoneAt = nowMs();
+    // The renderer releases its lock before the paint waits. A newer
+    // jump may now own both the peek suppression and the reveal token.
+    if (result?.supersededByChainedJump === true) return result;
+    const lostJumpOwnership = () => committed && kind === 'sameSection'
+        && renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind) === true;
+    const supersededReceipt = { ok: true, committed: true, moved: false, supersededByChainedJump: true };
+    if (supersededByLiveJump || lostJumpOwnership()) return supersededReceipt;
     if (
         committed
         && result?.moved
-        && !renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind)
         && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function'
     ) {
         await reader.waitForPendingNativeSlideRelocatePaint();
+        if (lostJumpOwnership()) return supersededReceipt;
     }
-    if (result?.supersededByChainedJump !== true) {
-        if (finalizedPeekWithoutScrollRestore && result?.moved !== true) {
-            reader?.cleanupPendingPeekTransitionSuppression?.({ discardDeferredPageProgress: true });
-        } else {
-            reader?.cleanupPendingPeekTransitionSuppression?.();
-        }
+    if (finalizedPeekWithoutScrollRestore && result?.moved !== true) {
+        reader?.cleanupPendingPeekTransitionSuppression?.({ discardDeferredPageProgress: true });
+    } else {
+        reader?.cleanupPendingPeekTransitionSuppression?.();
     }
     let didSyncSamePageNav = false;
     if (
@@ -6202,7 +6216,6 @@ async function runNativeSlideCommitWithTelemetry(
         && result?.ok === true
         && result.committed === true
         && result.moved === false
-        && result?.supersededByChainedJump !== true
         && typeof direction === 'number'
         && direction !== 0
         && typeof reader?.applySamePageNativeSlideNavigationVisibility === 'function'
@@ -6211,6 +6224,7 @@ async function runNativeSlideCommitWithTelemetry(
             direction,
             { sourceNavHidden, renderer }
         );
+        if (lostJumpOwnership()) return supersededReceipt;
         if (outcome === 'superseded') {
             return { ok: true, committed: false, moved: false, reason: 'paintSuperseded' };
         }
@@ -10900,6 +10914,15 @@ class Reader {
         this.#snapshotPeekEndTailPending = false;
         if (!this.#snapshotPeekSavedState && pendingSavedState) {
             this.#snapshotPeekSavedState = pendingSavedState;
+        }
+        // A staged card still paints its source even if the HUD already
+        // matches the jump. Retire its reveal before yielding to another frame.
+        if (liveSlideJumpSeq !== null && this.#pendingSlideHighlights?.doc === doc) {
+            const targetHidden = Boolean(simulatedNavHidden);
+            this.clearPendingSlideHighlights(doc, targetHidden);
+            this.#snapshotPeekSavedTransitionSuppressed ??= false;
+            this.#snapshotPeekSavedState.lastAppliedNavHidden = targetHidden;
+            this.#snapshotPeekSavedState.didModifyNavPaint = true;
         }
         // WebKit may defer a programmatic scroll. Do not use the outgoing
         // page's geometry to paint or identify the requested destination.

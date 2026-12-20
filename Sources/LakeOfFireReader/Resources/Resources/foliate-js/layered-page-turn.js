@@ -319,6 +319,20 @@ function guardDragClick(pointer, env) {
 // the eventual commit. Every pending callback is fenced by this generation.
 export class LayeredPageTurnController {
     #nativeOnlyPointer
+    #nativeCommitDepth = 0
+
+    // The renderer can end a peek before its new page is committed. Keep
+    // input queued until the new metrics and navigation state are available.
+    beginNativeSlideCommit() {
+        this.#nativeCommitDepth++
+        return () => {
+            this.#nativeCommitDepth--
+            if (!this.lifetime.signal.aborted) this.#resumeDeferredSwipeAfterTurn()
+        }
+    }
+    get #blocksSwipe() {
+        return this.#nativeCommitDepth > 0 || this.renderer.navigationInFlight || this.renderer.snapshotPeekActive === true
+    }
 
     constructor(renderer, environment = globalThis) {
         this.renderer = renderer
@@ -425,8 +439,7 @@ export class LayeredPageTurnController {
                 const rect = frame.getBoundingClientRect()
                 const scrollStillChanging = this.committing
                     || this.settlingCommit
-                    || this.renderer.navigationInFlight
-                    || this.renderer.snapshotPeekActive === true
+                    || this.#blocksSwipe
                 if (!scrollStillChanging) {
                     pointer.frameLeft0 = (rect?.left ?? 0) - translateX
                     pointer.frameTop0 = rect?.top ?? 0
@@ -487,8 +500,7 @@ export class LayeredPageTurnController {
             return false
         }
         const blockedByCommit = this.committing
-            || this.renderer.navigationInFlight
-            || this.renderer.snapshotPeekActive === true
+            || this.#blocksSwipe
         const blockedByNativeCommitSettle = this.prepared?.nativeManaged === true
             && this.settling
             && this.settlingCommit
@@ -656,11 +668,8 @@ export class LayeredPageTurnController {
             const frameTop0 = frameRect?.top ?? 0
             const startedDuringTransition = this.committing
                 || this.settlingCommit
-                || this.renderer.navigationInFlight
-                || this.renderer.snapshotPeekActive === true
-            this.queuedDeferredFlickDirection = null
-            this.queuedDeferredFlickIsTouch = false
-            this.queuedDeferredFlickStartEpochMs = null
+                || this.#blocksSwipe
+            this.#discardQueuedFlick()
             this.pointer = { id: event.pointerId, ...point, time: event.timeStamp, startEpochMs,
                 claimed: false, deferredCommit: false, frameRectNeedsRefresh: startedDuringTransition,
                 lastPoint: null, lastTime: null,
@@ -780,8 +789,7 @@ export class LayeredPageTurnController {
         target.addEventListener('wheel', event => {
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
                 || this.selected() || (this.pointer && !this.pointer.suppressedByNativeChain)
-                || this.explicitTurn || this.committing || this.renderer.snapshotPeekActive === true
-                || this.renderer.scrolled || this.renderer.navigationInFlight
+                || this.explicitTurn || this.committing || this.#blocksSwipe || this.renderer.scrolled
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             if (this.pointer?.suppressedByNativeChain) this.releasePointer()
             const delta = wheelPageDistance(event.deltaX, event.deltaY, event.deltaMode, this.width())
@@ -916,9 +924,14 @@ export class LayeredPageTurnController {
             this.pointer.frameRectNeedsRefresh = true
         }
     }
+    #discardQueuedFlick() {
+        this.queuedDeferredFlickDirection = null
+        this.queuedDeferredFlickIsTouch = false
+        this.queuedDeferredFlickStartEpochMs = null
+    }
     #maybeQueueDeferredFlick(pointer, event) {
         if (!pointer?.deferredCommit || pointer.suppressedByNativeChain) return
-        if (!(this.committing || this.settlingCommit || this.renderer.navigationInFlight || this.renderer.snapshotPeekActive === true)) return
+        if (!(this.committing || this.settlingCommit || this.#blocksSwipe)) return
         const endPoint = this.point(event, pointer)
         const dx = endPoint.x - pointer.x
         const dy = endPoint.y - pointer.y
@@ -932,7 +945,7 @@ export class LayeredPageTurnController {
         }
     }
     #resumeDeferredSwipeAfterTurn() {
-        if (this._phase !== 'idle' || this.renderer.navigationInFlight || this.renderer.snapshotPeekActive === true || this.renderer.scrolled) return
+        if (this._phase !== 'idle' || this.#blocksSwipe || this.renderer.scrolled) return
         const pointer = this.pointer
         if (pointer && !pointer.claimed && pointer.deferredCommit && pointer.lastPoint) {
             if (pointer.frame && pointer.frameRectNeedsRefresh) {
@@ -961,9 +974,7 @@ export class LayeredPageTurnController {
         const queuedIsTouch = this.queuedDeferredFlickIsTouch === true
         if (queuedDirection === 1 || queuedDirection === -1) {
             const touchStartEpochMs = this.queuedDeferredFlickStartEpochMs
-            this.queuedDeferredFlickDirection = null
-            this.queuedDeferredFlickIsTouch = false
-            this.queuedDeferredFlickStartEpochMs = null
+            this.#discardQueuedFlick()
             if (!this.pointer && !this.explicitTurn) {
                 const options = queuedIsTouch ? { __deferredTouchFlick: true, touchStartEpochMs } : {}
                 void this.turn(queuedDirection, options).catch(() => {})
@@ -987,12 +998,9 @@ export class LayeredPageTurnController {
         // Peeks temporarily scroll the real viewport. Keep the user's queued
         // flick intact for snapshotpeekend, including for direct/reduced motion.
         if (this.renderer.snapshotPeekActive === true) return { ignored: true, reason: 'snapshotPeekActive' }
+        if (this.#nativeCommitDepth > 0) return { ignored: true, reason: 'pageTurnInFlight' }
         const isDeferredTouchFlick = options?.__deferredTouchFlick === true
-        if (!isDeferredTouchFlick) {
-            this.queuedDeferredFlickDirection = null
-            this.queuedDeferredFlickIsTouch = false
-            this.queuedDeferredFlickStartEpochMs = null
-        }
+        if (!isDeferredTouchFlick) this.#discardQueuedFlick()
         // Once navigation has begun, the renderer owns duplicate suppression,
         // queueing and the receipt. During explicit preparation, keep the
         // originating command and its options together.
@@ -1153,11 +1161,7 @@ export class LayeredPageTurnController {
             || this.queuedDeferredFlickStartEpochMs == null
             || !Number.isFinite(this.queuedDeferredFlickStartEpochMs)
             || this.queuedDeferredFlickStartEpochMs <= maxTouchStartEpochMs
-        if (shouldClearQueuedFlick) {
-            this.queuedDeferredFlickDirection = null
-            this.queuedDeferredFlickIsTouch = false
-            this.queuedDeferredFlickStartEpochMs = null
-        }
+        if (shouldClearQueuedFlick) this.#discardQueuedFlick()
         const pointer = this.pointer
         if (!pointer) return
         if (typeof maxTouchStartEpochMs === 'number'
@@ -1204,6 +1208,7 @@ export class LayeredPageTurnController {
         this.progress = 0
     }
     cancel() {
+        this.#discardQueuedFlick()
         this.#releaseNativeOnlyPointer(true)
         this.releasePointer(true)
         this.resetTurn()

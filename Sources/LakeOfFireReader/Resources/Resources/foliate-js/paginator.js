@@ -7596,6 +7596,9 @@ export class Paginator extends HTMLElement {
             || this.#nativeChainedCommitActive
         )
     }
+    beginNativeSlideCommit() {
+        return this.#slideController?.beginNativeSlideCommit()
+    }
     clearDeferredSlideSwipe(options) {
         this.#slideController?.clearDeferredSwipe?.(options)
     }
@@ -7763,6 +7766,12 @@ export class Paginator extends HTMLElement {
         } catch {}
         return ''
     }
+    #clearCommittedSwipe(maxTouchStartEpochMs) {
+        // A later contact may already be waiting for this commit to finish.
+        const clear = { suppressActivePointer: false }
+        if (Number.isFinite(maxTouchStartEpochMs)) clear.maxTouchStartEpochMs = maxTouchStartEpochMs
+        this.clearDeferredSlideSwipe(clear)
+    }
     async completeNativeSlideTurn(seq, committed, options = null) {
         const entry = this.#pendingNativeSlideTurns.get(seq)
         if (!entry || entry.completing) {
@@ -7773,7 +7782,7 @@ export class Paginator extends HTMLElement {
         try {
             if (!committed || this.#destroyed || this.#slidePreview !== preview) {
                 if (options?.clearDeferredSwipe === true) {
-                    this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+                    this.#clearCommittedSwipe(options.maxTouchStartEpochMs)
                 }
                 preview.nativeCompleted = true
                 cleanup(false)
@@ -7782,7 +7791,7 @@ export class Paginator extends HTMLElement {
             }
             if (this.isNativeSlideTurnSupersededByLiveJump(seq, kind)) {
                 if (options?.clearDeferredSwipe === true) {
-                    this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+                    this.#clearCommittedSwipe(options.maxTouchStartEpochMs)
                 }
                 preview.nativeCompleted = true
                 cleanup(false)
@@ -7827,7 +7836,7 @@ export class Paginator extends HTMLElement {
             ) ? settledRaw : null
             const liveNavHidden = document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true
             if (options?.clearDeferredSwipe === true) {
-                this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+                this.#clearCommittedSwipe(options.maxTouchStartEpochMs)
             }
             preview.nativeCompleted = true
             resolveFinish(result)
@@ -7845,7 +7854,7 @@ export class Paginator extends HTMLElement {
             }
         } catch (error) {
             if (options?.clearDeferredSwipe === true) {
-                this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+                this.#clearCommittedSwipe(options.maxTouchStartEpochMs)
             }
             preview.nativeCompleted = true
             rejectFinish(error)
@@ -7931,9 +7940,12 @@ export class Paginator extends HTMLElement {
         clearTimeout(preparation.timer)
         return reference?.src ? reference : null
     }
-    async commitNativeChainedTurn({ sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection', seq = null } = {}) {
+    async commitNativeChainedTurn({
+        sectionIndex = null, targetPage = null, direction = 1, kind = 'sameSection', seq = null,
+        maxTouchStartEpochMs = null,
+    } = {}) {
         const normalizedDir = direction < 0 ? -1 : 1
-        this.clearDeferredSlideSwipe({ suppressActivePointer: false })
+        this.#clearCommittedSwipe(maxTouchStartEpochMs)
         const buildSnapshotFields = () => {
             const settledRaw = this.#settledSlideMetrics
             const settled = (
