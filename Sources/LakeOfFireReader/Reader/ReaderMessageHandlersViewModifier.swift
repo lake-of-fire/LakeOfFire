@@ -364,6 +364,27 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
     }
 
     @MainActor
+    func announceEBookHostReady(binding: WebViewScriptCaller.JavaScriptBindingToken, url: URL) async {
+        guard !Task.isCancelled, scriptCaller.currentJavaScriptBindingToken == binding,
+              readerViewModel.state.pageURL == url, !readerViewModel.state.isProvisionallyNavigating,
+              let hostID = ebookInitializationAttempts.invite(binding: binding) else { return }
+        do {
+            try await scriptCaller.evaluateJavaScript(
+                """
+                window.manabiEbookHostID = hostID;
+                window.manabiEbookViewerHostReady?.();
+                """,
+                arguments: ["hostID": hostID],
+                requiring: binding
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            Logger.shared.logger.error("Ebook host readiness failed: \(String(describing: error))")
+        }
+    }
+
+    @MainActor
     private func registerEbookViewerFrame(_ frameInfo: WKFrameInfo?) {
         guard let frameInfo else { return }
         let stateURL = readerViewModel.state.pageURL
@@ -1184,10 +1205,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                 let openingPreparer = ebookOpeningPreparer
                 let caller = scriptCaller
                 let attempts = ebookInitializationAttempts
-                let isRetry = (message.body as? [String: Any])?["isRetry"] as? Bool == true
                 guard !Task.isCancelled, let receiptBinding,
                       caller.currentJavaScriptBindingToken == receiptBinding,
-                      let attempt = attempts.begin(binding: receiptBinding, isRetry: isRetry) else { return }
+                      let hostID = (message.body as? [String: Any])?["hostID"] as? String,
+                      let attempt = attempts.accept(binding: receiptBinding, hostID: hostID) else { return }
                 var succeeded = false
                 var dispatchedViewerLoad = false
                 defer { attempts.finish(attempt, succeeded: succeeded) }
@@ -1200,11 +1221,13 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             self.registerEbookViewerFrame(message.frameInfo)
                         },
                         acknowledge: { bindingToken in
-                            _ = try await caller.evaluateJavaScript(
-                                "window.manabiMarkEbookViewerInitializedAck && window.manabiMarkEbookViewerInitializedAck()",
+                            let acknowledged = try await caller.evaluateJavaScript(
+                                "return window.manabiMarkEbookViewerInitializedAck?.(hostID)",
+                                arguments: ["hostID": hostID],
                                 in: message.frameInfo,
                                 requiring: bindingToken
                             )
+                            guard acknowledged as? Bool == true else { throw CancellationError() }
                         },
                         prepare: { bindingToken -> ReaderEBookPreparedOpen? in
                             try await openingPreparer?(loaderURL, bindingToken)
@@ -1673,10 +1696,39 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
         ))
     }
 
+    private struct UpdateIdentity: Equatable {
+        let forceReaderModeWhenAvailable: Bool
+        let scriptCallerID: ObjectIdentifier
+        let readerViewModelID: ObjectIdentifier
+        let readerModeViewModelID: ObjectIdentifier
+        let readerContentID: ObjectIdentifier
+        let navigatorID: ObjectIdentifier
+        let colorScheme: ColorScheme
+        let mediaLanguageIdentifier: String?
+        let ebookURL: URL?
+        let ebookBinding: WebViewScriptCaller.JavaScriptBindingToken?
+    }
+
     var body: some View {
+        let state = readerViewModel.state
+        let isViewer = !state.isProvisionallyNavigating && state.pageURL.isEBookURL
+            && (state.pageURL.scheme == "ebook" || state.pageURL.scheme == "ebook-url")
+        let updateIdentity = UpdateIdentity(
+            forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
+            scriptCallerID: ObjectIdentifier(scriptCaller),
+            readerViewModelID: ObjectIdentifier(readerViewModel),
+            readerModeViewModelID: ObjectIdentifier(readerModeViewModel),
+            readerContentID: ObjectIdentifier(readerContent),
+            navigatorID: ObjectIdentifier(navigator),
+            colorScheme: colorScheme,
+            mediaLanguageIdentifier: mediaLanguageIdentifier,
+            ebookURL: isViewer ? state.pageURL : nil,
+            ebookBinding: isViewer && scriptCaller.hasAsyncCaller ? scriptCaller.currentJavaScriptBindingToken : nil
+        )
         content
             .environment(\.webViewMessageHandlers, readerMessageHandlers.webViewMessageHandlers + webViewMessageHandlers)
-            .task { @MainActor in
+            .task(id: updateIdentity) { @MainActor in
+                guard !Task.isCancelled else { return }
                 readerMessageHandlers.update(
                     forceReaderModeWhenAvailable: forceReaderModeWhenAvailable,
                     scriptCaller: scriptCaller,
@@ -1691,15 +1743,12 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
                     colorScheme: colorScheme,
                     mediaLanguageIdentifier: mediaLanguageIdentifier
                 )
-            }
-            .onChange(of: mediaLanguageIdentifier) { value in
-                readerMessageHandlers.mediaLanguageIdentifier = value
+                if let binding = updateIdentity.ebookBinding, let url = updateIdentity.ebookURL {
+                    await readerMessageHandlers.announceEBookHostReady(binding: binding, url: url)
+                }
             }
             .task(id: hideNavigationDueToScroll.wrappedValue) {
                 await pushHideNavigationStateToWebView(reason: "binding", force: false)
-            }
-            .task(id: colorScheme) { @MainActor in
-                readerMessageHandlers.colorScheme = colorScheme
             }
             .task(id: readerContent.pageURL) {
                 await pushHideNavigationStateToWebView(reason: "pageURL", force: true)

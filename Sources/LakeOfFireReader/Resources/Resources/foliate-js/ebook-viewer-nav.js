@@ -210,6 +210,7 @@ export class NavigationHUD {
             clearTimeout(this.titleLocationFadeTimer);
             this.titleLocationFadeTimer = null;
         }
+        this.#linkAwaitingMetrics = null;
         this._explicitRelocateHistoryMutations.clear();
         this.pendingScrubCommit = null;
         this.pendingReleasedScrubDescriptor = null;
@@ -545,7 +546,7 @@ export class NavigationHUD {
     }
 
     getCurrentDescriptor() {
-        return this._cloneDescriptor(this.currentLocationDescriptor);
+        return this._cloneDescriptor(this.#pendingLink()?.descriptor ?? this.currentLocationDescriptor);
     }
 
     getCurrentLocationDescriptor() {
@@ -553,6 +554,7 @@ export class NavigationHUD {
     }
 
     beginProgressScrubSession(originDescriptor) {
+        this.#finishLinkBeforeNavigation();
         if (this.pendingScrubCommit) {
             const fallbackDescriptor = this._cloneDescriptor(this.currentLocationDescriptor);
             if (fallbackDescriptor) {
@@ -631,6 +633,42 @@ export class NavigationHUD {
         }
     }
     
+    #linkAwaitingMetrics = null;
+
+    #pendingLink() {
+        if (this.#linkAwaitingMetrics?.signal?.aborted) this.#linkAwaitingMetrics = null;
+        return this.#linkAwaitingMetrics;
+    }
+
+    // A confirmed link must become the origin of the next action even if
+    // the renderer hasn't measured its page yet. Consume it exactly once.
+    #finishLinkBeforeNavigation() {
+        const link = this.#pendingLink();
+        if (!link) return;
+        this.#linkAwaitingMetrics = null;
+        this._handleRelocateHistory(link.detail, link.source, link.descriptor);
+    }
+
+    #linkForRelocation(detail, source, signal) {
+        const previous = this.#pendingLink();
+        const hasPosition = !!detail.cfi || Number.isFinite(detail.fraction);
+        // A passive reanchor can refine the same visit. It has no authority
+        // to reveal controls or to confirm a different navigation request.
+        if (previous && detail.reason === 'anchor' && !detail.relocationID
+            && !detail.pageTurnDirection && Number.isInteger(detail.sectionIndex)
+            && detail.sectionIndex === previous.descriptor.sectionIndex) {
+            if (!hasPosition) return previous;
+            source = previous.source;
+            signal = previous.signal;
+        } else {
+            this.#finishLinkBeforeNavigation();
+        }
+        if (!hasPosition || this.scrubSession || source === 'relocate-button' || source === 'scrub-release'
+            || !EXPLICIT_RELOCATE_HISTORY_SOURCES.has(source)) return null;
+        // Never use the previous page's coordinates for an unmeasured link.
+        return { detail, source, signal, descriptor: this._makeLocationDescriptor(detail, { usePageSnapshot: false }) };
+    }
+
     async handleRelocate(detail) {
         if (this.destroyed || !detail) return;
         const relocateSequence = ++this.relocateSequence;
@@ -685,8 +723,10 @@ export class NavigationHUD {
             this.sectionPageCounts.set(detail.sectionIndex, detail.pageCount);
         }
         this.pendingSnapshotRelocate = null;
-        const detailSnapshot = this._updateRendererSnapshotFromDetail(detail);
-        if (detailSnapshot) {
+        const link = this.#linkForRelocation(detail, explicitRelocateSource, explicitRelocateOwnership?.signal);
+        this.#linkAwaitingMetrics = link;
+        let snapshot = this._updateRendererSnapshotFromDetail(detail);
+        if (snapshot) {
             this._scheduleRendererSnapshotRefresh('relocate-detail');
         } else {
             // Keep same-section reflow anchors, but never carry a page into another chapter.
@@ -697,21 +737,46 @@ export class NavigationHUD {
             }
             this.pendingSnapshotRelocate = relocateSequence;
             try {
-                await this._refreshRendererSnapshot(null, inferredSectionIndex);
+                const metrics = this._refreshRendererSnapshot(null, inferredSectionIndex);
+                if (link) link.metrics = metrics;
+                snapshot = await metrics;
             } finally {
                 if (this.pendingSnapshotRelocate === relocateSequence) this.pendingSnapshotRelocate = null;
             }
         }
         if (!isCurrentRelocate()) return;
+        // Starting a scrub or Back can consume history without relocating.
+        // Still publish the latest measurements and chapter label.
+        const historyConsumed = this.#pendingLink() !== link;
+        this.#linkAwaitingMetrics = null;
         this._applyPageTurnNavigationVisibility(detail, explicitRelocateSource);
-        this.lastRelocateDetail = detail;
-        this._handleRelocateHistory(detail, explicitRelocateSource);
-        this._updatePrimaryLine(detail);
+        const detailHasPosition = !!detail.cfi || Number.isFinite(detail.fraction);
+        const effectiveDetail = (link?.detail && link.detail !== detail && !detailHasPosition)
+            ? {
+                ...detail,
+                cfi: link.detail.cfi,
+                fraction: link.detail.fraction,
+                fractionInSection: Number.isFinite(detail.fractionInSection)
+                    ? detail.fractionInSection
+                    : link.detail.fractionInSection,
+                location: detail.location ?? link.detail.location,
+                pageItem: detail.pageItem ?? link.detail.pageItem,
+                tocItem: detail.tocItem ?? link.detail.tocItem,
+            }
+            : detail;
+        this.lastRelocateDetail = effectiveDetail;
+        if (!historyConsumed) {
+            this._handleRelocateHistory(effectiveDetail, link?.source ?? explicitRelocateSource,
+                snapshot ? undefined : link?.descriptor);
+        } else if (snapshot && this.currentLocationDescriptor === link.descriptor) {
+            this.currentLocationDescriptor = this._makeLocationDescriptor(effectiveDetail);
+        }
+        this._updatePrimaryLine(effectiveDetail);
         this._toggleCompletionStack();
         await this._updateSectionProgress({ refreshSnapshot: false, source: 'relocate' });
         if (!isCurrentRelocate()) return;
         this._updateRelocateButtons();
-        this._pruneBackStackIfReturnedToOrigin(detail);
+        this._pruneBackStackIfReturnedToOrigin(effectiveDetail);
     }
 
     _applyPageTurnNavigationVisibility(detail, explicitRelocateSource = undefined) {
@@ -1401,8 +1466,7 @@ export class NavigationHUD {
         };
     }
     
-    _handleRelocateHistory(detail, explicitMutationSource = undefined) {
-        const descriptor = this._makeLocationDescriptor(detail);
+    _handleRelocateHistory(detail, explicitMutationSource, descriptor = this._makeLocationDescriptor(detail)) {
         if (!descriptor) return;
         const reason = (detail?.reason || '').toLowerCase();
         const resolvedExplicitMutationSource = explicitMutationSource === undefined
@@ -1513,7 +1577,7 @@ export class NavigationHUD {
         return Number.isFinite(page) ? Math.max(1, Math.round(page)) : null;
     }
 
-    _makeLocationDescriptor(detail) {
+    _makeLocationDescriptor(detail, { usePageSnapshot = true } = {}) {
         if (!detail) return null;
         const rawLocCurrent = typeof detail?.location?.current === 'number' ? detail.location.current : null;
         const locTotal = typeof detail?.location?.total === 'number' ? detail.location.total : null;
@@ -1538,8 +1602,8 @@ export class NavigationHUD {
         // neighboring page, so retain the displayed section as the anchor.
         const fixedPage = renderer?.localName === 'foliate-fxl' && sectionIndex != null;
         const scrolled = !fixedPage && renderer?.scrolled === true;
-        const rendererSnapshotCurrent = this.rendererTextPage;
-        const rendererSnapshotTotal = typeof this.rendererPageSnapshot?.total === 'number'
+        const rendererSnapshotCurrent = usePageSnapshot ? this.rendererTextPage : null;
+        const rendererSnapshotTotal = usePageSnapshot && typeof this.rendererPageSnapshot?.total === 'number'
             ? Math.max(1, Math.round(this.rendererPageSnapshot.total))
             : null;
         const localSectionIndex = rendererSnapshotCurrent != null ? rendererSnapshotCurrent - 1 : null;
@@ -2003,7 +2067,7 @@ export class NavigationHUD {
     
     _pruneBackStackIfReturnedToOrigin(detail) {
         if (!detail || this.pendingRelocateJump) return;
-        const descriptor = this._makeLocationDescriptor(detail);
+        const descriptor = this.currentLocationDescriptor;
         if (!descriptor) return;
         const reason = (detail.reason || '').toLowerCase();
         const isLiveScroll = reason === 'live-scroll';
@@ -2089,8 +2153,25 @@ export class NavigationHUD {
     }
     
     async _handleRelocateJump(direction) {
+        if (this.destroyed || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
+            return false;
+        }
+        const link = this.#pendingLink();
+        const current = this.currentLocationDescriptor;
+        // A link within a paginated chapter may still be on this page.
+        // Only its measurement can tell us which history stack to follow.
+        if (link?.metrics && link.descriptor.sectionIndex === current?.sectionIndex
+            && Number.isInteger(current?.localSectionIndex) && link.descriptor.localSectionIndex == null) {
+            const sequence = this.relocateSequence;
+            await link.metrics;
+            if (this.destroyed || this.hideNavigationDueToScroll || this.pendingRelocateJump
+                || this.relocateSequence !== sequence || this.scrubSession) {
+                return false;
+            }
+        }
+        this.#finishLinkBeforeNavigation();
         const stack = this.relocateStacks?.[direction];
-        if (this.destroyed || !stack?.length || this.hideNavigationDueToScroll || this.pendingRelocateJump) {
+        if (!stack?.length) {
             return false;
         }
         const targetIndex = this._relocateTargetIndex(direction);

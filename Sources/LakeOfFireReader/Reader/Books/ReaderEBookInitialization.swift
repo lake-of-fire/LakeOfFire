@@ -17,6 +17,22 @@ enum ReaderEBookInitialization {
     final class Attempts<Binding: Equatable> {
         private var latest: UUID?
         private var activeOrCompletedBinding: Binding?
+        private var invitation: (binding: Binding, id: String)?
+
+        // Repeated SwiftUI updates may announce the same document. A replacement
+        // binding (even at the same URL) must never accept the old receipt.
+        func invite(binding: Binding) -> String? {
+            guard activeOrCompletedBinding != binding else { return nil }
+            if let invitation, invitation.binding == binding { return invitation.id }
+            let id = UUID().uuidString
+            invitation = (binding, id)
+            return id
+        }
+
+        func accept(binding: Binding, hostID: String) -> UUID? {
+            guard let invitation, invitation.binding == binding, invitation.id == hostID else { return nil }
+            return begin(binding: binding, isRetry: true)
+        }
 
         func begin(binding: Binding, isRetry: Bool) -> UUID? {
             if isRetry, activeOrCompletedBinding == binding { return nil }
@@ -35,6 +51,7 @@ enum ReaderEBookInitialization {
         }
 
         func invalidate() {
+            invitation = nil
             latest = nil
             activeOrCompletedBinding = nil
         }

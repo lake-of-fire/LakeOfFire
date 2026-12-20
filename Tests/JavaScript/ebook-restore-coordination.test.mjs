@@ -500,8 +500,97 @@ test('fraction restore matching rejects absent geometry and retains scrolled tol
         paginated: false, location: { sectionIndex: 0, fraction: 0.01 } }), false)
 })
 
+function invitationFixture() {
+    const { host: window } = initializationHost()
+    delete window.manabiEbookHostID
+    const messages = []
+    const installHandler = () => {
+        window.webkit = { messageHandlers: {
+            ebookViewerInitialized: { postMessage: message => messages.push(message) },
+        } }
+    }
+    const signal = hostID => {
+        window.manabiEbookHostID = hostID
+        window.manabiEbookViewerHostReady?.()
+    }
+    return { window, messages, installHandler, signal }
+}
+
+test('module waits for a late host and posts once even before ACK', () => {
+    const { window, messages, installHandler, signal } = invitationFixture()
+    announceEbookViewerInitialized(window)
+    assert.deepEqual(messages, [])
+    installHandler()
+    signal('A')
+    signal('A')
+    assert.deepEqual(messages, [{ hostID: 'A' }])
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
+    signal('A')
+    assert.equal(messages.length, 1)
+})
+
+test('a host replaced during preparation yields to the new owner until load starts', () => {
+    const { window, messages, installHandler, signal } = invitationFixture()
+    installHandler()
+    announceEbookViewerInitialized(window)
+    signal('A')
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
+    signal('B')
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('B'), true)
+    window.manabiLoadEBookStarted = true
+    signal('C')
+    window.manabiLoadEBookReady = true
+    signal('D')
+    assert.deepEqual(messages, [{ hostID: 'A' }, { hostID: 'B' }])
+})
+
+test('early host invitation survives module loading and absent handler', () => {
+    const { window, messages, installHandler, signal } = invitationFixture()
+    signal('A')
+    installHandler()
+    announceEbookViewerInitialized(window)
+    assert.deepEqual(messages, [{ hostID: 'A' }])
+    assert.equal(window.manabiMarkEbookViewerInitializedAck(), true)
+})
+
+test('an unavailable bridge does not consume the host invitation', () => {
+    const { window, messages, installHandler, signal } = invitationFixture()
+    announceEbookViewerInitialized(window)
+    signal('A')
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
+    installHandler()
+    signal('A')
+    assert.deepEqual(messages, [{ hostID: 'A' }])
+})
+
+test('an obsolete ACK cannot claim a replacement invitation', () => {
+    const { window, messages, installHandler, signal } = invitationFixture()
+    installHandler()
+    announceEbookViewerInitialized(window)
+    signal('A')
+    signal('B')
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('B'), true)
+    assert.deepEqual(messages, [{ hostID: 'A' }, { hostID: 'B' }])
+})
+
+test('pagehide retires both an unsent and an unacknowledged invitation', () => {
+    for (const alreadyPosted of [false, true]) {
+        const { window, messages, installHandler, signal } = invitationFixture()
+        installHandler()
+        announceEbookViewerInitialized(window)
+        if (alreadyPosted) signal('A')
+        window.dispatchEvent(new Event('pagehide'))
+        signal('B')
+        assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
+        assert.equal(messages.length, Number(alreadyPosted))
+    }
+})
+
 function initializationHost() {
     const host = new EventTarget()
+    host.manabiEbookHostID = 'A'
     const timers = new Map()
     let nextID = 0
     host.setTimeout = (action, delay) => {
@@ -527,7 +616,7 @@ test('viewer retries a lost receipt until native acknowledges the attached docum
         host.manabiMarkEbookViewerInitializedAck()
     } } } }
     assert.equal(fire(), 250)
-    assert.deepEqual(messages, [{ isRetry: true }])
+    assert.deepEqual(messages, [{ hostID: 'A' }])
     assert.equal(timers.size, 0)
 })
 
@@ -537,10 +626,10 @@ test('viewer bounds retries when the bridge throws, and retires queued deliverie
         const messages = []
         host.webkit = { messageHandlers: { ebookViewerInitialized: { postMessage(message) {
             messages.push(message)
-            throw new Error('detached')
+            if (outcome !== 'ack') throw new Error('detached')
         } } } }
         announceEbookViewerInitialized(host)
-        assert.deepEqual(messages, [{}])
+        assert.deepEqual(messages, [{ hostID: 'A' }])
         if (outcome === 'exhausted') {
             assert.deepEqual([fire(), fire(), fire(), fire()], [250, 600, 1200, 2500])
             assert.equal(messages.length, 5)

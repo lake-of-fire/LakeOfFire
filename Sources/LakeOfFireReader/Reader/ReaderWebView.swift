@@ -24,6 +24,13 @@ fileprivate let blockedHosts = Set([
     "adservice.google.ca", "adservice.google.com", "adservice.google.jp",
 ])
 
+enum ReaderNavigationInterception {
+    static func allowsHandler(for url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return true }
+        return !blockedHosts.contains(where: { host.contains($0) })
+    }
+}
+
 struct ReaderWebViewObscuredInsetResolver {
     static func resolve(
         obscuredInsets: EdgeInsets?,
@@ -780,6 +787,10 @@ fileprivate struct ReaderWebViewInternal: View {
                 callbackRelay.handler?.onURLChanged(state: state)
             },
             onNavigationAction: { action in
+                // A native handler (such as PDF OCR) can start a download before
+                // WebKit applies its block list. Leave blocked requests to the
+                // coordinator so it also settles loading and loader ownership.
+                guard ReaderNavigationInterception.allowsHandler(for: action.request.url) else { return nil }
                 if let readerNavigationActionContextHandler,
                    let policy = await readerNavigationActionContextHandler(
                        ReaderNavigationActionContext(action: action, websiteDataStore: resolvedWebsiteDataStore)

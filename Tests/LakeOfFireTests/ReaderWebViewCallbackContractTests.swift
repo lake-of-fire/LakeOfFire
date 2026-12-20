@@ -229,6 +229,15 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
+    func testBlockedPDFCannotReachNativeNavigationHandlers() throws {
+        for host in ["www.google-analytics.com", "SUB.OMAZE.COM"] {
+            let pdf = try XCTUnwrap(URL(string: "https://\(host)/document.pdf"))
+            XCTAssertFalse(ReaderNavigationInterception.allowsHandler(for: pdf))
+        }
+        let allowed = try XCTUnwrap(URL(string: "https://example.org/www.google-analytics.com/document.pdf"))
+        XCTAssertTrue(ReaderNavigationInterception.allowsHandler(for: allowed))
+    }
+
     func testEbookLoadingBelongsToOneDocumentAcrossChapterChangesAndRetries() {
         let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
         model.state.pageURL = URL(string: "ebook://ebook/load/first.epub")!

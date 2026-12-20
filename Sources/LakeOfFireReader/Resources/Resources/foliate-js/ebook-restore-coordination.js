@@ -1,31 +1,52 @@
-// WebKit can finish the viewer module before the native document binding is
-// available. Retry only the receipt, never the load or the restore transaction.
+// The module and the native binding can become ready in either order. Wait
+// for a document-specific invitation before starting the delivery retry budget.
 export const announceEbookViewerInitialized = host => {
     const delays = [250, 600, 1200, 2500]
-    let timer = null
-    let stopped = false
-    const stop = () => {
-        stopped = true
-        if (timer !== null) host.clearTimeout(timer)
-        timer = null
+    let current = null
+    let retired = false
+    const cancelTimer = () => {
+        if (current?.timer != null) host.clearTimeout(current.timer)
+    }
+    host.addEventListener('pagehide', () => {
+        retired = true
+        cancelTimer()
+    }, { once: true })
+
+    host.manabiMarkEbookViewerInitializedAck = (hostID = current?.hostID) => {
+        if (retired || !current || current.hostID !== hostID || host.manabiEbookHostID !== hostID
+            || !current.posted) return false
+        current.acknowledged = true
+        cancelTimer()
         return true
     }
-    host.manabiMarkEbookViewerInitializedAck = stop
-    host.addEventListener('pagehide', stop, { once: true })
-    const announce = attempt => {
-        if (stopped) return
-        try {
-            host.webkit?.messageHandlers?.ebookViewerInitialized?.postMessage(
-                attempt === 0 ? {} : { isRetry: true }
-            )
-        } catch {
-            // A detached bridge can throw while a replacement is attaching.
+    host.manabiEbookViewerHostReady = () => {
+        const hostID = host.manabiEbookHostID
+        if (!hostID || retired || host.manabiLoadEBookStarted) return
+        if (current?.hostID === hostID && current.posted) return
+        cancelTimer()
+        const receipt = current = { hostID, posted: false, acknowledged: false, timer: null }
+        const active = () => !retired && current === receipt && !receipt.acknowledged
+            && host.manabiEbookHostID === hostID && !host.manabiLoadEBookStarted
+        const announce = attempt => {
+            if (!active()) return
+            const handler = host.webkit?.messageHandlers?.ebookViewerInitialized
+            if (handler) {
+                const previouslyPosted = receipt.posted
+                receipt.posted = true
+                try {
+                    handler.postMessage({ hostID })
+                } catch {
+                    // A detached bridge can throw while a replacement is attaching.
+                    receipt.posted = previouslyPosted
+                }
+            }
+            if (active() && attempt < delays.length) {
+                receipt.timer = host.setTimeout(() => announce(attempt + 1), delays[attempt])
+            }
         }
-        if (!stopped && attempt < delays.length) {
-            timer = host.setTimeout(() => announce(attempt + 1), delays[attempt])
-        }
+        announce(0)
     }
-    announce(0)
+    host.manabiEbookViewerHostReady()
 }
 
 // A terminal restore may have visible content but no further didDisplay event.

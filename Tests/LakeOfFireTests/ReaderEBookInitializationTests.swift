@@ -207,6 +207,25 @@ final class ReaderEBookInitializationTests: XCTestCase {
         }
     }
 
+    func testOnlyInvitedDocumentCanStartAndDuplicateReceiptsCannotRestartIt() throws {
+        let attempts = ReaderEBookInitialization.Attempts<Binding>()
+        let original = try XCTUnwrap(attempts.invite(binding: .original))
+        XCTAssertEqual(attempts.invite(binding: .original), original)
+        XCTAssertNil(attempts.accept(binding: .otherWindow, hostID: original))
+        let replacement = try XCTUnwrap(attempts.invite(binding: .replacement))
+        XCTAssertNotEqual(original, replacement)
+        XCTAssertNil(attempts.accept(binding: .original, hostID: original))
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: original))
+        let attempt = try XCTUnwrap(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNil(attempts.invite(binding: .replacement))
+        attempts.finish(attempt, succeeded: true)
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        attempts.invalidate()
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNotEqual(attempts.invite(binding: .replacement), replacement)
+    }
+
     func testRetriesRespectActiveCompletedFailedAndInvalidatedBindings() throws {
         let attempts = ReaderEBookInitialization.Attempts<Binding>()
         let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
