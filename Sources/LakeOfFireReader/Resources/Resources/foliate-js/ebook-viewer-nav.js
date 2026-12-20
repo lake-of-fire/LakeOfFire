@@ -5,12 +5,15 @@ import {
 import { paginatorAnchorForLocalPage } from './paginator-decisions.js'
 import { parseSpineOnlyEpubCFI } from './ebook-restore-coordination.js'
 
+const hasHistoryTextCFI = descriptor => typeof descriptor?.cfi === 'string'
+    && descriptor.cfi.startsWith('epubcfi(') && parseSpineOnlyEpubCFI(descriptor.cfi) == null;
+
 // History navigation and button availability must use the same anchor.
 // A spine-only CFI cannot restore a scroll offset. Keep the text locator
 // when available and the chapter-relative fraction otherwise.
 export const historyPageAnchor = (descriptor, scrolled = descriptor?.scrolled) => {
     if (!Number.isInteger(descriptor?.sectionIndex)) return null;
-    const hasTextCFI = !!descriptor.cfi && parseSpineOnlyEpubCFI(descriptor.cfi) == null;
+    const hasTextCFI = hasHistoryTextCFI(descriptor);
     if (scrolled || descriptor.scrolled === true) {
         return !hasTextCFI && Number.isFinite(descriptor.fractionInSection)
             ? descriptor.fractionInSection : null;
@@ -23,6 +26,29 @@ export const historyPageAnchor = (descriptor, scrolled = descriptor?.scrolled) =
         localPage: descriptor.localSectionIndex,
         textPageCount: descriptor.rendererTotal,
     });
+};
+
+// A chapter's page ratio can move past a passage after an image expands.
+// Resolve the saved range in the destination document under the same renderer
+// navigation. Never dispatch a second jump over a superseding user action.
+export const historyRendererTarget = (descriptor, view, scrolled, current) => {
+    const index = descriptor.sectionIndex;
+    if (!Number.isInteger(index) || index < 0) return null;
+    const fraction = historyPageAnchor(descriptor, scrolled);
+    const samePagination = current?.sectionIndex === index && !scrolled && !descriptor.scrolled
+        && Number.isInteger(current.rendererTotal) && current.rendererTotal === descriptor.rendererTotal;
+    if (!hasHistoryTextCFI(descriptor) || (samePagination && fraction != null)) {
+        return fraction == null ? null : { index, anchor: fraction };
+    }
+    const fallback = scrolled || descriptor.scrolled ? descriptor.fractionInSection
+        : historyPageAnchor({ ...descriptor, cfi: null }, false);
+    if (!Number.isFinite(fallback)) return null;
+    let resolved;
+    try { resolved = view.resolveCFI(descriptor.cfi); } catch { /* Use the saved chapter. */ }
+    if (resolved?.index !== index || typeof resolved.anchor !== 'function') return { index, anchor: fallback };
+    return { index, anchor: doc => {
+        try { return resolved.anchor(doc) ?? fallback; } catch { return fallback; }
+    } };
 };
 
 const MAX_RELOCATE_STACK = 50;
@@ -1012,7 +1038,8 @@ export class NavigationHUD {
             if (entry.rendererTotal === current.rendererTotal) {
                 if (entry.localSectionIndex !== current.localSectionIndex) break;
             } else {
-                // Repagination changes which page a saved chapter anchor targets.
+                // An approximate ratio cannot prove a text locator is on this page.
+                if (hasHistoryTextCFI(entry)) break;
                 const anchor = historyPageAnchor(entry);
                 if (anchor == null || Math.round(anchor * (current.rendererTotal - 1)) !== current.localSectionIndex) break;
             }
@@ -1836,6 +1863,9 @@ export class NavigationHUD {
         if (aSectionIndex != null && bSectionIndex != null) {
             if (aSectionIndex !== bSectionIndex) return false;
             if (aLocalSectionIndex != null && bLocalSectionIndex != null) {
+                if (a.rendererTotal !== b.rendererTotal && (hasHistoryTextCFI(a) || hasHistoryTextCFI(b))) {
+                    return a.cfi === b.cfi;
+                }
                 return aLocalSectionIndex === bLocalSectionIndex;
             }
             if (a.scrolled && b.scrolled && Number.isFinite(a.fractionInSection)

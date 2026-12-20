@@ -5,7 +5,7 @@ globalThis.document = { getElementById: () => null }
 globalThis.requestAnimationFrame = callback => { callback(); return 0 }
 globalThis.cancelAnimationFrame = () => {}
 
-const { NavigationHUD, historyPageAnchor } = await import(
+const { NavigationHUD, historyPageAnchor, historyRendererTarget } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
 )
 
@@ -188,6 +188,34 @@ test('history can revisit a page after a temporary collapse to a single page', a
     hud.rendererPageSnapshot = { scrolled: false, current: 1, total: 5 }
     await hud.handleRelocate({ sectionIndex: 0, reason: 'anchor' })
     assert.equal(hud._relocateButtonEnabled('back'), true)
+})
+
+test('history resolves a reflowed passage and falls back inside its own chapter', () => {
+    const saved = { sectionIndex: 0, localSectionIndex: 2, rendererTotal: 5, cfi: 'epubcfi(/6/2!/4/2/1:5)' }
+    const current = { sectionIndex: 0, localSectionIndex: 4, rendererTotal: 9 }
+    const range = {}
+    const view = { resolveCFI: () => ({ index: 0, anchor: doc => doc.range }) }
+    const target = historyRendererTarget(saved, view, false, current)
+    assert.equal(target.index, 0)
+    assert.equal(target.anchor({ range }), range)
+    assert.equal(target.anchor({ range: null }), 0.5)
+    assert.equal(historyRendererTarget(saved, view, false, saved).anchor, 0.5)
+    view.resolveCFI = () => ({ index: 1, anchor: () => range })
+    assert.deepEqual(historyRendererTarget(saved, view, false, current), { index: 0, anchor: 0.5 })
+    view.resolveCFI = () => { throw new Error('removed') }
+    assert.equal(historyRendererTarget({ ...saved, scrolled: true, fractionInSection: 0.34 }, view, true).anchor, 0.34)
+})
+
+test('uneven reflow cannot hide a text destination behind a coincident page ratio', () => {
+    const hud = historyHUD()
+    const saved = { sectionIndex: 0, localSectionIndex: 2, rendererTotal: 5, cfi: 'epubcfi(/6/2!/4/2/1:5)' }
+    hud.currentLocationDescriptor = { sectionIndex: 0, localSectionIndex: 4, rendererTotal: 9,
+        cfi: 'epubcfi(/6/2!/4/2/1:99)' }
+    hud.relocateStacks.back.push(saved)
+    assert.equal(hud._relocateButtonEnabled('back'), true)
+    assert.equal(hud._isSameDescriptor(saved, { ...hud.currentLocationDescriptor, localSectionIndex: 2 }), false)
+    saved.cfi = 'epubcfi(/6/2)'
+    assert.equal(hud._relocateButtonEnabled('back'), false)
 })
 
 test('repagination preserves a one-page chapter’s precise CFI destination', () => {

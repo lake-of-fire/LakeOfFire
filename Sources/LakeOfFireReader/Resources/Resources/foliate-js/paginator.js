@@ -5910,8 +5910,15 @@ export class Paginator extends HTMLElement {
             }))
         }
         requireCurrent()
-        const resolvedAnchor = (typeof anchor === 'function' ?
-            anchor(this.#view.document) : anchor) ?? 0
+        const destination = typeof anchor === 'function' ? anchor(this.#view.document) : anchor
+        requireCurrent()
+        // A failed text locator is not an explicit section start. Roll back
+        // before relocation so the restore owner can use its fraction fallback.
+        if (navigationOwner?.requireNavigationReceipt && typeof anchor === 'function'
+            && destination == null && !Number.isFinite(localPage)) {
+            throw new PaginatorDirectNavigationCancelled('rendererDestinationUnavailable')
+        }
+        const resolvedAnchor = destination ?? 0
         const normalizedLocalPage = Number.isFinite(localPage)
             ? Math.max(0, Math.round(localPage))
             : null
@@ -6417,6 +6424,7 @@ export class Paginator extends HTMLElement {
             : null
         const owner = {
             id: ++this.#directNavigationSequence,
+            requireNavigationReceipt: options.requireNavigationReceipt === true,
             lifecycleGeneration: this.#lifecycleGeneration,
             relocationID,
             endcap: null,

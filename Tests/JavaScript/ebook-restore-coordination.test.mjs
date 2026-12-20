@@ -13,6 +13,7 @@ import {
     isRestoreTransactionSupersededError,
     makeSyntheticRestoreLocator,
     parseSyntheticRestoreLocator,
+    restoreSyntheticPosition,
     resolveRestoreLocator,
     fractionRestoreLocationSatisfied,
     runLocatorWithFractionFallback,
@@ -52,6 +53,21 @@ test('synthetic restore locators round trip normalized section state', () => {
         cfi: 'epubcfi(/6/14!)',
         fractionalCompletion: Number.NaN,
     }), null)
+})
+
+test('synthetic restores scale to the new chapter size and require an owned receipt', async () => {
+    for (const [oldPage, oldCount, newCount, expected] of [[8, 40, 20, 4], [4, 5, 17, 16], [0, 1, 9, 0]]) {
+        const locator = parseSyntheticRestoreLocator(`mnb-loc-v1:7:${oldPage}:${oldCount}`)
+        const accepted = await restoreSyntheticPosition({
+            goTo({ index, anchor }, options) {
+                assert.equal(index, 7)
+                assert.equal(Math.round(anchor * (newCount - 1)), expected)
+                assert.equal(options.requireNavigationReceipt, true)
+                return false
+            },
+        }, locator)
+        assert.equal(accepted, false)
+    }
 })
 
 test('synthetic restore locators reject malformed values and clamp coordinates', () => {

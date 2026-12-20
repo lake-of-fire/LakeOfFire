@@ -92,6 +92,13 @@ export const parseSyntheticRestoreLocator = value => {
     }
 }
 
+// A synthetic page number belongs to the old layout. Resolve its relative
+// chapter position against the mounted renderer in both startup paths.
+export const restoreSyntheticPosition = (renderer, locator) => renderer.goTo({
+    index: locator.sectionIndex,
+    anchor: locator.fractionInSection,
+}, { requireNavigationReceipt: true })
+
 export const parseSpineOnlyEpubCFI = (value) => {
     if (typeof value !== 'string') return null;
     const match = value.trim().match(/^epubcfi\(\s*\/6\/(\d+)(?:\[[^\]]*\])?\s*\)$/);

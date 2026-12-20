@@ -553,6 +553,25 @@ const withSwipePages = async run => {
     })
 }
 
+test('a missing saved range cannot commit a chapter start or a false restore receipt', async () => {
+    await withSwipePages(async paginator => {
+        assert.equal(await paginator.goTo({ index: 0, localPage: 2 }), true)
+        const relocated = []
+        paginator.addEventListener('relocate', event => relocated.push(event.detail.relocationID))
+        for (const index of [0, 1]) {
+            const result = await paginator.goTo({ index, anchor: () => null },
+                { requireNavigationReceipt: true, relocationID: 'missing' })
+            assert.equal(result?.reason, 'rendererDestinationUnavailable')
+            assert.equal((await paginator.pageMetrics()).index, 0)
+            assert.equal((await paginator.pageMetrics()).page, 3)
+        }
+        assert.ok(!relocated.includes('missing'))
+        assert.equal(await paginator.goTo({ index: 0, anchor: () => 0 },
+            { requireNavigationReceipt: true, relocationID: 'origin' }), true)
+        assert.equal((await paginator.pageMetrics()).page, 1)
+    })
+})
+
 test('distinct fast swipes advance once per contact without admitting a duplicate command', async () => {
     await withSwipePages(async (paginator, doc) => {
         swipePage(doc)

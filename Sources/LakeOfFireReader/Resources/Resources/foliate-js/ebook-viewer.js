@@ -9,7 +9,7 @@ import { installBookReadingRuntime } from './book-reading-runtime.js'
 import { PageMarkUndoOffer } from './ebook-page-undo.js'
 import { bookScopeKey } from './book-reading-state.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
-import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
+import { NavigationHUD, historyRendererTarget } from './ebook-viewer-nav.js'
 import { prepareWritingDirectionStylesheets, processedSectionURLForHref } from './ebook-direct-section.js'
 import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
@@ -79,6 +79,7 @@ import {
     makeSyntheticRestoreLocator,
     makeRestoreTransactionSupersededError,
     parseSyntheticRestoreLocator,
+    restoreSyntheticPosition,
     coerceRestoreFraction,
     resolveRestoreLocator,
     fractionRestoreLocationSatisfied,
@@ -6247,8 +6248,8 @@ class Reader {
         const renderer = this.view.renderer;
         const isScrolled = renderer?.scrolled === true
             || (renderer?.scrolled == null && this.navHUD?.rendererPageSnapshot?.scrolled === true);
-        const fractionInSection = historyPageAnchor(descriptor, isScrolled);
-        if (fractionInSection != null && renderer?.goTo) {
+        const target = historyRendererTarget(descriptor, this.view, isScrolled, this.navHUD?.currentLocationDescriptor);
+        if (target && renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
@@ -6256,12 +6257,9 @@ class Reader {
                     sectionIndex: descriptor.sectionIndex,
                     localSectionIndex: descriptor.localSectionIndex,
                     rendererTotal: descriptor.rendererTotal,
-                    fractionInSection,
+                    fractionInSection: typeof target.anchor === 'number' ? target.anchor : null,
                     pageItemKey: descriptor.pageItemKey ?? null,
-                }, () => renderer.goTo({
-                    index: Math.max(0, Math.round(descriptor.sectionIndex)),
-                    anchor: fractionInSection,
-                }, navigationOptions));
+                }, () => renderer.goTo(target, { ...navigationOptions, requireNavigationReceipt: true }));
                 return rendererNavigationAccepted(result);
             } catch (error) {
                 console.error(error);
@@ -6275,7 +6273,7 @@ class Reader {
                     target: 'view.goTo',
                     cfiLength: descriptor.cfi.length,
                     pageItemKey: descriptor.pageItemKey ?? null,
-                }, () => this.view.goTo(descriptor.cfi, navigationOptions));
+                }, () => this.view.goTo(descriptor.cfi, { ...navigationOptions, requireNavigationReceipt: true }));
                 return result != null;
             } catch (error) {
                 console.error(error);
@@ -10536,10 +10534,7 @@ class Reader {
                     localPage: syntheticInitialRestore.localSectionIndex,
                     rendererTotal: syntheticInitialRestore.rendererTotal,
                 };
-                operation = () => this.view.renderer.goTo?.({
-                    index: syntheticInitialRestore.sectionIndex,
-                    localPage: syntheticInitialRestore.localSectionIndex,
-                });
+                operation = () => restoreSyntheticPosition(this.view.renderer, syntheticInitialRestore);
             } else if (hasSpineOnlyInitialRestore) {
                 if (initialRestoreUsesFraction) {
                     intent = {
@@ -11301,8 +11296,8 @@ class Reader {
             const sameIndex = typeof targetIndex === 'number'
                 && typeof currentIndex === 'number'
                 && targetIndex === currentIndex;
-            // A synthetic restore carries localPage rather than anchor.
-            // Let the renderer reposition it and return an owned receipt.
+            // Explicit page requests and restores requiring a receipt must
+            // reach the renderer even if the visible page appears unchanged.
             const sameVisiblePage = sameIndex
                 && !Number.isFinite(target?.localPage)
                 // A fragment or CFI resolver needs the mounted document before
@@ -13966,10 +13961,7 @@ window.loadLastPosition = async ({
                 rendererTotal: syntheticRestoreLocator.rendererTotal,
                 fraction: hasFractionalCompletion ? fractionalCompletion : null,
             }, () => navigateWithFallback(
-                () => restoreReader.view.renderer.goTo?.({
-                    index: syntheticRestoreLocator.sectionIndex,
-                    localPage: syntheticRestoreLocator.localSectionIndex,
-                })
+                () => restoreSyntheticPosition(restoreReader.view.renderer, syntheticRestoreLocator)
             ), {
                 throwOnError: false,
             });
