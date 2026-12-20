@@ -1,3 +1,5 @@
+import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
+import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -172,6 +174,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         getCurrentRendererDocument: renderer => renderer?.getContents?.()[0]?.doc ?? null,
         getPrimaryRendererContent: renderer => renderer?.getContents?.()[0] ?? null,
         visibleRangeForNavigationHUDDocument: () => visibleRange,
+        NativeSlidePaintGate, statusHydrationRadius,
         visiblePageSegmentCollectionOptions: (_mode, options) => options,
         visibleTrackingSignatureForResult: (_doc, result) => result.signature,
         buildVisiblePageTrackingStates: (_doc, _progress, _range, result) => ({
@@ -1893,7 +1896,7 @@ test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument
     assert.equal(progressPosts[0].ebookLocationObservationOnly, true)
 })
 
-async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrupt } = {}) {
+async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrupt, configure } = {}) {
     const f = fixture()
     const suppression = []
     Object.assign(f.context, {
@@ -1922,10 +1925,29 @@ async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrup
         interrupt?.(f)
         f.reader.testAdvanceRelocation()
     }
+    configure?.(f)
     await f.reader.testOnRelocate({ reason, index: 0, fraction: 0.5, location: { current: 2, total: 6 } })
     await f.reader.waitForPendingNativeSlideRelocatePaint()
     return { ...f, suppression }
 }
+
+test('native relocation publishes lookup once and keeps paint visible-only across the HUD await', async () => {
+    const passes = []
+    const visible = { visibleSegments: [{ node: { id: 'visible' } }], nativeLookupTargetCount: 1 }
+    await nativeRelocatePaint({ configure(f) {
+        const renderer = f.reader.view.renderer
+        renderer.getAttribute = () => 'slide'
+        f.reader.visiblePageSegmentResult = (_doc, _range, _reason, options) => {
+            passes.push(['lookup', options.postLookupTargets, options.hydrateStatuses])
+            return visible
+        }
+        f.reader.navHUD.handleRelocate = async () => { renderer.nativeSlideCommitActive = false }
+        f.context.hydrateVisibleTrackingStatusesForVisibleSegments = (_doc, result, _reason, options) => {
+            passes.push(['paint', result === visible, options.adjacentSegmentCount, options.synchronous])
+        }
+    } })
+    assert.deepEqual(passes, [['lookup', true, false], ['paint', true, 0, true]])
+})
 
 test('native relocation releases paint suppression despite tracking invalidation', async () => {
     assert.deepEqual((await nativeRelocatePaint()).suppression, [true, true, false])

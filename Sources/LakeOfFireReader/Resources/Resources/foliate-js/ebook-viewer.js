@@ -1,6 +1,8 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
 import { installEbookViewerInitialization } from './ebook-viewer-initialization.js'
+import { createVisibleStatusHydrator, statusHydrationRadius } from './ebook-visible-status-hydration.js'
+import { NativeSlidePaintGate } from './ebook-slide-paint.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
 import {
@@ -5369,146 +5371,11 @@ const hydrationItemForSegmentNode = (segmentNode, bootstrap = null) => {
     }, bootstrap);
 };
 
-const expandedVisibleSegmentsResultForStatusHydration = (doc, visibleSegmentsResult, {
-    adjacentSegmentCount = 0,
-} = {}) => {
-    const visibleSegments = visibleSegmentsResult?.visibleSegments ?? [];
-    if (!isDocumentLike(doc) || visibleSegments.length === 0 || adjacentSegmentCount <= 0) {
-        return visibleSegmentsResult;
-    }
-    const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
-    const bootstrap = existingBootstrap && existingBootstrap.renderabilityOnly !== true
-        ? existingBootstrap
-        : segmentMetadataBootstrap(doc);
-    prepareVisibleSegmentsResult(visibleSegmentsResult, doc);
-    const orderedSegments = orderedSegmentNodesForDocument(doc);
-    const indexByNode = orderedSegments.indexByNode;
-    const visibleIndexes = visibleSegments
-        .map((item) => indexByNode.get(item?.node))
-        .filter((index) => Number.isFinite(index));
-    if (visibleIndexes.length === 0) {
-        return visibleSegmentsResult;
-    }
-    const firstIndex = Math.min(...visibleIndexes);
-    const lastIndex = Math.max(...visibleIndexes);
-    const windowStart = Math.max(0, firstIndex - adjacentSegmentCount);
-    const windowEnd = Math.min(orderedSegments.nodes.length - 1, lastIndex + adjacentSegmentCount);
-    const seenNodes = new Set();
-    const expandedSegments = [];
-    for (const item of visibleSegments) {
-        if (!item?.node || seenNodes.has(item.node)) {
-            continue;
-        }
-        seenNodes.add(item.node);
-        expandedSegments.push(item);
-    }
-    let addedCount = 0;
-    for (let index = windowStart; index <= windowEnd; index += 1) {
-        const node = orderedSegments.nodes[index];
-        if (!node || seenNodes.has(node)) {
-            continue;
-        }
-        const item = hydrationItemForSegmentNode(node, bootstrap);
-        if (!item) {
-            continue;
-        }
-        seenNodes.add(node);
-        expandedSegments.push(item);
-        addedCount += 1;
-    }
-    if (addedCount === 0) {
-        return visibleSegmentsResult;
-    }
-    return {
-        ...visibleSegmentsResult,
-        visibleSegments: expandedSegments,
-        segmentMetadataBootstrap: bootstrap,
-        preparedVisiblePayload: true,
-        hydrationStrictVisibleSegmentCount: visibleSegments.length,
-        hydrationExpandedSegmentCount: expandedSegments.length,
-        hydrationAdjacentAddedSegmentCount: addedCount,
-        hydrationAdjacentSegmentCount: adjacentSegmentCount,
-    };
-};
-
-const hydrateVisibleTrackingStatusesForVisibleSegments = (doc, visibleSegmentsResult, reason = 'unspecified', {
-    synchronous = true,
-    adjacentSegmentCount = 0,
-    allowPartialTrackedWords = false,
-    retainHiddenEbookStatusClasses = false,
-} = {}) => {
-    const startedAt = performanceNowMs();
-    const view = doc?.defaultView ?? null;
-    const hydrator = view?.manabi_hydrateVisibleTrackingStatuses ?? null;
-    if (typeof hydrator !== 'function') {
-        return null;
-    }
-    const expandedHydrationResult = expandedVisibleSegmentsResultForStatusHydration(doc, visibleSegmentsResult, {
-        adjacentSegmentCount,
-    });
-    const hydrationResult = expandedHydrationResult?.preparedVisiblePayload === true
-        ? expandedHydrationResult
-        : prepareVisibleSegmentsResult(expandedHydrationResult, doc);
-    const visibleSegments = hydrationResult?.visibleSegments ?? [];
-    const signature = visibleTrackingSignatureForResult(doc, hydrationResult, [
-        `strict=${hydrationResult?.hydrationStrictVisibleSegmentCount ?? visibleSegments.length}`,
-        `expanded=${hydrationResult?.hydrationExpandedSegmentCount ?? visibleSegments.length}`,
-        `adjacent=${hydrationResult?.hydrationAdjacentSegmentCount ?? 0}`,
-        `partial=${allowPartialTrackedWords === true}`,
-        `retainHidden=${retainHiddenEbookStatusClasses === true}`,
-    ]);
-    if (doc.__manabiLastVisibleStatusHydrationRequestSignature === signature) {
-        const coverage = {
-            visibleSegmentCount: visibleSegments.length,
-            skipped: true,
-            skippedByParent: true,
-            signatureLength: signature.length,
-            mutatedCount: 0,
-            wouldMutateCount: 0,
-        };
-        manabiTimelineMeasure('visibleStatusHydration.call', startedAt, {
-            reason,
-            visibleSegmentCount: visibleSegments.length,
-            skipped: true,
-            skippedByParent: true,
-            signatureLength: signature.length,
-        }, 0);
-        return coverage;
-    }
-    doc.__manabiLastVisibleStatusHydrationRequestSignature = signature;
-    let coverage = null;
-    try {
-        coverage = hydrator(visibleSegments, reason, {
-            synchronous,
-            allowPartialTrackedWords,
-            retainHiddenEbookStatusClasses,
-            strictVisibleSegmentCount: hydrationResult?.hydrationStrictVisibleSegmentCount,
-        }) ?? null;
-    } catch {
-        if (doc) {
-            doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
-        }
-        return null;
-    } finally {
-        manabiTimelineMeasure('visibleStatusHydration.call', startedAt, {
-            reason,
-            visibleSegmentCount: visibleSegments.length,
-            skipped: coverage?.skipped ?? null,
-            signatureLength: coverage?.signatureLength ?? null,
-            mutatedCount: coverage?.mutatedCount ?? null,
-            wouldMutateCount: coverage?.wouldMutateCount ?? null,
-            synchronous,
-            scheduled: coverage?.scheduled ?? null,
-            allowPartialTrackedWords,
-            retainHiddenEbookStatusClasses,
-            strictVisibleSegmentCount: hydrationResult?.hydrationStrictVisibleSegmentCount ?? visibleSegments.length,
-            expandedSegmentCount: hydrationResult?.hydrationExpandedSegmentCount ?? visibleSegments.length,
-            adjacentAddedSegmentCount: hydrationResult?.hydrationAdjacentAddedSegmentCount ?? 0,
-            adjacentSegmentCount: hydrationResult?.hydrationAdjacentSegmentCount ?? 0,
-        }, coverage?.skipped ? 0 : 50);
-    }
-    return coverage;
-};
+const hydrateVisibleTrackingStatusesForVisibleSegments = createVisibleStatusHydrator({
+    isDocumentLike, segmentMetadataBootstrap, orderedSegmentNodesForDocument,
+    prepareVisibleSegmentsResult, hydrationItemForSegmentNode, visibleTrackingSignatureForResult,
+    performanceNowMs, manabiTimelineMeasure,
+});
 
 const buildVisiblePageTrackingStates = (
     doc,
@@ -6318,7 +6185,7 @@ class Reader {
     #deferredPageTrackingSync = false;
     #deferredNativeSlideStateReadyReason = null;
     #deferredNativeLookupHitTargetRefreshReason = null;
-    #pendingNativeSlideRelocatePaintPromise = null;
+    #slidePaint = new NativeSlidePaintGate();
     #highlightSerial = 0;
     #pendingSlideHighlights = null;
     #pendingNativeChainedSourceNavHidden = null;
@@ -9930,23 +9797,12 @@ class Reader {
         this.nativeLookupPublishedFrameKey = transition.frameKey;
         return postNativeLookupHitTargetsForVisibleSegments(doc, result, reason);
     }
-    #hydrateVisiblePageTracking(doc, result, reason = 'unspecified', hydrateStatuses = true, {
-        synchronous = true,
-        adjacentSegmentCount = 0,
-        allowPartialTrackedWords = false,
-        retainHiddenEbookStatusClasses = false,
-    } = {}) {
-        if (hydrateStatuses && (result?.visibleSegments?.length ?? 0) > 0) {
-            const effectiveAdjacentCount = adjacentSegmentCount > 0
-                ? adjacentSegmentCount
-                : (this.view?.renderer?.getAttribute?.('page-turn') === 'slide' ? 90 : 0);
-            hydrateVisibleTrackingStatusesForVisibleSegments(doc, result, reason, {
-                synchronous,
-                adjacentSegmentCount: effectiveAdjacentCount,
-                allowPartialTrackedWords,
-                retainHiddenEbookStatusClasses,
-            });
-        }
+    #hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, options = {}) {
+        if (!hydrateStatuses || !result?.visibleSegments?.length) return;
+        hydrateVisibleTrackingStatusesForVisibleSegments(doc, result, reason, {
+            ...options,
+            adjacentSegmentCount: statusHydrationRadius(this.view?.renderer, options.adjacentSegmentCount),
+        });
     }
     #renderableContentProbeResult(doc, visibleRange = null, reason = 'initial-renderable-probe') {
         // This probe only decides whether content is ready to reveal. Finishing the
@@ -9968,7 +9824,7 @@ class Reader {
             prepareLookupIndex = true,
             hydrateStatuses = true,
             hydrateStatusesSynchronously = true,
-            hydrateAdjacentStatusSegmentCount = 0,
+            hydrateAdjacentStatusSegmentCount,
             hydrateAllowPartialTrackedWords = false,
             hydrateRetainHiddenEbookStatusClasses = false,
             viewportSampleDensity = null,
@@ -9979,6 +9835,12 @@ class Reader {
             includeLookupSurfaceText = true,
         } = resolvedOptions;
         const collectionStartedAt = performanceNowMs();
+        const hydration = {
+            synchronous: hydrateStatusesSynchronously,
+            adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
+            allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
+            retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
+        };
         const effectivePostLookupTargets = postLookupTargets;
         const effectiveIncludeClientRects = includeClientRects;
         const collectionVisibleRange = visibleRange;
@@ -10016,12 +9878,7 @@ class Reader {
             this.#restoreVisiblePageLookupIndex(doc, snapshot, `${reason}:cached`, prepareLookupIndex, {
                 includeSurfaceText: includeLookupSurfaceText,
             });
-            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:cached`, hydrateStatuses, {
-                synchronous: hydrateStatusesSynchronously,
-                adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-                allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-                retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-            });
+            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:cached`, hydrateStatuses, hydration);
             return snapshot.result;
         }
         const result = this.#collectVisiblePageSegmentGeometry(doc, collectionVisibleRange, reason, {
@@ -10048,12 +9905,7 @@ class Reader {
             this.#restoreVisiblePageLookupIndex(doc, snapshot, `${reason}:preserved`, prepareLookupIndex, {
                 includeSurfaceText: includeLookupSurfaceText,
             });
-            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:preserved`, hydrateStatuses, {
-                synchronous: hydrateStatusesSynchronously,
-                adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-                allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-                retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-            });
+            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:preserved`, hydrateStatuses, hydration);
             return snapshot.result;
         }
         this.visiblePageSegmentSnapshot = {
@@ -10091,12 +9943,7 @@ class Reader {
         if (result && postedTargetCount !== null) {
             result.nativeLookupTargetCount = postedTargetCount;
         }
-        this.#hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, {
-            synchronous: hydrateStatusesSynchronously,
-            adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-            allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-            retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-        });
+        this.#hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, hydration);
         return result;
     }
     #scheduleNativeLookupHitTargetRefreshSettle(reason = 'unspecified', explicitDoc = null) {
@@ -11492,21 +11339,8 @@ class Reader {
         return true;
     }
 
-    async waitForPendingNativeSlideRelocatePaint(timeoutMs = 400) {
-        const pending = this.#pendingNativeSlideRelocatePaintPromise;
-        if (!pending) return;
-        let timer = null;
-        try {
-            await Promise.race([
-                pending,
-                new Promise((resolve) => {
-                    timer = setTimeout(resolve, Math.max(0, Number(timeoutMs) || 0));
-                    timer?.unref?.();
-                }),
-            ]);
-        } finally {
-            if (timer !== null) clearTimeout(timer);
-        }
+    waitForPendingNativeSlideRelocatePaint(timeoutMs) {
+        return this.#slidePaint.wait(timeoutMs);
     }
     async #waitForAnimationFrames(count = 1) {
         const frameCount = Math.max(0, Number(count) || 0);
@@ -15106,6 +14940,179 @@ class Reader {
         window.webkit.messageHandlers.updateReadingProgress.postMessage(progressMessage)
     }
 
+    #paintNativePageTurn(doc, sourceHidden, reason, hydratePage) {
+        // UI chrome is already at its destination. Stage learning paint
+        // independently so hydration cannot expose the final colors early.
+        const body = doc?.body ?? null;
+        const docWin = doc?.defaultView ?? null;
+        const nextHiddenValue = this.#liveNavigationHiddenState();
+        const previousBodyHidden = typeof body?.__manabiPendingEbookNavigationTransition?.fromHidden === 'boolean'
+            ? body.__manabiPendingEbookNavigationTransition.fromHidden
+            : sourceHidden;
+        const effectiveFromHidden = typeof this.#pendingNativeChainedSourceNavHidden === 'boolean'
+            ? this.#pendingNativeChainedSourceNavHidden
+            : previousBodyHidden;
+        const inheritedPeekTransition = this.#snapshotPeekSavedTransitionSuppressed;
+        if (typeof inheritedPeekTransition === 'boolean') {
+            this.#snapshotPeekSavedTransitionSuppressed = null;
+        }
+        if (body) {
+            body.__manabiPendingEbookNavigationTransition = null;
+            body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+            body.__manabiNavigationHiddenDueToScroll = nextHiddenValue;
+        }
+        const staged = this.stageNativeSlideHighlights(doc, effectiveFromHidden, nextHiddenValue);
+        const clearedPendingSlideHighlights = !staged && this.#pendingSlideHighlights != null
+            ? this.clearPendingSlideHighlights(doc, nextHiddenValue)
+            : false;
+        const needsNavPaintTransitionSuppression = previousBodyHidden !== nextHiddenValue
+            || effectiveFromHidden !== nextHiddenValue
+            || clearedPendingSlideHighlights
+            || typeof inheritedPeekTransition === 'boolean'
+            || document.documentElement?.classList?.contains?.('mnb-snapshot-peek-no-transition') === true;
+        let previousTransitionSuppressed = typeof inheritedPeekTransition === 'boolean'
+            ? inheritedPeekTransition
+            : (clearedPendingSlideHighlights ? false : null);
+        if (!staged && needsNavPaintTransitionSuppression) {
+            const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+                cancelTransitionStage: true,
+            });
+            if (previousTransitionSuppressed === null && typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
+                previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
+            }
+        }
+        const relocatedVisibleSegmentsResult = hydratePage();
+        const previousReadMarkerAttr = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
+        if (isDocumentLike(doc)) {
+            void this.#ensureVisiblePageTrackingState(
+                `relocate:native-slide-commit.${reason ?? 'unknown'}`,
+                doc
+            ).catch(() => {});
+            if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
+                const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
+                    ? this.#isPeekVisibleSegmentsMarkedRead(doc, relocatedVisibleSegmentsResult)
+                    : false;
+                if (previousReadMarkerAttr !== fallbackPageIsRead) {
+                    document.body.setAttribute('data-page-read-marker-transition', 'instant');
+                    document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
+                    void document.body.offsetHeight;
+                }
+            }
+        }
+        const didChangeReadMarkerAttr =
+            (document.body?.getAttribute?.('data-page-read-marker-read') === 'true') !== previousReadMarkerAttr;
+        if (!staged && needsNavPaintTransitionSuppression) {
+            docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.post-hydrate.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+            });
+        }
+        return this.#waitForAnimationFrames((needsNavPaintTransitionSuppression || didChangeReadMarkerAttr) ? 2 : 1).then(() => {
+            if (!staged) {
+                this.#restoreNativeSlideTransitionSuppression(
+                    doc, previousTransitionSuppressed, `native-slide-commit.restore-flag.${reason ?? 'unknown'}`
+                );
+            }
+            if (!this.#closed && this.view?.renderer?.snapshotPeekActive !== true
+                && doc === getPrimaryRendererContent(this.view?.renderer)?.doc) {
+                document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
+            }
+            if (!this.#closed) {
+                this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
+            }
+        });
+    }
+
+    #schedulePageTurnPaint(relocateVisibleTargetGeneration, reason, hydratePage) {
+        const scheduleVisibleTargetCollection =
+            typeof scheduleAfterNextFrame === 'function'
+                ? scheduleAfterNextFrame
+                : (typeof scheduleNextFrame === 'function'
+                    ? scheduleNextFrame
+                    : (callback) => callback());
+        scheduleVisibleTargetCollection(() => {
+            if (relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
+                return;
+            }
+            const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+            const body = doc?.body ?? null;
+            const pendingNavigationTransition = body?.__manabiPendingEbookNavigationTransition ?? null;
+            const previousHiddenValue = typeof body?.__manabiPreviousNavigationHiddenDueToScroll === 'boolean'
+                ? body.__manabiPreviousNavigationHiddenDueToScroll
+                : null;
+            const nextHiddenValue = typeof body?.__manabiNavigationHiddenDueToScroll === 'boolean'
+                ? body.__manabiNavigationHiddenDueToScroll
+                : null;
+            const pendingTransitionMatchesCurrentState =
+                typeof pendingNavigationTransition?.fromHidden === 'boolean'
+                && typeof pendingNavigationTransition?.toHidden === 'boolean'
+                && pendingNavigationTransition.fromHidden !== pendingNavigationTransition.toHidden
+                && nextHiddenValue === pendingNavigationTransition.toHidden;
+            const hasExplicitHiddenTransitionState =
+                pendingTransitionMatchesCurrentState
+                || (
+                    typeof previousHiddenValue === 'boolean'
+                    && typeof nextHiddenValue === 'boolean'
+                    && previousHiddenValue !== nextHiddenValue
+                );
+            const transitionFromHidden = pendingTransitionMatchesCurrentState
+                ? pendingNavigationTransition.fromHidden
+                : previousHiddenValue === true;
+            const transitionToHidden = pendingTransitionMatchesCurrentState
+                ? pendingNavigationTransition.toHidden
+                : nextHiddenValue === true;
+            const transitionStage = hasExplicitHiddenTransitionState
+                ? doc?.defaultView?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
+                    fromHidden: transitionFromHidden,
+                    toHidden: transitionToHidden,
+                    reason: `relocate.${reason ?? 'unknown'}`,
+                })
+                : null;
+            hydratePage();
+            if (transitionStage?.staged === true) {
+                doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(transitionStage.token);
+            }
+            if (body && typeof nextHiddenValue === 'boolean') {
+                body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+            }
+            if (body?.__manabiPendingEbookNavigationTransition === pendingNavigationTransition) {
+                body.__manabiPendingEbookNavigationTransition = null;
+            }
+            this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
+        });
+    }
+
+    #paintNativeRelocation(relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason) {
+        const docWin = relocatedDocument.defaultView ?? null;
+        void this.#ensureVisiblePageTrackingState(
+            `relocate:native-slide-commit.${reason ?? 'unknown'}`,
+            relocatedDocument
+        ).catch(() => {});
+        if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
+            const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
+                ? this.#isPeekVisibleSegmentsMarkedRead(relocatedDocument, relocatedVisibleSegmentsResult)
+                : false;
+            document.body.setAttribute('data-page-read-marker-transition', 'instant');
+            document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
+        }
+        const snapRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
+            source: `native-slide-commit.non-page.${reason ?? 'unknown'}`,
+            suppressTransition: true,
+        });
+        const previousTransitionSuppressed = typeof snapRefresh?.previousTransitionSuppressed === 'boolean'
+            ? snapRefresh.previousTransitionSuppressed
+            : null;
+        const restoreSuppression = () => this.#restoreNativeSlideTransitionSuppression(
+            relocatedDocument, previousTransitionSuppressed, `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`
+        );
+        if ((snapRefresh?.mutatedCount ?? 0) > 0 && typeof previousTransitionSuppressed === 'boolean') {
+            return this.#waitForAnimationFrames(2).then(restoreSuppression);
+        }
+        restoreSuppression();
+    }
+
     async #onRelocate({
         detail
     }) {
@@ -15168,6 +15175,9 @@ class Reader {
                 localSectionIndex: earlyRendererPage - 1,
             });
         }
+        // Capture ownership before the first lookup pass, while the native
+        // commit is still active. Its paint pass can resume after an await.
+        const isNativeSlideCommit = this.view?.renderer?.nativeSlideCommitActive === true;
         let relocatedVisibleSegmentsResult = null;
         const collectRelocatedVisibleTargets = ({
             collectionMode = null,
@@ -15179,10 +15189,9 @@ class Reader {
             markerReason = 'visible-targets',
         } = {}) => {
             const isPageRelocate = reason === 'page';
-            const isSlidePageTurn = this.view?.renderer?.getAttribute?.('page-turn') === 'slide';
             const pageTurnHydrationOptions = {
                 synchronous: hydrateSynchronously === null ? !isPageRelocate : hydrateSynchronously === true,
-                adjacentSegmentCount: isSlidePageTurn ? 90 : 0,
+                adjacentSegmentCount: isNativeSlideCommit ? 0 : undefined,
                 allowPartialTrackedWords: isPageRelocate,
                 // The relocated visible page is hydrated in the transition's
                 // previous state before commit. Retaining older pages only
@@ -15296,7 +15305,6 @@ class Reader {
             reason === 'page'
             && document.body?.classList?.contains?.('loading') !== true;
         const relocateVisibleTargetGeneration = this.visiblePageCollectionGeneration;
-        let postedPageTurnDisplayReady = false;
         const isInitialLoadingRelocate = document.body?.classList?.contains?.('loading') === true;
         if (isInitialLoadingRelocate) {
             // Initial rendering only needs enough identity/geometry to prove that
@@ -15319,7 +15327,6 @@ class Reader {
             this.#scheduleNativeLookupHitTargetRefreshSettle('relocate.initial-render-ready');
         } else if (shouldDeferVisibleTargetCollection) {
             postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
-            postedPageTurnDisplayReady = true;
             manabiTimelineMark('relocate.visible-targets.immediateLookupOnly', {
                 reason: reason ?? null,
                 generation: relocateVisibleTargetGeneration,
@@ -15333,264 +15340,61 @@ class Reader {
         } else {
             collectRelocatedVisibleTargets();
         }
-        const isNativeSlideCommit = this.view?.renderer?.nativeSlideCommitActive === true;
         const sourceHidden = isNativeSlideCommit ? this.#liveNavigationHiddenState() : null;
-        let releaseNativeSlidePaintGate = null;
-        let handedOffNativeSlidePaintGate = false;
-        if (isNativeSlideCommit) {
-            let resolveGate = null;
-            const gatePromise = new Promise((resolve) => {
-                resolveGate = resolve;
-            });
-            this.#pendingNativeSlideRelocatePaintPromise = gatePromise;
-            releaseNativeSlidePaintGate = () => {
-                if (this.#pendingNativeSlideRelocatePaintPromise === gatePromise) {
-                    this.#pendingNativeSlideRelocatePaintPromise = null;
-                }
-                if (resolveGate) {
-                    const done = resolveGate;
-                    resolveGate = null;
-                    done();
-                }
-            };
-        }
-        let relocatedDocument = null;
+        const finishPaint = isNativeSlideCommit ? this.#slidePaint.begin() : null;
+        let scheduledPaint;
         try {
-        await this.navHUD?.handleRelocate(detail);
-        if (!canContinueRelocate()) return;
-        const relocatedContent = getPrimaryRendererContent(this.view?.renderer);
-        relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
-        if (isDocumentLike(relocatedDocument)) {
-            const relocatedState = visibleRenderableContentStateForDocument(
-                relocatedDocument, relocatedVisibleSegmentsResult, this
-            );
-            if (relocatedState.hasVisibleJapaneseText || relocatedState.hasVisibleMedia) {
-                removeSVGImageFailureRecovery(relocatedDocument);
-            } else if (relocatedState.hasTerminalVisibleSVGFailure
-                && relocatedState.failedVisibleSVGImages.length > 0) {
-                showSVGImageFailureRecovery(
-                    relocatedDocument, relocatedState.failedVisibleSVGImages[0], this
+            await this.navHUD?.handleRelocate(detail);
+            if (!canContinueRelocate()) return;
+            const relocatedContent = getPrimaryRendererContent(this.view?.renderer);
+            const relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
+            if (isDocumentLike(relocatedDocument)) {
+                const relocatedState = visibleRenderableContentStateForDocument(
+                    relocatedDocument, relocatedVisibleSegmentsResult, this
                 );
-            } else if (relocatedState.hasTerminalVisibleHTMLImageFailure
-                && relocatedState.failedVisibleHTMLImages.length > 0) {
-                showSVGImageFailureRecovery(
-                    relocatedDocument, relocatedState.failedVisibleHTMLImages[0], this
-                );
-            } else {
-                // A real relocation owns a new visible-page decision. Do not let
-                // a prior page's failed-image status follow the same iframe.
-                removeSVGImageFailureRecovery(relocatedDocument);
-            }
-        }
-        if (shouldDeferVisibleTargetCollection && isNativeSlideCommit) {
-            if (!postedPageTurnDisplayReady) {
-                postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
-                postedPageTurnDisplayReady = true;
-            }
-            // UI chrome is already at its destination. Stage learning paint
-            // independently so hydration cannot expose the final colors early.
-            const doc = relocatedDocument;
-            const body = doc?.body ?? null;
-            const docWin = doc?.defaultView ?? null;
-            const nextHiddenValue = this.#liveNavigationHiddenState();
-            const previousBodyHidden = typeof body?.__manabiPendingEbookNavigationTransition?.fromHidden === 'boolean'
-                ? body.__manabiPendingEbookNavigationTransition.fromHidden
-                : sourceHidden;
-            const effectiveFromHidden = typeof this.#pendingNativeChainedSourceNavHidden === 'boolean'
-                ? this.#pendingNativeChainedSourceNavHidden
-                : previousBodyHidden;
-            const inheritedPeekTransition = this.#snapshotPeekSavedTransitionSuppressed;
-            if (typeof inheritedPeekTransition === 'boolean') {
-                this.#snapshotPeekSavedTransitionSuppressed = null;
-            }
-            if (body) {
-                body.__manabiPendingEbookNavigationTransition = null;
-                body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
-                body.__manabiNavigationHiddenDueToScroll = nextHiddenValue;
-            }
-            const staged = this.stageNativeSlideHighlights(doc, effectiveFromHidden, nextHiddenValue);
-            const clearedPendingSlideHighlights = !staged && this.#pendingSlideHighlights != null
-                ? this.clearPendingSlideHighlights(doc, nextHiddenValue)
-                : false;
-            const needsNavPaintTransitionSuppression = previousBodyHidden !== nextHiddenValue
-                || effectiveFromHidden !== nextHiddenValue
-                || clearedPendingSlideHighlights
-                || typeof inheritedPeekTransition === 'boolean'
-                || document.documentElement?.classList?.contains?.('mnb-snapshot-peek-no-transition') === true;
-            let previousTransitionSuppressed = typeof inheritedPeekTransition === 'boolean'
-                ? inheritedPeekTransition
-                : (clearedPendingSlideHighlights ? false : null);
-            if (!staged && needsNavPaintTransitionSuppression) {
-                const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
-                    source: `native-slide-commit.${reason ?? 'unknown'}`,
-                    suppressTransition: true,
-                    cancelTransitionStage: true,
-                });
-                if (previousTransitionSuppressed === null && typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
-                    previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
-                }
-            }
-            const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null
-                || !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount);
-            collectRelocatedVisibleTargets({
-                postLookupTargets: needsDeferredLookupTargetPost,
-                hydrateStatuses: true,
-                hydrateSynchronously: true,
-                markerReason: 'visible-targets',
-            });
-            const previousReadMarkerAttr = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
-            if (isDocumentLike(doc)) {
-                void this.#ensureVisiblePageTrackingState(
-                    `relocate:native-slide-commit.${reason ?? 'unknown'}`,
-                    doc
-                ).catch(() => {});
-                if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
-                    const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
-                        ? this.#isPeekVisibleSegmentsMarkedRead(doc, relocatedVisibleSegmentsResult)
-                        : false;
-                    if (previousReadMarkerAttr !== fallbackPageIsRead) {
-                        document.body.setAttribute('data-page-read-marker-transition', 'instant');
-                        document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
-                        void document.body.offsetHeight;
-                    }
-                }
-            }
-            const didChangeReadMarkerAttr =
-                (document.body?.getAttribute?.('data-page-read-marker-read') === 'true') !== previousReadMarkerAttr;
-            if (!staged && needsNavPaintTransitionSuppression) {
-                docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
-                    source: `native-slide-commit.post-hydrate.${reason ?? 'unknown'}`,
-                    suppressTransition: true,
-                });
-            }
-            handedOffNativeSlidePaintGate = true;
-            void this.#waitForAnimationFrames((needsNavPaintTransitionSuppression || didChangeReadMarkerAttr) ? 2 : 1).then(() => {
-                if (!staged) {
-                    this.#restoreNativeSlideTransitionSuppression(
-                        doc, previousTransitionSuppressed, `native-slide-commit.restore-flag.${reason ?? 'unknown'}`
+                if (relocatedState.hasVisibleJapaneseText || relocatedState.hasVisibleMedia) {
+                    removeSVGImageFailureRecovery(relocatedDocument);
+                } else if (relocatedState.hasTerminalVisibleSVGFailure
+                    && relocatedState.failedVisibleSVGImages.length > 0) {
+                    showSVGImageFailureRecovery(
+                        relocatedDocument, relocatedState.failedVisibleSVGImages[0], this
                     );
-                }
-                if (!this.#closed && this.view?.renderer?.snapshotPeekActive !== true
-                    && doc === getPrimaryRendererContent(this.view?.renderer)?.doc) {
-                    document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
-                }
-                if (!this.#closed) {
-                    this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
-                }
-            }).finally(() => {
-                releaseNativeSlidePaintGate?.();
-            });
-        } else if (shouldDeferVisibleTargetCollection) {
-            if (!postedPageTurnDisplayReady) {
-                postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
-                postedPageTurnDisplayReady = true;
-            }
-            const scheduleVisibleTargetCollection =
-                typeof scheduleAfterNextFrame === 'function'
-                    ? scheduleAfterNextFrame
-                    : (typeof scheduleNextFrame === 'function'
-                        ? scheduleNextFrame
-                        : (callback) => callback());
-            scheduleVisibleTargetCollection(() => {
-                if (relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
-                    return;
-                }
-                const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
-                const body = doc?.body ?? null;
-                const pendingNavigationTransition = body?.__manabiPendingEbookNavigationTransition ?? null;
-                const previousHiddenValue = typeof body?.__manabiPreviousNavigationHiddenDueToScroll === 'boolean'
-                    ? body.__manabiPreviousNavigationHiddenDueToScroll
-                    : null;
-                const nextHiddenValue = typeof body?.__manabiNavigationHiddenDueToScroll === 'boolean'
-                    ? body.__manabiNavigationHiddenDueToScroll
-                    : null;
-                const pendingTransitionMatchesCurrentState =
-                    typeof pendingNavigationTransition?.fromHidden === 'boolean'
-                    && typeof pendingNavigationTransition?.toHidden === 'boolean'
-                    && pendingNavigationTransition.fromHidden !== pendingNavigationTransition.toHidden
-                    && nextHiddenValue === pendingNavigationTransition.toHidden;
-                const hasExplicitHiddenTransitionState =
-                    pendingTransitionMatchesCurrentState
-                    || (
-                        typeof previousHiddenValue === 'boolean'
-                        && typeof nextHiddenValue === 'boolean'
-                        && previousHiddenValue !== nextHiddenValue
+                } else if (relocatedState.hasTerminalVisibleHTMLImageFailure
+                    && relocatedState.failedVisibleHTMLImages.length > 0) {
+                    showSVGImageFailureRecovery(
+                        relocatedDocument, relocatedState.failedVisibleHTMLImages[0], this
                     );
-                const transitionFromHidden = pendingTransitionMatchesCurrentState
-                    ? pendingNavigationTransition.fromHidden
-                    : previousHiddenValue === true;
-                const transitionToHidden = pendingTransitionMatchesCurrentState
-                    ? pendingNavigationTransition.toHidden
-                    : nextHiddenValue === true;
-                const transitionStage = hasExplicitHiddenTransitionState
-                    ? doc?.defaultView?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
-                        fromHidden: transitionFromHidden,
-                        toHidden: transitionToHidden,
-                        reason: `relocate.${reason ?? 'unknown'}`,
-                    })
-                    : null;
-                const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null
-                    || !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount);
-                collectRelocatedVisibleTargets({
-                    // Reuse the immediate geometry/identity post when it succeeded. If it could
-                    // not collect a document, this deferred pass remains responsible for posting.
-                    postLookupTargets: needsDeferredLookupTargetPost,
+                } else {
+                    // A real relocation owns a new visible-page decision. Do not let
+                    // a prior page's failed-image status follow the same iframe.
+                    removeSVGImageFailureRecovery(relocatedDocument);
+                }
+            }
+            if (shouldDeferVisibleTargetCollection) {
+                // Lookup normally posts before the HUD update. Only retry if
+                // the initial pass didn't have a document to publish.
+                const hydratePage = () => collectRelocatedVisibleTargets({
+                    postLookupTargets: !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount),
                     hydrateStatuses: true,
                     hydrateSynchronously: true,
-                    markerReason: 'visible-targets',
                 });
-                if (transitionStage?.staged === true) {
-                    doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(transitionStage.token);
-                }
-                if (body && typeof nextHiddenValue === 'boolean') {
-                    body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
-                }
-                if (body?.__manabiPendingEbookNavigationTransition === pendingNavigationTransition) {
-                    body.__manabiPendingEbookNavigationTransition = null;
-                }
-                this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
-            });
-        } else if (isDocumentLike(relocatedDocument) && relocatedDocument.body) {
-            const liveHidden = this.#liveNavigationHiddenState();
-            relocatedDocument.body.__manabiPendingEbookNavigationTransition = null;
-            relocatedDocument.body.__manabiPreviousNavigationHiddenDueToScroll = liveHidden;
-            if (isNativeSlideCommit) {
-                const docWin = relocatedDocument.defaultView ?? null;
-                void this.#ensureVisiblePageTrackingState(
-                    `relocate:native-slide-commit.${reason ?? 'unknown'}`,
-                    relocatedDocument
-                ).catch(() => {});
-                if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
-                    const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
-                        ? this.#isPeekVisibleSegmentsMarkedRead(relocatedDocument, relocatedVisibleSegmentsResult)
-                        : false;
-                    document.body.setAttribute('data-page-read-marker-transition', 'instant');
-                    document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
-                }
-                const snapRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
-                    source: `native-slide-commit.non-page.${reason ?? 'unknown'}`,
-                    suppressTransition: true,
-                });
-                const previousTransitionSuppressed = typeof snapRefresh?.previousTransitionSuppressed === 'boolean'
-                    ? snapRefresh.previousTransitionSuppressed
-                    : null;
-                const restoreSuppression = () => this.#restoreNativeSlideTransitionSuppression(
-                    relocatedDocument, previousTransitionSuppressed, `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`
-                );
-                if ((snapRefresh?.mutatedCount ?? 0) > 0 && typeof previousTransitionSuppressed === 'boolean') {
-                    handedOffNativeSlidePaintGate = true;
-                    void this.#waitForAnimationFrames(2).then(restoreSuppression).finally(() => {
-                        releaseNativeSlidePaintGate?.();
-                    });
+                if (isNativeSlideCommit) {
+                    scheduledPaint = this.#paintNativePageTurn(relocatedDocument, sourceHidden, reason, hydratePage);
                 } else {
-                    restoreSuppression();
+                    this.#schedulePageTurnPaint(relocateVisibleTargetGeneration, reason, hydratePage);
+                }
+            } else if (isDocumentLike(relocatedDocument) && relocatedDocument.body) {
+                const liveHidden = this.#liveNavigationHiddenState();
+                relocatedDocument.body.__manabiPendingEbookNavigationTransition = null;
+                relocatedDocument.body.__manabiPreviousNavigationHiddenDueToScroll = liveHidden;
+                if (isNativeSlideCommit) {
+                    scheduledPaint = this.#paintNativeRelocation(
+                        relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason
+                    );
                 }
             }
-        }
         } finally {
-            if (!handedOffNativeSlidePaintGate) {
-                releaseNativeSlidePaintGate?.();
-            }
+            finishPaint?.(scheduledPaint);
         }
         await this.clearLoadingForRelocatedVisibleContent?.(reason ?? 'relocate', relocatedVisibleSegmentsResult);
         if (!canContinueRelocate()) return;

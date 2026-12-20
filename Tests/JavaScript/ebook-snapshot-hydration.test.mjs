@@ -1,3 +1,5 @@
+import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
+import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -63,6 +65,7 @@ function loadReaderForHarvest() {
     }
     const posted = []
     const context = vm.createContext({
+        NativeSlidePaintGate, statusHydrationRadius,
         Map,
         Set,
         Number,
