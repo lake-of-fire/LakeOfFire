@@ -1675,18 +1675,18 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
         : null;
     const nextHidden = !!hidden;
     let changed = previousHidden !== nextHidden;
-    const samePage = reason === 'relocate.page-turn.same-page';
+    const immediate = isPageTurnNavigationState && options.deferUntilHydration !== true;
     const pending = body.__manabiPendingEbookNavigationTransition;
-    // If the previous turn has not hydrated yet, the page is still painted
-    // in its original state. A native echo must not flash the target early.
+    // A scheduled commit is still painting its source until the chapter
+    // reports the final frame. An echo cannot advance that paint boundary.
     const paintedHidden = pending?.toHidden === previousHidden ? pending.fromHidden : previousHidden;
-    const needsTransition = isPageTurnNavigationState && typeof paintedHidden === 'boolean'
-        && paintedHidden !== nextHidden && !(samePage && previousHidden === nextHidden);
-    if (samePage || changed) {
-        body.__manabiPendingEbookNavigationTransition = needsTransition && !samePage
-            ? { fromHidden: paintedHidden, toHidden: nextHidden, reason } : null;
+    const needsTransition = isPageTurnNavigationState && changed
+        && typeof paintedHidden === 'boolean' && paintedHidden !== nextHidden;
+    if (immediate || changed) {
+        pending?.cancel?.();
+        body.__manabiPendingEbookNavigationTransition = null;
+        body.__manabiPreviousNavigationHiddenDueToScroll = needsTransition ? paintedHidden : nextHidden;
     }
-    body.__manabiPreviousNavigationHiddenDueToScroll = needsTransition && !samePage ? paintedHidden : nextHidden;
     body.__manabiNavigationHiddenDueToScroll = nextHidden;
     // Keep bookkeeping on the body object rather than in attributes or classes.
     // Either DOM mutation makes WebKit reconsider broad body selectors across the
@@ -1714,28 +1714,62 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
             changed = true;
         }
     }
-    const cancelledTurn = previousHidden !== null && previousHidden !== nextHidden && !needsTransition;
-    if (samePage || cancelledTurn || (refreshPaint && !body.__manabiPendingEbookNavigationTransition)) {
+    const doc = body.ownerDocument;
+    const frame = doc?.defaultView;
+    const refresh = cancelTransitionStage => {
         try {
-            const frame = body.ownerDocument?.defaultView;
-            // A coalesced reversal has no deferred relocation pass. Stage and
-            // commit here, or snap if the final state is already visible.
-            if (samePage && needsTransition) {
-                const stage = frame?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
-                    fromHidden: paintedHidden, toHidden: nextHidden, reason,
-                });
-                if (stage?.staged && frame.manabi_commitEbookTrackingPaintNavigationTransition?.(stage.token)?.committed) {
-                    return true;
-                }
-            }
-            const refreshResult = frame?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHidden, {
-                source: reason,
-                cancelTransitionStage: samePage || cancelledTurn,
+            const result = frame?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHidden, {
+                source: reason, cancelTransitionStage,
             });
-            if (refreshResult?.mutatedCount > 0) {
-                changed = true;
+            if (result?.mutatedCount > 0) changed = true;
+        } catch {}
+    };
+    if (needsTransition) {
+        let timer;
+        const transition = {
+            fromHidden: paintedHidden,
+            toHidden: nextHidden,
+            cancel: () => { if (timer != null) clearTimeout(timer); },
+        };
+        const finish = snap => {
+            if (body.__manabiPendingEbookNavigationTransition !== transition) return;
+            transition.cancel();
+            body.__manabiPendingEbookNavigationTransition = null;
+            if ((doc && doc.body !== body) || body.__manabiNavigationHiddenDueToScroll !== nextHidden) return;
+            body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
+            if (snap) refresh(true);
+            options.onPaint?.(nextHidden);
+        };
+        body.__manabiPendingEbookNavigationTransition = transition;
+        try {
+            // Stage before the HUD awaits progress. Hydration must see the
+            // source opacity even if another status update gets there first.
+            const stage = frame?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
+                fromHidden: paintedHidden, toHidden: nextHidden, reason,
+                onCommit: () => finish(false),
+            });
+            if (stage?.staged) {
+                transition.commit = () => {
+                    if (body.__manabiPendingEbookNavigationTransition !== transition) return;
+                    transition.commit = null;
+                    try {
+                        if (frame.manabi_commitEbookTrackingPaintNavigationTransition?.(stage.token)?.committed) return;
+                    } catch {}
+                    finish(true);
+                };
+                options.onPaint?.(paintedHidden);
+                // A cancelled relocation can lose the hydration callback.
+                if (typeof setTimeout === 'function') timer = setTimeout(() => finish(true), 1000);
+                if (immediate) transition.commit();
+                return true;
             }
-        } catch (_error) {}
+        } catch {}
+        finish(true);
+    } else if (immediate || (previousHidden !== null && previousHidden !== nextHidden)) {
+        refresh(true);
+        options.onPaint?.(nextHidden);
+    } else if (refreshPaint && !body.__manabiPendingEbookNavigationTransition) {
+        refresh(false);
     }
     return changed;
 };
@@ -6480,7 +6514,7 @@ class Reader {
         this.pendingBookContentHideNavigationDueToScroll = null;
         this.#applyHideNavigationDueToScrollToBookContent(pending.hidden, `${pending.reason}.flush:${reason}`);
     }
-    #applyHideNavigationDueToScrollToBookContent(shouldHide, reason = 'unspecified') {
+    #applyHideNavigationDueToScrollToBookContent(shouldHide, reason = 'unspecified', deferUntilHydration = false) {
         if (MANABI_DISABLE_NAV_HIDDEN_LAYOUT_CLASSES) {
             return;
         }
@@ -6496,15 +6530,27 @@ class Reader {
             this.pendingBookContentHideNavigationDueToScroll = { hidden, reason };
             return;
         }
-        const contents = this.view?.renderer?.getContents?.() || [];
-        for (const content of contents) {
-            const body = content?.doc?.body;
+        this.pendingBookContentHideNavigationDueToScroll = null;
+        const generation = this.#lifecycleGeneration;
+        const primary = getPrimaryRendererContent(this.view?.renderer)?.doc;
+        for (const content of this.view?.renderer?.getContents?.() || []) {
+            const doc = content?.doc;
+            const body = doc?.body;
             if (!body) continue;
-            const isPageTurnNavigationState = reason.includes('relocate.page-turn')
-                || reason.includes('navHUD.visibilityChange.relocate.page-turn');
             applyNavigationHiddenVisualStateToEbookBody(body, hidden, {
                 reason,
-                refreshPaint: !isPageTurnNavigationState,
+                deferUntilHydration: deferUntilHydration && doc === primary,
+                refreshPaint: !reason.includes('relocate.page-turn'),
+                onPaint: doc !== primary ? null : paintedHidden => {
+                    if (!this.#isLifecycleCurrent(generation) || globalThis.reader !== this || doc.body !== body
+                        || getPrimaryRendererContent(this.view?.renderer)?.doc !== doc
+                        || body.__manabiNavigationHiddenDueToScroll !== hidden) return;
+                    try {
+                        window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
+                            navigationPaintOnly: true, targetHidden: hidden, paintedHidden,
+                        });
+                    } catch {}
+                },
             });
         }
     }
@@ -6583,9 +6629,14 @@ class Reader {
             getRenderer: () => this.view?.renderer,
             onJumpRequest: (descriptor, options) => this._goToDescriptor(descriptor, options),
             onHideNavigationDueToScrollChange: (hidden, details = {}) => {
-                const paintReason = details?.context?.reason === 'same-page-swipe'
-                    ? 'relocate.page-turn.same-page' : details?.source || 'navHUD.visibilityChange';
-                this.#applyHideNavigationDueToScrollToBookContent(hidden, paintReason);
+                // An echo may carry the original page-turn source string.
+                const paintReason = details?.context?.bridgeSource ? 'native-bridge'
+                    : details?.context?.reason === 'same-page-swipe'
+                        ? 'relocate.page-turn.same-page' : details?.source || 'navHUD.visibilityChange';
+                // Only a normal page relocation has a deferred hydration pass.
+                // Chapter navigation, same-page reversals and loading flushes do not.
+                this.#applyHideNavigationDueToScrollToBookContent(hidden, paintReason,
+                    paintReason === 'relocate.page-turn' && details?.context?.reason === 'page');
                 if (details?.context?.bridgeSource) {
                     return;
                 }
@@ -12596,43 +12647,12 @@ class Reader {
                         ? scheduleNextFrame
                         : (callback) => callback());
             scheduleVisibleTargetCollection(() => {
-                if (relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
+                if (!isCurrentRelocate() || relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
                     return;
                 }
                 const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
                 const body = doc?.body ?? null;
                 const pendingNavigationTransition = body?.__manabiPendingEbookNavigationTransition ?? null;
-                const previousHiddenValue = typeof body?.__manabiPreviousNavigationHiddenDueToScroll === 'boolean'
-                    ? body.__manabiPreviousNavigationHiddenDueToScroll
-                    : null;
-                const nextHiddenValue = typeof body?.__manabiNavigationHiddenDueToScroll === 'boolean'
-                    ? body.__manabiNavigationHiddenDueToScroll
-                    : null;
-                const pendingTransitionMatchesCurrentState =
-                    typeof pendingNavigationTransition?.fromHidden === 'boolean'
-                    && typeof pendingNavigationTransition?.toHidden === 'boolean'
-                    && pendingNavigationTransition.fromHidden !== pendingNavigationTransition.toHidden
-                    && nextHiddenValue === pendingNavigationTransition.toHidden;
-                const hasExplicitHiddenTransitionState =
-                    pendingTransitionMatchesCurrentState
-                    || (
-                        typeof previousHiddenValue === 'boolean'
-                        && typeof nextHiddenValue === 'boolean'
-                        && previousHiddenValue !== nextHiddenValue
-                    );
-                const transitionFromHidden = pendingTransitionMatchesCurrentState
-                    ? pendingNavigationTransition.fromHidden
-                    : previousHiddenValue === true;
-                const transitionToHidden = pendingTransitionMatchesCurrentState
-                    ? pendingNavigationTransition.toHidden
-                    : nextHiddenValue === true;
-                const transitionStage = hasExplicitHiddenTransitionState
-                    ? doc?.defaultView?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
-                        fromHidden: transitionFromHidden,
-                        toHidden: transitionToHidden,
-                        reason: `relocate.${reason ?? 'unknown'}`,
-                    })
-                    : null;
                 const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null;
                 collectRelocatedVisibleTargets({
                     // Reuse the immediate geometry/identity post when it succeeded. If it could
@@ -12642,12 +12662,7 @@ class Reader {
                     hydrateSynchronously: true,
                     markerReason: 'visible-targets',
                 });
-                if (transitionStage?.staged === true) {
-                    doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(transitionStage.token);
-                }
-                if (body?.__manabiPendingEbookNavigationTransition === pendingNavigationTransition) {
-                    body.__manabiPendingEbookNavigationTransition = null;
-                }
+                pendingNavigationTransition?.commit?.();
             });
         }
         await this.clearLoadingForRelocatedVisibleContent?.(reason ?? 'relocate', relocatedVisibleSegmentsResult);

@@ -43,14 +43,15 @@ test('a reversed burst drops unpainted transitions and an equal final state reti
                 changes.push(['refresh', hidden, options.cancelTransitionStage])
             },
         } } }
-    const turn = { reason: 'relocate.page-turn', refreshPaint: false }
-    const same = { ...turn, reason: 'relocate.page-turn.same-page' }
+    body.ownerDocument.body = body
+    const turn = { reason: 'relocate.page-turn', refreshPaint: false, deferUntilHydration: true }
+    const same = { ...turn, reason: 'relocate.page-turn.same-page', deferUntilHydration: false }
     apply(body, true, turn)
     apply(body, true, { reason: 'native-bridge' })
-    assert.deepEqual(changes, [])
+    assert.deepEqual(changes, [['prepare', false, true]])
     apply(body, false, same)
     assert.equal(body.__manabiPendingEbookNavigationTransition, null)
-    assert.deepEqual(changes, [['refresh', false, true]])
+    assert.deepEqual(changes, [['prepare', false, true], ['refresh', false, true]])
     apply(body, true, same)
     assert.deepEqual(changes.slice(-2), [['prepare', false, true], ['commit', 7]])
     apply(body, true, same)
@@ -246,7 +247,10 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         },
         runWithNavigationIntent: async (_intent, operation) => operation(),
         applyStoredChromeInsets() {},
-        NavigationHUD: class { refreshAuxiliaryLayout() {} },
+        NavigationHUD: class {
+            constructor(options) { this.onVisibility = options.onHideNavigationDueToScrollChange }
+            refreshAuxiliaryLayout() {}
+        },
         createNativeMarkReadRequestCoordinator: options => realCoordinator
             ? createNativeMarkReadRequestCoordinator({ ...options, lifecycleTarget: lifecycle,
                 makeRequestID: () => 'viewer-fixture-' + ++coordinatorSequence,
@@ -311,6 +315,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         nativeLookupHitTargetsUpdated: { postMessage() {} },
     } }
     const Reader = vm.runInContext(`${readerClass}
+        testFlush() { this.#flushPendingBookContentHideNavigationDueToScroll('fixture') }
         testRender(reason) { this.#renderPageTrackingButtons(reason) }
         testSample() { return this.#ensureVisiblePageTrackingState() }
         testGoTo(detail) { this.#onGoTo({ detail }) }
@@ -361,6 +366,91 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     return { reader, Reader, packets, requests, controls, attributes, seedPage, installPage, visibleRange,
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
 }
+
+function paintFixture() {
+    const f = fixture()
+    const { context, reader, doc } = f
+    evaluateViewerDeclarations(context, ['const applyNavigationHiddenVisualStateToEbookBody =',
+        'const applyNavigationHiddenStateToEbookDocument ='])
+    const paints = [], commits = [], stages = [], refreshes = []
+    context.document.documentElement = { dataset: { mnbReaderRenderReady: '1' } }
+    context.MANABI_DISABLE_NAV_HIDDEN_LAYOUT_CLASSES = false
+    context.postEbookNavigationVisibilityToNative = () => {}
+    context.webkit.messageHandlers.ebookNativeOverlayState = { postMessage: message => {
+        assert.equal(message.navigationPaintOnly, true)
+        paints.push([message.targetHidden, message.paintedHidden])
+    } }
+    Object.assign(doc.body, { style: { getPropertyValue() {} }, ownerDocument: doc,
+        __manabiNavigationHiddenDueToScroll: false })
+    Object.assign(doc.defaultView, {
+        manabi_prepareEbookTrackingPaintNavigationTransition(options) {
+            stages.push(options)
+            return { staged: true, token: stages.length }
+        },
+        manabi_commitEbookTrackingPaintNavigationTransition(token) {
+            commits.push(token)
+            return { committed: true }
+        },
+        manabi_refreshEbookTrackingPaintNavigationState(hidden, options) {
+            refreshes.push([hidden, options.cancelTransitionStage])
+        },
+    })
+    const turn = (hidden, reason) => reader.navHUD.onVisibility(hidden, {
+        source: 'relocate.page-turn', context: { reason },
+    })
+    return { ...f, turn, paints, commits, stages, refreshes }
+}
+
+test('reversal after scheduling but before chapter paint never flashes the unpainted target', () => {
+    const { doc, reader, turn, paints, commits, stages, refreshes } = paintFixture()
+    turn(true, 'page')
+    reader.navHUD.onVisibility(true, {
+        source: 'relocate.page-turn', context: { bridgeSource: 'relocate.page-turn' },
+    })
+    assert.deepEqual(commits, [])
+    assert.deepEqual(paints, [[true, false]])
+    doc.body.__manabiPendingEbookNavigationTransition.commit()
+    assert.deepEqual(commits, [1])
+    turn(false, 'same-page-swipe')
+    stages[0].onCommit()
+    assert.equal(stages.length, 1)
+    assert.deepEqual(refreshes, [[false, true]])
+    assert.deepEqual(paints, [[true, false], [false, false]])
+    assert.equal(doc.body.__manabiPendingEbookNavigationTransition, null)
+})
+
+test('chapter navigation and loading flushes commit without another page hydration', () => {
+    const { doc, context, reader, turn, paints, commits, stages } = paintFixture()
+    turn(true, 'navigation')
+    assert.deepEqual(commits, [1])
+    stages[0].onCommit()
+    assert.deepEqual(paints, [[true, false], [true, true]])
+    context.document.documentElement.dataset.mnbReaderRenderReady = '0'
+    turn(false, 'page')
+    assert.deepEqual(commits, [1])
+    context.document.documentElement.dataset.mnbReaderRenderReady = '1'
+    reader.testFlush()
+    assert.deepEqual(commits, [1, 2])
+    stages[1].onCommit()
+    assert.deepEqual(paints.slice(-2), [[false, true], [false, false]])
+    assert.equal(doc.body.__manabiPendingEbookNavigationTransition, null)
+})
+
+test('cancelled hydration snaps once, and replacement bodies never receive the old timer', () => {
+    const { doc, turn, paints, timers, stages, refreshes } = paintFixture()
+    const expiry = () => [...timers.values()].find(timer => timer.delay === 1000).callback()
+    turn(true, 'page')
+    expiry()
+    stages[0].onCommit()
+    assert.deepEqual(paints, [[true, false], [true, true]])
+    assert.deepEqual(refreshes, [[true, true]])
+    turn(false, 'page')
+    doc.body = {}
+    expiry()
+    stages[1].onCommit()
+    assert.deepEqual(refreshes, [[true, true]])
+    assert.deepEqual(paints.at(-1), [false, true])
+})
 
 function installProgressScrubHUD(reader) {
     const endings = []

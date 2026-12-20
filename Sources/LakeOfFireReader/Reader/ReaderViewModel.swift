@@ -101,6 +101,10 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookNativeMarkReadCanUnmark: Bool = false
     @Published public private(set) var ebookNativeMarkReadIsBusy: Bool = false
     private var latestMarkReadReceiptSequence: UInt64 = 0
+    private var latestNavigationPaintSequence: UInt64 = 0
+    private var latestOverlaySequence: UInt64 = 0
+    private var navigationPaintExpiry: Task<Void, Never>?
+    @Published private var ebookNavigationPaint: (target: Bool, painted: Bool)?
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
     public private(set) var ebookNativeMarkReadRequestAction = "none"
@@ -140,8 +144,40 @@ public class ReaderViewModel: NSObject, ObservableObject {
             || reason == "producer-unavailable"
     }
 
+    // WebKit schedules handlers asynchronously. Paint and label packets
+    // have independent ordering because neither contains the other's state.
+    public func acceptEbookOverlayReceipt(_ sequence: UInt64) -> Bool {
+        guard sequence > latestOverlaySequence else { return false }
+        latestOverlaySequence = sequence
+        return true
+    }
+
+    public func ebookPaintedNavigationHidden(for target: Bool) -> Bool? {
+        guard let paint = ebookNavigationPaint, paint.target == target else { return nil }
+        return paint.painted
+    }
+
+    public func setEbookNavigationPaint(target: Bool, painted: Bool, receiptSequence: UInt64) {
+        guard receiptSequence > latestNavigationPaintSequence else { return }
+        latestNavigationPaintSequence = receiptSequence
+        navigationPaintExpiry?.cancel()
+        ebookNavigationPaint = (target, painted)
+        // A replacement chapter may never report its predecessor's last
+        // frame. Bound the override even if WebKit drops the completion.
+        navigationPaintExpiry = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self,
+                  self.latestNavigationPaintSequence == receiptSequence else { return }
+            self.ebookNavigationPaint = nil
+            self.navigationPaintExpiry = nil
+        }
+    }
+
     @MainActor
     private func resetEbookNativeMarkReadStateForDocumentChange() {
+        navigationPaintExpiry?.cancel()
+        navigationPaintExpiry = nil
+        if ebookNavigationPaint != nil { ebookNavigationPaint = nil }
         transientMarkReadExpiryTask?.cancel()
         transientMarkReadExpiryTask = nil
         if ebookNativeMarkReadAvailable {

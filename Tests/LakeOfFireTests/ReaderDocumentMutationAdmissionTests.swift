@@ -301,6 +301,28 @@ extension ReaderDocumentMutationAdmissionTests {
     }
 
     @MainActor
+    func testNavigationPaintWaitsForChapterCommitAndIgnoresLateFrames() throws {
+        let url = URL(string: "ebook://fixture/current.epub")!
+        let (handlers, _, _) = try receiptFixture(url: url)
+        let model = handlers.readerViewModel
+        model.setEbookNavigationPaint(target: true, painted: false, receiptSequence: 1)
+        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
+        XCTAssertTrue(model.acceptEbookOverlayReceipt(5))
+        XCTAssertFalse(model.acceptEbookOverlayReceipt(3))
+        model.setEbookNavigationPaint(target: true, painted: true, receiptSequence: 4)
+        model.setEbookNavigationPaint(target: true, painted: false, receiptSequence: 2)
+        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), true)
+        model.setEbookNavigationPaint(target: false, painted: true, receiptSequence: 8)
+        model.setEbookNavigationPaint(target: true, painted: true, receiptSequence: 7)
+        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: false), true)
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
+        XCTAssertFalse(model.ebookNativeOverlayNavigationHidden)
+        model.clearEbookNativeOverlayState(source: "replacement")
+        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
+    }
+
+    @MainActor
     private func receiptFixture(url: URL) throws -> (ReaderMessageHandlers, HistoryRecord, ReadabilityReceiptScriptProbe) {
         let reader = ReaderContent()
         let row = HistoryRecord()
