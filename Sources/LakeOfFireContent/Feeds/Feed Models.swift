@@ -1320,7 +1320,7 @@ fileprivate func resolveAtomEntryLinks(
     }
 }
 
-fileprivate struct ParsedFeedEntryCollection {
+struct ParsedFeedEntryCollection {
     let scheme: String
     let term: String
     let title: String
@@ -1345,10 +1345,15 @@ fileprivate final class ManabiAtomCollectionParser: NSObject, XMLParserDelegate 
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
-        let localName = elementName.split(separator: ":").last.map(String.init) ?? elementName
-        guard localName == "collection" else { return }
-        if let namespaceURI, namespaceURI != "https://manabi.io/feed" {
-            return
+        if let namespaceURI, !namespaceURI.isEmpty {
+            let localName = elementName.split(separator: ":").last.map(String.init) ?? elementName
+            guard localName == "collection", namespaceURI == "https://manabi.io/feed" else {
+                return
+            }
+        } else {
+            guard (qName ?? elementName) == "manabi:collection" else {
+                return
+            }
         }
         guard
             let scheme = attributeDict["scheme"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1406,17 +1411,19 @@ fileprivate final class ManabiAtomCollectionParser: NSObject, XMLParserDelegate 
     }()
 }
 
-fileprivate func parseManabiAtomCollections(from data: Data) -> [ParsedFeedEntryCollection] {
+func parseManabiAtomCollections(from data: Data) -> [ParsedFeedEntryCollection] {
     let parserDelegate = ManabiAtomCollectionParser()
     let parser = XMLParser(data: data)
     parser.shouldProcessNamespaces = true
     parser.delegate = parserDelegate
-    _ = parser.parse()
-    if parserDelegate.collections.isEmpty {
+    let didParse = parser.parse()
+    if !didParse && parserDelegate.collections.isEmpty {
+        let fallbackDelegate = ManabiAtomCollectionParser()
         let fallbackParser = XMLParser(data: data)
         fallbackParser.shouldProcessNamespaces = false
-        fallbackParser.delegate = parserDelegate
+        fallbackParser.delegate = fallbackDelegate
         _ = fallbackParser.parse()
+        return fallbackDelegate.collections
     }
     return parserDelegate.collections
 }

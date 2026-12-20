@@ -40,9 +40,11 @@ public struct ReaderContentMutationOutcome: Sendable {
 
 fileprivate extension URL {
     func settingScheme(_ value: String) -> URL {
-        let components = NSURLComponents.init(url: self, resolvingAgainstBaseURL: true)
-        components?.scheme = value
-        return (components?.url!)!
+        guard let components = NSURLComponents(url: self, resolvingAgainstBaseURL: true) else {
+            return self
+        }
+        components.scheme = value
+        return components.url ?? self
     }
 }
 

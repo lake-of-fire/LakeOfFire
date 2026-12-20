@@ -5,6 +5,37 @@ import XCTest
 @testable import LakeOfFireContent
 
 final class FeedRefreshIntegrityTests: XCTestCase {
+    func testParseManabiAtomCollectionsRejectsForeignNamespaceAndPreservesManabi() {
+        let foreignAtom = Data("""
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:other="https://example.com/other" xmlns:manabi="https://example.com/not-manabi">
+                <other:collection scheme="https://example.com/s" id="foreign" title="Foreign"/>
+                <manabi:collection scheme="https://example.com/s" id="spoofed" title="Spoofed"/>
+                <collection scheme="https://example.com/s" id="bare" title="Bare"/>
+            </feed>
+            """.utf8)
+        XCTAssertTrue(parseManabiAtomCollections(from: foreignAtom).isEmpty)
+
+        let manabiAtom = Data("""
+            <feed xmlns="http://www.w3.org/2005/Atom" xmlns:manabi="https://manabi.io/feed">
+                <manabi:collection scheme="https://example.com/s" id="series-1" title="Manabi Series"/>
+            </feed>
+            """.utf8)
+        let parsed = parseManabiAtomCollections(from: manabiAtom)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.term, "series-1")
+        XCTAssertEqual(parsed.first?.title, "Manabi Series")
+
+        let undeclaredManabiPrefix = Data("""
+            <feed xmlns="http://www.w3.org/2005/Atom">
+                <manabi:collection scheme="https://example.com/s" id="legacy-1" title="Legacy Manabi"/>
+                <other:collection scheme="https://example.com/s" id="other-1" title="Other Prefix"/>
+            </feed>
+            """.utf8)
+        let fallbackParsed = parseManabiAtomCollections(from: undeclaredManabiPrefix)
+        XCTAssertEqual(fallbackParsed.count, 1)
+        XCTAssertEqual(fallbackParsed.first?.term, "legacy-1")
+    }
+
     func testSharedArticleKeepsIndependentFeedMembershipAndReaderState() throws {
         let realm = try Realm(configuration: configuration())
         let firstID = UUID()
