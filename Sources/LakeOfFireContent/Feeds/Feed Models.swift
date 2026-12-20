@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LakeOfFireCore
 import RealmSwift
@@ -2103,6 +2104,10 @@ public extension Feed {
                 throw CancellationError()
             }
         }
+        // A retry can receive a *different* response. Finish the last
+        // admitted comparison before a new body can replace its source row.
+        try await resumeFeedMirrorIfNeeded(owner: owner)
+        try checkRequestIsCurrent()
         let shouldLogNiponica = title.localizedCaseInsensitiveContains("niponica")
             || isNiponicaFeedURL(requestedRSSURL)
         if shouldLogNiponica {
@@ -2613,7 +2618,7 @@ private func filterEntriesToPersist(entries: [FeedEntry], existingEntriesDict: [
     }
 }
 
-struct FeedMirrorMetadata: Sendable {
+struct FeedMirrorMetadata: Codable, Sendable {
     let title: String
     let author: String
     let imageURL: URL?
@@ -2640,8 +2645,8 @@ struct FeedEntryPayload: Sendable {
     let sourceKey: String
     let previous: FeedMirrorMetadata
     let pendingMetadata: FeedMirrorMetadata?
-    private let sourceRow: UInt64?
-    private let sourceModifiedAt: Date
+    fileprivate let sourceRow: UInt64?
+    fileprivate let sourceModifiedAt: Date
     let url: URL
     let title: String
     let author: String
@@ -2735,7 +2740,8 @@ func applyFeedBody(
 func applyPayload(
     _ payload: FeedEntryPayload,
     to content: any ReaderContentProtocol,
-    previous: FeedMirrorMetadata? = nil
+    previous: FeedMirrorMetadata? = nil,
+    metadataOnly: Bool = false
 ) -> Bool {
     var didChange = false
     let canRefreshTitle = previous.map { content.title.utf8.elementsEqual($0.title.utf8) } ?? true
@@ -2753,6 +2759,7 @@ func applyPayload(
         content.imageUrl = imageURL
         didChange = true
     }
+    if metadataOnly { return didChange }
     if content.sourceIconURL != payload.sourceIconURL {
         content.sourceIconURL = payload.sourceIconURL
         didChange = true
@@ -2817,16 +2824,129 @@ func applyPayload(
     return didChange
 }
 
+// One in-flight transition per feed, outside both synchronized schemas.
+// Only needed when the mirror transaction can outlive the source transaction.
+@objc(LakeLocalFeedMirrorTransition)
+final class LocalFeedMirrorTransition: Object {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var feedID: UUID
+    @Persisted var generation: UUID
+    @Persisted var transition: Data
+
+    static func configuration(for source: Realm.Configuration) -> Realm.Configuration {
+        var result = Realm.Configuration()
+        result.objectTypes = [LocalFeedMirrorTransition.self]
+        result.encryptionKey = source.encryptionKey
+        if let memory = source.inMemoryIdentifier {
+            result.fileURL = nil
+            result.inMemoryIdentifier = memory + ".feed-mirrors-v1"
+        } else {
+            // Do not try to open a retired account's encrypted receipt with
+            // its successor's key if both configurations use the same path.
+            let suffix = source.encryptionKey.map { key in
+                SHA256.hash(data: key).prefix(16).map { String(format: "%02x", $0) }.joined()
+            } ?? "plain"
+            result.fileURL = source.fileURL?.appendingPathExtension("feed-mirrors-v1-" + suffix + ".realm")
+        }
+        return result
+    }
+}
+
+#if DEBUG
+enum FeedMirrorTestHooks {
+    @TaskLocal static var afterMirrorCommit: (@Sendable () throws -> Void)?
+}
+#endif
+
+private struct FeedMirrorTransition: Codable {
+    let storage: Data
+    let feedRow: UInt64
+    let feedURL: String
+    let entryKey: String
+    let entryRow: UInt64
+    let entryURL: String
+    let modifiedAt: Date
+    let contentDigest: Data?
+    let previous: FeedMirrorMetadata
+    let next: FeedMirrorMetadata
+    let mirrorRows: [String: UInt64]
+
+    static func storageIdentity(_ owner: FeedFetchOwner) -> Data {
+        // Capture the materialized file identities, including stores that
+        // were first created during discovery. A replaced store cannot inherit
+        // a pending comparison just because its path and primary keys match.
+        let actor = RealmBackgroundActor.shared
+        let storage = owner.discoveryStorage
+        let keys = [owner.configuration, storage.bookmarkConfiguration, storage.historyConfiguration]
+            .map { actor.realmCacheKey(for: $0) }
+        return Data(SHA256.hash(data: Data(keys.joined(separator: "\u{0}").utf8)))
+    }
+
+    func replay(in source: Realm, owner: FeedFetchOwner) -> FeedEntryPayload? {
+        guard feedRow == owner.feedRowKey, feedURL.utf8.elementsEqual(owner.expectedRSSURL.absoluteString.utf8),
+              storage == Self.storageIdentity(owner),
+              let entry = source.object(ofType: FeedEntry.self, forPrimaryKey: entryKey),
+              !entry.isDeleted, entry.feedID == owner.feedID, feedRefreshRowKey(entry) == entryRow,
+              entry.url.absoluteString.utf8.elementsEqual(entryURL.utf8), entry.modifiedAt == modifiedAt,
+              previous.matches(entry), entry.content.map({ Data(SHA256.hash(data: $0)) }) == contentDigest
+        else { return nil }
+        return FeedEntryPayload(entry: entry, containsFullContent: false, previous: previous, pendingMetadata: next)
+    }
+}
+
+@RealmBackgroundActor
+private func acknowledgeFeedMirror(_ generation: UUID, in recovery: Realm, owner: FeedFetchOwner) async throws {
+    try await recovery.asyncWritePreservingOwnership {
+        guard let row = recovery.object(ofType: LocalFeedMirrorTransition.self, forPrimaryKey: owner.feedID),
+              row.generation == generation else { return }
+        recovery.delete(row)
+    }
+}
+
+@RealmBackgroundActor
+private func resumeFeedMirrorIfNeeded(owner: FeedFetchOwner) async throws {
+    let config = LocalFeedMirrorTransition.configuration(for: owner.configuration)
+    let actor = RealmBackgroundActor.shared
+    let recovery: Realm
+    if config.inMemoryIdentifier != nil {
+        guard let cached = await actor.existingCachedRealm(for: config) else { return }
+        recovery = cached
+    } else {
+        guard let url = config.fileURL, FileManager.default.fileExists(atPath: url.path) else { return }
+        recovery = try await actor.cachedRealm(for: config)
+    }
+    if !recovery.isInWriteTransaction { await recovery.asyncRefresh() }
+    let committed = recovery.isInWriteTransaction ? recovery.freeze() : recovery
+    guard let row = committed.object(ofType: LocalFeedMirrorTransition.self, forPrimaryKey: owner.feedID) else { return }
+    let generation = row.generation
+    let transition = try JSONDecoder().decode(FeedMirrorTransition.self, from: row.transition)
+    let source = try await actor.cachedRealm(for: owner.configuration, storageAdmission: owner.storageAdmission)
+    // A competing actor turn can own a provisional deletion. Never
+    // acknowledge a receipt based on a row that could still roll back.
+    if !source.isInWriteTransaction { await source.asyncRefresh() }
+    let snapshot = source.isInWriteTransaction ? source.freeze() : source
+    try checkFeedRefreshIsCurrent(in: snapshot, owner: owner)
+    if let payload = transition.replay(in: snapshot, owner: owner) {
+        try await syncRelatedReaderContent(with: payload, sourceRealm: source, owner: owner,
+                                           replayRows: transition.mirrorRows)
+    }
+    // A completed source commit or a changed physical row also retires this
+    // receipt. Never delete the transition a successor has since installed.
+    try await acknowledgeFeedMirror(generation, in: recovery, owner: owner)
+}
+
 @RealmBackgroundActor
 fileprivate func syncRelatedReaderContent(
     with payload: FeedEntryPayload, sourceRealm: Realm,
-    owner: FeedFetchOwner
+    owner: FeedFetchOwner, replayRows: [String: UInt64]? = nil
 ) async throws {
     let mirrors = try await ReaderContentLoader.loadAll(
         url: payload.url, skipContentFiles: false, skipFeedEntries: true, storage: owner.discoveryStorage
     )
-    await sourceRealm.asyncRefresh()
-    try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
+    if !sourceRealm.isInWriteTransaction { await sourceRealm.asyncRefresh() }
+    try checkFeedRefreshIsCurrent(
+        in: sourceRealm.isInWriteTransaction ? sourceRealm.freeze() : sourceRealm, owner: owner
+    )
     // Write all mirrors sharing a store together. If the source also lives
     // there, advance its comparison values in that same transaction, last.
     typealias Mirror = (object: Object & ReaderContentProtocol,
@@ -2836,15 +2956,45 @@ fileprivate func syncRelatedReaderContent(
     for case let object as (Object & ReaderContentProtocol) in mirrors {
         guard !object.isInvalidated, let realm = object.realm,
               let reference = owner.discoveryStorage.reference(for: object) else { continue }
+        if let replayRows, replayRows[reference.contentType.className()] != feedRefreshRowKey(object) { continue }
         targets.append((object, reference, realm))
         if realm != sourceRealm && !stores.contains(realm) { stores.append(realm) }
+    }
+    var outstanding: (realm: Realm, generation: UUID)?
+    if replayRows == nil, !stores.isEmpty, let next = payload.pendingMetadata, let row = payload.sourceRow {
+        let recovery = try await RealmBackgroundActor.shared.cachedRealm(
+            for: LocalFeedMirrorTransition.configuration(for: owner.configuration))
+        let generation = UUID()
+        try await recovery.asyncWritePreservingOwnership(holdingReadLockIn: sourceRealm) {
+            try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
+            guard payload.isCurrent(in: sourceRealm, feedID: owner.feedID),
+                  recovery.object(ofType: LocalFeedMirrorTransition.self, forPrimaryKey: owner.feedID) == nil
+            else { throw CancellationError() }
+            var rows = [String: UInt64]()
+            for target in targets where !target.object.isInvalidated {
+                try target.reference.validateStorage()
+                rows[target.reference.contentType.className()] = feedRefreshRowKey(target.object)
+            }
+            let transition = FeedMirrorTransition(
+                storage: FeedMirrorTransition.storageIdentity(owner), feedRow: owner.feedRowKey,
+                feedURL: owner.expectedRSSURL.absoluteString, entryKey: payload.sourceKey, entryRow: row,
+                entryURL: payload.url.absoluteString, modifiedAt: payload.sourceModifiedAt,
+                contentDigest: payload.content.map { Data(SHA256.hash(data: $0)) },
+                previous: payload.previous, next: next, mirrorRows: rows)
+            let record = LocalFeedMirrorTransition()
+            record.feedID = owner.feedID
+            record.generation = generation
+            record.transition = try JSONEncoder().encode(transition)
+            recovery.add(record)
+        }
+        outstanding = (recovery, generation)
     }
     if payload.pendingMetadata != nil || targets.contains(where: { $0.realm == sourceRealm }) {
         stores.append(sourceRealm)
     }
     for realm in stores {
-        try await realm.asyncWritePreservingOwnership {
-            if sourceRealm != realm { sourceRealm.refresh() }
+        @RealmBackgroundActor
+        func applyMirrors() throws {
             try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
             guard payload.isCurrent(in: sourceRealm, feedID: owner.feedID) else { throw CancellationError() }
             let timestamp = Date()
@@ -2854,7 +3004,7 @@ fileprivate func syncRelatedReaderContent(
                 guard !object.isInvalidated, !object.isDeleted,
                       object.url.absoluteString.utf8.elementsEqual(payload.url.absoluteString.utf8),
                       !payload.url.canUseHTMLForReaderContentKey || object.content == payload.content else { continue }
-                if applyPayload(payload, to: object, previous: payload.previous) {
+                if applyPayload(payload, to: object, previous: payload.previous, metadataOnly: replayRows != nil) {
                     try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }
@@ -2866,6 +3016,17 @@ fileprivate func syncRelatedReaderContent(
             }
             try checkFeedRefreshIsCurrent(in: sourceRealm, owner: owner)
         }
+        if realm == sourceRealm {
+            try await realm.asyncWritePreservingOwnership { try applyMirrors() }
+        } else {
+            try await realm.asyncWritePreservingOwnership(holdingReadLockIn: sourceRealm) { try applyMirrors() }
+#if DEBUG
+            if outstanding != nil { try FeedMirrorTestHooks.afterMirrorCommit?() }
+#endif
+        }
+    }
+    if let outstanding {
+        try await acknowledgeFeedMirror(outstanding.generation, in: outstanding.realm, owner: owner)
     }
 }
 

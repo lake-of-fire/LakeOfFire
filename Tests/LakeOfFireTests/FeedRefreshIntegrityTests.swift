@@ -1,3 +1,4 @@
+import BigSyncKit
 import Foundation
 import RealmSwift
 import RealmSwiftGaps
@@ -229,9 +230,17 @@ final class FeedRefreshIntegrityTests: XCTestCase {
 
     @MainActor
     private func withFeed(
+        fileBacked: Bool = false,
         _ run: @MainActor (Realm.Configuration, Realm, Feed, FeedEntry) async throws -> Void
     ) async throws {
-        let config = configuration()
+        let config = configuration(fileBacked: fileBacked)
+        let recovery = LocalFeedMirrorTransition.configuration(for: config)
+        addTeardownBlock {
+            for store in [config, recovery] {
+                _ = await RealmBackgroundActor.shared.removeCachedRealm(for: store)
+                if fileBacked { _ = try? Realm.deleteFiles(for: store) }
+            }
+        }
         let savedEntries = ReaderContentLoader.feedEntryRealmConfiguration
         let savedBookmarks = ReaderContentLoader.bookmarkRealmConfiguration
         let savedHistory = ReaderContentLoader.historyRealmConfiguration
@@ -406,6 +415,105 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         }
     }
 
+#if DEBUG
+    @MainActor
+    func testInterruptedMirrorCommitReopensBeforeANewerFeedRevision() async throws {
+        try await interruptMirrorCommit(replaceEntry: false)
+    }
+
+    @MainActor
+    func testInterruptedMirrorCommitCannotAdvanceAReplacementSourceRow() async throws {
+        try await interruptMirrorCommit(replaceEntry: true)
+    }
+
+    @MainActor
+    private func interruptMirrorCommit(replaceEntry: Bool) async throws {
+        try await withFeed(fileBacked: true) { config, source, feed, entry in
+            let recovery = LocalFeedMirrorTransition.configuration(for: config)
+            let destination = configuration(fileBacked: true)
+            addTeardownBlock {
+                _ = await RealmBackgroundActor.shared.removeCachedRealm(for: destination)
+                _ = try? Realm.deleteFiles(for: destination)
+            }
+            ReaderContentLoader.bookmarkRealmConfiguration = destination
+            ReaderContentLoader.historyRealmConfiguration = destination
+            let mirrors = try await Realm(configuration: destination, actor: MainActor.shared)
+            let bookmark = Bookmark()
+            let history = HistoryRecord()
+            try source.write { entry.title = "A" }
+            try mirrors.write {
+                for item in [bookmark, history] {
+                    item.url = entry.url
+                    item.updateCompoundKey()
+                    item.title = "A"
+                }
+                mirrors.add(bookmark)
+                mirrors.add(history)
+            }
+            func serve(_ revision: String) {
+                let rss = """
+                <rss version="2.0"><channel><title>News</title>
+                <item><link>https://example.com/older</link><title>\(revision)</title>
+                <author>By \(revision)</author></item></channel></rss>
+                """
+                RefreshIntegrityURLProtocol.response = (Data(rss.utf8),
+                    ["ETag": revision, "Content-Type": "application/rss+xml"])
+            }
+            serve("B")
+            do {
+                try await FeedMirrorTestHooks.$afterMirrorCommit.withValue({ throw CancellationError() }) {
+                    try await feed.freeze().fetch(realmConfiguration: config)
+                }
+                XCTFail("Expected interruption after the external mirror commit")
+            } catch is CancellationError {}
+            await source.asyncRefresh()
+            await mirrors.asyncRefresh()
+            XCTAssertEqual(entry.title, "A")
+            XCTAssertNil(feed.lastFetchedETag)
+            XCTAssertEqual(bookmark.title, "B")
+            XCTAssertEqual(history.author, "By B")
+            let journalID = bookmark.objectSchema.className + "." + bookmark.compoundKey
+            let journal = try XCTUnwrap(mirrors.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID))
+            XCTAssertEqual(journal.changedAt, bookmark.modifiedAt)
+            let initialChange = journal.changedAt
+            if replaceEntry {
+                // Same primary key, URL, metadata, body and date. Only the
+                // physical row can distinguish this cache replacement.
+                let replacement = FeedEntry(value: entry)
+                try source.write {
+                    source.delete(entry)
+                    source.add(replacement)
+                }
+            }
+            try mirrors.write {
+                history.author = "Personal author"
+                try history.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            // Discard the worker's open handles. The only bridge from B to C
+            // is the on-disk receipt, including its physical source revision.
+            for store in [config, destination, recovery] {
+                let released = await RealmBackgroundActor.shared.removeCachedRealm(for: store)
+                XCTAssertTrue(released)
+            }
+            serve("C")
+            try await feed.freeze().fetch(realmConfiguration: config)
+            await source.asyncRefresh()
+            await mirrors.asyncRefresh()
+            XCTAssertEqual(source.objects(FeedEntry.self).first?.title, "C")
+            let expected = replaceEntry ? "B" : "C"
+            XCTAssertEqual(bookmark.title, expected)
+            XCTAssertEqual(bookmark.author, "By " + expected)
+            XCTAssertEqual(history.title, expected)
+            XCTAssertEqual(journal.changedAt, bookmark.modifiedAt)
+            if replaceEntry { XCTAssertEqual(journal.changedAt, initialChange) }
+            XCTAssertEqual(history.author, "Personal author")
+            XCTAssertEqual(feed.lastFetchedETag, "C")
+            let reopened = try await Realm(configuration: recovery, actor: MainActor.shared)
+            XCTAssertEqual(reopened.objects(LocalFeedMirrorTransition.self).count, 0)
+        }
+    }
+#endif
+
     @MainActor
     func testAtomRefreshAdvancesFeedAndSeparateMirrorStoreTogether() async throws {
         try await withFeed { config, realm, feed, entry in
@@ -484,10 +592,15 @@ final class FeedRefreshIntegrityTests: XCTestCase {
         }
     }
 
-    private func configuration() -> Realm.Configuration {
+    private func configuration(fileBacked: Bool = false) -> Realm.Configuration {
         var config = DefaultRealmConfiguration.configuration
-        config.fileURL = nil
-        config.inMemoryIdentifier = UUID().uuidString
+        if fileBacked {
+            config.inMemoryIdentifier = nil
+            config.fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).realm")
+        } else {
+            config.fileURL = nil
+            config.inMemoryIdentifier = UUID().uuidString
+        }
         config.objectTypes = (config.objectTypes ?? []) + [
             Feed.self, FeedEntry.self, FeedEntryCollection.self, Bookmark.self, ContentFile.self,
             ContentPackageFile.self, HistoryRecord.self
