@@ -2289,7 +2289,8 @@ export class Paginator extends HTMLElement {
     #isAdjustingSelectionHandle = false
     #wheelCooldown = false
     #wheelCooldownTimer = null
-    #lastWheelDelta = 0
+    #wheelGestureDelta = 0
+    #wheelGestureTimer = null
     #suspendOnExpandAnchor = false
     #prefetchTimer = null
     #prefetchCache = new Map()
@@ -2710,7 +2711,7 @@ export class Paginator extends HTMLElement {
         clearTimeout(this.#wheelCooldownTimer)
         this.#wheelCooldownTimer = null
         this.#wheelCooldown = false
-        this.#lastWheelDelta = 0
+        this.#clearWheelGesture()
         this.#touchState = null
         this.#skipTouchEndOpacity = false
         this.#isAdjustingSelectionHandle = false
@@ -2738,6 +2739,7 @@ export class Paginator extends HTMLElement {
             'rendererReopened'
         )
         this.#releaseHostInputHandlers()
+        this.#releaseAllDocumentInputHandlers()
         this.#destroyed = false
         this.#lifecycleGeneration += 1
         // Keep layout measurable; hide visually until first anchor is settled.
@@ -2765,6 +2767,7 @@ export class Paginator extends HTMLElement {
             ['touchstart', this.#onTouchStart.bind(this), opts],
             ['touchmove', this.#onTouchMove.bind(this), opts],
             ['touchend', this.#onTouchEnd.bind(this), undefined],
+            ['wheel', this.#onWheel.bind(this), opts],
         ]
         for (const [type, listener, options] of registrations) {
             doc.addEventListener(type, listener, options)
@@ -4862,6 +4865,7 @@ export class Paginator extends HTMLElement {
             this.#touchState = null;
             return;
         }
+        if (this.#wheelGestureTimer !== null) this.#clearWheelGesture(true);
         this.#touchState = {
             startX: touch?.screenX,
             startY: touch?.screenY,
@@ -4998,13 +5002,26 @@ export class Paginator extends HTMLElement {
                 }) :
                 f => f
     }
+    #clearWheelGesture(hideChevron = false) {
+        clearTimeout(this.#wheelGestureTimer)
+        this.#wheelGestureTimer = null
+        this.#wheelGestureDelta = 0
+        if (hideChevron) this.#updateSwipeChevron(0, 12, { input: 'wheel' })
+    }
+    #restartWheelGestureTimeout(lifecycleGeneration) {
+        clearTimeout(this.#wheelGestureTimer)
+        const timer = setTimeout(() => {
+            if (this.#wheelGestureTimer !== timer || !this.#isLifecycleCurrent(lifecycleGeneration)) return
+            this.#clearWheelGesture(true)
+        }, 150)
+        this.#wheelGestureTimer = timer
+    }
     #restartWheelCooldown(lifecycleGeneration) {
         clearTimeout(this.#wheelCooldownTimer)
         const timer = setTimeout(() => {
             if (this.#wheelCooldownTimer !== timer || !this.#isLifecycleCurrent(lifecycleGeneration)) return
             this.#wheelCooldownTimer = null
             this.#wheelCooldown = false
-            this.#lastWheelDelta = 0
         }, 100)
         this.#wheelCooldownTimer = timer
     }
@@ -5036,33 +5053,22 @@ export class Paginator extends HTMLElement {
 
         const TRIGGER_THRESHOLD = 12
         const REVEAL_CHEVRON_THRESHOLD = 5
-        const speed = Math.abs(delta)
-        const momentumFalling = speed < Math.abs(this.#lastWheelDelta) && speed < TRIGGER_THRESHOLD
-        this.#lastWheelDelta = delta
-        if (momentumFalling) {
-            this.dispatchEvent(new CustomEvent('sideNavChevronOpacity', {
-                bubbles: true,
-                composed: true,
-                detail: {
-                    leftOpacity: '',
-                    rightOpacity: '',
-                    source: 'paginator',
-                    reason: 'paginator.wheel.momentum-falling',
-                }
-            }))
-            return
-        }
+        if (Math.sign(this.#wheelGestureDelta) !== Math.sign(delta)) this.#wheelGestureDelta = 0
+        this.#wheelGestureDelta += delta
+        const distance = this.#wheelGestureDelta
+        this.#restartWheelGestureTimeout(lifecycleGeneration)
+        this.#updateSwipeChevron(Math.abs(distance) > REVEAL_CHEVRON_THRESHOLD ? distance : 0,
+            TRIGGER_THRESHOLD, { input: 'wheel' })
+        if (Math.abs(distance) <= TRIGGER_THRESHOLD) return
 
-        this.#updateSwipeChevron(speed > REVEAL_CHEVRON_THRESHOLD ? delta : 0, TRIGGER_THRESHOLD, { input: 'wheel' })
-        if (speed <= TRIGGER_THRESHOLD) return
-
+        this.#clearWheelGesture()
         this.#wheelCooldown = true
-        const direction = this.#logicalDirectionForSwipeDelta(delta, 'wheel')
+        const direction = this.#logicalDirectionForSwipeDelta(distance, 'wheel')
         try {
             this.#dispatchForegroundPageTurnActivity(direction, { input: 'wheel', source: 'paginator.wheel' })
             await (direction === 'forward' ? this.next() : this.prev())
             if (this.#isLifecycleCurrent(lifecycleGeneration)) {
-                this.#updateSwipeChevron(delta, TRIGGER_THRESHOLD, { input: 'wheel' })
+                this.#updateSwipeChevron(distance, TRIGGER_THRESHOLD, { input: 'wheel' })
             }
         } finally {
             if (this.#isLifecycleCurrent(lifecycleGeneration)) this.#restartWheelCooldown(lifecycleGeneration)

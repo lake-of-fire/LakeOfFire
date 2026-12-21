@@ -351,6 +351,122 @@ test('destroy and reopen own one exact host input lifecycle', () => {
     paginator.destroy()
 })
 
+test('instant chapter wheel respects nested scrolling and retires its document listener', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const docs = [makeLayoutDocument(), makeLayoutDocument()]
+    const style = { writingMode: 'horizontal-tb', direction: 'ltr', display: 'block', overflowX: 'auto' }
+    const scrollBox = { nodeType: 1, ownerDocument: docs[0], scrollLeft: 50, scrollWidth: 300, clientWidth: 200 }
+    docs[0].defaultView.getComputedStyle = element => element === scrollBox ? style : globalThis.getComputedStyle(element)
+    document.createRange = docs[0].createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') Object.defineProperty(node, 'src', {
+            set(url) {
+                node.contentDocument = url === 'chapter-1' ? docs[1] : docs[0]
+                setImmediate(() => node.dispatchEvent(new Event('load')))
+            },
+        })
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({ dir: 'ltr', sections: [0, 1].map(index => ({
+        id: `chapter-${index}`, linear: 'yes', load: async () => `chapter-${index}`, unload() {},
+    })) })
+    const wheel = () => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.defineProperties(event, {
+            deltaX: { value: -30 }, deltaY: { value: 0 }, deltaMode: { value: 0 },
+            composedPath: { value: () => [scrollBox, docs[0].body, docs[0].documentElement, docs[0]] },
+        })
+        docs[0].dispatchEvent(event)
+        return event.defaultPrevented
+    }
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        let turns = 0
+        paginator.next = async () => { turns += 1; return false }
+        assert.equal(wheel(), false, 'nested box owns its remaining scroll range')
+        scrollBox.scrollLeft = 0
+        style.overscrollBehaviorX = 'contain'
+        assert.equal(wheel(), false, 'contained edge stays with nested box')
+        style.overscrollBehaviorX = 'auto'
+        assert.equal(wheel(), true, 'uncontained edge pages the live chapter')
+        assert.equal(turns, 1)
+        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+        assert.equal(wheel(), false, 'old chapter no longer owns input')
+        assert.equal(turns, 1)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('wheel gestures accumulate, reset on reversal and clear partial feedback on inactivity', async () => {
+    const originalSetTimeout = globalThis.setTimeout
+    const originalClearTimeout = globalThis.clearTimeout
+    const timers = []
+    globalThis.setTimeout = (callback, delay) => {
+        const timer = { callback, delay, cleared: false }
+        timers.push(timer)
+        return timer
+    }
+    globalThis.clearTimeout = timer => { if (timer) timer.cleared = true }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({ dir: 'ltr', sections: [] })
+    const turns = []
+    const chevrons = []
+    paginator.addEventListener('sideNavChevronOpacity', event => chevrons.push(event.detail))
+    paginator.next = async () => { turns.push('forward'); return false }
+    paginator.prev = async () => { turns.push('backward'); return false }
+    const wheel = deltaX => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
+        paginator.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+    try {
+        assert.equal(wheel(8), true)
+        assert.equal(chevrons.at(-1).leftOpacity > 0, true)
+        const superseded = timers.at(-1)
+        assert.equal(wheel(-8), true)
+        assert.deepEqual(turns, [], 'reversal starts a new gesture')
+        superseded.callback()
+        assert.equal(chevrons.at(-1).rightOpacity > 0, true, 'stale timer cannot clear current feedback')
+        assert.equal(wheel(-5), true)
+        assert.deepEqual(turns, ['forward'], 'small events combine into one page turn')
+        await new Promise(resolve => setImmediate(resolve))
+        const cooldown = timers.filter(timer => timer.delay === 100).at(-1)
+        cooldown.callback()
+        wheel(8)
+        const idle = timers.at(-1)
+        assert.equal(idle.delay, 150)
+        idle.callback()
+        assert.equal(chevrons.at(-1).leftOpacity, 0)
+        assert.equal(chevrons.at(-1).rightOpacity, 0)
+        wheel(8)
+        const outgoing = timers.at(-1)
+        paginator.destroy()
+        assert.equal(outgoing.cleared, true)
+        const before = chevrons.length
+        outgoing.callback()
+        assert.equal(chevrons.length, before, 'retired lifecycle cannot clear feedback')
+    } finally {
+        paginator.destroy()
+        globalThis.setTimeout = originalSetTimeout
+        globalThis.clearTimeout = originalClearTimeout
+    }
+})
+
 test('normalized wheel gestures can page again after a failed turn and quiet cooldown', async () => {
     const originalSetTimeout = globalThis.setTimeout
     const originalClearTimeout = globalThis.clearTimeout
