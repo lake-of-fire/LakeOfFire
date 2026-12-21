@@ -802,7 +802,13 @@ export class NavigationHUD {
             return;
         }
 
-        const direction = reportedDirection;
+        this.applyPageTurnNavigationVisibility(reportedDirection, {
+            reason: detail?.reason ?? null,
+            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+        });
+    }
+
+    applyPageTurnNavigationVisibility(direction, { source = 'relocate.page-turn', reason = null, sectionIndex = null } = {}) {
         const shouldHide = direction === 'forward';
         const now = Date.now();
         // A committed card has already shown the destination chrome. The
@@ -819,21 +825,21 @@ export class NavigationHUD {
         } else if (direction === 'backward') {
             globalThis.__manabiLastBackwardPageTurnRevealAtMs = now;
         }
-        this.setHideNavigationDueToScroll(shouldHide, 'relocate.page-turn', {
+        this.setHideNavigationDueToScroll(shouldHide, source, {
             direction,
-            reportedDirection,
+            reportedDirection: direction,
             isRTL: this.isRTL,
-            reason: detail?.reason ?? null,
-            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+            reason,
+            sectionIndex,
             pageNumber: this.rendererPageSnapshot?.current ?? null,
             pageCount: this.rendererPageSnapshot?.total ?? null,
         });
         try {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
                 hideNavigationDueToScroll: this.hideNavigationDueToScroll,
-                source: 'relocate.page-turn',
+                source,
                 direction,
-                reportedDirection,
+                reportedDirection: direction,
                 isRTL: this.isRTL,
             });
         } catch (_error) {}

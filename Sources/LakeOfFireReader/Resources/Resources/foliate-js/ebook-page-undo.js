@@ -15,6 +15,7 @@ export class PageMarkUndoOffer {
         Object.assign(this, receipt)
         this.sectionURL = sectionIdentity(receipt.document)
         this.stableSegmentIDSet = new Set(receipt.segments.map(segment => segment.stableSegmentID))
+        this.visiblePageStableSegmentIDSet = new Set(receipt.visiblePageStableSegmentIDs)
         this.expiresAtMs = expiresAtMs
     }
 
@@ -27,7 +28,7 @@ export class PageMarkUndoOffer {
     }
 
     retainOnInvalidation(details) {
-        if (details?.chapterTransition) return this.detachChapter()
+        if (details?.chapterTransition || details?.chapterDocumentReplacement) return this.detachChapter()
         return details?.endcapTransition === true || details?.publicationReconciling === true
             || (details?.awaitingChapterCatalog === true && this.document === null)
     }

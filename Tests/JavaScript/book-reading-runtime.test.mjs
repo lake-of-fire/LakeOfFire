@@ -17,7 +17,7 @@ class Element extends EventTarget {
     focus() {}
     remove() { this.isConnected = false; }
 }
-function fixture({ onInvalidate = () => {} } = {}) {
+function fixture({ onInvalidate = () => {}, onVisibility = () => {} } = {}) {
     const requests = [], projections = [], moves = [];
     const makeDoc = name => {
         const frame = {manabi_bookReadingScope:null, clears:0, presentations:[], reads:[]};
@@ -40,7 +40,7 @@ function fixture({ onInvalidate = () => {} } = {}) {
         ebookBookAction:{postMessage:()=>{}},ebookBookReadingState:{postMessage:r=>requests.push(r)},
     }}};
     const runtime=installBookReadingRuntime({reader,view,document,window,documentStartedAtMs:1,
-        applyProjection:p=>projections.push(p),invalidateProjection:onInvalidate,onVisibility:()=>{}})
+        applyProjection:p=>projections.push(p),invalidateProjection:onInvalidate,onVisibility})
     const publish=(revision,parent='E1',accountPresentation='0:1',readIDs=['read'],request=requests.at(-1))=>{
         const end=request.isEndPage
         const location=renderer.displayedIndex===0?'a.xhtml':'b.xhtml';
@@ -59,6 +59,18 @@ function fixture({ onInvalidate = () => {} } = {}) {
     runtime.updateLocation();
     return {runtime,reader,view,renderer,a,b,moves,requests,publish,projections};
 }
+
+test('only directional endcap departures report a backward page turn', () => {
+    const departures = []
+    const { runtime } = fixture({ onVisibility: (visible, direction) => {
+        if (!visible) departures.push(direction)
+    } })
+    assert.equal(runtime.endcap.enter(), true)
+    assert.equal(runtime.endcap.leave({ pageTurnDirection: 'backward' }), true)
+    assert.equal(runtime.endcap.enter(), true)
+    assert.equal(runtime.endcap.leave({ restoreFocus: false }), true)
+    assert.deepEqual(departures, ['backward', null])
+})
 
 function nativeRecoveryHarness(f) {
     const posted=[],controls=[],timers=new Map(),nativeAcknowledgements=[];let timer=0;

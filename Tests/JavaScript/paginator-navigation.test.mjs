@@ -1151,11 +1151,11 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     const events = []
     const endcap = paginator.bookEndcap = {
         visible: true,
-        leave() {
+        leave(options) {
             if (!this.visible) return false
             this.visible = false
             events.push(['leave', paginator.displayedIndex])
-            this.onLeave?.()
+            this.onLeave?.(options)
             return true
         },
     }
@@ -1164,6 +1164,29 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     })
     return { paginator, endcap, events }
 }
+
+test('only a committed backward slide leaves the endcap with page-turn direction', async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.publication = new FakeNode()
+    endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
+    const departures = []
+    endcap.onLeave = options => departures.push(options)
+
+    const cancelled = await paginator.preparePageTurn(-1)
+    assert.ok(cancelled)
+    assert.equal(cancelled.update(0.5), true)
+    cancelled.cancel()
+    assert.equal(endcap.visible, true)
+    assert.deepEqual(departures, [])
+
+    const committed = await paginator.preparePageTurn(-1)
+    assert.ok(committed)
+    assert.deepEqual(await committed.commit(), { authoritativeNoMove: true, endcapNavigation: true })
+    assert.equal(endcap.visible, false)
+    assert.deepEqual(departures, [{ pageTurnDirection: 'backward' }])
+    assert.deepEqual(events, [['leave', 2]])
+    assert.equal(paginator.displayedIndex, 2)
+})
 
 test('rapid jumps wait for the original rollback even when the intermediate jump is cancelled', { timeout: 5000 }, async t => {
     const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')

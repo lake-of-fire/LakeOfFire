@@ -899,8 +899,25 @@ test('a Mark tap cannot report an invalidated read page as the current page when
     f.seedPage('previous-page', true)
     f.reader.testInvalidate()
     f.visibleRange.collapsed = true
-    assert.equal(await f.reader.markVisiblePageAsRead(), false)
+    const mark = f.reader.markVisiblePageAsRead()
+    assert.equal(f.packets.at(-1).isBusy, true, 'The admitted tap owns the control while its fresh sample is unavailable')
+    assert.equal(await mark, false)
+    assert.equal(f.packets.at(-1).isBusy, false)
     assert.equal(f.requests.length, 0)
+})
+
+test('an uncached page Mark publishes busy before gathering its visible subjects', async () => {
+    const f = fixture()
+    f.installPage('current-page')
+    const build = f.context.buildVisiblePageTrackingStates
+    f.context.buildVisiblePageTrackingStates = (...args) => {
+        assert.equal(f.packets.at(-1)?.isBusy, true)
+        assert.equal(f.requests.length, 0)
+        return build(...args)
+    }
+    assert.equal(await f.reader.markVisiblePageAsRead(), false)
+    assert.equal(f.requests.length, 1)
+    assert.equal(f.packets.at(-1).isBusy, false)
 })
 
 test('late Mark completion cannot republish an invalidated page before its replacement sample', async () => {
@@ -931,6 +948,7 @@ test('a page turn during demand hydration cannot retarget the original tap to a 
     f.seedPage('successor-page')
     assert.equal(await operation, false)
     assert.equal(f.requests.length, 0)
+    assert.equal(f.packets.at(-1).isBusy, false)
 })
 
 test('a current page and independent completion action retain their presentation', async () => {
@@ -2408,6 +2426,7 @@ for (const route of [
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
     'chapter', 'chapter-url-only', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
     'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
+    'reloaded-frame', 'reloaded-frame-new-content', 'mixed-viewport',
 ]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
         const f = fixture()
@@ -2421,9 +2440,14 @@ for (const route of [
         f.context.document.documentElement = { dataset: { mnbReaderRenderReady: '1' } }
         reader.view.renderer.getAttribute = name => name === 'page-turn' ? 'slide' : null
         const metrics = reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 8 }
-        const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence' }
-        const publish = (revision, { isEndPage = false, resetChapter = false, support = 'support', enabled = true } = {}) => {
-            const sample = response(revision, undefined, isEndPage ? [] : [segment.sid])
+        const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence', j: [1], x: 'word' }
+        const priorSegments = route === 'mixed-viewport' ? Array.from({ length: 7 }, (_, index) => ({
+            i: `prior-runtime-${index}`, sid: `prior-stable-${index}`, sentenceID: `prior-sentence-${index}`,
+        })) : []
+        const pageSegments = [segment, ...priorSegments]
+        const publish = (revision, { isEndPage = false, resetChapter = false, support = 'support', enabled = true, marked = true } = {}) => {
+            const sample = response(revision, undefined, isEndPage || !marked ? [] : [segment.sid],
+                isEndPage ? [] : priorSegments.map(item => item.sentenceID))
             sample.state.manualSupportRevision = support
             sample.state.manualOverlayUnmarkEnabled = enabled
             if (isEndPage) {
@@ -2435,20 +2459,30 @@ for (const route of [
                 location: { sectionURL: request.sectionURL, isEndPage, locationRevision: request.locationRevision } }), true)
         }
         Object.assign(f.context, { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead,
+            segmentEntryIDsForMetadata: (item, lexicon) => lexicon === 'jmdict' ? item.j ?? [] : [],
             visibleTrackingSignatureForResult: productionVisibleTrackingSignature() })
         vm.runInContext(source.slice(source.indexOf('const buildVisiblePageTrackingStates ='),
             source.indexOf('const isZip =')) + 'globalThis.buildVisiblePageTrackingStates = buildVisiblePageTrackingStates;', f.context)
-        const samplePage = async () => {
+        let displayedDocument = f.doc
+        const samplePage = async (visible = pageSegments) => {
             f.installPage('marked', true)
+            reader.visiblePageSegmentSnapshot.doc = displayedDocument
             Object.assign(reader.visiblePageSegmentSnapshot.result, {
-                visibleSegments: [{ segmentIdentifier: segment.sid }],
-                segmentMetadataBootstrap: { byID: new Map([[segment.sid, segment]]),
-                    segmentIDsBySentenceID: new Map([[segment.sentenceID, [segment.i]]]) },
+                visibleSegments: visible.map(item => ({ segmentIdentifier: item.sid })),
+                missingIdentifierCount: 0,
+                segmentMetadataBootstrap: { byID: new Map(pageSegments.map(item => [item.sid, item])),
+                    segmentIDsBySentenceID: new Map(pageSegments.map(item => [item.sentenceID, [item.i]])) },
             })
             return reader.testRefreshState()
         }
         f.seedPage('marked')
-        if (route.startsWith('chapter') && route !== 'chapter-url-only') {
+        if (route === 'mixed-viewport') {
+            runtime.state.refresh()
+            publish(1, { marked: false })
+            const unreadState = await samplePage()
+            assert.deepEqual(Array.from(unreadState.payload.segments, item => item.stableSegmentID), [segment.sid])
+        }
+        if ((route.startsWith('chapter') && route !== 'chapter-url-only') || route.startsWith('reloaded-frame')) {
             f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'chapter-one' }
             reader.pageTrackingStates[0].payload.nativeSidecarContentFingerprint = 'chapter-one'
         }
@@ -2510,6 +2544,12 @@ for (const route of [
         }
         assert.equal((await samplePage()).canUnmark, true)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, true)
+        if (route === 'mixed-viewport') {
+            const advance = [...f.timers.values()].find(timer => timer.delay === 430)
+            advance.callback()
+            await new Promise(resolve => setImmediate(resolve))
+            assert.deepEqual(f.moves, ['right'])
+        }
         if (route === 'timer-delayed') {
             // A suspended WebView can render again before the expiry task runs.
             f.context.Date = { now: () => Date.now() + 20000 }
@@ -2540,12 +2580,16 @@ for (const route of [
             assert.equal(f.requests.length, 1)
             return
         }
-        if (route === 'page' || route === 'neighbor-revoked' || route.startsWith('sync') || route === 'failure') {
+        if (['page', 'mixed-viewport', 'neighbor-revoked', 'failure'].includes(route) || route.startsWith('sync')) {
             metrics.page = 3
             reader.testInvalidate()
             runtime.updateLocation(true)
             publish(4)
-            f.seedPage('neighbor')
+            if (route === 'mixed-viewport') {
+                assert.equal((await samplePage(priorSegments.slice(-1))).canUnmark, false)
+            } else {
+                f.seedPage('neighbor')
+            }
             assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, false)
             if (route === 'neighbor-revoked') {
                 const signature = reader.getNativeSlideTrackingSignature()
@@ -2556,7 +2600,7 @@ for (const route of [
                 assert.equal(slideMessages.at(-1)?.pageUndoSequence, 0)
                 return
             }
-            if (route !== 'page') {
+            if (route !== 'page' && route !== 'mixed-viewport') {
                 const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
                 const rejectSample = () => runtime.state.apply('native', {
                     ok: false, nativeRefresh: true, publicationReconciling: route !== 'failure',
@@ -2573,6 +2617,21 @@ for (const route of [
             metrics.page = 2
             reader.testInvalidate()
             runtime.updateLocation(true)
+        } else if (route.startsWith('reloaded-frame')) {
+            metrics.page = 3
+            reader.testInvalidate()
+            runtime.updateLocation(true)
+            publish(4)
+            metrics.page = 2
+            displayedDocument = { ...f.doc, body: { ...f.doc.body, dataset: {
+                mnbNativeSidecarContentFingerprint: route === 'reloaded-frame' ? 'chapter-one' : 'changed',
+            } } }
+            f.context.isDocumentLike = doc => doc === displayedDocument || doc === f.doc
+            reader.view.renderer.getContents = () => [{ index: 0, doc: displayedDocument }]
+            reader.testInvalidate('document-load')
+            runtime.updateLocation(true)
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false, 'Replacement has no chapter authority before a new publication')
+            assert.equal(f.requests.length, 1)
         } else if (route.startsWith('chapter')) {
             const other = { location: { href: 'ebook://fixture/second.xhtml' }, body: {}, defaultView: {
                 manabi_applyBookReadingPresentation: () => true,
@@ -2616,8 +2675,8 @@ for (const route of [
             assert.equal(await reader.unmarkVisiblePageAsRead(), false)
             f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'chapter-one'
         }
-        const state = await samplePage()
-        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-url-only', 'chapter-late-sidecar', 'chapter-no-catalog'].includes(route)
+        const state = await samplePage(route === 'mixed-viewport' ? priorSegments : pageSegments)
+        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-url-only', 'chapter-late-sidecar', 'chapter-no-catalog', 'reloaded-frame', 'mixed-viewport'].includes(route)
         assert.equal(state.canUnmark, eligible)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, eligible)
         assert.equal(f.packets.at(-1).canUnmark, eligible)

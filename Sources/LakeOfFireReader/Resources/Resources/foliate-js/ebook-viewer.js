@@ -5539,6 +5539,7 @@ const buildVisiblePageTrackingStates = (
         },
         isRead,
         canUnmark: false,
+        visiblePageStableSegmentIDs: missingIdentifierCount === 0 ? visibleSegmentIdentifierList : [],
         hasAnyMarkedReadContent,
         unreadVisibleSegmentCount,
         visibleSegmentCount: visibleSegmentIdentifiers.size,
@@ -5593,7 +5594,14 @@ const matchesVisiblePageUndoOffer = (doc, progress, offer, identifiers, bootstra
     if (!selection) return false;
     const targets = offer.stableSegmentIDSet;
     const overlap = selection.filter(item => targets.has(item.sid)).length;
-    return overlap === targets.size || (targets.size >= 4 && overlap / targets.size >= 0.85);
+    if (overlap === targets.size || (targets.size >= 4 && overlap / targets.size >= 0.85)) return true;
+    // On a mostly read page, the submitted Mark can be just one word at a
+    // clipped edge. Recognize the original viewport using its full sidecar
+    // selection. Undo still sends the native receipt's exact command.
+    const originalPage = offer.visiblePageStableSegmentIDSet;
+    if (!originalPage?.size) return false;
+    const pageOverlap = selection.filter(item => originalPage.has(item.sid)).length;
+    return pageOverlap >= Math.max(originalPage.size, selection.length) * 0.85;
 };
 
 const isZip = async (file) => {
@@ -8479,6 +8487,7 @@ class Reader {
                     document: owner?.document ?? null,
                     sentenceIdentifiers: validatedPayload.sentenceIdentifiers,
                     segments: validatedPayload.segments,
+                    visiblePageStableSegmentIDs: owner.visiblePageStableSegmentIDs,
                     stableIdentityVersion: validatedPayload.stableIdentityVersion,
                     nativeSidecarContentFingerprint: validatedPayload.nativeSidecarContentFingerprint ?? '',
                     manualSupportRevision: outcome.nativeResult.manualSupportRevision,
@@ -8751,37 +8760,7 @@ class Reader {
         if (!isDocumentLike(doc)) return reject('visiblePageUnavailable');
         const bookEvent = this.bookReadingRuntime?.captureEvent(doc) ?? null;
         if (this.bookReadingRuntime && !bookEvent) return reject('staleChapterPass');
-        const lifecycleGeneration = this.#lifecycleGeneration;
-        const renderer = this.view?.renderer;
-        const visiblePageCollectionGeneration = this.visiblePageCollectionGeneration;
         const stateID = 'visible-screen';
-        const demand = action === 'mark' ? 'native-demand' : 'native-unmark-demand';
-        const pageTrackingState = this.#cachedVisiblePageState(doc)
-            ?? await this.#ensureVisiblePageTrackingState(`${demand}:${source}`, doc);
-        if (!this.#isRendererLifecycleCurrent(lifecycleGeneration, renderer)
-            || visiblePageCollectionGeneration !== this.visiblePageCollectionGeneration
-            || diagnosticGeneration !== this.#markReadDiagnosticGeneration
-            || globalThis.reader !== this) return false;
-        if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
-        if (originAccountPresentation !== null
-            && this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
-            return reject('staleAccount');
-        }
-        if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) {
-            return reject('staleChapterPass');
-        }
-        if (!pageTrackingState || this.#currentPageTrackingDocument() !== doc
-            || this.#cachedVisiblePageState(doc) !== pageTrackingState) {
-            return reject('visiblePageUnavailable');
-        }
-        if (action === 'mark') {
-            // Native taps produce no WebKit blank tap. Suppressing navigation
-            // until didDisplay would lock the HUD on same-chapter turns.
-            return this.#markPageClusterAsRead(
-                stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration
-            );
-        }
-        if (!this.#undoOfferForPageState(doc, pageTrackingState)) return reject('unmarkUnavailable');
         const owner = this.#markReadOwner({
             document: doc,
             requireVisibleGeneration: true,
@@ -8789,9 +8768,39 @@ class Reader {
         });
         owner.diagnosticGeneration = diagnosticGeneration;
         owner.bookEvent = bookEvent;
+        const isMark = action === 'mark';
+        const actionLabel = isMark ? 'mark-read' : 'unmark-read';
+        const ownsPreparation = () => this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
+            && owner.visiblePageCollectionGeneration === this.visiblePageCollectionGeneration
+            && diagnosticGeneration === this.#markReadDiagnosticGeneration
+            && globalThis.reader === this;
         this.#markReadBusyOwners.set(stateID, owner);
         try {
-            this.#renderPageTrackingButtons('unmark-read-busy');
+            this.#renderPageTrackingButtons(`${actionLabel}-busy`);
+            if (!ownsPreparation()) return false;
+            const demand = isMark ? 'native-demand' : 'native-unmark-demand';
+            const pageTrackingState = this.#cachedVisiblePageState(doc)
+                ?? await this.#ensureVisiblePageTrackingState(`${demand}:${source}`, doc);
+            if (!ownsPreparation()) return false;
+            if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
+            if (originAccountPresentation !== null
+                && this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
+                return reject('staleAccount');
+            }
+            if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) {
+                return reject('staleChapterPass');
+            }
+            if (!pageTrackingState || this.#currentPageTrackingDocument() !== doc
+                || this.#cachedVisiblePageState(doc) !== pageTrackingState) {
+                return reject('visiblePageUnavailable');
+            }
+            if (isMark) {
+                // Submission installs its own busy owner before its first await.
+                return this.#markPageClusterAsRead(
+                    stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration
+                );
+            }
+            if (!this.#undoOfferForPageState(doc, pageTrackingState)) return reject('unmarkUnavailable');
             const result = await this.#submitMarkReadPayload(pageTrackingState.unmarkPayload, {
                 sectionID: `ebook-page-unmark:${stateID}:${this.visiblePageCollectionGeneration}`,
                 owner,
@@ -8806,7 +8815,7 @@ class Reader {
             if (this.#markReadBusyOwners.get(stateID) === owner) {
                 this.#markReadBusyOwners.delete(stateID);
                 if (!this.#closed && globalThis.reader === this) {
-                    this.#renderPageTrackingButtons('unmark-read-finished');
+                    this.#renderPageTrackingButtons(`${actionLabel}-finished`);
                 }
             }
         }
@@ -8846,6 +8855,7 @@ class Reader {
         advanceOwner.diagnosticGeneration = diagnosticGeneration;
         advanceOwner.bookEvent = bookEvent;
         advanceOwner.capturesUndoOffer = true;
+        advanceOwner.visiblePageStableSegmentIDs = pageTrackingState.visiblePageStableSegmentIDs;
         const metrics = this.#displayedPageReadMetrics();
         if (Number.isInteger(metrics?.index) && Number.isInteger(metrics.page)) {
             advanceOwner.pendingPage = { index: metrics.index, page: metrics.page };
@@ -9034,7 +9044,7 @@ class Reader {
         else if (!producerReady && mayShowPage && visibleState) reason = 'producer-unavailable';
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
-            : this.#isPageTrackingBusy(holdSamePageAppearance ? 'visible-screen' : nativeMarkReadState?.id);
+            : (mayShowPage || holdSamePageAppearance) && this.#isPageTrackingBusy('visible-screen');
         const renderSignature = JSON.stringify({
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
@@ -9109,7 +9119,7 @@ class Reader {
             buttonHost.innerHTML = '';
             if (!deferReadMarker) this.#updatePageReadMarker(reason, visibleState);
             this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(false, nativeAppearance);
+            postNativeMarkReadState(false, nativeAppearance, nativeMarkReadBusy);
             return;
         }
         if (completionAction) {
@@ -11843,7 +11853,14 @@ class Reader {
             reader: this, view, document, window, documentStartedAtMs: readerDocumentStartedAtMs(),
             invalidateProjection: details => this.#invalidateBookReadProjection(details),
             applyProjection: (state, details) => this.#applyNativeBookReadProjection(state, details),
-            onVisibility: () => {
+            onVisibility: (visible, pageTurnDirection) => {
+                if (!visible && pageTurnDirection === 'backward') {
+                    // The chapter location did not change, so there is no relocate
+                    // to update the HUD or repaint the revealed chapter.
+                    this.navHUD?.applyPageTurnNavigationVisibility(pageTurnDirection, {
+                        source: 'book-endcap.backward',
+                    });
+                }
                 this.#clearOptimisticMarkReadState('book-endcap');
                 this.#renderPageTrackingButtons('book-endcap');
                 void this.updateNavButtons();
