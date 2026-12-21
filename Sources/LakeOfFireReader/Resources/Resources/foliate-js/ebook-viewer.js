@@ -9082,6 +9082,7 @@ class Reader {
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
             visible: markReadButtonsVisible,
+            endcapVisible: !!this.bookEndcap?.visible,
             completion: completionAction ? {
                 type: completionAction.type ?? null,
                 tone: completionAction.tone ?? null,
@@ -9611,11 +9612,7 @@ class Reader {
             return;
         }
         const body = document.body;
-        const isVertical = !!doc?.body?.classList?.contains?.('reader-vertical-writing');
-        const axis = isVertical ? 'block' : 'inline';
-        if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
-            body?.setAttribute?.('data-page-read-marker-axis', axis);
-        }
+        this.#syncPageReadMarkerAxis(doc);
         const previousRead = body?.getAttribute?.('data-page-read-marker-read');
         const read = isRead ? 'true' : 'false';
         if (!isRead && previousRead !== 'true') {
@@ -9625,54 +9622,73 @@ class Reader {
             }
             return;
         }
-        const readerStage = document.getElementById('reader-stage');
-        const preferredFoliateView = this.view?.isConnected ? this.view : null;
-        const liveFoliateView =
-            (preferredFoliateView && preferredFoliateView.offsetParent !== null ? preferredFoliateView : null)
-            || document.querySelector('foliate-view:not([hidden])')
-            || preferredFoliateView
-            || null;
-        if (readerStage instanceof HTMLElement) {
-            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
-            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-width');
-            const stageRect = readerStage.getBoundingClientRect();
-            const viewRect = liveFoliateView?.getBoundingClientRect?.() || null;
-            const livePaginator = resolveFoliatePaginator(liveFoliateView);
-            const paginatorContainer = livePaginator?.shadowRoot?.getElementById?.('container') || null;
-            const containerRect = paginatorContainer?.getBoundingClientRect?.() || null;
-            const rootStyle = getComputedStyle(document.documentElement);
-            const thickness = parseFloat(rootStyle.getPropertyValue('--mnb-tracking-section-border-size')) || 2;
-            const sideNavWidth = parseFloat(rootStyle.getPropertyValue('--side-nav-width')) || 32;
-            const containerStyle = containerRect ? getComputedStyle(paginatorContainer) : null;
-            const containerTopMargin = parseFloat(containerStyle?.getPropertyValue('--_top-margin')) || 0;
-            const containerBottomMargin = parseFloat(containerStyle?.getPropertyValue('--_bottom-margin')) || 0;
-            const markerAnchorRect = containerRect && containerRect.width > 0 && containerRect.height > 0
-                ? containerRect
-                : viewRect;
-            if (markerAnchorRect && markerAnchorRect.width > 0 && markerAnchorRect.height > 0 && stageRect.width > 0) {
-                const markerLeft = markerAnchorRect.left - stageRect.left - thickness;
-                const markerTopInset = markerAnchorRect === containerRect ? containerTopMargin : 0;
-                const markerBottomInset = markerAnchorRect === containerRect ? containerBottomMargin : 0;
-                const markerHeight = Math.max(0, markerAnchorRect.height - markerTopInset - markerBottomInset);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${Math.max(0, markerAnchorRect.top - stageRect.top + markerTopInset)}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerHeight}px`);
-            } else if (stageRect.width > 0) {
-                const markerLeft = Math.max(0, sideNavWidth - thickness);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', '0px');
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${stageRect.height}px`);
-            } else {
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-left');
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-top');
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-height');
-            }
-        }
+        this.#syncPageReadMarkerGeometry(doc);
         if (previousRead === read) return;
         body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
         body?.setAttribute?.('data-page-read-marker-read', read);
         if ((previousRead === 'true') !== isRead && this.view?.renderer?.snapshotPeekActive !== true) {
             this.#postNativeSlideStateReady(`page-read-marker:${reason}`);
+        }
+    }
+    #syncPageReadMarkerAxis(doc) {
+        const body = document.body;
+        const axis = doc?.body?.classList?.contains?.('reader-vertical-writing') ? 'block' : 'inline';
+        if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
+            body?.setAttribute?.('data-page-read-marker-axis', axis);
+        }
+        return axis;
+    }
+    #syncPageReadMarkerGeometry(doc) {
+        this.#syncPageReadMarkerAxis(doc);
+        const readerStage = document.getElementById?.('reader-stage') ?? null;
+        if (typeof HTMLElement !== 'function' || !(readerStage instanceof HTMLElement)) {
+            return;
+        }
+        const preferredFoliateView = this.view?.isConnected ? this.view : null;
+        const liveFoliateView =
+            (preferredFoliateView && preferredFoliateView.offsetParent !== null ? preferredFoliateView : null)
+            || document.querySelector?.('foliate-view:not([hidden])')
+            || preferredFoliateView
+            || null;
+        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
+        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-width');
+        const stageRect = readerStage.getBoundingClientRect();
+        const viewRect = liveFoliateView?.getBoundingClientRect?.() || null;
+        const livePaginator = typeof resolveFoliatePaginator === 'function'
+            ? resolveFoliatePaginator(liveFoliateView)
+            : null;
+        const paginatorContainer = livePaginator?.shadowRoot?.getElementById?.('container') || null;
+        const containerRect = paginatorContainer?.getBoundingClientRect?.() || null;
+        const rootStyle = typeof getComputedStyle === 'function'
+            ? getComputedStyle(document.documentElement)
+            : null;
+        const thickness = parseFloat(rootStyle?.getPropertyValue?.('--mnb-tracking-section-border-size')) || 2;
+        const sideNavWidth = parseFloat(rootStyle?.getPropertyValue?.('--side-nav-width')) || 32;
+        const containerStyle = containerRect && typeof getComputedStyle === 'function'
+            ? getComputedStyle(paginatorContainer)
+            : null;
+        const containerTopMargin = parseFloat(containerStyle?.getPropertyValue?.('--_top-margin')) || 0;
+        const containerBottomMargin = parseFloat(containerStyle?.getPropertyValue?.('--_bottom-margin')) || 0;
+        const markerAnchorRect = containerRect && containerRect.width > 0 && containerRect.height > 0
+            ? containerRect
+            : viewRect;
+        if (markerAnchorRect && markerAnchorRect.width > 0 && markerAnchorRect.height > 0 && stageRect.width > 0) {
+            const markerLeft = markerAnchorRect.left - stageRect.left - thickness;
+            const markerTopInset = markerAnchorRect === containerRect ? containerTopMargin : 0;
+            const markerBottomInset = markerAnchorRect === containerRect ? containerBottomMargin : 0;
+            const markerHeight = Math.max(0, markerAnchorRect.height - markerTopInset - markerBottomInset);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${Math.max(0, markerAnchorRect.top - stageRect.top + markerTopInset)}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerHeight}px`);
+        } else if (stageRect.width > 0) {
+            const markerLeft = Math.max(0, sideNavWidth - thickness);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', '0px');
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${stageRect.height}px`);
+        } else {
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-left');
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-top');
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-height');
         }
     }
     #clearVisiblePageReadChrome(reason = 'unspecified') {
@@ -10967,6 +10983,9 @@ class Reader {
             if (document.body?.setAttribute) {
                 const currentReadMarkerAttr = document.body.getAttribute?.('data-page-read-marker-read') === 'true';
                 if (currentReadMarkerAttr !== peekPageIsRead) {
+                    if (peekPageIsRead) {
+                        this.#syncPageReadMarkerGeometry(doc);
+                    }
                     document.body.setAttribute('data-page-read-marker-transition', 'instant');
                     document.body.setAttribute('data-page-read-marker-read', peekPageIsRead ? 'true' : 'false');
                     if (this.#snapshotPeekSavedState) {
@@ -11141,6 +11160,9 @@ class Reader {
         }
         if (saved?.didModifyPageReadMarker === true && document.body) {
             try {
+                if (saved.savedPageReadMarkerRead === 'true') {
+                    this.#syncPageReadMarkerGeometry(saved.doc);
+                }
                 document.body.setAttribute?.('data-page-read-marker-transition', 'instant');
                 if (saved.savedPageReadMarkerRead === null) {
                     document.body.removeAttribute?.('data-page-read-marker-read');
@@ -15164,6 +15186,9 @@ class Reader {
                 ? this.#isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult)
                 : false;
             if (previousReadMarkerAttr !== fallbackPageIsRead) {
+                if (fallbackPageIsRead) {
+                    this.#syncPageReadMarkerGeometry(doc);
+                }
                 document.body.setAttribute('data-page-read-marker-transition', 'instant');
                 document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
                 if (flushLayout) void document.body.offsetHeight;

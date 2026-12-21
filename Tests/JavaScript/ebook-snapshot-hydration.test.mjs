@@ -1598,6 +1598,89 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
 })
 
+test('beginSilentSnapshotPeek syncs #reader-stage marker geometry before revealing a read neighbor from an unread live page', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    class FakeHTMLElement {}
+    context.HTMLElement = FakeHTMLElement
+    context.resolveFoliatePaginator = () => null
+    context.getComputedStyle = () => ({ getPropertyValue: () => '' })
+    const outerAttrs = new Map([['data-page-read-marker-read', 'false']])
+    context.document.body.getAttribute = name => (outerAttrs.has(name) ? outerAttrs.get(name) : null)
+    context.document.body.setAttribute = (name, value) => outerAttrs.set(name, String(value))
+    context.document.body.removeAttribute = name => outerAttrs.delete(name)
+    context.document.documentElement.classList = { add() {}, remove() {}, contains: () => false }
+    let stageRectReads = 0
+    const stageProps = new Map()
+    const fakeStage = Object.assign(new FakeHTMLElement(), {
+        style: {
+            removeProperty(name) { stageProps.delete(name) },
+            setProperty(name, value) { stageProps.set(name, value) },
+        },
+        getBoundingClientRect() {
+            stageRectReads += 1
+            return { left: 0, top: 0, width: 390, height: 844 }
+        },
+    })
+    context.document.getElementById = id => (id === 'reader-stage' ? fakeStage : null)
+    context.requestAnimationFrame = cb => { queueMicrotask(cb); return 1 }
+    context.setTimeout = fn => { fn(); return 1 }
+    context.clearTimeout = () => {}
+
+    doc.body.classList = { contains: () => false }
+    doc.body.getAttribute = name => (name === 'data-mnb-subscription-is-active' ? 'true' : 'false')
+    doc.body.setAttribute = () => {}
+    doc.body.removeAttribute = () => {}
+    doc.defaultView = {
+        Set,
+        getSelection: () => ({ isCollapsed: true }),
+        requestAnimationFrame: cb => { cb(); return 1 },
+    }
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    reader.articleReadingProgress = { readSegmentIdentifiers: ['seg-read'], sentenceIdentifiersRead: [] }
+    let peekPage = 2
+    context.collectVisibleSegmentNodesFromRange = () => ({
+        visibleSegments: [{ segmentIdentifier: peekPage === 3 ? 'seg-read' : 'seg-unread' }],
+    })
+    context.prepareVisibleSegmentsResult = result => result
+    reader.view.renderer.beginSnapshotPeek = page => {
+        peekPage = page
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 6 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => {
+        reader.view.renderer.snapshotPeekActive = false
+        return { ok: true, restored: true }
+    }
+
+    // 1. Peeking an unread neighbor skips #reader-stage layout reads.
+    const unreadPeek = await reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: false })
+    assert.equal(unreadPeek.ok, true)
+    assert.equal(unreadPeek.pageIsRead, false)
+    assert.equal(stageRectReads, 0)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+
+    // 2. Peeking a read neighbor computes #reader-stage geometry and axis before revealing the marker.
+    const readPeek = await reader.beginSilentSnapshotPeek({ page: 3, simulatedNavHidden: false })
+    assert.equal(readPeek.ok, true)
+    assert.equal(readPeek.pageIsRead, true)
+    assert.equal(stageRectReads, 1)
+    assert.equal(outerAttrs.get('data-page-read-marker-axis'), 'inline')
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-left'), '30px')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-height'), '844px')
+
+    await reader.endSilentSnapshotPeek()
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+})
+
 test('beginLiveSlideMissJump jumps with allowDuringCovering and finalizePeekForCommittedTurn preserves scroll without restoring', async () => {
     const { reader, doc, context, posted } = loadReaderForHarvest()
     const attrs = new Map([['data-mnb-subscription-is-active', 'true']])

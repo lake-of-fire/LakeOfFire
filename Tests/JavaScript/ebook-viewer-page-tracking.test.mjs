@@ -231,6 +231,9 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testAdvanceRelocation() { this.#relocateSequence++ }
         testOnRelocate(detail) { return this.#onRelocate({ detail }) }
         testIsBookPositionRefreshNeeded() { return this.#bookPositionRefreshNeeded }
+        testSyncNativeSlideRelocateReadMarker(doc, visibleSegmentsResult, reason, options) {
+            return this.#syncNativeSlideRelocateReadMarker(doc, visibleSegmentsResult, reason, options)
+        }
     }; Reader`, context)
     const reader = new Reader()
     context.reader = reader
@@ -2227,32 +2230,47 @@ test('endcap return holds the card until the live button has a producer', () => 
     assert.deepEqual(readiness, [false, true])
 })
 
-test('endcap return with hidden Mark Read buttons still publishes readiness on deduplicated renderSignature', () => {
+test('endcap return with hidden Mark Read buttons restores read marker and publishes readiness immediately', () => {
     const f = fixture()
     const readiness = []
     f.reader.view.renderer.pageTrackingDidPublish = ready => readiness.push(ready)
     f.reader.bookReadingRuntime = { state: { ready: true } }
     f.context.document.body.dataset.mnbMarkReadButtonsVisible = 'false'
-    f.seedPage('last-page', false)
+    f.context.document.body.getAttribute = key => (f.attributes.has(key) ? f.attributes.get(key) : null)
+    f.seedPage('last-page', true)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
     readiness.length = 0
 
-    // Enter endcap with buttons hidden, then return backward with identical renderSignature.
+    // Enter endcap with buttons hidden on a read last page, then return backward.
     f.reader.bookEndcap = { visible: true }
     f.reader.testRender('book-endcap')
     assert.deepEqual(readiness, [false])
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
     f.reader.bookEndcap.visible = false
     f.reader.testRender('book-endcap')
     assert.deepEqual(readiness, [false, true], 'hidden control must still hand off immediately without waiting for the 500ms timeout')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true', 'returning from endcap with hidden buttons must restore the read marker')
+
+    // A deduplicated renderSignature when bookReadingRuntime becomes ready still publishes readiness.
+    readiness.length = 0
+    f.reader.bookReadingRuntime = { state: { ready: false } }
+    f.reader.testRender('runtime-sync')
+    assert.deepEqual(readiness, [false])
+    f.reader.bookReadingRuntime.state.ready = true
+    f.reader.testRender('runtime-sync')
+    assert.deepEqual(readiness, [false, true])
 })
 
-test('#updatePageReadMarker skips #reader-stage layout reads while marker stays hidden', () => {
+test('#updatePageReadMarker skips #reader-stage layout reads while marker stays hidden, and fallback read sync populates side geometry', () => {
     const f = fixture()
     f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
+    f.context.document.body.getAttribute = key => (f.attributes.has(key) ? f.attributes.get(key) : null)
     let stageRectReads = 0
+    const stageProps = new Map()
     const fakeStage = Object.assign(new f.context.HTMLElement(), {
         style: {
-            removeProperty() {},
-            setProperty() {},
+            removeProperty(name) { stageProps.delete(name) },
+            setProperty(name, value) { stageProps.set(name, value) },
         },
         getBoundingClientRect() {
             stageRectReads += 1
@@ -2263,12 +2281,36 @@ test('#updatePageReadMarker skips #reader-stage layout reads while marker stays 
     f.context.document.getElementById = id => (id === 'reader-stage' ? fakeStage : prevGetElementById(id))
     f.context.resolveFoliatePaginator = () => null
     f.context.getComputedStyle = () => ({ getPropertyValue: () => '' })
+    f.context.segmentMetadataBootstrap = () => null
+    f.context.visibleMarkReadSegmentIsRead = visibleMarkReadSegmentIsRead
 
     f.seedPage('unread-1', false)
     f.seedPage('unread-2', false)
     assert.equal(stageRectReads, 0, 'unread pages must not force #reader-stage layout reads')
+    assert.equal(stageProps.has('--mnb-ebook-read-marker-side-left'), false)
 
-    f.seedPage('read-3', true)
+    // Native slide commit fallback revealing a read page after unread pages must populate #reader-stage geometry.
+    f.doc.body.classList = { contains: () => false }
+    f.reader.articleReadingProgress = { readSegmentIdentifiers: ['seg-read-fallback'], sentenceIdentifiersRead: [] }
+    f.reader.visiblePageCollectionGeneration += 1
+    f.visibleRange.collapsed = true
+    const changed = f.reader.testSyncNativeSlideRelocateReadMarker(
+        f.doc,
+        { visibleSegments: [{ segmentIdentifier: 'seg-read-fallback', segmentIdentifierAliases: ['seg-read-fallback'] }] },
+        'page',
+    )
+    assert.equal(changed, true)
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'inline')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    assert.equal(stageRectReads, 1, 'fallback read marker reveal must compute #reader-stage marker geometry')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-left'), '30px')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-height'), '844px')
+
+    // Returning to an unread page and then seeding a read page via #updatePageReadMarker recomputes geometry.
+    f.visibleRange.collapsed = false
+    f.seedPage('unread-3', false)
+    stageRectReads = 0
+    f.seedPage('read-4', true)
     assert.equal(stageRectReads, 1, 'read page must compute #reader-stage marker geometry')
 })
 
