@@ -1433,12 +1433,12 @@ test('a settled page tap survives layout changes but never follows a same-chapte
     f.installPage('current-page', true)
     assert.equal(f.book.publish(2, ['current-page-segment']), true)
     await new Promise(resolve => setImmediate(resolve))
-    f.reader.testInvalidate()
+    f.reader.testInvalidate('font-size-change')
     f.seedPage('current-page', true)
     assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
 
     const state = f.book.runtime.state
-    assert.equal(state.relocate(state.location, { moved: true }), true)
+    assert.equal(f.book.runtime.updateLocation(true), true)
     f.reader.testInvalidate()
     assert.equal(f.book.publish(3, ['current-page-segment']), true)
     f.seedPage('successor-page', false)
@@ -1469,6 +1469,22 @@ test('a failed origin sample cannot replay Mark advance on a later chapter refre
     assert.deepEqual(f.moves, [])
     f.seedPage('current-page', true)
     assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+})
+
+test('a collapsed origin range cannot hand off a Mark to the next page', async t => {
+    const f = pendingNativeMark(t, 'origin-tap')
+    assert.equal(f.deliver(), true)
+    assert.equal((await f.join()).value, true)
+    f.visibleRange.collapsed = true
+    assert.equal(f.book.publish(2, ['current-page-segment']), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.moves, [])
+    f.visibleRange.collapsed = false
+    f.seedPage('current-page', true)
+    assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+    assert.equal(f.book.native(3), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.moves, [])
 })
 
 test('a delayed Mark advertises the settled origin page before automatically turning', async t => {

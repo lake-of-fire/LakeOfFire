@@ -11652,8 +11652,13 @@ class Reader {
             // Full chapter progress can arrive after the animation. Publish
             // the origin's native control before leaving it; the normal
             // deferred geometry sample can otherwise run on its successor.
-            await this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document);
-            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
+            const origin = await this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document);
+            if (this.#pendingMarkReadAdvance !== pending) return false;
+            if (!origin || !current()) {
+                this.#retireMarkReadAdvance(pending);
+                return false;
+            }
+            if (!committedPageIsPresented()) return false;
             this.#renderPageTrackingButtons('mark-read-advance');
             if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
         }
