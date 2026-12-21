@@ -2717,8 +2717,7 @@ export class Paginator extends HTMLElement {
         this.#isAdjustingSelectionHandle = false
     }
 
-    // NOTE: In this foliate-js fork, currently paginator can only open a book once
-    open(book, isCacheWarmer = false) {
+    #resetSlideAndTurnRuntime() {
         this.setPageTurnStyle('instant')
         this.#cancelSlidePreviewPrewarm()
         this.#cancelChapterLoad()
@@ -2735,6 +2734,11 @@ export class Paginator extends HTMLElement {
         this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'destroy', reschedule: false })
         this.#settledSlideMetrics = null
         this.#lastDisplaySettlePromise = null
+    }
+
+    // NOTE: In this foliate-js fork, currently paginator can only open a book once
+    open(book, isCacheWarmer = false) {
+        this.#resetSlideAndTurnRuntime()
         const previousLifecycleGeneration = this.#lifecycleGeneration
         this.#cancelLifecycleNavigation(
             previousLifecycleGeneration,
@@ -9063,22 +9067,7 @@ export class Paginator extends HTMLElement {
         this.#view?.document?.defaultView?.focus?.()
     }
     destroy() {
-        this.setPageTurnStyle('instant')
-        this.#cancelSlidePreviewPrewarm()
-        this.#cancelChapterLoad()
-        this.endSnapshotPeek()
-        this.cancelPageTurn()
-        this.#pendingEndcapHandoff?.()
-        if (this.#pendingNativeSlideTurns.size > 0) {
-            const pending = Array.from(this.#pendingNativeSlideTurns.values())
-            this.#pendingNativeSlideTurns.clear()
-            for (const entry of pending) {
-                try { entry.resolveFinish?.(false) } catch {}
-            }
-        }
-        this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'destroy', reschedule: false })
-        this.#settledSlideMetrics = null
-        this.#lastDisplaySettlePromise = null
+        this.#resetSlideAndTurnRuntime()
         if (this.#destroyed) return
         const lifecycleGeneration = this.#lifecycleGeneration
         this.#destroyed = true

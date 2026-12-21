@@ -9099,22 +9099,21 @@ class Reader {
 
         const deferReadMarker = holdSamePageAppearance || (reason === 'invalidation:renderer.relocate'
             && this.view?.renderer?.nativeSlideCommitActive === true);
-        if (!(container instanceof HTMLElement) || !(buttonHost instanceof HTMLElement)) {
+        const finishWithoutHTMLButtons = (available = nativeMarkReadAvailable) => {
             if (!deferReadMarker) {
                 this.#updatePageReadMarker(reason, visibleState);
             }
             this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(nativeMarkReadAvailable, nativeAppearance, nativeMarkReadBusy);
+            postNativeMarkReadState(available, nativeAppearance, nativeMarkReadBusy);
+        };
+        if (!(container instanceof HTMLElement) || !(buttonHost instanceof HTMLElement)) {
+            finishWithoutHTMLButtons();
             return;
         }
 
         if (!MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
             clearHTMLButtons();
-            if (!deferReadMarker) {
-                this.#updatePageReadMarker(reason, visibleState);
-            }
-            this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(nativeMarkReadAvailable, nativeAppearance, nativeMarkReadBusy);
+            finishWithoutHTMLButtons();
             return;
         }
 
@@ -9123,9 +9122,7 @@ class Reader {
         buttonHost.hidden = !shouldShowPageTracking;
         if (!shouldShowPageTracking) {
             buttonHost.innerHTML = '';
-            if (!deferReadMarker) this.#updatePageReadMarker(reason, visibleState);
-            this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(false, nativeAppearance, nativeMarkReadBusy);
+            finishWithoutHTMLButtons(false);
             return;
         }
         if (completionAction) {
@@ -15036,25 +15033,9 @@ class Reader {
             }
         }
         const relocatedVisibleSegmentsResult = hydratePage();
-        const previousReadMarkerAttr = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
-        if (isDocumentLike(doc)) {
-            void this.#ensureVisiblePageTrackingState(
-                `relocate:native-slide-commit.${reason ?? 'unknown'}`,
-                doc
-            ).catch(() => {});
-            if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
-                const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
-                    ? this.#isPeekVisibleSegmentsMarkedRead(doc, relocatedVisibleSegmentsResult)
-                    : false;
-                if (previousReadMarkerAttr !== fallbackPageIsRead) {
-                    document.body.setAttribute('data-page-read-marker-transition', 'instant');
-                    document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
-                    void document.body.offsetHeight;
-                }
-            }
-        }
-        const didChangeReadMarkerAttr =
-            (document.body?.getAttribute?.('data-page-read-marker-read') === 'true') !== previousReadMarkerAttr;
+        const didChangeReadMarkerAttr = isDocumentLike(doc)
+            ? this.#syncNativeSlideRelocateReadMarker(doc, relocatedVisibleSegmentsResult, reason, { flushLayout: true })
+            : false;
         if (!staged && needsNavPaintTransitionSuppression) {
             docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
                 source: `native-slide-commit.post-hydrate.${reason ?? 'unknown'}`,
@@ -15136,19 +15117,28 @@ class Reader {
         });
     }
 
-    #paintNativeRelocation(relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason) {
-        const docWin = relocatedDocument.defaultView ?? null;
+    #syncNativeSlideRelocateReadMarker(doc, visibleSegmentsResult, reason, { flushLayout = false } = {}) {
+        const previousReadMarkerAttr = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
         void this.#ensureVisiblePageTrackingState(
             `relocate:native-slide-commit.${reason ?? 'unknown'}`,
-            relocatedDocument
+            doc
         ).catch(() => {});
         if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
             const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
-                ? this.#isPeekVisibleSegmentsMarkedRead(relocatedDocument, relocatedVisibleSegmentsResult)
+                ? this.#isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult)
                 : false;
-            document.body.setAttribute('data-page-read-marker-transition', 'instant');
-            document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
+            if (previousReadMarkerAttr !== fallbackPageIsRead) {
+                document.body.setAttribute('data-page-read-marker-transition', 'instant');
+                document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
+                if (flushLayout) void document.body.offsetHeight;
+            }
         }
+        return (document.body?.getAttribute?.('data-page-read-marker-read') === 'true') !== previousReadMarkerAttr;
+    }
+
+    #paintNativeRelocation(relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason) {
+        const docWin = relocatedDocument.defaultView ?? null;
+        this.#syncNativeSlideRelocateReadMarker(relocatedDocument, relocatedVisibleSegmentsResult, reason);
         const snapRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
             source: `native-slide-commit.non-page.${reason ?? 'unknown'}`,
             suppressTransition: true,
