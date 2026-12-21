@@ -1738,8 +1738,16 @@ class View {
             const compact = entries.filter(([, figure]) =>
                 figure.getAttribute('data-mnb-wrap-illustration') === 'compact-caption' && displaced(figure))
             for (const [, figure] of compact) figure.setAttribute('data-mnb-wrap-illustration', 'caption')
+            // Ruby can make even the single-line caption a little too wide.
+            // Try a narrower image before giving up the float and moving the
+            // whole figure to the next page. Preserve any tighter author limit.
+            for (const [img] of compact.filter(([, figure]) => displaced(figure))) {
+                illustrationWidths.set(img, numericWidth * 0.4)
+                applyMediaSizeLimits(img, { inlineIllustration: true, wrapIllustration: true })
+            }
             for (const [img, figure] of entries.filter(([, figure]) => displaced(figure))) {
                 figure.removeAttribute('data-mnb-wrap-illustration')
+                illustrationWidths.delete(img)
                 applyMediaSizeLimits(img, { inlineIllustration: true, wrapIllustration: false })
             }
         }

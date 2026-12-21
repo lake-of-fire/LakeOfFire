@@ -15863,12 +15863,15 @@ window.setEbookViewerLayout = (layoutMode) => {
 }
 
 let ebookWritingDirectionRefresh = null;
+// A preference is available to loading chapters before the current chapter
+// has successfully reflowed. A failed application must remain retryable.
+const failedDirectionReflows = new WeakSet();
 window.setEbookViewerWritingDirection = writingDirection => {
     const next = normalizeBookWritingDirection(writingDirection);
     const renderer = globalThis.reader?.view?.renderer;
     if (globalThis.__manabiEbookViewerWritingDirection === next) {
         if (ebookWritingDirectionRefresh?.renderer === renderer) return ebookWritingDirectionRefresh?.done;
-        return;
+        if (!failedDirectionReflows.has(renderer)) return;
     }
     globalThis.__manabiEbookViewerWritingDirection = next;
     if (globalThis.__manabiReaderPresentationState) {
@@ -15883,7 +15886,14 @@ window.setEbookViewerWritingDirection = writingDirection => {
     window.manabiInvalidateEBookSlideSnapshots?.('writing-direction-change', false);
     request.done = renderer.refreshWritingDirection(isCurrent).then(() => {
         if (!isCurrent()) return;
+        failedDirectionReflows.delete(renderer);
         globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
+    }).catch(error => {
+        if (isCurrent()) {
+            failedDirectionReflows.add(renderer);
+            globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
+        }
+        throw error;
     }).finally(() => {
         if (ebookWritingDirectionRefresh === request) ebookWritingDirectionRefresh = null;
     });

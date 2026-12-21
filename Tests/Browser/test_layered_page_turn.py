@@ -2092,6 +2092,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             style.textContent = css
             doc.head.append(style)
             doc.body.classList.add('readability-mode')
+            doc.body.dataset.mnbFuriganaEnabled = 'true'
             await doc.querySelector('img').decode()
             await setEbookViewerWritingDirection('vertical')
             const figure = doc.querySelector('figure')
@@ -2105,7 +2106,7 @@ class LayeredPageTurnTests(unittest.TestCase):
             if (image.bottom + frame.top > innerHeight || caption.bottom + frame.top > innerHeight
                 || first.getBoundingClientRect().top < image.top - innerHeight / 2)
                 throw Error('Illustration paginated after the prose it precedes')
-        }""")
+        }""", theme.read_text())
 
     def test_vertical_illustration_avoids_short_lines_and_publisher_layouts(self):
         def chapter(name):
@@ -2159,6 +2160,37 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertTrue(page.evaluate('reader.view.renderer === paginator'))
         page.evaluate('setEbookViewerWritingDirection("vertical")')
         self.assertEqual(page.evaluate('getComputedStyle(originalDocument.body).writingMode'), 'vertical-rl')
+
+    def test_failed_direction_retry_restores_snapshots_and_allows_same_preference(self):
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'}, page_turn='slide')
+        result = page.evaluate("""async () => {
+            const originalMetrics = paginator.pageMetrics
+            const invalidate = window.manabiInvalidateEBookSlideSnapshots
+            const rebuilds = []
+            window.manabiInvalidateEBookSlideSnapshots = (reason, reschedule, options) => {
+                if (reason === 'writing-direction-change' && reschedule)
+                    rebuilds.push(getComputedStyle(originalDocument.body).writingMode)
+                return invalidate(reason, reschedule, options)
+            }
+            try {
+                paginator.pageMetrics = async () => {
+                    paginator.pageMetrics = originalMetrics
+                    throw Error('metrics unavailable')
+                }
+                const failure = await setEbookViewerWritingDirection('vertical').catch(e => e.message)
+                const retry = setEbookViewerWritingDirection('vertical')
+                const duplicate = setEbookViewerWritingDirection('vertical')
+                await Promise.all([retry, duplicate])
+                await setEbookViewerWritingDirection('vertical')
+                return { failure, rebuilds, coalesced: !!retry && retry === duplicate,
+                    mode: getComputedStyle(originalDocument.body).writingMode }
+            } finally {
+                paginator.pageMetrics = originalMetrics
+                window.manabiInvalidateEBookSlideSnapshots = invalidate
+            }
+        }""")
+        self.assertEqual(result, {'failure': 'metrics unavailable', 'coalesced': True,
+                                  'rebuilds': ['horizontal-tb', 'vertical-rl'], 'mode': 'vertical-rl'})
 
     def test_rapid_direction_reselection_rebuilds_snapshots_only_after_final_reflow(self):
         page = self.open_reader(presentation={'writingDirection': 'horizontal'})
