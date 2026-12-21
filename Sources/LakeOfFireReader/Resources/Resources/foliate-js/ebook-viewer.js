@@ -8969,6 +8969,19 @@ class Reader {
         if (globalThis.reader !== this) return;
         const container = document.getElementById('page-tracking-container');
         const buttonHost = document.getElementById('page-tracking-buttons');
+        const notifyPageTrackingSideEffects = (available) => {
+            try {
+                if (previous?.undoOffer !== this.#lastPageReadAppearance?.undoOffer) {
+                    this.#postNativeSlideStateReady('undo-appearance');
+                }
+                const sampled = !this.bookEndcap?.visible && this.bookReadingRuntime?.state.ready === true
+                    && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
+                // An empty page or a hidden control can hand off immediately.
+                // A real button still awaiting its producer cannot.
+                const needsControl = mayShowPage && (!!visibleState || !!completionAction);
+                this.view?.renderer?.pageTrackingDidPublish?.(available || (sampled && !needsControl));
+            } catch (_error) {}
+        };
         const postNativeMarkReadState = (available, state = null, isBusy = false) => {
             try {
                 window.webkit?.messageHandlers?.ebookNativeMarkReadState?.postMessage?.({
@@ -8982,16 +8995,8 @@ class Reader {
                     requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                     requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
                 });
-                if (previous?.undoOffer !== this.#lastPageReadAppearance?.undoOffer) {
-                    this.#postNativeSlideStateReady('undo-appearance');
-                }
-                const sampled = !this.bookEndcap?.visible && this.bookReadingRuntime?.state.ready === true
-                    && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
-                // An empty page or a hidden control can hand off immediately.
-                // A real button still awaiting its producer cannot.
-                const needsControl = mayShowPage && (!!visibleState || !!completionAction);
-                this.view?.renderer?.pageTrackingDidPublish?.(available || (sampled && !needsControl));
             } catch (_error) {}
+            notifyPageTrackingSideEffects(available);
         };
         const pageTrackingStates = this.pageTrackingStates || [];
         const hasStates = pageTrackingStates.length > 0;
@@ -9080,6 +9085,7 @@ class Reader {
             },
         });
         if (this.lastRenderedPageTrackingSignature === renderSignature) {
+            notifyPageTrackingSideEffects(nativeMarkReadAvailable);
             return;
         }
         this.lastRenderedPageTrackingSignature = renderSignature;
@@ -9147,7 +9153,7 @@ class Reader {
         }
         postNativeMarkReadState(
             !!visibleState,
-            visibleState,
+            nativeAppearance,
             this.#isPageTrackingBusy('visible-screen')
         );
         buttonHost.innerHTML = pageTrackingStates.map((state) => {
@@ -9578,7 +9584,21 @@ class Reader {
             }
             return;
         }
+        const body = document.body;
         const isVertical = !!doc?.body?.classList?.contains?.('reader-vertical-writing');
+        const axis = isVertical ? 'block' : 'inline';
+        if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
+            body?.setAttribute?.('data-page-read-marker-axis', axis);
+        }
+        const previousRead = body?.getAttribute?.('data-page-read-marker-read');
+        const read = isRead ? 'true' : 'false';
+        if (!isRead && previousRead !== 'true') {
+            if (previousRead !== read) {
+                body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
+                body?.setAttribute?.('data-page-read-marker-read', read);
+            }
+            return;
+        }
         const readerStage = document.getElementById('reader-stage');
         const preferredFoliateView = this.view?.isConnected ? this.view : null;
         const liveFoliateView =
@@ -9622,13 +9642,6 @@ class Reader {
                 readerStage.style.removeProperty('--mnb-ebook-read-marker-side-height');
             }
         }
-        const body = document.body;
-        const axis = isVertical ? 'block' : 'inline';
-        if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
-            body?.setAttribute?.('data-page-read-marker-axis', axis);
-        }
-        const previousRead = body?.getAttribute?.('data-page-read-marker-read');
-        const read = isRead ? 'true' : 'false';
         if (previousRead === read) return;
         body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
         body?.setAttribute?.('data-page-read-marker-read', read);

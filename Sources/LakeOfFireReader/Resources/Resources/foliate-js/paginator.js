@@ -2721,8 +2721,10 @@ export class Paginator extends HTMLElement {
     open(book, isCacheWarmer = false) {
         this.setPageTurnStyle('instant')
         this.#cancelSlidePreviewPrewarm()
+        this.#cancelChapterLoad()
         this.endSnapshotPeek()
         this.cancelPageTurn()
+        this.#pendingEndcapHandoff?.()
         if (this.#pendingNativeSlideTurns.size > 0) {
             const pending = Array.from(this.#pendingNativeSlideTurns.values())
             this.#pendingNativeSlideTurns.clear()
@@ -8768,7 +8770,7 @@ export class Paginator extends HTMLElement {
             if (lastProgress === null) return
             const visible = endcap.visible
             const settle = () => publishMotion({ phase: 'settled', endcapVisible: visible })
-            if (direction > 0 || visible || this.#hasPageTrackingSample
+            if (this.#destroyed || direction > 0 || visible || this.#hasPageTrackingSample
                 || !window.webkit?.messageHandlers?.ebookNativeMarkReadState) {
                 settle()
                 return
@@ -9063,8 +9065,10 @@ export class Paginator extends HTMLElement {
     destroy() {
         this.setPageTurnStyle('instant')
         this.#cancelSlidePreviewPrewarm()
+        this.#cancelChapterLoad()
         this.endSnapshotPeek()
         this.cancelPageTurn()
+        this.#pendingEndcapHandoff?.()
         if (this.#pendingNativeSlideTurns.size > 0) {
             const pending = Array.from(this.#pendingNativeSlideTurns.values())
             this.#pendingNativeSlideTurns.clear()
