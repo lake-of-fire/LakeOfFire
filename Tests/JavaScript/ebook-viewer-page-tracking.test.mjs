@@ -219,6 +219,11 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testInvalidateProjection(details) { this.#invalidateBookReadProjection(details) }
         testNativeRetirement(sequence) { this.#retireRecentPageMarkUndoOfferIfAtOrBefore(sequence) }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
+        testTouch(event) {
+            if (event.type === 'touchstart') return this.#onMainDocumentTouchStart(event)
+            if (event.type === 'touchmove') return this.#onMainDocumentTouchMove(event)
+            return this.#onMainDocumentTouchEnd(event)
+        }
         testRunPageTurn(prepare) {
             return this.#runPageTurn({ stage: 'fixture-native-turn', prepare,
                 move: () => { throw new Error('held turn must skip movement') },
@@ -1594,6 +1599,36 @@ for (const successor of ['Unmark navigation', 'Mark All', 'new page Mark', 'shel
         assert.equal(f.book.publish(2, ['current-page-segment']), true)
         await new Promise(resolve => setImmediate(resolve))
         assert.deepEqual(f.moves, [])
+    })
+}
+
+for (const timing of ['before reply', 'during animation', 'excluded control']) {
+    test(`held margin contact owns Mark navigation (${timing})`, async t => {
+        const f = pendingNativeMark(t)
+        const excluded = timing === 'excluded control'
+        if (timing !== 'before reply') {
+            assert.equal(f.deliver(), true)
+            await new Promise(resolve => setImmediate(resolve))
+            assert.ok([...f.timers.values()].some(timer => timer.delay === 430))
+        }
+        const target = { ownerDocument: f.context.document,
+            closest: selector => excluded && selector.includes('button') }
+        const send = (type, screenX, timeStamp) => {
+            const touch = { identifier: 1, screenX, screenY: 80, clientY: 80 }
+            return f.reader.testTouch({ type, target, timeStamp, changedTouches: [touch],
+                touches: type === 'touchcancel' ? [] : [touch], preventDefault() {} })
+        }
+        await send('touchstart', 600, 0)
+        await send('touchmove', 580, 50)
+        if (timing === 'before reply') assert.equal(f.deliver(), true)
+        assert.equal((await f.join({ publish: true })).value, true)
+        await new Promise(resolve => setImmediate(resolve))
+        const expected = excluded ? ['right'] : []
+        assert.deepEqual(f.moves, expected)
+        await send('touchcancel', 580, 600)
+        assert.equal(f.book.native(3), true)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(f.moves, expected, 'Cancelling the drag cannot replay the old Mark turn')
     })
 }
 

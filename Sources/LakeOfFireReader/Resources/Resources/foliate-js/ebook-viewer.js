@@ -11740,6 +11740,9 @@ class Reader {
             startedOnEndcap: Boolean(isEndcapBackground),
             deferredEndcapStateReady: false,
         };
+        // Margin touches do not reach the chapter's navigation listener.
+        // Revoke both scheduled and still-committing Mark turns on contact.
+        this.observeNativeNavigationIntent();
     }
     async #onMainDocumentTouchMove(event) {
         if (window.manabiNativePageTurnOwnsDrag === true
