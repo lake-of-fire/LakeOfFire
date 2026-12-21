@@ -31,6 +31,7 @@ function createReaderHarness() {
         setDeferredNativeSlideStateReadyReasonForTest(value) { this.#deferredNativeSlideStateReadyReason = value }
         deferredTrackingStatusRefreshReasonForTest() { return this.#deferredTrackingStatusRefreshReason }
         ensureVisiblePageTrackingStateForTest(reason) { return this.#ensureVisiblePageTrackingState(reason) }
+        syncPageTrackingButtonsForTest(reason) { return this.#syncPageTrackingButtons(reason) }
         markReadOwnerForTest(options) { return this.#markReadOwner(options) }
     }`
 
@@ -98,6 +99,7 @@ function createReaderHarness() {
         visibleRangeForNavigationHUDDocument: () => sharedVisibleRange,
         visiblePageSegmentCollectionOptions: (_mode, opts = {}) => ({ ...opts }),
         visibleTrackingSignatureForResult: (_doc, _res, extras) => extras.join('|'),
+        performance: { now: () => 0 },
         performanceNowMs: () => 0,
         manabiTimelineMeasure: () => {},
         buildVisiblePageTrackingStates: (_doc, progress) => {
@@ -271,6 +273,29 @@ test('restoring snapshot peek preserves hydration signature only if trackingMode
     assert.equal(doc2.manabi_lastVisibleTrackingStatusHydrationSignature, null)
     assert.equal(doc2.__manabiLastVisibleStatusHydrationRequestSignature, null)
     assert.equal(reader2.deferredTrackingStatusRefreshReasonForTest(), null)
+
+    // Case 4: Unrelated deferred stateReady (e.g. undo-appearance or progress-applied) MUST NOT suppress
+    // tracking refresh when trackingModelVersion advanced during the peek.
+    const { reader: reader3, doc: doc3 } = createReaderHarness()
+    doc3.manabi_trackingModelVersion = 6
+    doc3.manabi_lastVisibleTrackingStatusHydrationSignature = null
+    reader3.setDeferredNativeSlideStateReadyReasonForTest('progress-applied')
+    reader3.restoreSnapshotPeekForTest({
+        doc: doc3,
+        body: doc3.body,
+        subPreviewMnb: null,
+        subPreviewManabi: null,
+        previousBodyNavHidden: false,
+        previousBodyPrevNavHidden: false,
+        savedHydrationSignature: 'stale-live-page-sig',
+        savedParentHydrationRequestSignature: 'stale-live-req-sig',
+        savedTrackingModelVersion: 5,
+    })
+    assert.equal(doc3.manabi_lastVisibleTrackingStatusHydrationSignature, null)
+    assert.equal(
+        reader3.deferredTrackingStatusRefreshReasonForTest(),
+        'tracking-model-advanced-during-peek'
+    )
 })
 
 test('EPUB committed Undo holds reconciling busy state instead of flashing read=true undo=false busy=false', async () => {
@@ -639,4 +664,101 @@ test('EPUB Undo holds busy when chapter projection arrived before reply but defe
     assert.equal(finalState.isRead, false)
     assert.equal(finalState.canUnmark, false)
     assert.equal(finalState.isBusy, false)
+})
+
+test('EPUB committed Undo resists premature clearing by pre-projection visible-status button syncs', async () => {
+    const { reader, doc, postedControlStates, flushAnimationFrames } = createReaderHarness()
+    const scope = { articleProgressID: 'book', articleEpochID: 'epoch-1', chapterKey: 'k', chapterEpochID: null }
+    const runtime = {
+        state: {
+            ready: true,
+            accountPresentation: '1:1',
+            snapshotRevision: 2,
+            noteManualReadSnapshot: () => true,
+            refresh: () => true,
+            state: { revision: 2, readSegmentIdentifiers: ['seg-1'], sentenceIdentifiersRead: ['sen-1'] },
+        },
+        captureScope: () => scope,
+        isScopeCurrent: () => true,
+        isEventCurrent: () => true,
+    }
+    reader.bookReadingRuntime = runtime
+    reader.articleReadingProgress = { readSegmentIdentifiers: ['seg-1'], sentenceIdentifiersRead: ['sen-1'] }
+    reader.nativeMarkReadRequestCoordinator = {
+        request: async () => ({
+            success: true,
+            stale: false,
+            presentationAllowed: true,
+            nativeResult: { stateSnapshotSequence: 3 },
+            context: {
+                payload: {
+                    desiredState: 'unmarked',
+                    stableIdentityVersion: 1,
+                    segments: [{
+                        stableSegmentID: 'seg-1',
+                        jmdictEntryIds: [100],
+                        jmnedictEntryIds: [],
+                        searchString: '語',
+                        displayText: '語',
+                    }],
+                    sentenceIdentifiers: ['sen-1'],
+                },
+            },
+        }),
+    }
+    const offer = { stateSnapshotSequence: 2, manualSupportRevision: 'page-rev-1' }
+    reader.setUndoOfferForTest(offer)
+    reader.setLastPageReadAppearanceForTest({ doc, index: 0, page: 1, isRead: true, undoOffer: offer })
+    reader.pageTrackingStates = [{ id: 'visible-screen', isRead: true, canUnmark: true }]
+    reader.pageTrackingStatesGeneration = reader.visiblePageCollectionGeneration
+
+    const owner = reader.markReadOwnerForTest({
+        document: doc,
+        requireVisibleGeneration: true,
+        bookReadingScope: scope,
+    })
+    await reader.submitPayloadForTest({
+        desiredState: 'unmarked',
+        stableIdentityVersion: 1,
+        segments: [{
+            stableSegmentID: 'seg-1',
+            jmdictEntryIds: [100],
+            jmnedictEntryIds: [],
+            searchString: '語',
+            displayText: '語',
+        }],
+        sentenceIdentifiers: ['sen-1'],
+    }, {
+        sectionID: 'ebook-page-unmark:visible-screen:0',
+        owner,
+        reason: 'native-unmark-read-committed',
+        refreshCommittedVisibleState: true,
+        producerOwner: { token: 'p1' },
+    })
+
+    // Immediate native tracked-word refresh fires #syncPageTrackingButtons and #ensureVisiblePageTrackingState
+    // BEFORE snapshotRevision advances from 2 to 3. Neither may clear the pending unmark projection or
+    // sample stale pre-Unmark articleReadingProgress (which still has seg-1 marked read without an undo offer).
+    await reader.syncPageTrackingButtonsForTest('visible-status:tracked-words-updated')
+    const ensuredBeforeProjection = await reader.ensureVisiblePageTrackingStateForTest('native-demand')
+    assert.equal(ensuredBeforeProjection, null)
+    const afterPrematureSync = postedControlStates.at(-1)
+    assert.equal(afterPrematureSync.isBusy, true, 'must stay busy until snapshotRevision >= 3 arrives')
+    assert.equal(afterPrematureSync.canUnmark, true, 'must retain undo appearance until post-Unmark projection')
+
+    // Now the post-Unmark projection (revision 3) arrives and its deferred sample runs.
+    runtime.state.snapshotRevision = 3
+    runtime.state.state = { revision: 3, scope, readSegmentIdentifiers: [], sentenceIdentifiersRead: [] }
+    reader.applyProjectionForTest({
+        revision: 3,
+        scope,
+        readSegmentIdentifiers: [],
+        sentenceIdentifiersRead: [],
+    })
+    flushAnimationFrames()
+    await Promise.resolve()
+    const settled = postedControlStates.at(-1)
+    assert.equal(settled.isRead, false)
+    assert.equal(settled.canUnmark, false)
+    assert.equal(settled.isBusy, false)
 })

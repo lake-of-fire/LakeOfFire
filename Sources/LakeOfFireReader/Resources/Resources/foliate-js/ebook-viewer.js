@@ -6503,7 +6503,7 @@ class Reader {
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
         this.#pageActionFeedback = null;
-        this.#awaitingCommittedUnmarkProjection = false;
+        this.#pendingCommittedUnmarkProjection = null;
         this.#renderPageTrackingButtons('reader-closed');
         this.#lifecycleGeneration += 1;
         this.#relocateSequence += 1;
@@ -6801,7 +6801,7 @@ class Reader {
     lastRenderedPageTrackingSignature = null;
     #lastPageReadAppearance = null;
     #bookReadPublicationReconciling = false;
-    #awaitingCommittedUnmarkProjection = false;
+    #pendingCommittedUnmarkProjection = null;
     #suspendedMarkGeneration = null;
     pageTrackingStatesGeneration = -1;
     pageTrackingRetryHandle = null;
@@ -7198,7 +7198,7 @@ class Reader {
         this.#listen(window, 'pagehide', () => {
             this.#pageLifetime = {};
             this.#pageActionFeedback = null;
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#markAdvance.cancel();
         });
         const historyRecoveryLocations = new WeakMap()
@@ -7650,7 +7650,7 @@ class Reader {
         const shouldResetVisibleGeometry = shouldInvalidateVisibleSegmentGeometryForReason(sourceReason);
         if (shouldResetVisibleGeometry) {
             this.#markAdvance.cancel();
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             this.visiblePageCollectionGeneration += 1;
             if (this.visiblePageSegmentSnapshot) {
                 this.lastInvalidatedVisiblePageSegmentSnapshot = this.visiblePageSegmentSnapshot;
@@ -7784,7 +7784,7 @@ class Reader {
             }
             this.pageTrackingStates = [];
             this.pageTrackingStatesGeneration = -1;
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#renderPageTrackingButtons(reason);
             this.#queuePageTrackingRetry(reason, explicitDoc, retryCount);
             return;
@@ -7792,6 +7792,11 @@ class Reader {
         if (this.pageTrackingRetryHandle) {
             cancelAnimationFrame(this.pageTrackingRetryHandle);
             this.pageTrackingRetryHandle = null;
+        }
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pendingUnmark && !this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
+            this.#renderPageTrackingButtons(reason);
+            return;
         }
         const syncGeneration = this.visiblePageCollectionGeneration;
         const visibleRangeStartedAt = performanceNowMs();
@@ -7835,7 +7840,7 @@ class Reader {
         }
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
-        this.#awaitingCommittedUnmarkProjection = false;
+        this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
         const renderStartedAt = performanceNowMs();
         const renderReason = states.length === 0 && typeof reason === 'string' && reason.startsWith('invalidation:')
             ? `sync-empty:${reason}`
@@ -7974,7 +7979,7 @@ class Reader {
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
         this.#bookReadPublicationReconciling = details?.publicationReconciling === true;
-        this.#awaitingCommittedUnmarkProjection = false;
+        this.#pendingCommittedUnmarkProjection = null;
         const offer = this.#recentPageMarkUndoOffer;
         if (offer && !offer.retainOnInvalidation(details)) {
             this.#retireRecentPageMarkUndoOffer('chapter-state-unavailable', false);
@@ -7996,7 +8001,7 @@ class Reader {
         this.#bookReadPublicationReconciling = false;
         this.#successfulBookReadPublication = null;
         if (passChanged) {
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#suspendedMarkGeneration = null;
             this.nativeMarkReadRequestCoordinator?.cancelAll('chapter-pass-changed');
             this.#clearOptimisticMarkReadState('chapter-pass-changed');
@@ -8011,11 +8016,11 @@ class Reader {
             && runtime?.state?.snapshotRevision === state.revision
             && (owner ? this.#isMarkReadOwnerCurrent(owner) : runtime?.state?.context?.isEndPage === true);
         if (!current()) {
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             return;
         }
         if (!owner) {
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
         }
         const offer = this.#recentPageMarkUndoOffer;
         if (offer && !offer.acceptProjection(state, {
@@ -8453,7 +8458,7 @@ class Reader {
         if (captureRecentUndoOffer) {
             owner.submittedVisibleStableSegmentIDs = validatedPayload.segments.map(segment => segment.stableSegmentID);
         }
-        this.#awaitingCommittedUnmarkProjection = false;
+        this.#pendingCommittedUnmarkProjection = null;
         const outcome = await this.nativeMarkReadRequestCoordinator.request({
             sectionID,
             owner,
@@ -8522,6 +8527,9 @@ class Reader {
         try {
             const current = this.#isMarkReadOwnerCurrent(owner);
             if (!current && !(captureRecentUndoOffer && this.#ownsSubmittedMarkReceipt(owner))) return completed;
+            const priorUndoOffer = isUnmarkCommand
+                ? (this.#recentPageMarkUndoOffer ?? this.#lastPageReadAppearance?.undoOffer ?? null)
+                : null;
             if (isUnmarkCommand) {
                 this.#retireRecentPageMarkUndoOffer('unmark-committed', false);
             } else if (captureRecentUndoOffer
@@ -8565,8 +8573,22 @@ class Reader {
                     && state.snapshotRevision >= sequence;
                 const needsFreshUnmarkSample = !alreadyProjected
                     || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration;
-                if (isUnmarkCommand && needsFreshUnmarkSample) {
-                    this.#awaitingCommittedUnmarkProjection = true;
+                const pendingUnmark = isUnmarkCommand
+                    && needsFreshUnmarkSample
+                    && Number.isSafeInteger(sequence)
+                    && sequence > 0
+                    ? {
+                        owner,
+                        runtime: this.bookReadingRuntime,
+                        document: owner?.document ?? this.#currentPageTrackingDocument(),
+                        visiblePageCollectionGeneration: this.visiblePageCollectionGeneration,
+                        markReadDiagnosticGeneration: this.#markReadDiagnosticGeneration,
+                        minimumSnapshotSequence: sequence,
+                        undoOffer: priorUndoOffer,
+                    }
+                    : null;
+                if (pendingUnmark) {
+                    this.#pendingCommittedUnmarkProjection = pendingUnmark;
                 }
                 let refreshedVisibleState = false;
                 try {
@@ -8576,11 +8598,13 @@ class Reader {
                         isOwnerCurrent: () => this.#isMarkReadOwnerCurrent(owner),
                     });
                 } finally {
-                    if (isUnmarkCommand && !refreshedVisibleState) {
-                        this.#awaitingCommittedUnmarkProjection = false;
+                    if (pendingUnmark && !refreshedVisibleState
+                        && this.#pendingCommittedUnmarkProjection === pendingUnmark) {
+                        this.#pendingCommittedUnmarkProjection = null;
                     }
                 }
-                if (isUnmarkCommand && refreshedVisibleState && this.#awaitingCommittedUnmarkProjection) {
+                if (pendingUnmark && refreshedVisibleState
+                    && this.#activePendingCommittedUnmarkProjection() === pendingUnmark) {
                     // Hold the button busy while the fresh post-Unmark chapter
                     // projection and its visible page sample are in flight so
                     // stale pageTrackingStates never flash read=true, undo=false, busy=false.
@@ -8588,7 +8612,7 @@ class Reader {
                     this.pageTrackingStatesGeneration = -1;
                     this.lastPageTrackingStateSignature = null;
                     this.lastPageTrackingStateSnapshot = null;
-                    if (alreadyProjected) {
+                    if (this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
                         if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
                             this.#syncPageTrackingButtons('unmark-committed', null, 2).catch(() => {});
                         } else {
@@ -9007,6 +9031,39 @@ class Reader {
         return offer && state.unmarkPayload?.segments === offer.segments
             && state.unmarkPayload.expectedManualSupportRevision === offer.manualSupportRevision ? offer : null;
     }
+    #activePendingCommittedUnmarkProjection(doc = this.#currentPageTrackingDocument()) {
+        const pending = this.#pendingCommittedUnmarkProjection;
+        if (!pending) return null;
+        const runtime = this.bookReadingRuntime;
+        const isValid = !this.#closed
+            && globalThis.reader === this
+            && !this.bookEndcap?.visible
+            && isDocumentLike(doc)
+            && pending.document === doc
+            && pending.visiblePageCollectionGeneration === this.visiblePageCollectionGeneration
+            && pending.markReadDiagnosticGeneration === this.#markReadDiagnosticGeneration
+            && runtime === pending.runtime
+            && runtime?.state?.ready === true
+            && this.#isMarkReadOwnerCurrent(pending.owner);
+        if (!isValid) {
+            this.#pendingCommittedUnmarkProjection = null;
+            return null;
+        }
+        return pending;
+    }
+    #isPendingCommittedUnmarkProjected(pending = this.#pendingCommittedUnmarkProjection) {
+        if (!pending) return true;
+        const revision = pending.runtime?.state?.snapshotRevision;
+        return pending.runtime?.state?.ready === true
+            && Number.isSafeInteger(revision)
+            && revision >= pending.minimumSnapshotSequence;
+    }
+    #clearPendingCommittedUnmarkProjectionIfSatisfied(doc = this.#currentPageTrackingDocument()) {
+        const pending = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pending && this.#isPendingCommittedUnmarkProjected(pending)) {
+            this.#pendingCommittedUnmarkProjection = null;
+        }
+    }
     async #ensureVisiblePageTrackingState(reason = 'native-demand', explicitDoc = null) {
         const doc = this.#currentPageTrackingDocument(explicitDoc);
         if (isDocumentLike(explicitDoc) && !doc) {
@@ -9015,22 +9072,24 @@ class Reader {
         if (!isDocumentLike(doc)) {
             this.pageTrackingStates = [];
             this.pageTrackingStatesGeneration = -1;
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#renderPageTrackingButtons(`${reason}:no-doc`);
+            return null;
+        }
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pendingUnmark && !this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
             return null;
         }
         const cached = this.#cachedVisiblePageState(doc);
         if (cached) {
-            this.#awaitingCommittedUnmarkProjection = false;
+            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
             return cached;
         }
         if (this.#deferPageTrackingDuringPeek()) return null;
         const syncGeneration = this.visiblePageCollectionGeneration;
         const visibleRange = this.#visibleRangeForDocument(doc);
         if (visibleRange?.collapsed === true) {
-            if (this.bookReadingRuntime?.state?.ready === true) {
-                this.#awaitingCommittedUnmarkProjection = false;
-            }
+            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
             return null;
         }
         const visibleSegmentsResult = this.#visiblePageSegmentResult(
@@ -9054,15 +9113,13 @@ class Reader {
             doc, visibleRange, visibleSegmentsResult, syncGeneration, reason, 'pageTracking.ensureState.cache'
         );
         if (!sample) {
-            if (this.bookReadingRuntime?.state?.ready === true) {
-                this.#awaitingCommittedUnmarkProjection = false;
-            }
+            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
             return null;
         }
         const { states } = sample;
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
-        this.#awaitingCommittedUnmarkProjection = false;
+        this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
         this.#renderPageTrackingButtons(reason);
         return states.find((state) => state.id === 'visible-screen') ?? null;
     }
@@ -9126,7 +9183,8 @@ class Reader {
                 || /^invalidation:(font-(size|family)-change(-child)?|layout-change|resize|orientation)$/.test(reason)
                 || /^(un)?mark-read-(busy|finished|rejected)$/.test(reason)
                 || reason === 'producer-ready' || reason === 'producer-unavailable');
-        const awaitingUnmarkProjection = this.#awaitingCommittedUnmarkProjection === true;
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        const awaitingUnmarkProjection = pendingUnmark !== null;
         const holdSamePageAppearance = samePage && (awaitingSample || this.#bookReadPublicationReconciling || awaitingUnmarkProjection);
         if (!holdSamePageAppearance) {
             this.#lastPageReadAppearance = visibleState && !completionAction && mayShowPage && doc && Number.isInteger(metrics?.page)
@@ -9145,7 +9203,7 @@ class Reader {
         const nativeAppearance = holdSamePageAppearance ? {
             isRead: previous.isRead,
             canUnmark: awaitingUnmarkProjection
-                ? Boolean(previous.undoOffer)
+                ? Boolean(pendingUnmark.undoOffer ?? previous.undoOffer)
                 : this.#hasCurrentPageUndoAppearance(),
         } : nativeMarkReadState?.canUnmark && !pageOffer
             ? { ...nativeMarkReadState, canUnmark: false } : nativeMarkReadState;
@@ -9272,7 +9330,8 @@ class Reader {
             nativeMarkReadBusy
         );
         buttonHost.innerHTML = pageTrackingStates.map((state) => {
-            const isBusy = this.#isPageTrackingBusy(state.id);
+            const isBusy = this.#isPageTrackingBusy(state.id)
+                || (state.id === 'visible-screen' && holdSamePageAppearance && awaitingUnmarkProjection);
             const readState = isBusy ? 'pending' : (state.isRead ? 'complete' : 'ready');
             const shouldAnimateRead = this.pageTrackingAnimateReadStateIDs.has(state.id)
                 && state.id === 'visible-screen'
@@ -10578,7 +10637,8 @@ class Reader {
             || reason === 'navHiddenTransitionSettled'
             || reason === 'pageTurnStyleSlide'
             || reason === 'closeSideBar'
-            || reason === 'trackedWordsUpdated';
+            || reason === 'trackedWordsUpdated'
+            || reason === 'deferred:trackedWordsUpdated';
         const stateKey = [
             packageURL,
             metrics.index,
@@ -11224,6 +11284,11 @@ class Reader {
             traceRafMs: Math.round((tracePeekDoneAt - traceRafStartedAt) * 10) / 10,
         };
     }
+    peekSavedVisibleTrackingSegmentsForDocument(doc) {
+        const saved = this.#snapshotPeekSavedState;
+        if (!saved || saved.doc !== doc) return null;
+        return saved.savedVisibleTrackingSegments ?? null;
+    }
     #restoreSnapshotPeekDomState(saved, { refreshNavPaint = true } = {}) {
         saved?.restorePagePaint?.();
         const didModifyNavPaint = saved?.didModifyNavPaint === true;
@@ -11268,7 +11333,7 @@ class Reader {
                     } else {
                         saved.doc.manabi_lastVisibleTrackingStatusHydrationSignature = null;
                         saved.doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
-                        if (!this.#deferredNativeSlideStateReadyReason) {
+                        if (this.#deferredNativeSlideStateReadyReason !== 'trackedWordsUpdated') {
                             this.#deferredTrackingStatusRefreshReason ??= 'tracking-model-advanced-during-peek';
                         }
                     }
