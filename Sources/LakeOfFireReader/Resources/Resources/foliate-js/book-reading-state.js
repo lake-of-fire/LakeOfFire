@@ -35,6 +35,11 @@ const recoveryObservation = value => {
 }
 const sameRecoveryObservation = (a, b) => !!a && !!b
     && a.requestID === b.requestID && a.observationToken === b.observationToken
+// Each accepted projection owns a fresh, private array. Index it only when a
+// page actually needs coverage, and release the index along with that snapshot.
+// Native refreshes can replace the array without changing the revision number.
+const readSegmentIndexes = new WeakMap()
+
 export class BookReadingStateController {
     #location = null; #revision = 0; #pending = null; #state = null; #context = null
     #closed = false; #lastSnapshotSequence = 0; #accountPresentation = null
@@ -209,6 +214,8 @@ export class BookReadingStateController {
         return this.ready && statuses ? { ...statuses } : null
     }
     get state() { return this.#state ? clone(this.#state) : null }
+    get snapshotRevision() { return this.#state?.revision ?? null }
+    get snapshotScope() { return this.#state?.scope ? clone(this.#state.scope) : null }
     get context() { return this.#context ? clone(this.#context) : null }
     relocate({ sectionURL = null, isEndPage = false }, { moved = false, replaced = false } = {}) {
         if (this.#closed || typeof isEndPage !== 'boolean' || (!isEndPage && (typeof sectionURL !== 'string' || !sectionURL))) return false
@@ -467,6 +474,28 @@ export class BookReadingStateController {
         const scope = clone(this.#context.scope)
         return this.#locationIsCurrent(isCurrent) ? scope : null
     }
+    // A partial command reply can advance the watermark without replacing
+    // the last complete projection. Reading it must never change that floor.
+    hasPublishedReadSnapshot(minimum, published) {
+        return Number.isSafeInteger(minimum) && minimum > 0
+            && Number.isSafeInteger(published) && published >= minimum
+            && published === this.#lastSnapshotSequence
+            && published === this.#state?.revision && this.ready
+    }
+
+    manualReadCoverage(minimum, published, segmentIDs) {
+        if (!this.hasPublishedReadSnapshot(minimum, published)) return 'waiting'
+        if (!Array.isArray(segmentIDs) || !segmentIDs.length) return 'withdrawn'
+        const ids = this.#state.readSegmentIdentifiers
+        let index = readSegmentIndexes.get(ids)
+        if (!index) {
+            index = new Set(ids)
+            readSegmentIndexes.set(ids, index)
+        }
+        return segmentIDs.every(id => typeof id === 'string' && id.length > 0 && index.has(id))
+            ? 'covered' : 'withdrawn'
+    }
+
     noteManualReadSnapshot(sequence) {
         if (this.#closed || !Number.isSafeInteger(sequence) || sequence <= 0 || sequence < this.#lastSnapshotSequence) return false
         this.#lastSnapshotSequence = sequence

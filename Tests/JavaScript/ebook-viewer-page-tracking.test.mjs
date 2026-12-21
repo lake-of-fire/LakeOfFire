@@ -11,7 +11,8 @@ import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/R
 import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-undo.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
-import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, PageActionReceipt, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
+import { PageMarkAdvance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-mark-advance.js'
+import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, PageActionReceipt, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 import { nativeMarkReadCommandMessage, refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 
@@ -245,7 +246,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         applyBookReadingProjection,
         getPrimaryRendererContentIndex,
         refreshCommittedVisibleMarkReadState,
-        committedVisibleMarkReadStateIsPresented,
+        PageMarkAdvance,
         PageActionReceipt,
         captureVisibleMarkReadNavigation,
         debounce: (callback, delay) => {
@@ -346,7 +347,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testGoTo(detail) { this.#onGoTo({ detail }) }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testGoToFailed(detail) { this.#onGoToFailed({ detail }) }
-        testInvalidate() { this.#invalidateVisiblePageSegmentSnapshot('renderer.relocate') }
+        testInvalidate(reason = 'renderer.relocate') { this.#invalidateVisiblePageSegmentSnapshot(reason) }
         testNewRelocation() { ++this.#relocateSequence }
         testKeydown() { return this.#handleKeydownDetailed({ key: 'ArrowRight' }) }
         testMarkCluster() { return this.#markPageClusterAsRead('visible-screen') }
@@ -1719,6 +1720,22 @@ test('a collapsed origin range cannot hand off a Mark to the next page', async t
     assert.equal(f.book.native(3), true)
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(f.moves, [])
+})
+
+test('Mark settlement and advance do not copy the full chapter to check a page', async t => {
+    const f = pendingNativeMark(t, 'origin-tap')
+    assert.equal(f.deliver(), true)
+    assert.equal((await f.join()).value, true)
+    const state = f.book.runtime.state
+    const readSnapshot = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(state), 'state').get
+    let copies = 0
+    Object.defineProperty(state, 'state', { get() { copies++; return readSnapshot.call(this) } })
+    f.installPage('current-page', true)
+    assert.equal(f.book.publish(2, ['current-page-segment'], []), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.moves, ['right'])
+    assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+    assert.equal(copies, 0)
 })
 
 test('a delayed Mark advertises the settled origin page before automatically turning', async t => {

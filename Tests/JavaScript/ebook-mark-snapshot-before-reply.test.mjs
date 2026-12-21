@@ -89,6 +89,23 @@ for (const nativeRefresh of [false, true]) {
     })
 }
 
+test('coverage follows the accepted projection even when native refresh reuses a revision', async t => {
+    const f = fixture(t)
+    assert.equal(f.publish(2), true)
+    assert.equal(f.presented(), true)
+    const detachedScope = f.state.snapshotScope
+    detachedScope.chapterKey = 'mutated'
+    assert.deepEqual(f.state.snapshotScope, scope)
+    assert.equal(f.publish(2, [subjects[0]], true), true)
+    assert.equal(f.presented(), false)
+    assert.equal(f.publish(2, subjects, true), true)
+    assert.equal(f.presented(), true)
+    assert.equal(f.state.noteManualReadSnapshot(3), true)
+    assert.equal(f.presented(), false)
+    assert.equal(f.state.snapshotRevision, 2)
+    assert.equal(f.state.noteManualReadSnapshot(2), false)
+})
+
 test('a chapter Mark overtaking page Undo settles the original tap without borrowing the chapter receipt', async t => {
     const f = fixture(t)
     const tap = new PageActionReceipt('undo', 7, { locationRevision: f.state.locationRevision })

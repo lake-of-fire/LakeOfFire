@@ -21,10 +21,10 @@ import {
     nativeMarkReadCommandMessage,
     refreshNativeMarkReadBookStateForRecovery,
     refreshCommittedVisibleMarkReadState,
-    committedVisibleMarkReadStateIsPresented,
     PageActionReceipt,
     captureVisibleMarkReadNavigation,
 } from './native-mark-read-request.js'
+import { PageMarkAdvance } from './ebook-page-mark-advance.js'
 import {
     compactEbookSegmentMetadataPayloadIsCurrent,
     compactEbookSegmentSchemaVersionsAreCompatible,
@@ -5648,7 +5648,7 @@ class Reader {
     #pageLifetime = {};
     #turnLifetime = {};
     #successfulBookReadPublication = null;
-    #pendingMarkReadAdvance = null;
+    #markAdvance = new PageMarkAdvance();
     #markReadProducerReadiness = null;
     #markReadDiagnosticGeneration = 0;
     #markReadBusyOwners = new Map();
@@ -5908,7 +5908,7 @@ class Reader {
         this.#cancelMainDocumentSwipe();
         this.#retireDisplayImages();
         this.#nativePackageSource = null;
-        this.#retireMarkReadAdvance();
+        this.#markAdvance.cancel();
         // Dispose transport while the original generation still identifies
         // the current chapter. The coordinator compares exact ownership and
         // closes its own admissions; reentrant Reader close sees #closed.
@@ -6611,7 +6611,7 @@ class Reader {
             this.#cancelMainDocumentSwipe();
             this.#pageLifetime = {};
             this.#pageActionFeedback = null;
-            this.#retireMarkReadAdvance();
+            this.#markAdvance.cancel();
             this.#retireRecentPageMarkUndoOffer('pagehide', false);
         });
         const historyRecoveryLocations = new WeakMap()
@@ -7053,7 +7053,7 @@ class Reader {
     #invalidateVisiblePageSegmentSnapshot(sourceReason = 'unspecified') {
         const shouldResetVisibleGeometry = shouldInvalidateVisibleSegmentGeometryForReason(sourceReason);
         if (shouldResetVisibleGeometry) {
-            this.#retireMarkReadAdvance();
+            this.#markAdvance.cancel();
             this.visiblePageCollectionGeneration += 1;
             if (this.visiblePageSegmentSnapshot) {
                 this.lastInvalidatedVisiblePageSegmentSnapshot = this.visiblePageSegmentSnapshot;
@@ -7320,7 +7320,7 @@ class Reader {
         return this.#retireRecentPageMarkUndoOffer('native-retirement');
     }
     #invalidateBookReadProjection(details) {
-        this.#retireMarkReadAdvance();
+        this.#markAdvance.cancel();
         // Neither the endcap nor a temporary sync gap supersedes a Mark.
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
@@ -7357,7 +7357,7 @@ class Reader {
         }) : null;
         const current = () => globalThis.reader === this && !this.#closed
             && this.bookReadingRuntime === runtime
-            && runtime?.state?.state?.revision === state.revision
+            && runtime?.state?.snapshotRevision === state.revision
             && (owner ? this.#isMarkReadOwnerCurrent(owner) : runtime?.state?.context?.isEndPage === true);
         if (!current()) return;
         const offer = this.#recentPageMarkUndoOffer;
@@ -7380,7 +7380,7 @@ class Reader {
             this.#successfulBookReadPublication = { revision: state.revision, owner };
             // Let the state controller finish accepting this publication before
             // optional navigation can invalidate the location it just applied.
-            Promise.resolve().then(() => this.#tryMarkReadAdvance());
+            Promise.resolve().then(() => this.#markAdvance.reconsider());
         }
     }
     applyBookReadingProgress(articleReadingProgress, _reason = 'unspecified', scoped = false) {
@@ -8002,7 +8002,7 @@ class Reader {
         return 0;
     }
     async markAllSectionsAsRead() {
-        this.#retireMarkReadAdvance();
+        this.#markAdvance.cancel();
         ++this.#markReadDiagnosticGeneration;
         const producerOwner = this.#captureProducerEvidence();
         const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
@@ -8033,7 +8033,7 @@ class Reader {
         // Shell tracking buttons enter here directly; native admission already
         // supplies its generation before demand hydration.
         if (diagnosticGeneration === null) {
-            this.#retireMarkReadAdvance();
+            this.#markAdvance.cancel();
             diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
         }
         producerOwner ??= this.#captureProducerEvidence();
@@ -8093,7 +8093,7 @@ class Reader {
             });
             if (!result.success) return false;
             if (!unmark && result.mayAdvance) {
-                try { await this.#advanceAfterMarkRead(advanceOwner); }
+                try { this.#advanceAfterMarkRead(advanceOwner); }
                 catch (_error) { /* Navigation cannot replace committed success. */ }
             }
             return true;
@@ -8111,7 +8111,7 @@ class Reader {
         return this.#setVisiblePageReadState(source, originAccountPresentation, true, feedbackID);
     }
     async #setVisiblePageReadState(source, originAccountPresentation, unmark, feedbackID) {
-        this.#retireMarkReadAdvance();
+        this.#markAdvance.cancel();
         this.#pageActionFeedback = null;
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
@@ -8494,7 +8494,7 @@ class Reader {
         // Admission supersedes the current optional Mark advance and contact.
         // Draining the queue must never revoke a newer page's input.
         if (!serializedContinuation) {
-            this.#retireMarkReadAdvance();
+            this.#markAdvance.cancel();
             this.#cancelMainDocumentSwipe();
             const frame = this.#currentPageTrackingDocument()?.defaultView;
             try { frame?.manabiObserveAutomaticScrollNavigation?.(); } catch (_) {}
@@ -8564,7 +8564,7 @@ class Reader {
         const staleTurn = () => ({ ignored: true, reason: 'pageTurnOriginReplaced',
             moved: false, movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned });
         try {
-            const turnOriginScope = this.bookReadingRuntime?.state.state?.scope;
+            const turnOriginScope = this.bookReadingRuntime?.state.snapshotScope;
             const turnOrigin = turnOriginScope ? {
                 lifecycleGeneration: this.#lifecycleGeneration,
                 renderer: this.view?.renderer,
@@ -9439,18 +9439,13 @@ class Reader {
             await this.#settleInitialPaginatorLayout(reason);
         });
     }
-    #retireMarkReadAdvance(pending = this.#pendingMarkReadAdvance) {
-        if (this.#pendingMarkReadAdvance !== pending) return;
-        this.#pendingMarkReadAdvance = null;
-        if (pending?.timer != null) clearTimeout(pending.timer);
-    }
     observeNativeNavigationIntent() {
         if (this.#closed || globalThis.reader !== this) return;
         const lifetime = this.#pageLifetime, generation = this.#lifecycleGeneration;
         const renderer = this.view?.renderer, runtime = this.bookReadingRuntime;
         const account = runtime?.state?.accountPresentation;
         const markGeneration = this.#markReadDiagnosticGeneration;
-        const pending = this.#pendingMarkReadAdvance;
+        const pending = this.#markAdvance.pending;
         const doc = this.#currentPageTrackingDocument();
         const frame = doc?.defaultView;
         let observe;
@@ -9461,9 +9456,9 @@ class Reader {
             && this.#lifecycleGeneration === generation && this.view?.renderer === renderer
             && this.bookReadingRuntime === runtime && runtime?.state?.accountPresentation === account
             && this.#markReadDiagnosticGeneration === markGeneration
-            && this.#pendingMarkReadAdvance === expectedPending;
+            && this.#markAdvance.pending === expectedPending;
         if (!ownsIntent(pending) || this.#currentPageTrackingDocument() !== doc || !ownsIntent(pending)) return;
-        this.#retireMarkReadAdvance(pending);
+        this.#markAdvance.cancel(pending);
         // Optional timer disposal can also reenter. Preserve a successor Mark's
         // freshly captured receipt instead of revoking it through the old frame.
         if (!ownsIntent(null) || this.#currentPageTrackingDocument() !== doc || !ownsIntent(null)) return;
@@ -9472,104 +9467,26 @@ class Reader {
     #advanceAfterMarkRead(owner) {
         if (!this.#isMarkReadOwnerCurrent(owner)
             || owner.diagnosticGeneration !== this.#markReadDiagnosticGeneration) return;
-        this.#retireMarkReadAdvance();
-        const pending = { owner, animationReady: false, timer: null };
-        this.#pendingMarkReadAdvance = pending;
-        // This is only the minimum read animation duration. A slower native
-        // publication resumes this exact action through onState, without polling
-        // or delaying the already committed Mark result.
-        pending.timer = setTimeout(() => {
-            if (this.#pendingMarkReadAdvance !== pending) return;
-            pending.timer = null;
-            pending.animationReady = true;
-            void this.#tryMarkReadAdvance();
-        }, 430);
-        // The full sample may have beaten the reply/continuation registration.
-        // Observe its withdrawal now rather than waiting for the animation.
-        void this.#tryMarkReadAdvance();
-    }
-    async #tryMarkReadAdvance() {
-        const pending = this.#pendingMarkReadAdvance;
-        if (!pending) return false;
-        try {
-            return await this.#advanceIfPresented(pending);
-        } catch {
-            // A failed input handoff or page sample ends this navigation
-            // attempt. A later refresh must not replay the committed Mark.
-            this.#retireMarkReadAdvance(pending);
-            return false;
-        }
-    }
-    async #advanceIfPresented(pending) {
-        const { owner } = pending;
-        const current = () => this.#isMarkReadOwnerCurrent(owner)
-            && owner.diagnosticGeneration === this.#markReadDiagnosticGeneration
-            && !this.#pageTurnInFlight
-            && typeof owner.navigationIsCurrent === 'function'
-            && owner.navigationIsCurrent() === true
-            && (!owner.bookEvent || this.bookReadingRuntime?.isEventCurrent(owner.bookEvent) === true);
-        if (!current()) {
-            this.#retireMarkReadAdvance(pending);
-            return false;
-        }
-        const publication = this.#successfulBookReadPublication;
-        const state = this.bookReadingRuntime?.state;
-        const projection = state?.state;
-        const submittedIDs = owner.committedVisibleStableSegmentIDs;
-        // A current full sample can definitively withdraw this intent even
-        // before the animation ends. A newer partial receipt only makes the
-        // cached full sample stale; it cannot supply evidence of withdrawal.
-        if (state?.ready === true
-            && this.#isMarkReadOwnerCurrent(publication?.owner)
-            && Number.isSafeInteger(projection?.revision)
-            && projection.revision >= owner.minimumReadSnapshotSequence
-            && projection.revision === publication?.revision
-            && Array.isArray(projection.readSegmentIdentifiers)
-            && Array.isArray(submittedIDs) && submittedIDs.length > 0
-            && submittedIDs.every(id => typeof id === 'string' && id.length > 0)
-            && state.noteManualReadSnapshot?.(projection.revision) === true) {
-            const readIDs = new Set(projection.readSegmentIdentifiers);
-            if (submittedIDs.some(id => !readIDs.has(id))) {
-                if (current() && this.#pendingMarkReadAdvance === pending
-                    && this.#successfulBookReadPublication === publication) {
-                    this.#retireMarkReadAdvance(pending);
-                }
-                return false;
-            }
-        }
-        const committedPageIsPresented = () =>
-            this.#isMarkReadOwnerCurrent(this.#successfulBookReadPublication?.owner)
-            && committedVisibleMarkReadStateIsPresented({
-                state: this.bookReadingRuntime?.state,
-                minimumSnapshotSequence: owner.minimumReadSnapshotSequence,
-                stableSegmentIDs: owner.committedVisibleStableSegmentIDs,
-                successfulPublicationSequence: this.#successfulBookReadPublication?.revision,
-            });
-        if (!pending.animationReady || !committedPageIsPresented()) return false;
-        if (!current()) {
-            this.#retireMarkReadAdvance(pending);
-            return false;
-        }
-        if (this.#pendingMarkReadAdvance !== pending) return false;
-        if (this.#pageActionFeedback?.generation === owner.diagnosticGeneration) {
-            // Full chapter progress can arrive after the animation. Publish
-            // the origin's native control before leaving it; the normal
-            // deferred geometry sample can otherwise run on its successor.
-            const origin = await this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document);
-            if (this.#pendingMarkReadAdvance !== pending) return false;
-            if (!origin || !current()) {
-                this.#retireMarkReadAdvance(pending);
-                return false;
-            }
-            if (!committedPageIsPresented()) return false;
-            this.#renderPageTrackingButtons('mark-read-advance');
-            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
-        }
-        // Consume before invoking navigation: relocation and native publications
-        // can reenter, and must never replay the action.
-        this.#retireMarkReadAdvance(pending);
-        return this.isRTL ? await this.view?.goLeft?.() === true
-            : await this.view?.goRight?.() === true;
+        const needsFeedback = this.#pageActionFeedback?.generation === owner.diagnosticGeneration;
+        this.#markAdvance.start({
+            schedule: setTimeout, clearTimer: clearTimeout,
+            isCurrent: () => this.#isMarkReadOwnerCurrent(owner)
+                && owner.diagnosticGeneration === this.#markReadDiagnosticGeneration
+                && !this.#pageTurnInFlight
+                && owner.navigationIsCurrent?.() === true
+                && (!owner.bookEvent || this.bookReadingRuntime?.isEventCurrent(owner.bookEvent) === true),
+            publication: () => this.#successfulBookReadPublication,
+            coverage: publication => this.#isMarkReadOwnerCurrent(publication.owner)
+                ? this.bookReadingRuntime.state.manualReadCoverage(
+                    owner.minimumReadSnapshotSequence, publication.revision, owner.committedVisibleStableSegmentIDs)
+                : 'waiting',
+            input: () => owner.renderer?.pendingSlideInput,
+            sample: needsFeedback
+                ? () => this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document)
+                : null,
+            render: () => this.#renderPageTrackingButtons('mark-read-advance'),
+            move: () => this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.(),
+        });
     }
     #releaseSideNavChevronHoverSuppression(key) {
         const cleanup = this.#chevronHoverSuppressionCleanup[key];
@@ -9836,7 +9753,7 @@ class Reader {
     async open(file, options = {}) {
         if (this.#closed) throw readerOpenSupersededError()
         this.#nativePackageSource = null
-        this.#retireMarkReadAdvance();
+        this.#markAdvance.cancel();
         const lifecycleGeneration = ++this.#lifecycleGeneration
         this.#confirmedTurnAwaitingChapter = null;
         this.#markReadProducerReadiness?.close();
