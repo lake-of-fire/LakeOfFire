@@ -2768,6 +2768,7 @@ for (const route of [
         const mixedViewport = route === 'mixed-viewport' || hydrating
         const markerWrites = []
         if (hydrating) {
+            f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
             const body = f.context.document.body
             const setAttribute = body.setAttribute
             body.setAttribute = (name, value) => {
@@ -2865,6 +2866,7 @@ for (const route of [
         assert.equal(await mark, true)
         if (hydrating) {
             assert.equal(f.packets.at(-1).canUnmark, true)
+            assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
             assert.deepEqual(markerWrites, ['true'], 'the receipt must not reset the published green bar')
             assert.deepEqual(f.moves, [])
             const advance = [...f.timers.values()].find(timer => timer.delay === 430)
@@ -3054,6 +3056,7 @@ for (const route of [
                 location: { ...state.location, locationRevision: state.locationRevision },
             }), false)
             assert.equal(f.packets.at(-1).available, false)
+            assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
             assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'reconciliation must retain the returned page’s bar')
             assert.equal(await reader.unmarkVisiblePageAsRead(), false)
             assert.equal(f.requests.length, 1, 'a retained read marker must not authorize Undo')
@@ -3077,6 +3080,7 @@ for (const route of [
             assert.deepEqual(markerWrites, ['true', 'false', 'true'])
             publish(undoRevision, { marked: false })
             const afterUndo = await samplePage()
+            assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
             assert.equal(afterUndo.isRead, false)
             assert.equal(afterUndo.canUnmark, false)
             assert.deepEqual(markerWrites, ['true', 'false', 'true', 'false'])
