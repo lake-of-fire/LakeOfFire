@@ -24,6 +24,7 @@ import {
     refreshNativeMarkReadBookStateForRecovery,
     refreshCommittedVisibleMarkReadState,
     committedVisibleMarkReadStateIsPresented,
+    pageCommandHasFullPublication,
     captureVisibleMarkReadNavigation,
 } from './native-mark-read-request.js'
 import {
@@ -6202,6 +6203,7 @@ class Reader {
     #pendingMarkReadAdvance = null;
     #markReadProducerReadiness = null;
     #markReadDiagnosticGeneration = 0;
+    #pageActionFeedback = null;
     #markReadBusyOwners = new Map();
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
@@ -7569,17 +7571,17 @@ class Reader {
             this.#markPageClusterAsRead(stateID).catch((error) => console.error(error));
         });
         this.#bindGlobal(window, 'manabi_markVisiblePageAsRead', async (
-            source = 'native', originAccountPresentation = null
+            source = 'native', originAccountPresentation = null, feedbackID = null
         ) => {
             return await this.markVisiblePageAsRead(
-                source, originAccountPresentation
+                source, originAccountPresentation, feedbackID
             );
         });
         this.#bindGlobal(window, 'manabi_unmarkVisiblePageAsRead', async (
-            source = 'native', originAccountPresentation = null
+            source = 'native', originAccountPresentation = null, feedbackID = null
         ) => {
             return await this.unmarkVisiblePageAsRead(
-                source, originAccountPresentation
+                source, originAccountPresentation, feedbackID
             );
         });
         this.#bindGlobal(window, 'manabi_markCurrentChapterAsRead', async (
@@ -8472,6 +8474,9 @@ class Reader {
         try {
             const current = this.#isMarkReadOwnerCurrent(owner);
             if (!current && !(captureRecentUndoOffer && this.#ownsSubmittedMarkReceipt(owner))) return completed;
+            if (this.#pageActionFeedback?.generation === diagnosticGeneration) {
+                this.#pageActionFeedback.minimumSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence;
+            }
             if (isUnmarkCommand) {
                 this.#retireRecentPageMarkUndoOffer('unmark-committed', false);
             } else if (captureRecentUndoOffer
@@ -8732,15 +8737,17 @@ class Reader {
         });
         return result.success === true;
     }
-    markVisiblePageAsRead(source = 'native', originAccountPresentation = null) {
-        return this.#performPageReadAction('mark', source, originAccountPresentation);
+    markVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#performPageReadAction('mark', source, originAccountPresentation, feedbackID);
     }
-    unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null) {
-        return this.#performPageReadAction('unmark', source, originAccountPresentation);
+    unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#performPageReadAction('unmark', source, originAccountPresentation, feedbackID);
     }
-    async #performPageReadAction(action, source, originAccountPresentation) {
+    async #performPageReadAction(action, source, originAccountPresentation, feedbackID) {
         this.#retireMarkReadAdvance();
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
+        this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
+            ? { id: feedbackID, generation: diagnosticGeneration, minimumSnapshotSequence: null } : null;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
         if (this.#closed || globalThis.reader !== this) return false;
         if (this.bookEndcap?.visible || (this.bookReadingRuntime && !this.bookReadingRuntime.state.ready)) {
@@ -8977,6 +8984,7 @@ class Reader {
                     canUnmark: !!state?.canUnmark,
                     isBusy: !!isBusy,
                     hasAnyMarkedReadContent: !!state?.hasAnyMarkedReadContent,
+                    settledPageActionID,
                     stateID: state?.id ?? null,
                     reason,
                     requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
@@ -9045,6 +9053,17 @@ class Reader {
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
             : (mayShowPage || holdSamePageAppearance) && this.#isPageTrackingBusy('visible-screen');
+        const feedback = this.#pageActionFeedback;
+        const publication = this.#successfulBookReadPublication;
+        const settledPageActionID = feedback?.generation === this.#markReadDiagnosticGeneration
+            && nativeMarkReadAvailable && !nativeMarkReadBusy && !completionAction && !holdSamePageAppearance
+            && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
+            && this.#isMarkReadOwnerCurrent(publication?.owner)
+            && pageCommandHasFullPublication({
+                state: this.bookReadingRuntime?.state,
+                minimumSnapshotSequence: feedback.minimumSnapshotSequence,
+                successfulPublicationSequence: publication.revision,
+            }) ? feedback.id : null;
         const renderSignature = JSON.stringify({
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
@@ -9071,6 +9090,7 @@ class Reader {
                 isRead: !!nativeAppearance?.isRead,
                 canUnmark: !!nativeAppearance?.canUnmark,
                 isBusy: !!nativeMarkReadBusy,
+                settledPageActionID,
                 hasAnyMarkedReadContent: !!nativeMarkReadState?.hasAnyMarkedReadContent,
                 requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                 requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
@@ -10728,7 +10748,10 @@ class Reader {
         }
         return token;
     }
-    async beginSilentSnapshotPeek({ page, simulatedNavHidden, allowDuringCovering = false, liveSlideJumpSeq = null } = {}) {
+    async beginSilentSnapshotPeek({
+        page, simulatedNavHidden, allowDuringCovering = false, liveSlideJumpSeq = null,
+        nativeCaptureAfterScreenUpdates = false,
+    } = {}) {
         const renderer = this.view?.renderer ?? null;
         const clearStalePeekSuppressionIfIdle = (targetDoc = null) => {
             if (this.#snapshotPeekSavedState != null || this.#snapshotPeekEndTailPending) return;
@@ -10988,11 +11011,15 @@ class Reader {
                 : Promise.resolve()
         );
         traceRafStartedAt = traceNowMs();
-        await (
-            (navBarNeedsOuterFrameFlush || allowDuringCovering) && docWin !== window
-                ? Promise.all([waitForDocFrame(), this.#waitForAnimationFrames(1)])
-                : waitForDocFrame()
-        );
+        // WebKit's afterScreenUpdates capture waits for the prepared DOM.
+        // Live jumps have no following capture and still need the frame here.
+        if (nativeCaptureAfterScreenUpdates !== true || liveSlideJumpSeq !== null) {
+            await (
+                (navBarNeedsOuterFrameFlush || allowDuringCovering) && docWin !== window
+                    ? Promise.all([waitForDocFrame(), this.#waitForAnimationFrames(1)])
+                    : waitForDocFrame()
+            );
+        }
         const tracePeekDoneAt = traceNowMs();
         if (
             this.#closed

@@ -494,7 +494,14 @@ test('beginSilentSnapshotPeek temporarily simulates nav-hidden-due-to-scroll on 
     assert.equal(reader.navHUD.hideNavigationDueToScroll, false, 'live navHUD state must remain untouched during peek')
 
     // Subsequent backward peek switches #nav-bar back to visible while keeping no-transition active.
-    const bwd = await reader.beginSilentSnapshotPeek({ page: 1, simulatedNavHidden: false })
+    let frameRequests = 0
+    const requestFrame = context.requestAnimationFrame
+    context.requestAnimationFrame = cb => { frameRequests++; return requestFrame(cb) }
+    const bwd = await reader.beginSilentSnapshotPeek({
+        page: 1, simulatedNavHidden: false, nativeCaptureAfterScreenUpdates: true,
+    })
+    assert.equal(frameRequests, 0, 'native capture owns the frame wait')
+    context.requestAnimationFrame = requestFrame
     assert.equal(bwd.ok, true)
     assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), false)
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
