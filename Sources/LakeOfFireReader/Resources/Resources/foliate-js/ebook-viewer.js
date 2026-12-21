@@ -9525,19 +9525,29 @@ class Reader {
                 return false;
             }
         }
-        if (!pending.animationReady
-            || !this.#isMarkReadOwnerCurrent(this.#successfulBookReadPublication?.owner)
-            || !committedVisibleMarkReadStateIsPresented({
+        const committedPageIsPresented = () =>
+            this.#isMarkReadOwnerCurrent(this.#successfulBookReadPublication?.owner)
+            && committedVisibleMarkReadStateIsPresented({
                 state: this.bookReadingRuntime?.state,
                 minimumSnapshotSequence: owner.minimumReadSnapshotSequence,
                 stableSegmentIDs: owner.committedVisibleStableSegmentIDs,
                 successfulPublicationSequence: this.#successfulBookReadPublication?.revision,
-            })) return false;
+            });
+        if (!pending.animationReady || !committedPageIsPresented()) return false;
         if (!current()) {
             this.#retireMarkReadAdvance(pending);
             return false;
         }
         if (this.#pendingMarkReadAdvance !== pending) return false;
+        if (this.#pageActionFeedback?.generation === owner.diagnosticGeneration) {
+            // Full chapter progress can arrive after the animation. Publish
+            // the origin's native control before leaving it; the normal
+            // deferred geometry sample can otherwise run on its successor.
+            await this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document);
+            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
+            this.#renderPageTrackingButtons('mark-read-advance');
+            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
+        }
         // Consume before invoking navigation: relocation and native publications
         // can reenter, and must never replay the action.
         this.#retireMarkReadAdvance(pending);

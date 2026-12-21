@@ -1660,6 +1660,29 @@ for (const chapterOwnsDiagnostics of [false, true]) {
     })
 }
 
+test('a delayed Mark advertises the settled origin page before automatically turning', async t => {
+    const f = pendingNativeMark(t, 'origin-tap')
+    const recorded = []
+    f.reader.view.goRight = async () => {
+        recorded.push(f.packets.at(-1))
+        f.reader.testInvalidate()
+        return true
+    }
+    assert.equal(f.deliver(), true)
+    assert.equal((await f.join()).value, true)
+    assert.deepEqual(recorded, [])
+
+    // A full publication normally waits for two frames to sample the visible
+    // page. Its microtask can advance before either frame has a chance to run.
+    f.installPage('current-page', true)
+    assert.equal(f.book.publish(2, ['current-page-segment']), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(recorded.length, 1)
+    assert.equal(recorded[0].available, true)
+    assert.equal(recorded[0].isRead, true)
+    assert.equal(recorded[0].settledPageActionID, 'origin-tap')
+})
+
 test('a slow full publication advances once after the animation without holding the committed result', async t => {
     const f = pendingNativeMark(t)
     assert.equal(f.deliver(), true)

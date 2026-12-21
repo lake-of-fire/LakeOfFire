@@ -1901,6 +1901,34 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
+test('committing a new chapter retires partial wheel input from the previous page', async t => {
+    const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.visible = false
+    const schedule = globalThis.setTimeout
+    const wheelTimer = {}
+    globalThis.setTimeout = (callback, delay, ...args) =>
+        delay === 150 ? wheelTimer : schedule(callback, delay, ...args)
+    t.after(() => { globalThis.setTimeout = schedule })
+
+    const turns = [], chevrons = []
+    paginator.next = async () => { turns.push('forward'); return false }
+    paginator.addEventListener('sideNavChevronOpacity', event => chevrons.push(event.detail))
+    const wheel = deltaX => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
+        paginator.dispatchEvent(event)
+    }
+
+    wheel(-8)
+    assert.equal(chevrons.at(-1).rightOpacity > 0, true)
+    assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
+    wheel(-5)
+    assert.deepEqual(turns, [], 'the destination cannot inherit the old gesture')
+    assert.equal(chevrons.at(-1).rightOpacity, 0)
+    wheel(-8)
+    assert.deepEqual(turns, ['forward'])
+})
+
 test('backward navigation leaves the endcap with a direction and keeps the displayed page', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     const departures = []

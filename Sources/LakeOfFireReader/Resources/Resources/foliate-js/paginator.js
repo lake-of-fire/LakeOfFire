@@ -2653,6 +2653,8 @@ export class Paginator extends HTMLElement {
             }
             return false
         }
+        // A partial wheel gesture belongs to the page that received it.
+        if (this.#wheelGestureTimer !== null) this.#clearWheelGesture(true)
         this.#publishedScrollDestination = this.scrolled && detail.reason === 'navigation'
             && this.#view?.document && Number.isFinite(detail.fraction)
             ? { document: this.#view.document, index: detail.index, fraction: detail.fraction } : null
