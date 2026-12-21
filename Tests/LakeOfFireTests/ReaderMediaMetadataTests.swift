@@ -1,6 +1,6 @@
 import XCTest
 import AVFoundation
-import SwiftUIWebView
+@testable import SwiftUIWebView
 @testable import LakeOfFireCore
 import Combine
 import RealmSwift
