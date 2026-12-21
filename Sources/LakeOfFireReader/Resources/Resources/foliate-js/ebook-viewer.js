@@ -15862,22 +15862,32 @@ window.setEbookViewerLayout = (layoutMode) => {
     globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('layout-change');
 }
 
+let ebookWritingDirectionRefresh = null;
 window.setEbookViewerWritingDirection = writingDirection => {
     const next = normalizeBookWritingDirection(writingDirection);
-    if (globalThis.__manabiEbookViewerWritingDirection === next) return;
+    const renderer = globalThis.reader?.view?.renderer;
+    if (globalThis.__manabiEbookViewerWritingDirection === next) {
+        if (ebookWritingDirectionRefresh?.renderer === renderer) return ebookWritingDirectionRefresh?.done;
+        return;
+    }
     globalThis.__manabiEbookViewerWritingDirection = next;
     if (globalThis.__manabiReaderPresentationState) {
         globalThis.__manabiReaderPresentationState.writingDirection = next;
     }
-    const renderer = globalThis.reader?.view?.renderer;
-    if (!renderer?.refreshWritingDirection) return; // Fixed-layout books own their page artwork.
+    if (!renderer?.refreshWritingDirection || renderer.scrolled) return;
+    const request = { renderer, done: null };
+    ebookWritingDirectionRefresh = request;
+    const isCurrent = () => ebookWritingDirectionRefresh === request
+        && renderer === globalThis.reader?.view?.renderer
+        && next === globalThis.__manabiEbookViewerWritingDirection;
     window.manabiInvalidateEBookSlideSnapshots?.('writing-direction-change', false);
-    return renderer.refreshWritingDirection().then(() => {
-        if (renderer !== globalThis.reader?.view?.renderer
-            || next !== globalThis.__manabiEbookViewerWritingDirection) return;
+    request.done = renderer.refreshWritingDirection(isCurrent).then(() => {
+        if (!isCurrent()) return;
         globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
-        window.manabiInvalidateEBookSlideSnapshots?.('writing-direction-change', true);
+    }).finally(() => {
+        if (ebookWritingDirectionRefresh === request) ebookWritingDirectionRefresh = null;
     });
+    return request.done;
 };
 
 window.loadEBook = ({
