@@ -456,12 +456,12 @@ public func sharedReaderFontResponse(
           --mnb-content-vertical-font: \(asset.cssFontFamilyList(for: asset.verticalFamilyName));
         }
         html,
-        body,
-        body *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(rt) {
+        body:not(.ebook-viewer),
+        body:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
           font-family: var(--mnb-content-font, \(asset.cssFontFamilyList(for: asset.horizontalFamilyName))), system-ui !important;
         }
-        body.reader-vertical-writing,
-        body.reader-vertical-writing *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(rt) {
+        body.reader-vertical-writing:not(.ebook-viewer),
+        body.reader-vertical-writing:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
           font-family: var(--mnb-content-vertical-font, \(asset.cssFontFamilyList(for: asset.verticalFamilyName))), system-ui !important;
         }
         rt {

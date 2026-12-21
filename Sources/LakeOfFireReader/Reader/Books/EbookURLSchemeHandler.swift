@@ -1413,7 +1413,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         )
     }
     
-    nonisolated private static func bundleURLFromWebURL(_ url: URL) -> URL? {
+    nonisolated internal static func bundleURLFromWebURL(_ url: URL) -> URL? {
         guard url.path.hasPrefix("/load/viewer-assets/") else { return nil }
         let assetName = url.deletingPathExtension().lastPathComponent
         let assetExtension = url.lakePathExtension
