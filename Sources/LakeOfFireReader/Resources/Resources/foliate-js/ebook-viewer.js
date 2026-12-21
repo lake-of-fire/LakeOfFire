@@ -10470,15 +10470,29 @@ class Reader {
         const activeHydrationCount = typeof primaryDoc?.__manabiVisibleStatusHydrationActiveCount === 'number'
             ? primaryDoc.__manabiVisibleStatusHydrationActiveCount
             : (globalThis.__manabiVisibleStatusHydrationActiveCount || 0);
-        if (this.#deferredTrackingStatusRefreshReason != null
-            || activeHydrationCount > 0) {
-            return;
-        }
         const metrics = renderer.settledSlideMetricsSnapshot;
         if (!metrics || !Number.isFinite(metrics.page) || !Number.isFinite(metrics.pages) || metrics.pages < 3) {
             return;
         }
         const packageURL = String(globalThis.manabiLoadEBookURL || '');
+        if (this.#deferredTrackingStatusRefreshReason != null || activeHydrationCount > 0) {
+            // The committed control can be ready before the highlighted pixels.
+            // A turn may start before hydration finishes on this page.
+            if (reason === 'undo-appearance' && !renderer.stagingDifferentSection
+                && this.#lastPageReadAppearance?.isRead && this.#hasCurrentPageUndoAppearance()) {
+                const offer = this.#lastPageReadAppearance.undoOffer;
+                try {
+                    bridge.postMessage({
+                        action: 'pageUndoOffered', packageURL,
+                        sectionIndex: metrics.index, pageIndex: metrics.page, totalPages: metrics.pages,
+                        presentationSignature: this.#nativeSlidePresentationSignature(),
+                        currentPageIsRead: true, currentPageCanUnmark: true,
+                        pageUndoSequence: offer.stateSnapshotSequence,
+                    });
+                } catch (_error) {}
+            }
+            return;
+        }
         const liveNavHidden = this.#liveNavigationHiddenState();
         const presentationSignature = this.#nativeSlidePresentationSignature();
         const trackingState = this.#nativeSlideTrackingState();

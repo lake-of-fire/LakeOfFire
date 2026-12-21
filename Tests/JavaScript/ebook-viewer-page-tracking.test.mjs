@@ -2749,7 +2749,7 @@ for (const route of [
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
     'chapter', 'chapter-url-only', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
     'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
-    'reloaded-frame', 'reloaded-frame-new-content', 'mixed-viewport',
+    'reloaded-frame', 'reloaded-frame-new-content', 'mixed-viewport', 'mixed-viewport-hydrating',
 ]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
         const f = fixture()
@@ -2764,7 +2764,9 @@ for (const route of [
         reader.view.renderer.getAttribute = name => name === 'page-turn' ? 'slide' : null
         const metrics = reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 8 }
         const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence', j: [1], x: 'word' }
-        const priorSegments = route === 'mixed-viewport' ? Array.from({ length: 7 }, (_, index) => ({
+        const hydrating = route === 'mixed-viewport-hydrating'
+        const mixedViewport = route === 'mixed-viewport' || hydrating
+        const priorSegments = mixedViewport ? Array.from({ length: 7 }, (_, index) => ({
             i: `prior-runtime-${index}`, sid: `prior-stable-${index}`, sentenceID: `prior-sentence-${index}`,
         })) : []
         const pageSegments = [segment, ...priorSegments]
@@ -2799,7 +2801,7 @@ for (const route of [
             return reader.testRefreshState()
         }
         f.seedPage('marked')
-        if (route === 'mixed-viewport') {
+        if (mixedViewport) {
             runtime.state.refresh()
             publish(1, { marked: false })
             const unreadState = await samplePage()
@@ -2816,7 +2818,7 @@ for (const route of [
                 success: true, presentationAllowed: true, nativeResult, context: request.context,
             }) })
         }
-        const mark = reader.markVisiblePageAsRead()
+        const mark = reader.markVisiblePageAsRead('native', null, hydrating ? 'phone-feedback' : null)
         // A full native chapter refresh can arrive before the command reply.
         runtime.state.refresh()
         publish(3)
@@ -2842,9 +2844,28 @@ for (const route of [
                 }
             }
         }
+        if (hydrating) f.doc.__manabiVisibleStatusHydrationActiveCount = 1
         acknowledge({ stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
             recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
         assert.equal(await mark, true)
+        if (hydrating) {
+            assert.equal(f.packets.at(-1).canUnmark, true)
+            const advance = [...f.timers.values()].find(timer => timer.delay === 430)
+            assert.ok(advance)
+            advance.callback()
+            await new Promise(resolve => setImmediate(resolve))
+            assert.deepEqual(f.moves, ['right'])
+            const offer = slideMessages.at(-1)
+            assert.equal(offer.currentPageCanUnmark, true, 'the outgoing card must get Undo before advance')
+            assert.equal(offer.pageUndoSequence, 2)
+            assert.equal(offer.action, 'pageUndoOffered', 'hydration must still block pixel capture')
+            assert.equal(offer.sectionIndex, metrics.index)
+            assert.equal(offer.pageIndex, 2)
+            assert.equal(offer.totalPages, metrics.pages)
+            assert.equal(offer.currentPageIsRead, true)
+            assert.equal(slideMessages.filter(m => m.action === 'pageUndoOffered').length, 1)
+            return
+        }
         if (route === 'early-neighbor') {
             assert.equal(f.packets.at(-1).canUnmark, false)
             return
