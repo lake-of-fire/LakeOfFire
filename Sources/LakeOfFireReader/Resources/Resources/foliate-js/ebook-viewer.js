@@ -9640,6 +9640,9 @@ class Reader {
             triggered: false,
             chevronActive: false,
         };
+        // Margin touches do not reach the chapter's navigation listener.
+        // Revoke both scheduled and still-committing Mark turns on contact.
+        this.observeNativeNavigationIntent();
     }
     #ownsMainDocumentSwipe(state) {
         return state.ownsTurn() && window.manabiNativePageTurnOwnsDrag !== true

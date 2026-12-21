@@ -1802,6 +1802,48 @@ for (const successor of ['Unmark navigation', 'Mark All', 'new page Mark', 'shel
     })
 }
 
+for (const timing of ['before reply', 'during animation', 'excluded control', 'swipe release']) {
+    test(`held margin contact owns Mark navigation (${timing})`, async t => {
+        const f = pendingNativeMark(t)
+        Object.assign(f.context, {
+            innerWidth: 800, innerHeight: 1000, pageDragCommits, recordPageDrag,
+            rendererNavigationInFlight, pageTurnMovementDisposition, PAGE_TURN_MOVEMENT_DISPOSITION,
+            markRestorePositionSavePageTurnInput() {}, beginPageTurnPresentation: () => null,
+        })
+        f.reader.view.next = async () => { f.moves.push('next'); return true }
+        const excluded = timing === 'excluded control'
+        if (timing !== 'before reply') {
+            assert.equal(f.deliver(), true)
+            await new Promise(resolve => setImmediate(resolve))
+            assert.ok([...f.timers.values()].some(timer => timer.delay === 430))
+        }
+        const target = { ownerDocument: f.context.document,
+            closest: selector => excluded && selector.includes('button') }
+        const send = (type, screenX, timeStamp) => {
+            const touch = { identifier: 1, screenX, screenY: 80, clientY: 80 }
+            return f.reader.testTouch({ type, target, timeStamp, changedTouches: [touch],
+                touches: type === 'touchcancel' || type === 'touchend' ? [] : [touch], preventDefault() {} })
+        }
+        await send('touchstart', 600, 0)
+        await send('touchmove', 580, 50)
+        if (timing === 'before reply') assert.equal(f.deliver(), true)
+        assert.equal((await f.join({ publish: true })).value, true)
+        await new Promise(resolve => setImmediate(resolve))
+        const expected = excluded ? ['right'] : []
+        assert.deepEqual(f.moves, expected)
+        if (timing === 'swipe release') {
+            await send('touchend', 100, 600)
+            expected.push('next')
+            assert.deepEqual(f.moves, expected)
+        } else {
+            await send('touchcancel', 580, 600)
+        }
+        assert.equal(f.book.native(3), true)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(f.moves, expected, 'Ending the drag cannot replay the old Mark turn')
+    })
+}
+
 test('explicit native turn admission revokes an in-flight Mark before asynchronous preparation', async t => {
     const f = pendingNativeMark(t)
     let release
