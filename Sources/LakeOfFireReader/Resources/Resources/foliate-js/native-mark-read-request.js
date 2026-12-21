@@ -64,6 +64,9 @@ export class PageActionReceipt {
         return true
     }
     settledID(state, successfulPublicationSequence) {
+        // A chapter refresh may still be needed after a turn, but only the
+        // page that received the tap can acknowledge its visual feedback.
+        if (state?.locationRevision !== this.owner.locationRevision) return null
         return pageCommandHasFullPublication({ state, successfulPublicationSequence,
             minimumSnapshotSequence: this.#minimumSnapshotSequence }) ? this.id : null
     }
