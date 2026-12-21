@@ -1267,6 +1267,66 @@ test('live chapter wheel input respects authored scroll ranges and containment',
     })
 })
 
+test('wheel gestures accumulate, reset on reversal and clear partial feedback on inactivity', async () => {
+    const originalSetTimeout = globalThis.setTimeout
+    const originalClearTimeout = globalThis.clearTimeout
+    const timers = []
+    globalThis.setTimeout = (callback, delay) => {
+        const timer = { callback, delay, cleared: false }
+        timers.push(timer)
+        return timer
+    }
+    globalThis.clearTimeout = timer => { if (timer) timer.cleared = true }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({ dir: 'ltr', sections: [] })
+    const turns = []
+    const chevrons = []
+    paginator.addEventListener('sideNavChevronOpacity', event => chevrons.push(event.detail))
+    paginator.next = async () => { turns.push('forward'); return false }
+    paginator.prev = async () => { turns.push('backward'); return false }
+    const wheel = deltaX => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
+        paginator.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+    try {
+        assert.equal(wheel(8), true)
+        assert.equal(chevrons.at(-1).leftOpacity > 0, true)
+        const superseded = timers.at(-1)
+        assert.equal(wheel(-8), true)
+        assert.deepEqual(turns, [], 'reversal starts a new gesture')
+        superseded.callback()
+        assert.equal(chevrons.at(-1).rightOpacity > 0, true, 'stale timer cannot clear current feedback')
+        assert.equal(wheel(-5), true)
+        assert.deepEqual(turns, ['forward'], 'small events combine into one page turn')
+        await new Promise(resolve => setImmediate(resolve))
+        const cooldown = timers.filter(timer => timer.delay === 100).at(-1)
+        cooldown.callback()
+        wheel(8)
+        const idle = timers.at(-1)
+        assert.equal(idle.delay, 150)
+        idle.callback()
+        assert.equal(chevrons.at(-1).leftOpacity, 0)
+        assert.equal(chevrons.at(-1).rightOpacity, 0)
+        wheel(8)
+        const outgoing = timers.at(-1)
+        paginator.destroy()
+        assert.equal(outgoing.cleared, true)
+        const before = chevrons.length
+        outgoing.callback()
+        assert.equal(chevrons.length, before, 'retired lifecycle cannot clear feedback')
+    } finally {
+        paginator.destroy()
+        globalThis.setTimeout = originalSetTimeout
+        globalThis.clearTimeout = originalClearTimeout
+    }
+})
+
 test('normalized wheel gestures can page again after a failed turn and quiet cooldown', async () => {
     const originalSetTimeout = globalThis.setTimeout
     const originalClearTimeout = globalThis.clearTimeout
