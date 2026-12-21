@@ -2227,6 +2227,51 @@ test('endcap return holds the card until the live button has a producer', () => 
     assert.deepEqual(readiness, [false, true])
 })
 
+test('endcap return with hidden Mark Read buttons still publishes readiness on deduplicated renderSignature', () => {
+    const f = fixture()
+    const readiness = []
+    f.reader.view.renderer.pageTrackingDidPublish = ready => readiness.push(ready)
+    f.reader.bookReadingRuntime = { state: { ready: true } }
+    f.context.document.body.dataset.mnbMarkReadButtonsVisible = 'false'
+    f.seedPage('last-page', false)
+    readiness.length = 0
+
+    // Enter endcap with buttons hidden, then return backward with identical renderSignature.
+    f.reader.bookEndcap = { visible: true }
+    f.reader.testRender('book-endcap')
+    assert.deepEqual(readiness, [false])
+    f.reader.bookEndcap.visible = false
+    f.reader.testRender('book-endcap')
+    assert.deepEqual(readiness, [false, true], 'hidden control must still hand off immediately without waiting for the 500ms timeout')
+})
+
+test('#updatePageReadMarker skips #reader-stage layout reads while marker stays hidden', () => {
+    const f = fixture()
+    f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
+    let stageRectReads = 0
+    const fakeStage = Object.assign(new f.context.HTMLElement(), {
+        style: {
+            removeProperty() {},
+            setProperty() {},
+        },
+        getBoundingClientRect() {
+            stageRectReads += 1
+            return { left: 0, top: 0, width: 390, height: 844 }
+        },
+    })
+    const prevGetElementById = f.context.document.getElementById
+    f.context.document.getElementById = id => (id === 'reader-stage' ? fakeStage : prevGetElementById(id))
+    f.context.resolveFoliatePaginator = () => null
+    f.context.getComputedStyle = () => ({ getPropertyValue: () => '' })
+
+    f.seedPage('unread-1', false)
+    f.seedPage('unread-2', false)
+    assert.equal(stageRectReads, 0, 'unread pages must not force #reader-stage layout reads')
+
+    f.seedPage('read-3', true)
+    assert.equal(stageRectReads, 1, 'read page must compute #reader-stage marker geometry')
+})
+
 test('foreground refresh waits for the live page while a neighboring card is captured', async () => {
     const f = fixture()
     const renderer = f.reader.view.renderer

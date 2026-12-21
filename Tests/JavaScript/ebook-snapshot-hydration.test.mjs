@@ -1483,7 +1483,11 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
         }
     }
     const { reader, doc, context } = loadReaderForHarvest()
-    const attrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    const attrs = new Map([
+        ['data-mnb-subscription-is-active', 'true'],
+        ['data-mnb-ebook-subscription-preview-page', 'false'],
+        ['data-manabi-ebook-subscription-preview-page', 'false'],
+    ])
     doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
     doc.manabi_trackingMutationVersion = 0
     doc.manabi_visibleTrackingPaintVersion = 0
@@ -1498,7 +1502,13 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
     doc.body.getAttribute = name => (attrs.has(name) ? attrs.get(name) : null)
     doc.body.setAttribute = (name, value) => attrs.set(name, String(value))
     doc.body.removeAttribute = name => attrs.delete(name)
-    doc.documentElement = { getBoundingClientRect: () => ({}) }
+    let docRectReads = 0
+    let docBodyOffsetReads = 0
+    doc.documentElement = { getBoundingClientRect: () => { docRectReads += 1; return {} } }
+    Object.defineProperty(doc.body, 'offsetHeight', {
+        configurable: true,
+        get() { docBodyOffsetReads += 1; return 800 },
+    })
     doc.querySelectorAll = () => []
     doc.body.querySelectorAll = () => []
 
@@ -1552,6 +1562,8 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
     assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
     assert.equal(navBarOffsetReads, 0)
     assert.equal(outerRafCalls, 0)
+    assert.equal(docRectReads, 0, 'unmutated fast-path peek must not force synchronous document rect flush')
+    assert.equal(docBodyOffsetReads, 0, 'unmutated fast-path peek must not force synchronous body layout flush')
 
     // 2. Subsequent peek in the same wave that toggles #nav-bar suppresses transitions,
     //    flushes #nav-bar layout, and awaits outer rAF in parallel.
@@ -1564,6 +1576,8 @@ test('beginSilentSnapshotPeek server-prepaint fast path respects highlight visib
     assert.equal(navBar.classList.contains('nav-hidden-due-to-scroll'), true)
     assert.equal(navBarOffsetReads, 1)
     assert.equal(outerRafCalls, 1)
+    assert.equal(docRectReads, 0, 'mutated peek should flush layout once via body.offsetHeight without redundant getBoundingClientRect')
+    assert.equal(docBodyOffsetReads, 1)
 
     // 3. Disabling highlights or hiding learning status visibility must disable the fast path and run hydration.
     doc.body.dataset.mnbTrackingHighlightsEnabled = 'false'

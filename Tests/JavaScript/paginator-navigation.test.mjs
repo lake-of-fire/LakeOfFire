@@ -1188,6 +1188,36 @@ test('only a committed backward slide leaves the endcap with page-turn direction
     assert.equal(paginator.displayedIndex, 2)
 })
 
+test('destroy settles any pending endcap handoff immediately without leaking a 500ms timer', async t => {
+    const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.publication = new FakeNode()
+    endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
+    const bridgeMessages = []
+    const prevWindow = globalThis.window
+    t.after(() => { globalThis.window = prevWindow })
+    globalThis.window = {
+        webkit: {
+            messageHandlers: {
+                ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
+                ebookNativeMarkReadState: { postMessage() {} },
+            },
+        },
+    }
+
+    const turn = await paginator.preparePageTurn(-1)
+    assert.ok(turn)
+    assert.equal(turn.update(0.5), true)
+    await turn.commit()
+    assert.equal(bridgeMessages.filter(m => m.phase === 'settled').length, 0, 'handoff should wait until pageTrackingDidPublish or destroy')
+
+    paginator.destroy()
+    const settledBeforeInvalidate = bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled')
+    assert.equal(settledBeforeInvalidate.length, 1, 'destroy must release pending endcap handoff immediately')
+    // A late pageTrackingDidPublish after destroy must not emit a duplicate settle.
+    paginator.pageTrackingDidPublish(true)
+    assert.equal(bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled').length, 1)
+})
+
 test('rapid jumps wait for the original rollback even when the intermediate jump is cancelled', { timeout: 5000 }, async t => {
     const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     endcap.visible = false
