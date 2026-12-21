@@ -4051,24 +4051,21 @@ export class Paginator extends HTMLElement {
         })
     }
 
-    async refreshWritingDirection() {
+    async refreshWritingDirection(isCurrent) {
         if (this.#destroyed || this.#isCacheWarmer || !this.#view) return
         const lifecycle = this.#lifecycleGeneration
-        const requested = globalThis.__manabiEbookViewerWritingDirection
         // Don't replace an in-flight chapter or take ownership of its navigation.
         while (this.navigationInFlight || this.#isLoading || this.#renderInFlightPromise) {
             await (this.#directNavigationOwner?.settled ?? this.#renderInFlightPromise
                 ?? new Promise(requestAnimationFrame))
-            if (!this.#isLifecycleCurrent(lifecycle)
-                || requested !== globalThis.__manabiEbookViewerWritingDirection) return
+            if (!this.#isLifecycleCurrent(lifecycle) || !isCurrent()) return
         }
         if (!this.#view?.document?.body) return
         this.#cancelSlideInteraction()
         this.#locked = true
         try {
             const metrics = await this.pageMetrics()
-            if (!this.#isLifecycleCurrent(lifecycle)
-                || requested !== globalThis.__manabiEbookViewerWritingDirection) return
+            if (!this.#isLifecycleCurrent(lifecycle) || !isCurrent()) return
             const anchor = this.bookEndcap?.visible ? 1 : this.#reflowAnchor(metrics)
             const direction = this.#view.applyWritingDirection()
             if (!direction) return // A replacement chapter will pick up the latest preference on load.

@@ -2160,6 +2160,47 @@ class LayeredPageTurnTests(unittest.TestCase):
         page.evaluate('setEbookViewerWritingDirection("vertical")')
         self.assertEqual(page.evaluate('getComputedStyle(originalDocument.body).writingMode'), 'vertical-rl')
 
+    def test_rapid_direction_reselection_rebuilds_snapshots_only_after_final_reflow(self):
+        page = self.open_reader(presentation={'writingDirection': 'horizontal'})
+        result = page.evaluate("""async () => {
+            const rebuilds = []
+            const invalidate = window.manabiInvalidateEBookSlideSnapshots
+            window.manabiInvalidateEBookSlideSnapshots = (reason, reschedule, options) => {
+                if (reason === 'writing-direction-change' && reschedule) {
+                    rebuilds.push(getComputedStyle(originalDocument.body).writingMode)
+                }
+                return invalidate(reason, reschedule, options)
+            }
+            const pageMetrics = paginator.pageMetrics
+            let admitRelayout
+            let resumeRelayout
+            const started = new Promise(resolve => { admitRelayout = resolve })
+            const suspended = new Promise(resolve => { resumeRelayout = resolve })
+            paginator.pageMetrics = async function(...args) {
+                paginator.pageMetrics = pageMetrics
+                admitRelayout()
+                await suspended
+                return pageMetrics.apply(this, args)
+            }
+            try {
+                const first = setEbookViewerWritingDirection('vertical')
+                await started
+                const second = setEbookViewerWritingDirection('horizontal')
+                const last = setEbookViewerWritingDirection('vertical')
+                const duplicate = setEbookViewerWritingDirection('vertical')
+                resumeRelayout()
+                await Promise.all([first, second, last, duplicate])
+                return { rebuilds, coalesced: last === duplicate,
+                    mode: getComputedStyle(originalDocument.body).writingMode,
+                    sameDocument: paginator.getContents()[0].doc === originalDocument }
+            } finally {
+                paginator.pageMetrics = pageMetrics
+                window.manabiInvalidateEBookSlideSnapshots = invalidate
+            }
+        }""")
+        self.assertEqual(result, {'rebuilds': ['vertical-rl'], 'coalesced': True,
+                                  'mode': 'vertical-rl', 'sameDocument': True})
+
     def test_override_reaches_publisher_blocks_and_preserves_horizontal_islands(self):
         def chapter(name):
             return (shell.prepared_chapter(name)
