@@ -8016,10 +8016,24 @@ class Reader {
         }
         this.refreshNativeLookupHitTargets?.('chapter-pass-publication');
         if (owner && current()) {
-            this.#successfulBookReadPublication = { revision: state.revision, owner };
-            // Let the state controller finish accepting this publication before
-            // optional navigation can invalidate the location it just applied.
-            Promise.resolve().then(() => this.#markAdvance.reconsider());
+            const publication = { revision: state.revision, owner };
+            this.#successfulBookReadPublication = publication;
+            const mark = this.#markReadBusyOwners.get('visible-screen');
+            // Let the controller accept this publication and any newer partial
+            // receipt before treating missing coverage as a withdrawal.
+            Promise.resolve().then(() => {
+                if (publication !== this.#successfulBookReadPublication) return;
+                const { revision } = publication;
+                if (mark?.capturesUndoOffer && mark.submittedVisibleStableSegmentIDs
+                    && this.#isMarkReadOwnerCurrent(mark)
+                    && runtime.state.manualReadCoverage(revision, revision,
+                        mark.submittedVisibleStableSegmentIDs) === 'withdrawn') {
+                    // The reply may still be in flight. A later independent
+                    // read cannot authorize navigation for the withdrawn Mark.
+                    mark.withdrawnAtRevision = revision;
+                }
+                this.#markAdvance.reconsider();
+            });
         }
     }
     applyBookReadingProgress(articleReadingProgress, _reason = 'unspecified', scoped = false) {
@@ -8418,6 +8432,9 @@ class Reader {
             this.lastNativeMarkReadRequestErrorCode = 'staleChapterPass';
             return { success: false, mayAdvance: false };
         }
+        if (captureRecentUndoOffer) {
+            owner.submittedVisibleStableSegmentIDs = validatedPayload.segments.map(segment => segment.stableSegmentID);
+        }
         const outcome = await this.nativeMarkReadRequestCoordinator.request({
             sectionID,
             owner,
@@ -8521,7 +8538,6 @@ class Reader {
             }
             if (refreshCommittedVisibleState) {
                 owner.minimumReadSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence;
-                owner.committedVisibleStableSegmentIDs = outcome.context.payload.segments.map(segment => segment.stableSegmentID);
                 const refreshedVisibleState = refreshCommittedVisibleMarkReadState({
                     outcome,
                     state: this.bookReadingRuntime?.state,
@@ -11548,6 +11564,7 @@ class Reader {
     #advanceAfterMarkRead(owner) {
         if (!this.#isMarkReadOwnerCurrent(owner)
             || owner.diagnosticGeneration !== this.#markReadDiagnosticGeneration) return;
+        if (owner.withdrawnAtRevision >= owner.minimumReadSnapshotSequence) return;
         const needsFeedback = this.#pageActionFeedback?.generation === owner.diagnosticGeneration;
         this.#markAdvance.start({
             schedule: setTimeout, clearTimer: clearTimeout,
@@ -11559,7 +11576,7 @@ class Reader {
             publication: () => this.#successfulBookReadPublication,
             coverage: publication => this.#isMarkReadOwnerCurrent(publication.owner)
                 ? this.bookReadingRuntime.state.manualReadCoverage(
-                    owner.minimumReadSnapshotSequence, publication.revision, owner.committedVisibleStableSegmentIDs)
+                    owner.minimumReadSnapshotSequence, publication.revision, owner.submittedVisibleStableSegmentIDs)
                 : 'waiting',
             input: () => owner.renderer?.pendingSlideInput,
             sample: needsFeedback
