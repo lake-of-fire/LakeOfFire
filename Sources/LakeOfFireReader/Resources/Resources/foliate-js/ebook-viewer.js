@@ -10785,10 +10785,12 @@ class Reader {
                 savedParentHydrationRequestSignature: doc.__manabiLastVisibleStatusHydrationRequestSignature,
             };
         }
+        let docStyleMutated = false;
         const previous = this.#snapshotPeekSavedState;
         if (previous?.restorePagePaint) {
             previous.restorePagePaint();
             previous.restorePagePaint = null;
+            docStyleMutated = true;
         }
         const peek = renderer.beginSnapshotPeek(page, { allowDuringCovering, liveSlideJumpSeq });
         if (!peek?.ok) {
@@ -10805,6 +10807,7 @@ class Reader {
         if (liveSlideJumpSeq !== null && this.#pendingSlideHighlights?.doc === doc) {
             const targetHidden = Boolean(simulatedNavHidden);
             this.clearPendingSlideHighlights(doc, targetHidden);
+            docStyleMutated = true;
             this.#snapshotPeekSavedTransitionSuppressed ??= false;
             this.#snapshotPeekSavedState.lastAppliedNavHidden = targetHidden;
             this.#snapshotPeekSavedState.didModifyNavPaint = true;
@@ -10834,9 +10837,11 @@ class Reader {
             const previewValue = !isSubscribed && isFirstPageInSection ? 'true' : 'false';
             if (body.getAttribute('data-mnb-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-mnb-ebook-subscription-preview-page', previewValue);
+                docStyleMutated = true;
             }
             if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
+                docStyleMutated = true;
             }
             const canSkipSnapshotPeekHydration = Boolean(doc.getElementById?.('manabi-ebook-initial-paint-css'))
                 && isSubscribed
@@ -10863,6 +10868,7 @@ class Reader {
             const refreshChapterPaint = () => {
                 body.__manabiNavigationHiddenDueToScroll = targetNavHidden;
                 saved.didModifyNavPaint = true;
+                docStyleMutated = true;
                 return doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
                     targetNavHidden, { source: 'snapshot-peek', suppressTransition: true }
                 );
@@ -10891,12 +10897,14 @@ class Reader {
                         retainHiddenEbookStatusClasses: true,
                     });
                     traceDidHydrate = true;
+                    docStyleMutated = true;
                 }
             }
             const coversPage = !allowDuringCovering && this.#snapshotWindowCoversPage(doc, peekVisible);
             if (useLocalPaint) {
                 if (coversPage) {
                     saved.restorePagePaint = localPaint(peekVisible.visibleSegments, targetNavHidden);
+                    if (saved.restorePagePaint) docStyleMutated = true;
                 }
                 if (!saved.restorePagePaint) refresh = refreshChapterPaint();
             }
@@ -10913,6 +10921,7 @@ class Reader {
             if (coversPage) {
                 nativeSlideReadProofToken = this.#rememberNativeSlideSnapshotReadState(doc, peek.page, peekVisible);
             }
+            let readMarkerMutated = false;
             if (document.body?.setAttribute) {
                 const currentReadMarkerAttr = document.body.getAttribute?.('data-page-read-marker-read') === 'true';
                 if (currentReadMarkerAttr !== peekPageIsRead) {
@@ -10922,7 +10931,7 @@ class Reader {
                         this.#snapshotPeekSavedState.didModifyPageReadMarker = true;
                     }
                     navBarNeedsOuterFrameFlush = true;
-                    void document.body.offsetHeight;
+                    readMarkerMutated = true;
                 }
             }
             const navBar = this.#snapshotPeekSavedState?.navBar
@@ -10948,6 +10957,9 @@ class Reader {
                     void navBar.offsetHeight;
                 }
             }
+            if (readMarkerMutated && !navBarNeedsClassSync) {
+                void document.body.offsetHeight;
+            }
             if (this.#snapshotPeekSavedState) {
                 saved.lastAppliedNavHidden = saved.restorePagePaint ? saved.liveNavHidden : targetNavHidden;
             }
@@ -10964,8 +10976,9 @@ class Reader {
             ) {
                 this.#snapshotPeekSavedState.previousTransitionSuppressed = this.#snapshotPeekSavedTransitionSuppressed;
             }
-            void doc.documentElement?.getBoundingClientRect?.();
-            void body.offsetHeight;
+            if (docStyleMutated) {
+                void body.offsetHeight;
+            }
         } catch (_error) {
             return { ok: false, reason: 'snapshotPaintFailed' };
         }
