@@ -5,6 +5,7 @@ import {
     createNativeMarkReadRequestCoordinator,
     refreshCommittedVisibleMarkReadState,
     committedVisibleMarkReadStateIsPresented,
+    pageCommandHasFullPublication, PageActionReceipt,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 
 const sectionURL = 'https://reader.invalid/chapter.xhtml'
@@ -88,11 +89,24 @@ for (const nativeRefresh of [false, true]) {
     })
 }
 
+test('a chapter Mark overtaking page Undo settles the original tap without borrowing the chapter receipt', async t => {
+    const f = fixture(t)
+    const tap = new PageActionReceipt('undo', 7, {})
+    assert.equal(f.publish(3), true)
+    assert.equal(tap.accept(8, { success: true, nativeResult: { stateSnapshotSequence: 3 } }), false)
+    assert.equal(tap.settledID(f.state, 3), null)
+    assert.equal(tap.accept(7, await f.acknowledge(2)), true)
+    assert.equal(tap.settledID(f.state, 3), 'undo')
+    assert.equal(tap.settledID(f.state, 1), null)
+})
+
 test('a newer full Unmark snapshot still prevents advance from the older successful Mark', async t => {
     const f = fixture(t)
     assert.equal(f.publish(3, [subjects[0]]), true)
     const outcome = await f.acknowledge()
     assert.equal(f.prepare(outcome), true, 'The current snapshot is available, not necessarily read')
+    assert.equal(pageCommandHasFullPublication({ state: f.state, minimumSnapshotSequence: 2,
+        successfulPublicationSequence: 3 }), true, 'The superseding full state still settles the tap')
     assert.equal(f.presented(), false, 'Withdrawn submitted subjects must not be inferred from Mark success')
     assert.deepEqual(f.state.state.readSegmentIdentifiers, [subjects[0]])
     assert.equal(f.commands.length, 1)
@@ -102,6 +116,8 @@ test('newer partial Unmark receipt cannot lend an obsolete full snapshot to an o
     const f = fixture(t)
     assert.equal(f.publish(3), true)
     assert.equal(f.state.noteManualReadSnapshot(4), true)
+    assert.equal(pageCommandHasFullPublication({ state: f.state, minimumSnapshotSequence: 2,
+        successfulPublicationSequence: 3 }), false, 'A newer partial receipt cannot settle the tap')
     const count = f.reads.length
     assert.equal(f.prepare(await f.acknowledge()), false)
     assert.equal(f.reads.length, count)

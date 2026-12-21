@@ -97,7 +97,7 @@ export class BookEndcap {
         return isCurrent()
     }
 
-    leave({ restoreFocus = true } = {}) {
+    leave({ restoreFocus = true, pageTurnDirection = null } = {}) {
         const visit = this.#visibility
         if (!visit.visible) return false
         const departure = this.#visibility = { visible: false, restoration: visit }
@@ -118,7 +118,7 @@ export class BookEndcap {
         if (!isCurrent()) return false
         departure.restoration = null
         // Leaving is navigation, not cancellation of an already committed write.
-        try { this.onChange(false) } catch (_) {}
+        try { this.onChange(false, pageTurnDirection) } catch (_) {}
         return isCurrent()
     }
 

@@ -18,7 +18,7 @@ export class PageMarkUndoOffer {
     }
 
     retainOnInvalidation(details) {
-        if (details?.chapterTransition) return this.detachChapter()
+        if (details?.chapterTransition || details?.chapterDocumentReplacement) return this.detachChapter()
         return details?.endcapTransition === true || details?.publicationReconciling === true
             || (details?.awaitingChapterCatalog === true && this.document === null)
     }

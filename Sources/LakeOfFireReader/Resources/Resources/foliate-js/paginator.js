@@ -6983,7 +6983,7 @@ export class Paginator extends HTMLElement {
         // forward on it is inert. Neither is evidence of physical movement.
         if (!this.#destroyed && !this.navigationInFlight && this.bookEndcap?.visible) {
             if (options.allowBookEndcap === false) return { authoritativeNoMove: true }
-            if (dir < 0) this.bookEndcap.leave()
+            if (dir < 0) this.bookEndcap.leave({ pageTurnDirection: 'backward' })
             return { authoritativeNoMove: true, endcapNavigation: true }
         }
         if (this.#destroyed) {

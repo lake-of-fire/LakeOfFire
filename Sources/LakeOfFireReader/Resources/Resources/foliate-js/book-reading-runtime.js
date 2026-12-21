@@ -210,10 +210,12 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
     }
     endcap = new BookEndcap({ document, host: document.getElementById('reader-stage'), publication: view,
         performAction: requestEndcapAction, recoverAction: recovery => bridge.recover(recovery),
-        onChange: visible => {
+        onChange: (visible, pageTurnDirection) => {
             if (closed) return
             updateLocation()
-            if (!closed && reader.view === view && endcap.visible === visible) onVisibility(visible)
+            if (!closed && reader.view === view && endcap.visible === visible) {
+                onVisibility(visible, pageTurnDirection)
+            }
         },
     })
     view.renderer.bookEndcap = endcap

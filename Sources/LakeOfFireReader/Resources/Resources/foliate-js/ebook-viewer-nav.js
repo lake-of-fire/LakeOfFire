@@ -869,6 +869,16 @@ export class NavigationHUD {
 
         const direction = detail.swipeDirection === 'forward' || detail.swipeDirection === 'backward'
             ? detail.swipeDirection : reportedDirection;
+        this.applyPageTurnNavigationVisibility(direction, {
+            reportedDirection,
+            reason: detail?.reason ?? null,
+            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+        });
+    }
+
+    applyPageTurnNavigationVisibility(direction, {
+        source = 'relocate.page-turn', reportedDirection = direction, reason = null, sectionIndex = null,
+    } = {}) {
         const shouldHide = direction === 'forward';
         const now = Date.now();
         if (shouldHide) {
@@ -883,19 +893,19 @@ export class NavigationHUD {
         } else if (direction === 'backward') {
             globalThis.__manabiLastBackwardPageTurnRevealAtMs = now;
         }
-        this.setHideNavigationDueToScroll(shouldHide, 'relocate.page-turn', {
+        this.setHideNavigationDueToScroll(shouldHide, source, {
             direction,
             reportedDirection,
             isRTL: this.isRTL,
-            reason: detail?.reason ?? null,
-            sectionIndex: typeof detail?.sectionIndex === 'number' ? detail.sectionIndex : null,
+            reason,
+            sectionIndex,
             pageNumber: this.rendererPageSnapshot?.current ?? null,
             pageCount: this.rendererPageSnapshot?.total ?? null,
         });
         try {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
                 hideNavigationDueToScroll: this.hideNavigationDueToScroll,
-                source: 'relocate.page-turn',
+                source,
                 navigationPaintID: this.navigationPaintID,
                 webNavigationVisibilityID: this.webNavigationVisibilityID,
                 direction,

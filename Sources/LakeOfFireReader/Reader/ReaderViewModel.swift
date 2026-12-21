@@ -109,6 +109,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     private var latestOverlaySequence: UInt64 = 0
     private var navigationPaintExpiry: Task<Void, Never>?
     @Published private var ebookNavigationPaint: (target: Bool, painted: Bool)?
+    public private(set) var ebookNativeSettledPageActionID: UUID?
     @Published public private(set) var ebookNativeMarkReadStateVersion: UInt64 = 0
     @Published public private(set) var ebookNativeMarkReadStateReason: String = ""
     public private(set) var ebookNativeMarkReadRequestAction = "none"
@@ -212,6 +213,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     @MainActor
     private func resetEbookNativeMarkReadStateForDocumentChange() {
+        ebookNativeSettledPageActionID = nil
         clearEbookNavigationPaint()
         transientMarkReadExpiryTask?.cancel()
         transientMarkReadExpiryTask = nil
@@ -391,6 +393,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
         requestAction: String = "none",
         requestOutcome: String = "none",
         requestErrorCode: String = "",
+        settledPageActionID: UUID? = nil,
         receiptSequence: UInt64? = nil
     ) -> Bool {
         // WebKit reserves a process-wide sequence before scheduling each
@@ -401,6 +404,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             latestMarkReadReceiptSequence = receiptSequence
         }
         ebookNativeMarkReadRequestAction = requestAction
+        ebookNativeSettledPageActionID = available && !isBusy ? settledPageActionID : nil
         ebookNativeMarkReadStateVersion &+= 1
         ebookNativeMarkReadStateReason = reason
         ebookNativeMarkReadRequestOutcome = requestOutcome

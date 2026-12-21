@@ -22,6 +22,7 @@ import {
     refreshNativeMarkReadBookStateForRecovery,
     refreshCommittedVisibleMarkReadState,
     committedVisibleMarkReadStateIsPresented,
+    PageActionReceipt,
     captureVisibleMarkReadNavigation,
 } from './native-mark-read-request.js'
 import {
@@ -5129,18 +5130,14 @@ const buildVisiblePageTrackingStates = (
             const offerStableIDs = recentPageMarkUndoOffer.stableSegmentIDSet;
             if (offerStableIDs?.size > 0 && visibleStableIDs.size > 0) {
                 // A new layout can clip an edge or expose a little more of
-                // this page. Require the hotfix's 85% overlap both for the
-                // command and for the full page (including older support).
-                // A small selection must still match exactly. Never rewrite
-                // the native command to match the clipped viewport.
+                // this page. Match the full page even when the only newly
+                // marked word was at the clipped edge. Undo still submits
+                // the native receipt's exact command.
                 let overlap = 0;
                 for (const id of visibleStableIDs) {
                     if (offerStableIDs.has(id)) overlap++;
                 }
-                const marked = recentPageMarkUndoOffer.segments;
-                const visibleMarks = marked.filter(item => visibleStableIDs.has(item.stableSegmentID)).length;
-                matchesRecentOffer = overlap >= Math.max(offerStableIDs.size, visibleStableIDs.size) * 0.85
-                    && visibleMarks >= marked.length * 0.85;
+                matchesRecentOffer = overlap >= Math.max(offerStableIDs.size, visibleStableIDs.size) * 0.85;
             }
         }
         const canUnmark = canUnmarkBase && matchesRecentOffer;
@@ -5232,7 +5229,7 @@ const buildVisiblePageTrackingStates = (
         });
     const states = dedupedSegments.size > 0 ? [{
         id: 'visible-screen',
-        visibleStableSegmentIDs: (pageMetadata || []).map(item => item.sid),
+        visibleStableSegmentIDs: missingIdentifierCount === 0 ? (pageMetadata || []).map(item => item.sid) : [],
         payload: {
             stableIdentityVersion: stableEbookSegmentIdentityVersion,
             nativeSidecarContentFingerprint,
@@ -5655,6 +5652,7 @@ class Reader {
     #markReadProducerReadiness = null;
     #markReadDiagnosticGeneration = 0;
     #markReadBusyOwners = new Map();
+    #pageActionFeedback = null;
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
     #didDisplaySequence = 0;
@@ -5919,6 +5917,7 @@ class Reader {
         this.#markReadProducerReadiness = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
+        this.#pageActionFeedback = null;
         this.#renderPageTrackingButtons('reader-closed');
         this.#lifecycleGeneration += 1;
         this.#relocateSequence += 1;
@@ -6208,7 +6207,6 @@ class Reader {
     }
     articleReadingProgress = normalizeArticleReadingProgress();
     pageTrackingStates = [];
-    pageTrackingBusyStateIDs = new Set();
     pageTrackingAnimateReadStateIDs = new Set();
     pageReadMarkerAwaitingPageState = false;
     optimisticReadSegmentIdentifiers = new Set();
@@ -6612,6 +6610,7 @@ class Reader {
         this.#listen(window, 'pagehide', () => {
             this.#cancelMainDocumentSwipe();
             this.#pageLifetime = {};
+            this.#pageActionFeedback = null;
             this.#retireMarkReadAdvance();
             this.#retireRecentPageMarkUndoOffer('pagehide', false);
         });
@@ -6999,17 +6998,17 @@ class Reader {
             operation.catch((error) => console.error(error));
         });
         this.#bindGlobal(window, 'manabi_markVisiblePageAsRead', async (
-            source = 'native', originAccountPresentation = null
+            source = 'native', originAccountPresentation = null, feedbackID = null
         ) => {
             return await this.markVisiblePageAsRead(
-                source, originAccountPresentation
+                source, originAccountPresentation, feedbackID
             );
         });
         this.#bindGlobal(window, 'manabi_unmarkVisiblePageAsRead', async (
-            source = 'native', originAccountPresentation = null
+            source = 'native', originAccountPresentation = null, feedbackID = null
         ) => {
             return await this.unmarkVisiblePageAsRead(
-                source, originAccountPresentation
+                source, originAccountPresentation, feedbackID
             );
         });
         this.#bindGlobal(window, 'manabiRetireRecentPageMarkUndoPresentation', (cutoffSequence = null) => {
@@ -7409,7 +7408,6 @@ class Reader {
                 doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
         }
-        this.pageTrackingBusyStateIDs.clear();
         // Finish waits for native progress to acknowledge the state change. A
         // restart owns renderer navigation until its own promise settles.
         if (this.completionAction?.type === 'finish') {
@@ -7804,6 +7802,16 @@ class Reader {
             }),
         });
         const completed = { success: outcome.success === true, mayAdvance: false };
+        const receipt = this.#pageActionFeedback;
+        if (receipt?.accept(diagnosticGeneration, outcome)
+            && diagnosticGeneration !== this.#markReadDiagnosticGeneration
+            && this.#isMarkReadOwnerCurrent(receipt.owner)) {
+            // Chapter commands may own the diagnostics while native settles
+            // this page tap. Refresh the projection without restoring advance.
+            refreshCommittedVisibleMarkReadState({ outcome, state: bookReadingRuntime?.state,
+                isOwnerCurrent: () => receipt === this.#pageActionFeedback
+                    && this.#isMarkReadOwnerCurrent(receipt.owner) });
+        }
         // A committed write can itself retire its producer. Preserve the native
         // outcome while preventing an old delivery from replacing a newer tap
         // or another reader's diagnostics; the coordinator still fences display.
@@ -8067,10 +8075,9 @@ class Reader {
         this.lastNativeMarkReadRequestAction = unmark ? 'unmark' : 'mark';
         this.lastNativeMarkReadRequestOutcome = 'pending';
         this.lastNativeMarkReadRequestErrorCode = '';
-        const busyOwner = {};
-        this.#markReadBusyOwners.set(stateID, busyOwner);
-        this.pageTrackingBusyStateIDs.add(stateID);
-        this.#renderPageTrackingButtons('mark-read-busy');
+        const actionLabel = unmark ? 'unmark-read' : 'mark-read';
+        this.#markReadBusyOwners.set(stateID, advanceOwner);
+        this.#renderPageTrackingButtons(`${actionLabel}-busy`);
         try {
             // Both directions share the exact section admitted by the trusted page tap.
             const result = await this.#submitMarkReadPayload(payload, {
@@ -8091,21 +8098,21 @@ class Reader {
             }
             return true;
         } finally {
-            if (this.#markReadBusyOwners.get(stateID) === busyOwner) {
+            if (this.#markReadBusyOwners.get(stateID) === advanceOwner) {
                 this.#markReadBusyOwners.delete(stateID);
-                this.pageTrackingBusyStateIDs.delete(stateID);
-                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons('mark-read-finished');
+                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons(`${actionLabel}-finished`);
             }
         }
     }
-    async markVisiblePageAsRead(source = 'native', originAccountPresentation = null) {
-        return this.#setVisiblePageReadState(source, originAccountPresentation, false);
+    markVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#setVisiblePageReadState(source, originAccountPresentation, false, feedbackID);
     }
-    async unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null) {
-        return this.#setVisiblePageReadState(source, originAccountPresentation, true);
+    unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#setVisiblePageReadState(source, originAccountPresentation, true, feedbackID);
     }
-    async #setVisiblePageReadState(source, originAccountPresentation, unmark) {
+    async #setVisiblePageReadState(source, originAccountPresentation, unmark, feedbackID) {
         this.#retireMarkReadAdvance();
+        this.#pageActionFeedback = null;
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
         if (this.#closed || globalThis.reader !== this) return false;
@@ -8121,46 +8128,57 @@ class Reader {
         // must never acquire B's grant after a same-document lifetime rotation.
         const producerOwner = this.#captureProducerEvidence();
         if (!producerOwner) return reject('producerUnavailable');
-        const bookEvent = this.bookReadingRuntime?.captureEvent(
-            this.#currentPageTrackingDocument()
-        ) ?? null;
+        const doc = this.#currentPageTrackingDocument();
+        if (!isDocumentLike(doc)) return reject('visiblePageUnavailable');
+        const bookEvent = this.bookReadingRuntime?.captureEvent(doc) ?? null;
         if (this.bookReadingRuntime && !bookEvent) return reject('staleChapterPass');
-        const lifecycleGeneration = this.#lifecycleGeneration;
-        const renderer = this.view?.renderer;
-        const visiblePageCollectionGeneration = this.visiblePageCollectionGeneration;
-        const stateID = 'visible-screen';
-        const currentState = this.pageTrackingStatesGeneration === visiblePageCollectionGeneration
-            ? this.pageTrackingStates.find((state) => state.id === stateID)
+        const owner = this.#markReadOwner({
+            document: doc,
+            requireVisibleGeneration: true,
+            bookReadingScope: bookEvent?.scope ?? null,
+        });
+        this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
+            ? new PageActionReceipt(feedbackID, diagnosticGeneration, { ...owner, requireVisibleGeneration: false })
             : null;
-        const pageTrackingState = currentState ?? await this.#ensureVisiblePageTrackingState(`native-demand:${source}`);
-        if (!pageTrackingState) {
-            return reject('visiblePageUnavailable');
+        const ownsPreparation = () => this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
+            && owner.visiblePageCollectionGeneration === this.visiblePageCollectionGeneration
+            && diagnosticGeneration === this.#markReadDiagnosticGeneration
+            && globalThis.reader === this;
+        const stateID = 'visible-screen';
+        const action = unmark ? 'unmark-read' : 'mark-read';
+        this.#markReadBusyOwners.set(stateID, owner);
+        try {
+            this.#renderPageTrackingButtons(`${action}-busy`);
+            if (!ownsPreparation()) return false;
+            const currentState = this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
+                ? this.pageTrackingStates.find((state) => state.id === stateID)
+                : null;
+            const demand = unmark ? 'native-unmark-demand' : 'native-demand';
+            const pageTrackingState = currentState ?? await this.#ensureVisiblePageTrackingState(`${demand}:${source}`, doc);
+            if (!ownsPreparation()) return false;
+            if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
+            if (originAccountPresentation !== null
+                && this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
+                return reject('staleAccount');
+            }
+            if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) {
+                return reject('staleChapterPass');
+            }
+            if (!pageTrackingState || this.#currentPageTrackingDocument() !== doc
+                || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
+                || !this.pageTrackingStates.includes(pageTrackingState)) {
+                return reject('visiblePageUnavailable');
+            }
+            // Submission installs its busy owner before waiting for native.
+            return this.#markPageClusterAsRead(
+                stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration, unmark
+            );
+        } finally {
+            if (this.#markReadBusyOwners.get(stateID) === owner) {
+                this.#markReadBusyOwners.delete(stateID);
+                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons(`${action}-finished`);
+            }
         }
-        if (!this.#isRendererLifecycleCurrent(lifecycleGeneration, renderer)
-            || visiblePageCollectionGeneration !== this.visiblePageCollectionGeneration
-            || diagnosticGeneration !== this.#markReadDiagnosticGeneration
-            || globalThis.reader !== this) return false;
-        if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
-        if (originAccountPresentation !== null
-            && this.bookReadingRuntime?.state?.accountPresentation
-                !== originAccountPresentation) {
-            return reject('staleAccount');
-        }
-        if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) return reject('staleChapterPass');
-        const wasHidden = !!this.navHUD?.hideNavigationDueToScroll;
-        if (wasHidden) {
-            globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = true;
-            postEbookNavigationVisibilityToNative(true, 'native-page-tracking-button.preserve-hidden', {
-                stateID,
-                source,
-            });
-            ignoreNextIncomingRevealNavigation('native-page-tracking-button');
-        } else {
-            ignoreNextIncomingHideNavigation('native-page-tracking-button');
-        }
-        return await this.#markPageClusterAsRead(
-            stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration, unmark
-        );
     }
     #rejectNativeMarkRead(errorCode, generation) {
         if (generation !== this.#markReadDiagnosticGeneration || this.#closed || globalThis.reader !== this) return false;
@@ -8218,6 +8236,9 @@ class Reader {
         this.#renderPageTrackingButtons(reason);
         return states.find((state) => state.id === 'visible-screen') ?? null;
     }
+    #isPageTrackingBusy(stateID) {
+        return this.#isMarkReadOwnerCurrent(this.#markReadBusyOwners.get(stateID));
+    }
     #renderPageTrackingButtons(reason = 'unspecified') {
         if (globalThis.reader !== this) return;
         if (this.#bookReadPublicationReconciling && !this.#closed) reason = 'invalidation:same-page-reconciling';
@@ -8231,6 +8252,7 @@ class Reader {
                     canUnmark: !!available && !!state?.canUnmark,
                     isBusy: !!isBusy,
                     hasAnyMarkedReadContent: !!state?.hasAnyMarkedReadContent,
+                    settledPageActionID,
                     stateID: state?.id ?? null,
                     reason,
                     requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
@@ -8240,7 +8262,8 @@ class Reader {
             } catch (_error) {}
         };
         // WebKit can resume and render before a suspended expiry timer runs.
-        const actionable = this.#pageUndoOfferForDocument(this.#currentPageTrackingDocument());
+        const doc = this.#currentPageTrackingDocument();
+        const actionable = this.#pageUndoOfferForDocument(doc);
         const pageTrackingStates = (this.pageTrackingStates || []).map(state =>
             state.canUnmark && (!actionable || state.unmarkPayload?.segments !== actionable.segments)
                 ? { ...state, canUnmark: false, unmarkPayload: null, fullLabel: 'Read', shortLabel: 'Read' }
@@ -8261,11 +8284,22 @@ class Reader {
         const nativeMarkReadAvailable = markReadButtonsVisible && (!!completionAction || !!nativeMarkReadState);
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
-            : this.pageTrackingBusyStateIDs.has(nativeMarkReadState?.id);
+            : markReadButtonsVisible && this.#isPageTrackingBusy('visible-screen');
+        if (this.#pageActionFeedback && doc && this.#pageActionFeedback.owner.document !== doc) {
+            this.#pageActionFeedback = null;
+        }
+        const feedback = this.#pageActionFeedback;
+        const publication = this.#successfulBookReadPublication;
+        const settledPageActionID = feedback && this.#isMarkReadOwnerCurrent(feedback.owner)
+            && nativeMarkReadAvailable && !nativeMarkReadBusy && !completionAction
+            && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
+            && this.#isMarkReadOwnerCurrent(publication?.owner)
+            ? feedback.settledID(this.bookReadingRuntime?.state, publication.revision) : null;
         const renderSignature = JSON.stringify({
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
             visible: markReadButtonsVisible,
+            endcapVisible: !!this.bookEndcap?.visible,
             completion: completionAction ? {
                 type: completionAction.type ?? null,
                 tone: completionAction.tone ?? null,
@@ -8279,7 +8313,7 @@ class Reader {
                 hasAnyMarkedReadContent: !!state.hasAnyMarkedReadContent,
                 shortLabel: state.shortLabel,
                 fullLabel: state.fullLabel,
-                busy: this.pageTrackingBusyStateIDs.has(state.id),
+                busy: this.#isPageTrackingBusy(state.id),
                 animate: this.pageTrackingAnimateReadStateIDs.has(state.id),
             })),
             native: {
@@ -8288,6 +8322,7 @@ class Reader {
                 isRead: !!nativeMarkReadState?.isRead,
                 canUnmark: !!nativeMarkReadState?.canUnmark,
                 isBusy: !!nativeMarkReadBusy,
+                settledPageActionID,
                 hasAnyMarkedReadContent: !!nativeMarkReadState?.hasAnyMarkedReadContent,
                 requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
                 requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
@@ -8309,18 +8344,19 @@ class Reader {
             }
         };
 
-        if (!(container instanceof HTMLElement) || !(buttonHost instanceof HTMLElement)) {
+        const finishWithoutHTMLButtons = (available = nativeMarkReadAvailable) => {
             this.#updatePageReadMarker(reason, visibleState);
             this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(nativeMarkReadAvailable, nativeMarkReadState, nativeMarkReadBusy);
+            postNativeMarkReadState(available, nativeMarkReadState, nativeMarkReadBusy);
+        };
+        if (!(container instanceof HTMLElement) || !(buttonHost instanceof HTMLElement)) {
+            finishWithoutHTMLButtons();
             return;
         }
 
         if (!MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
             clearHTMLButtons();
-            this.#updatePageReadMarker(reason, visibleState);
-            this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(nativeMarkReadAvailable, nativeMarkReadState, nativeMarkReadBusy);
+            finishWithoutHTMLButtons();
             return;
         }
 
@@ -8329,9 +8365,7 @@ class Reader {
         buttonHost.hidden = !shouldShowPageTracking;
         if (!shouldShowPageTracking) {
             buttonHost.innerHTML = '';
-            this.#updatePageReadMarker(reason, null);
-            this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(false, visibleState);
+            finishWithoutHTMLButtons(false);
             return;
         }
         if (completionAction) {
@@ -8357,13 +8391,9 @@ class Reader {
             postNativeMarkReadState(true, nativeMarkReadState, isBusy);
             return;
         }
-        postNativeMarkReadState(
-            !!visibleState,
-            visibleState,
-            this.pageTrackingBusyStateIDs.has('visible-screen')
-        );
+        postNativeMarkReadState(nativeMarkReadAvailable, nativeMarkReadState, nativeMarkReadBusy);
         buttonHost.innerHTML = pageTrackingStates.map((state) => {
-            const isBusy = this.pageTrackingBusyStateIDs.has(state.id);
+            const isBusy = this.#isPageTrackingBusy(state.id);
             const readState = isBusy ? 'pending' : (state.isRead ? 'complete' : 'ready');
             const shouldAnimateRead = this.pageTrackingAnimateReadStateIDs.has(state.id)
                 && state.id === 'visible-screen'
@@ -8748,53 +8778,75 @@ class Reader {
         const doc = isDocumentLike(explicitDoc)
             ? explicitDoc
             : (getPrimaryRendererContent(this.view?.renderer)?.doc ?? null);
-        const isVertical = !!doc?.body?.classList?.contains?.('reader-vertical-writing');
-        const readerStage = document.getElementById('reader-stage');
+        const body = document.body;
+        const previousRead = body?.getAttribute?.('data-page-read-marker-read');
+        const read = isRead ? 'true' : 'false';
+        if (isRead || previousRead === 'true') this.#syncPageReadMarkerGeometry(doc);
+        else this.#syncPageReadMarkerAxis(doc);
+        if (previousRead !== read) {
+            body?.setAttribute?.('data-page-read-marker-transition', transitionMode);
+            body?.setAttribute?.('data-page-read-marker-read', read);
+        }
+    }
+    #syncPageReadMarkerAxis(doc) {
+        const body = document.body;
+        const axis = doc?.body?.classList?.contains?.('reader-vertical-writing') ? 'block' : 'inline';
+        if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
+            body?.setAttribute?.('data-page-read-marker-axis', axis);
+        }
+    }
+    #syncPageReadMarkerGeometry(doc) {
+        this.#syncPageReadMarkerAxis(doc);
+        const readerStage = document.getElementById?.('reader-stage') ?? null;
+        if (typeof HTMLElement !== 'function' || !(readerStage instanceof HTMLElement)) {
+            return;
+        }
         const preferredFoliateView = this.view?.isConnected ? this.view : null;
         const liveFoliateView =
             (preferredFoliateView && preferredFoliateView.offsetParent !== null ? preferredFoliateView : null)
-            || document.querySelector('foliate-view:not([hidden])')
+            || document.querySelector?.('foliate-view:not([hidden])')
             || preferredFoliateView
             || null;
-        if (readerStage instanceof HTMLElement) {
-            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
-            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-width');
-            const stageRect = readerStage.getBoundingClientRect();
-            const viewRect = liveFoliateView?.getBoundingClientRect?.() || null;
-            const livePaginator = resolveFoliatePaginator(liveFoliateView);
-            const paginatorContainer = livePaginator?.shadowRoot?.getElementById?.('container') || null;
-            const containerRect = paginatorContainer?.getBoundingClientRect?.() || null;
-            const rootStyle = getComputedStyle(document.documentElement);
-            const thickness = parseFloat(rootStyle.getPropertyValue('--mnb-tracking-section-border-size')) || 2;
-            const sideNavWidth = parseFloat(rootStyle.getPropertyValue('--side-nav-width')) || 32;
-            const containerStyle = containerRect ? getComputedStyle(paginatorContainer) : null;
-            const containerTopMargin = parseFloat(containerStyle?.getPropertyValue('--_top-margin')) || 0;
-            const containerBottomMargin = parseFloat(containerStyle?.getPropertyValue('--_bottom-margin')) || 0;
-            const markerAnchorRect = containerRect && containerRect.width > 0 && containerRect.height > 0
-                ? containerRect
-                : viewRect;
-            if (markerAnchorRect && markerAnchorRect.width > 0 && markerAnchorRect.height > 0 && stageRect.width > 0) {
-                const markerLeft = markerAnchorRect.left - stageRect.left - thickness;
-                const markerTopInset = markerAnchorRect === containerRect ? containerTopMargin : 0;
-                const markerBottomInset = markerAnchorRect === containerRect ? containerBottomMargin : 0;
-                const markerHeight = Math.max(0, markerAnchorRect.height - markerTopInset - markerBottomInset);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${Math.max(0, markerAnchorRect.top - stageRect.top + markerTopInset)}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerHeight}px`);
-            } else if (stageRect.width > 0) {
-                const markerLeft = Math.max(0, sideNavWidth - thickness);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', '0px');
-                readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${stageRect.height}px`);
-            } else {
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-left');
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-top');
-                readerStage.style.removeProperty('--mnb-ebook-read-marker-side-height');
-            }
+        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
+        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-width');
+        const stageRect = readerStage.getBoundingClientRect();
+        const viewRect = liveFoliateView?.getBoundingClientRect?.() || null;
+        const livePaginator = typeof resolveFoliatePaginator === 'function'
+            ? resolveFoliatePaginator(liveFoliateView)
+            : null;
+        const paginatorContainer = livePaginator?.shadowRoot?.getElementById?.('container') || null;
+        const containerRect = paginatorContainer?.getBoundingClientRect?.() || null;
+        const rootStyle = typeof getComputedStyle === 'function'
+            ? getComputedStyle(document.documentElement)
+            : null;
+        const thickness = parseFloat(rootStyle?.getPropertyValue?.('--mnb-tracking-section-border-size')) || 2;
+        const sideNavWidth = parseFloat(rootStyle?.getPropertyValue?.('--side-nav-width')) || 32;
+        const containerStyle = containerRect && typeof getComputedStyle === 'function'
+            ? getComputedStyle(paginatorContainer)
+            : null;
+        const containerTopMargin = parseFloat(containerStyle?.getPropertyValue?.('--_top-margin')) || 0;
+        const containerBottomMargin = parseFloat(containerStyle?.getPropertyValue?.('--_bottom-margin')) || 0;
+        const markerAnchorRect = containerRect && containerRect.width > 0 && containerRect.height > 0
+            ? containerRect
+            : viewRect;
+        if (markerAnchorRect && markerAnchorRect.width > 0 && markerAnchorRect.height > 0 && stageRect.width > 0) {
+            const markerLeft = markerAnchorRect.left - stageRect.left - thickness;
+            const markerTopInset = markerAnchorRect === containerRect ? containerTopMargin : 0;
+            const markerBottomInset = markerAnchorRect === containerRect ? containerBottomMargin : 0;
+            const markerHeight = Math.max(0, markerAnchorRect.height - markerTopInset - markerBottomInset);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${Math.max(0, markerAnchorRect.top - stageRect.top + markerTopInset)}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerHeight}px`);
+        } else if (stageRect.width > 0) {
+            const markerLeft = Math.max(0, sideNavWidth - thickness);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', '0px');
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${stageRect.height}px`);
+        } else {
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-left');
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-top');
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-side-height');
         }
-        document.body?.setAttribute?.('data-page-read-marker-transition', transitionMode);
-        document.body?.setAttribute?.('data-page-read-marker-read', isRead ? 'true' : 'false');
-        document.body?.setAttribute?.('data-page-read-marker-axis', isVertical ? 'block' : 'inline');
     }
     #clearVisiblePageReadChrome(reason = 'unspecified') {
         document.body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
@@ -9764,6 +9816,7 @@ class Reader {
         this.#markReadProducerReadiness = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
+        this.#pageActionFeedback = null;
         this.#renderPageTrackingButtons('producer-observation-retired');
         const isCurrent = () => this.#isLifecycleCurrent(lifecycleGeneration)
         this.setLoadingIndicator(true, 'reader.open');
@@ -9798,7 +9851,14 @@ class Reader {
             reader: this, view, document, window, documentStartedAtMs: readerDocumentStartedAtMs(),
             invalidateProjection: details => this.#invalidateBookReadProjection(details),
             applyProjection: (state, details) => this.#applyNativeBookReadProjection(state, details),
-            onVisibility: () => {
+            onVisibility: (visible, pageTurnDirection) => {
+                if (!visible && pageTurnDirection === 'backward') {
+                    globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = false;
+                    globalThis.__manabiIgnoreNextIncomingRevealNavigationCount = 0;
+                    this.navHUD?.applyPageTurnNavigationVisibility?.(pageTurnDirection, {
+                        source: 'book-endcap.backward',
+                    });
+                }
                 this.#clearOptimisticMarkReadState('book-endcap');
                 this.#renderPageTrackingButtons('book-endcap');
                 void this.updateNavButtons();

@@ -1,5 +1,7 @@
 import XCTest
+@preconcurrency import WebKit
 @testable import LakeOfFireFiles
+@testable import LakeOfFireReader
 
 final class SharedReaderFontTests: XCTestCase {
     private func makeFontAsset() throws -> SharedReaderFontAsset {
@@ -132,4 +134,114 @@ final class SharedReaderFontTests: XCTestCase {
         XCTAssertEqual(missingAssetResponse.response.statusCode, 404)
     }
 
+    @MainActor
+    func testSharedReaderFontStylesheetPreservesEBookEndcapSystemUIFontWhileStylingChapterProse() async throws {
+        let asset = try makeFontAsset()
+        let fontResponse = try XCTUnwrap(
+            sharedReaderFontResponse(
+                for: URL(string: "ebook://ebook/load/manabi-fonts.css?family=YuKyokasho")!,
+                asset: asset
+            )
+        )
+        let fontCSS = try XCTUnwrap(String(data: fontResponse.data, encoding: .utf8))
+        let endcapCSSURL = try XCTUnwrap(
+            EbookURLSchemeHandler.bundleURLFromWebURL(
+                URL(string: "ebook://ebook/load/viewer-assets/foliate-js/book-endcap.css")!
+            )
+        )
+        let endcapCSS = try String(contentsOf: endcapCSSURL, encoding: .utf8)
+
+        final class NavigationWaiter: NSObject, WKNavigationDelegate {
+            var continuation: CheckedContinuation<Void, Error>?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                continuation?.resume()
+                continuation = nil
+            }
+            func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+                continuation?.resume(throwing: error)
+                continuation = nil
+            }
+            func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+                continuation?.resume(throwing: error)
+                continuation = nil
+            }
+        }
+
+        func evaluateComputedFonts(bodyClass: String) async throws -> [String: String] {
+            let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            let waiter = NavigationWaiter()
+            webView.navigationDelegate = waiter
+            let html = """
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <meta charset="utf-8">
+                <style>
+                  :root { --mnb-ui-font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+                  body { font-family: var(--mnb-ui-font-family); }
+                </style>
+                <style>\(endcapCSS)</style>
+                <style id="mnb-custom-fonts-inline">\(fontCSS)</style>
+              </head>
+              <body class="\(bodyClass)">
+                <p id="prose">日本語の本文</p>
+                <section class="manabi-book-endcap" dir="ltr" lang="en">
+                  <div class="manabi-book-endcap-content">
+                    <h1>End of Book</h1>
+                    <p class="manabi-book-endcap-description">Check your progress with the &ldquo;Familiarity&rdquo; menu.</p>
+                    <button type="button" class="manabi-book-endcap-action">Finish Book</button>
+                  </div>
+                </section>
+                <span id="ui-probe" lang="en" style="font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif !important;">Probe</span>
+              </body>
+            </html>
+            """
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiter.continuation = continuation
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+            let result = try await webView.evaluateJavaScript("""
+                (() => {
+                    const read = (sel) => {
+                        const el = document.querySelector(sel);
+                        const cs = getComputedStyle(el);
+                        return cs.fontFamily;
+                    };
+                    return {
+                        probe: read('#ui-probe'),
+                        body: read('body'),
+                        prose: read('#prose'),
+                        section: read('.manabi-book-endcap'),
+                        heading: read('.manabi-book-endcap h1'),
+                        description: read('.manabi-book-endcap-description'),
+                        button: read('.manabi-book-endcap button'),
+                    };
+                })()
+                """)
+            return try XCTUnwrap(result as? [String: String])
+        }
+
+        // 1. EBook viewer shell (<body class="ebook-viewer">): endcap & shell keep system UI font.
+        let shell = try await evaluateComputedFonts(bodyClass: "ebook-viewer")
+        let uiFamily = try XCTUnwrap(shell["probe"])
+        XCTAssertEqual(shell["body"], uiFamily)
+        XCTAssertEqual(shell["section"], uiFamily)
+        XCTAssertEqual(shell["heading"], uiFamily)
+        XCTAssertEqual(shell["description"], uiFamily)
+        XCTAssertEqual(shell["button"], uiFamily)
+        XCTAssertFalse(shell["heading", default: ""].contains("YuKyokasho"))
+        XCTAssertFalse(shell["button", default: ""].contains("YuKyokasho"))
+
+        // 2. Horizontal chapter document (no .ebook-viewer): prose gets reader font; endcap still protected.
+        let horizontalChapter = try await evaluateComputedFonts(bodyClass: "")
+        XCTAssertTrue(horizontalChapter["prose", default: ""].contains("YuKyokasho"), "\(horizontalChapter)")
+        XCTAssertEqual(horizontalChapter["heading"], horizontalChapter["probe"])
+        XCTAssertEqual(horizontalChapter["button"], horizontalChapter["probe"])
+
+        // 3. Vertical chapter document: prose gets vertical reader font; endcap still protected.
+        let verticalChapter = try await evaluateComputedFonts(bodyClass: "reader-vertical-writing")
+        XCTAssertTrue(verticalChapter["prose", default: ""].contains("YuKyokasho Yoko"), "\(verticalChapter)")
+        XCTAssertEqual(verticalChapter["heading"], verticalChapter["probe"])
+        XCTAssertEqual(verticalChapter["button"], verticalChapter["probe"])
+    }
 }

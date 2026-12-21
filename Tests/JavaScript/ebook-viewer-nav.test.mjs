@@ -24,6 +24,40 @@ const historyHUD = onJumpRequest => {
     return hud
 }
 
+test('a committed endcap return applies the same backward navigation policy', t => {
+    const hud = historyHUD()
+    hud.hideNavigationDueToScroll = true
+    const messages = []
+    const onVisibilityChange = (hidden, { source }) => messages.push({ hidden, source })
+    hud.onHideNavigationDueToScrollChange = onVisibilityChange
+    const flag = '__manabiPreserveHiddenNavigationThroughNextDisplay'
+    const previousWindow = globalThis.window
+    const previousFlag = globalThis[flag]
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window
+        else globalThis.window = previousWindow
+        if (previousFlag === undefined) delete globalThis[flag]
+        else globalThis[flag] = previousFlag
+    })
+    globalThis[flag] = true
+    globalThis.window = { webkit: { messageHandlers: {
+        ebookNavigationVisibility: { postMessage: ({ hideNavigationDueToScroll: hidden, source }) => {
+            messages.push({ hidden, source })
+        } },
+    } } }
+
+    const source = 'book-endcap.backward'
+    hud.applyPageTurnNavigationVisibility('backward', { source })
+    assert.equal(hud.hideNavigationDueToScroll, true)
+    assert.deepEqual(messages, [{ hidden: true, source }, { hidden: true, source }])
+
+    globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = false
+    messages.length = 0
+    hud.applyPageTurnNavigationVisibility('backward', { source })
+    assert.equal(hud.hideNavigationDueToScroll, false)
+    assert.deepEqual(messages, [{ hidden: false, source }, { hidden: false, source }])
+})
+
 test('a relocation awaiting its snapshot cannot confirm a later failed history jump', async () => {
     let releaseSnapshot
     let snapshotStarted

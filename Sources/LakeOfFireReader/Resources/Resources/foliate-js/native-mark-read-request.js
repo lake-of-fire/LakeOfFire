@@ -48,9 +48,32 @@ export const refreshCommittedVisibleMarkReadState = ({ outcome, state, isOwnerCu
     return current()
 };
 
-export const committedVisibleMarkReadStateIsPresented = ({ state, minimumSnapshotSequence, stableSegmentIDs, successfulPublicationSequence }) => {
+// Page feedback belongs to the submitted page tap. A later chapter
+// command can own the diagnostics while this receipt is still in flight.
+export class PageActionReceipt {
+    #minimumSnapshotSequence = null
+    constructor(id, generation, owner) {
+        this.id = id
+        this.generation = generation
+        this.owner = owner
+    }
+    accept(generation, outcome) {
+        if (this.generation !== generation || outcome?.success !== true
+            || outcome.stale || outcome.presentationAllowed === false) return false
+        this.#minimumSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence
+        return true
+    }
+    settledID(state, successfulPublicationSequence) {
+        return pageCommandHasFullPublication({ state, successfulPublicationSequence,
+            minimumSnapshotSequence: this.#minimumSnapshotSequence }) ? this.id : null
+    }
+}
+
+// Settling the tap needs a full publication, even when another write has
+// already superseded it. Advancing additionally requires the submitted IDs.
+export const pageCommandHasFullPublication = ({ state, minimumSnapshotSequence, successfulPublicationSequence }) => {
     if (state?.ready !== true || !Number.isSafeInteger(minimumSnapshotSequence)
-        || minimumSnapshotSequence <= 0 || !Array.isArray(stableSegmentIDs) || stableSegmentIDs.length === 0
+        || minimumSnapshotSequence <= 0
         || !Number.isSafeInteger(successfulPublicationSequence)
         || successfulPublicationSequence < minimumSnapshotSequence) return false;
     const projection = state.state;
@@ -60,8 +83,14 @@ export const committedVisibleMarkReadStateIsPresented = ({ state, minimumSnapsho
     // A later partial Mark/Unmark receipt can advance the native watermark
     // without replacing the full chapter projection. Do not navigate on that
     // overtaken cache; noting its own revision cannot lower the watermark.
-    if (state.noteManualReadSnapshot?.(projection.revision) !== true) return false
-    const readIDs = new Set(projection.readSegmentIdentifiers);
+    return state.noteManualReadSnapshot?.(projection.revision) === true
+};
+
+export const committedVisibleMarkReadStateIsPresented = options => {
+    const { state, stableSegmentIDs } = options
+    if (!Array.isArray(stableSegmentIDs) || stableSegmentIDs.length === 0
+        || !pageCommandHasFullPublication(options)) return false
+    const readIDs = new Set(state.state.readSegmentIdentifiers);
     return stableSegmentIDs.every(id => typeof id === 'string' && id.length > 0
         && readIDs.has(id));
 };

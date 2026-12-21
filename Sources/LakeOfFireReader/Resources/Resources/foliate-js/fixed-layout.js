@@ -888,7 +888,7 @@ export class FixedLayout extends HTMLElement {
             }
             if (this.bookEndcap?.visible) {
                 if (options.allowBookEndcap === false) return { authoritativeNoMove: true }
-                this.bookEndcap.leave()
+                this.bookEndcap.leave({ pageTurnDirection: 'backward' })
                 return { authoritativeNoMove: true, endcapNavigation: true }
             }
             if (this.#turnToSide(this.rtl ? 'right' : 'left')) {

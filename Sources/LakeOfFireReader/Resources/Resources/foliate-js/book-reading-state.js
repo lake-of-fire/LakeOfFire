@@ -223,6 +223,7 @@ export class BookReadingStateController {
             && this.#location.isEndPage !== next.isEndPage
         const chapterTransition = changed && !this.#historyRecovery && !!this.#location
             && !next.isEndPage && !this.#location.isEndPage
+        const chapterDocumentReplacement = !changed && replaced && !next.isEndPage && !this.#historyRecovery
         const withdrawsProjection = changed || replaced || this.#historyRecovery !== null
         this.#revision++; this.#location = next; this.#pending = null
         this.#retireHistoryRecovery()
@@ -232,7 +233,7 @@ export class BookReadingStateController {
             // The location has already changed and withdrawn the old context.
             // Failed outgoing paint cannot suppress its read-only native refresh:
             // another observation of this same location would be a no-op.
-            this.#invalidateRetiredProjection(isCurrent, { endcapTransition, chapterTransition })
+            this.#invalidateRetiredProjection(isCurrent, { endcapTransition, chapterTransition, chapterDocumentReplacement })
         }
         // A nested relocation/refresh already requested its own sample.
         if (isCurrent()) this.refresh()
