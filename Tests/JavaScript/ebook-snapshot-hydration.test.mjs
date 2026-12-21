@@ -1,3 +1,4 @@
+import { PageMarkAdvance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-mark-advance.js'
 import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
 import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
 import assert from 'node:assert/strict'
@@ -65,7 +66,7 @@ function loadReaderForHarvest() {
     }
     const posted = []
     const context = vm.createContext({
-        NativeSlidePaintGate, statusHydrationRadius,
+        NativeSlidePaintGate, statusHydrationRadius, PageMarkAdvance,
         Map,
         Set,
         Number,

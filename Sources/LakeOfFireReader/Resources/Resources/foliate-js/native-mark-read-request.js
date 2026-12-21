@@ -34,7 +34,7 @@ export const refreshCommittedVisibleMarkReadState = ({ outcome, state, isOwnerCu
     if (!Number.isSafeInteger(sequence) || sequence <= 0) return false
     if (state?.noteManualReadSnapshot?.(sequence) !== true) {
         if (!current() || state?.ready !== true) return false
-        const presentedSequence = state.state?.revision
+        const presentedSequence = state.snapshotRevision
         // An independently delivered full chapter snapshot may beat this
         // command's reply. Reuse it without lowering native ordering or
         // replacing a newer pending read. Rechecking its own sequence rejects
@@ -74,29 +74,12 @@ export class PageActionReceipt {
 
 // Settling the tap needs a full publication, even when another write has
 // already superseded it. Advancing additionally requires the submitted IDs.
-export const pageCommandHasFullPublication = ({ state, minimumSnapshotSequence, successfulPublicationSequence }) => {
-    if (state?.ready !== true || !Number.isSafeInteger(minimumSnapshotSequence)
-        || minimumSnapshotSequence <= 0
-        || !Number.isSafeInteger(successfulPublicationSequence)
-        || successfulPublicationSequence < minimumSnapshotSequence) return false;
-    const projection = state.state;
-    if (!Number.isSafeInteger(projection?.revision)
-        || projection.revision !== successfulPublicationSequence
-        || !Array.isArray(projection.readSegmentIdentifiers)) return false;
-    // A later partial Mark/Unmark receipt can advance the native watermark
-    // without replacing the full chapter projection. Do not navigate on that
-    // overtaken cache; noting its own revision cannot lower the watermark.
-    return state.noteManualReadSnapshot?.(projection.revision) === true
-};
+export const pageCommandHasFullPublication = ({ state, minimumSnapshotSequence, successfulPublicationSequence }) =>
+    state?.hasPublishedReadSnapshot(minimumSnapshotSequence, successfulPublicationSequence) === true
 
-export const committedVisibleMarkReadStateIsPresented = options => {
-    const { state, stableSegmentIDs } = options
-    if (!Array.isArray(stableSegmentIDs) || stableSegmentIDs.length === 0
-        || !pageCommandHasFullPublication(options)) return false
-    const readIDs = new Set(state.state.readSegmentIdentifiers);
-    return stableSegmentIDs.every(id => typeof id === 'string' && id.length > 0
-        && readIDs.has(id));
-};
+export const committedVisibleMarkReadStateIsPresented = ({
+    state, minimumSnapshotSequence, successfulPublicationSequence, stableSegmentIDs,
+}) => state?.manualReadCoverage(minimumSnapshotSequence, successfulPublicationSequence, stableSegmentIDs) === 'covered'
 
 const defaultRequestID = () => {
     if (typeof globalThis.crypto?.randomUUID === 'function') {
