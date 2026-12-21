@@ -6209,6 +6209,7 @@ class Reader {
     pageTrackingStates = [];
     pageTrackingAnimateReadStateIDs = new Set();
     pageReadMarkerAwaitingPageState = false;
+    #lastReadMarkerOwner = null;
     optimisticReadSegmentIdentifiers = new Set();
     optimisticSentenceIdentifiersRead = new Set();
     nativeMarkReadRequestCoordinator = null;
@@ -7325,6 +7326,9 @@ class Reader {
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
         this.#bookReadPublicationReconciling = details?.publicationReconciling === true;
+        if (this.#lastReadMarkerOwner) {
+            this.#lastReadMarkerOwner.awaitingReconciledSample = this.#bookReadPublicationReconciling;
+        }
         const offer = this.#recentPageMarkUndoOffer;
         if (offer && !offer.retainOnInvalidation(details)) {
             this.#retireRecentPageMarkUndoOffer('chapter-state-unavailable', false);
@@ -7346,6 +7350,7 @@ class Reader {
         this.#bookReadPublicationReconciling = false;
         this.#successfulBookReadPublication = null;
         if (passChanged) {
+            this.#lastReadMarkerOwner = null;
             this.#suspendedMarkGeneration = null;
             this.nativeMarkReadRequestCoordinator?.cancelAll('chapter-pass-changed');
             this.#clearOptimisticMarkReadState('chapter-pass-changed');
@@ -8317,6 +8322,7 @@ class Reader {
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
             visible: markReadButtonsVisible,
+            holdReadMarker: this.#holdsReadMarkerDuringReconciliation(doc, visibleState),
             endcapVisible: !!this.bookEndcap?.visible,
             completion: completionAction ? {
                 type: completionAction.type ?? null,
@@ -8784,6 +8790,18 @@ class Reader {
         }
         return 'animated';
     }
+    #holdsReadMarkerDuringReconciliation(doc, state) {
+        const owner = this.#lastReadMarkerOwner;
+        const runtime = this.bookReadingRuntime;
+        const sampled = !!state && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
+        return owner?.awaitingReconciledSample === true && (this.#bookReadPublicationReconciling || !sampled)
+            && !this.#closed
+            && !this.completionAction && !this.bookEndcap?.visible
+            && owner.doc === doc && owner.renderer === this.view?.renderer
+            && owner.account === runtime?.state.accountPresentation
+            && owner.locationRevision === runtime?.state.locationRevision
+            && owner.relocateSequence === this.#relocateSequence;
+    }
     #updatePageReadMarker(reason = 'unspecified', explicitState = null, explicitDoc = null) {
         const transitionMode = this.#pageReadMarkerTransitionMode(reason);
         const state = explicitState || (this.pageTrackingStates || []).find((candidate) => candidate.id === 'visible-screen') || null;
@@ -8796,6 +8814,17 @@ class Reader {
         const doc = isDocumentLike(explicitDoc)
             ? explicitDoc
             : (getPrimaryRendererContent(this.view?.renderer)?.doc ?? null);
+        // A withdrawn projection disables commands immediately. The same
+        // committed page can keep its last confirmed marker while it resamples.
+        if (this.#holdsReadMarkerDuringReconciliation(doc, state)) return;
+        const runtime = this.bookReadingRuntime;
+        this.#lastReadMarkerOwner = isRead && doc ? {
+            doc,
+            renderer: this.view?.renderer,
+            account: runtime?.state.accountPresentation,
+            locationRevision: runtime?.state.locationRevision,
+            relocateSequence: this.#relocateSequence,
+        } : null;
         const body = document.body;
         const previousRead = body?.getAttribute?.('data-page-read-marker-read');
         const read = isRead ? 'true' : 'false';
@@ -8867,6 +8896,7 @@ class Reader {
         }
     }
     #clearVisiblePageReadChrome(reason = 'unspecified') {
+        this.#lastReadMarkerOwner = null;
         document.body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
         document.body?.setAttribute?.('data-page-read-marker-read', 'false');
     }

@@ -2258,6 +2258,147 @@ test('terminal unavailability supersedes an identical transient page invalidatio
     assert.equal(f.packets.at(-1).reason, 'sync-empty:invalidation:renderer.relocate')
 })
 
+test('an early native Mark projection keeps the top bar through auto-turn, return and Undo', async t => {
+    const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
+    t.after(() => book.runtime.close())
+    const { reader, doc, context } = f
+    const { runtime } = book
+    const metrics = reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 8 }
+    doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'verified' }
+    Object.assign(context, { nativeMarkReadCommandMessage, visibleMarkReadSidecarSelection,
+        visibleMarkReadSegmentIsRead, segmentEntryIDsForMetadata: () => [7] })
+    evaluateViewerDeclarations(context,
+        ['const visibleSegmentPreparedEntrySignature =', 'const normalizeArticleReadingProgress ='],
+        ['const isEbookContentDocument =', 'const orderedSegmentNodesForDocument ='],
+        ['const visibleTrackingSignatureForResult =', 'const hydrationItemForSegmentNode ='],
+        ['const buildVisiblePageTrackingStates = ', 'const isZip = '])
+    const older = ['previously-read']
+    const page = ['new-mark', ...older]
+    const sample = async (ids = page) => {
+        f.installPage(ids.join(','))
+        Object.assign(reader.visiblePageSegmentSnapshot.result, {
+            visibleSegments: ids.map(segmentIdentifier => ({ segmentIdentifier })),
+            missingIdentifierCount: 0,
+            segmentMetadataBootstrap: {
+                byID: new Map(ids.map(sid => [sid, { i: sid, sid, sentenceID: sid, s: '猫' }])),
+                segmentIDsBySentenceID: new Map(ids.map(sid => [sid, [sid]])),
+            },
+        })
+        return reader.testSample()
+    }
+    const publish = (revision, ids, supportRevision = 'support') => {
+        const reply = book.response(revision, '1:1', ids)
+        Object.assign(reply.state, { manualSupportRevision: supportRevision,
+            manualOverlayUnmarkEnabled: true, ownedManualSegmentIDs: ids, ownedManualSentenceIDs: [] })
+        runtime.state.refresh()
+        assert.equal(runtime.state.apply(book.requests.at(-1).requestID, reply), true)
+    }
+    const complete = (message, result) => reader.applyMarkSectionAsReadResult({
+        requestID: message.requestID, sectionId: message.sectionId, success: true,
+        manualReadPendingProtocol: 1, manualReadPendingState: 'finished',
+        manualReadPendingObservationToken: message.manualReadPendingObservationToken, ...result,
+    })
+    publish(2, older, 'before-mark')
+    assert.equal((await sample()).isRead, false)
+    const markerWrites = []
+    const body = context.document.body
+    const setAttribute = body.setAttribute
+    body.setAttribute = (name, value) => {
+        if (name === 'data-page-read-marker-read') markerWrites.push(value)
+        setAttribute(name, value)
+    }
+
+    const mark = context.manabi_markVisiblePageAsRead('native', '1:1', 'mark-tap')
+    assert.deepEqual(Array.from(f.requests[0].message.stableSegmentIDs), ['new-mark'])
+    publish(4, page)
+    assert.equal((await sample()).canUnmark, false)
+    assert.equal(f.packets.at(-1).isBusy, true)
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'inline')
+    assert.deepEqual(markerWrites, ['true'])
+    assert.equal(complete(f.requests[0].message, { stateSnapshotSequence: 3,
+        recentMarkUndoAvailable: true, recentMarkUndoRemainingMilliseconds: 9000, manualSupportRevision: 'support' }), true)
+    assert.equal(await mark, true)
+    assert.deepEqual(markerWrites, ['true'], 'the receipt must not reset the published green bar')
+    assert.deepEqual(f.moves, [])
+
+    const outgoing = []
+    reader.view.goRight = async () => {
+        outgoing.push({ markerWrites: [...markerWrites], canUnmark: f.packets.at(-1).canUnmark })
+        f.moves.push('right')
+        metrics.page++
+        reader.testNewRelocation()
+        reader.testInvalidate()
+        return true
+    }
+    const advance = [...f.timers.values()].find(timer => timer.delay === 430)
+    assert.ok(advance)
+    advance.callback()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.moves, ['right'])
+    assert.deepEqual(outgoing, [{ markerWrites: ['true'], canUnmark: true }],
+        'the outgoing page must retain the green bar and expose Undo before moving')
+    assert.equal(metrics.page, 3)
+    advance.callback()
+    assert.equal(runtime.updateLocation(true), true)
+    publish(5, page)
+    assert.equal((await sample(['unread-neighbor'])).isRead, false)
+    assert.deepEqual(markerWrites, ['true', 'false'])
+
+    metrics.page = 2
+    reader.testNewRelocation()
+    reader.testInvalidate()
+    assert.equal(runtime.updateLocation(true), true)
+    publish(6, page)
+    assert.equal((await sample()).canUnmark, true)
+    assert.deepEqual(markerWrites, ['true', 'false', 'true'])
+    const state = runtime.state
+    assert.equal(state.apply('native', {
+        ok: false, nativeRefresh: true, publicationReconciling: true,
+        accountPresentation: state.accountPresentation,
+        location: { ...state.location, locationRevision: state.locationRevision },
+    }), false)
+    assert.equal(f.packets.at(-1).available, false)
+    assert.equal(f.packets.at(-1).canUnmark, false)
+    assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'reconciliation must retain the returned page’s bar')
+    assert.equal(await context.manabi_unmarkVisiblePageAsRead('native', '1:1', 'blocked-undo'), false)
+    assert.equal(f.requests.length, 1, 'a retained read marker must not authorize Undo')
+    publish(7, page)
+    reader.testRender('producer-ready')
+    assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'producer readiness must wait for the fresh sample')
+    assert.equal((await sample()).canUnmark, true)
+    const undo = context.manabi_unmarkVisiblePageAsRead('native', '1:1', 'undo-tap')
+    const request = f.requests.at(-1).message
+    assert.equal(request.desiredState, 'unmarked')
+    assert.deepEqual(Array.from(request.stableSegmentIDs), ['new-mark'])
+    assert.equal(complete(request, { stateSnapshotSequence: 8 }), true)
+    assert.equal(await undo, true)
+    assert.deepEqual(markerWrites, ['true', 'false', 'true'])
+    publish(8, older, 'after-undo')
+    assert.equal((await sample()).isRead, false)
+    assert.deepEqual(markerWrites, ['true', 'false', 'true', 'false'])
+    assert.equal(f.packets.at(-1).settledPageActionID, 'undo-tap')
+    assert.deepEqual(f.moves, ['right'], 'later publications and Undo cannot replay the automatic turn')
+})
+
+test('a same-chapter relocation clears a read bar held during reconciliation', t => {
+    const f = fixture(), { runtime } = bookRuntimeFixture(f)
+    t.after(() => runtime.close())
+    f.seedPage('outgoing-page', true)
+    const state = runtime.state
+    assert.equal(state.apply('native', {
+        ok: false, nativeRefresh: true, publicationReconciling: true,
+        accountPresentation: state.accountPresentation,
+        location: { ...state.location, locationRevision: state.locationRevision },
+    }), false)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    assert.equal(f.packets.at(-1).available, false)
+
+    f.reader.testNewRelocation()
+    f.reader.testInvalidate()
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+    assert.equal(f.packets.at(-1).available, false)
+})
+
 for (const clipped of ['older support', 'new mark', 'the only new mark']) {
     test('Undo after reflow clips one edge with ' + clipped + ' but keeps the exact command', async t => {
         const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
