@@ -8322,7 +8322,7 @@ class Reader {
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
             visible: markReadButtonsVisible,
-            holdReadMarker: this.#holdsReadMarkerDuringReconciliation(doc, visibleState),
+            holdReadMarker: this.#holdsReadMarkerDuringReconciliation(doc),
             endcapVisible: !!this.bookEndcap?.visible,
             completion: completionAction ? {
                 type: completionAction.type ?? null,
@@ -8790,10 +8790,11 @@ class Reader {
         }
         return 'animated';
     }
-    #holdsReadMarkerDuringReconciliation(doc, state) {
+    #holdsReadMarkerDuringReconciliation(doc) {
         const owner = this.#lastReadMarkerOwner;
         const runtime = this.bookReadingRuntime;
-        const sampled = !!state && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
+        // A completed sample can legitimately contain no markable text.
+        const sampled = this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
         return owner?.awaitingReconciledSample === true && (this.#bookReadPublicationReconciling || !sampled)
             && !this.#closed
             && !this.completionAction && !this.bookEndcap?.visible
@@ -8816,7 +8817,7 @@ class Reader {
             : (getPrimaryRendererContent(this.view?.renderer)?.doc ?? null);
         // A withdrawn projection disables commands immediately. The same
         // committed page can keep its last confirmed marker while it resamples.
-        if (this.#holdsReadMarkerDuringReconciliation(doc, state)) return;
+        if (this.#holdsReadMarkerDuringReconciliation(doc)) return;
         const runtime = this.bookReadingRuntime;
         this.#lastReadMarkerOwner = isRead && doc ? {
             doc,

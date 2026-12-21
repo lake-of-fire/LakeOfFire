@@ -2272,6 +2272,7 @@ test('an early native Mark projection keeps the top bar through auto-turn, retur
         ['const isEbookContentDocument =', 'const orderedSegmentNodesForDocument ='],
         ['const visibleTrackingSignatureForResult =', 'const hydrationItemForSegmentNode ='],
         ['const buildVisiblePageTrackingStates = ', 'const isZip = '])
+    doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
     const older = ['previously-read']
     const page = ['new-mark', ...older]
     const sample = async (ids = page) => {
@@ -2313,7 +2314,7 @@ test('an early native Mark projection keeps the top bar through auto-turn, retur
     publish(4, page)
     assert.equal((await sample()).canUnmark, false)
     assert.equal(f.packets.at(-1).isBusy, true)
-    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'inline')
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
     assert.deepEqual(markerWrites, ['true'])
     assert.equal(complete(f.requests[0].message, { stateSnapshotSequence: 3,
         recentMarkUndoAvailable: true, recentMarkUndoRemainingMilliseconds: 9000, manualSupportRevision: 'support' }), true)
@@ -2360,6 +2361,7 @@ test('an early native Mark projection keeps the top bar through auto-turn, retur
     assert.equal(f.packets.at(-1).available, false)
     assert.equal(f.packets.at(-1).canUnmark, false)
     assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'reconciliation must retain the returned page’s bar')
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
     assert.equal(await context.manabi_unmarkVisiblePageAsRead('native', '1:1', 'blocked-undo'), false)
     assert.equal(f.requests.length, 1, 'a retained read marker must not authorize Undo')
     publish(7, page)
@@ -2376,8 +2378,30 @@ test('an early native Mark projection keeps the top bar through auto-turn, retur
     publish(8, older, 'after-undo')
     assert.equal((await sample()).isRead, false)
     assert.deepEqual(markerWrites, ['true', 'false', 'true', 'false'])
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
     assert.equal(f.packets.at(-1).settledPageActionID, 'undo-tap')
     assert.deepEqual(f.moves, ['right'], 'later publications and Undo cannot replay the automatic turn')
+})
+
+test('a completed empty sample ends the reconciliation hold without another page turn', async t => {
+    const f = fixture(), { runtime, native } = bookRuntimeFixture(f)
+    t.after(() => runtime.close())
+    f.seedPage('previously-read', true)
+    const state = runtime.state
+    assert.equal(state.apply('native', {
+        ok: false, nativeRefresh: true, publicationReconciling: true,
+        accountPresentation: state.accountPresentation,
+        location: { ...state.location, locationRevision: state.locationRevision },
+    }), false)
+    assert.equal(native(2), true)
+    f.reader.testRender('producer-ready')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    f.installPage('no-markable-segments')
+    f.reader.visiblePageSegmentSnapshot.result.states = []
+    assert.equal(await f.reader.testSample(), null)
+    assert.equal(f.reader.pageTrackingStatesGeneration, f.reader.visiblePageCollectionGeneration)
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'false')
+    assert.equal(f.packets.at(-1).available, false)
 })
 
 test('a same-chapter relocation clears a read bar held during reconciliation', t => {
