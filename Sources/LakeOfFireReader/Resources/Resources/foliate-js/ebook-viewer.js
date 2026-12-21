@@ -8019,7 +8019,7 @@ class Reader {
             this.#successfulBookReadPublication = { revision: state.revision, owner };
             // Let the state controller finish accepting this publication before
             // optional navigation can invalidate the location it just applied.
-            Promise.resolve().then(() => this.#tryMarkReadAdvance()).catch(() => {});
+            Promise.resolve().then(() => this.#tryMarkReadAdvance());
         }
     }
     applyBookReadingProgress(articleReadingProgress, _reason = 'unspecified', scoped = false) {
@@ -8783,7 +8783,9 @@ class Reader {
         owner.diagnosticGeneration = diagnosticGeneration;
         owner.bookEvent = bookEvent;
         this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
-            ? new PageActionReceipt(feedbackID, diagnosticGeneration, { ...owner, requireVisibleGeneration: false })
+            ? new PageActionReceipt(feedbackID, diagnosticGeneration, {
+                ...owner, requireVisibleGeneration: false, locationRevision: bookEvent?.locationRevision,
+            })
             : null;
         const isMark = action === 'mark';
         const actionLabel = isMark ? 'mark-read' : 'unmark-read';
@@ -11561,15 +11563,25 @@ class Reader {
             if (this.#pendingMarkReadAdvance !== pending) return;
             pending.timer = null;
             pending.animationReady = true;
-            void this.#tryMarkReadAdvance().catch(() => {});
+            void this.#tryMarkReadAdvance();
         }, 430);
         // The full sample may have beaten the reply/continuation registration.
         // Observe its withdrawal now rather than waiting for the animation.
-        void this.#tryMarkReadAdvance().catch(() => {});
+        void this.#tryMarkReadAdvance();
     }
     async #tryMarkReadAdvance() {
         const pending = this.#pendingMarkReadAdvance;
         if (!pending) return false;
+        try {
+            return await this.#advanceIfPresented(pending);
+        } catch {
+            // A failed input handoff or page sample ends this navigation
+            // attempt. A later refresh must not replay the committed Mark.
+            this.#retireMarkReadAdvance(pending);
+            return false;
+        }
+    }
+    async #advanceIfPresented(pending) {
         const { owner } = pending;
         const current = () => this.#isMarkReadOwnerCurrent(owner)
             && owner.diagnosticGeneration === this.#markReadDiagnosticGeneration

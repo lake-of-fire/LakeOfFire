@@ -91,7 +91,7 @@ for (const nativeRefresh of [false, true]) {
 
 test('a chapter Mark overtaking page Undo settles the original tap without borrowing the chapter receipt', async t => {
     const f = fixture(t)
-    const tap = new PageActionReceipt('undo', 7, {})
+    const tap = new PageActionReceipt('undo', 7, { locationRevision: f.state.locationRevision })
     assert.equal(f.publish(3), true)
     assert.equal(tap.accept(8, { success: true, nativeResult: { stateSnapshotSequence: 3 } }), false)
     assert.equal(tap.settledID(f.state, 3), null)
