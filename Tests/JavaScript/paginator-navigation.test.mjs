@@ -1188,6 +1188,28 @@ test('only a committed backward slide leaves the endcap with page-turn direction
     assert.equal(paginator.displayedIndex, 2)
 })
 
+test('destroy retires the paginator even if its native slide bridge throws', async t => {
+    const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    const previousWindow = globalThis.window
+    t.after(() => { globalThis.window = previousWindow })
+    const messages = []
+    globalThis.window = { webkit: { messageHandlers: { ebookSlideController: {
+        postMessage(message) {
+            messages.push(message)
+            throw new Error('bridge detached')
+        },
+    } } } }
+
+    paginator.destroy()
+    assert.equal(paginator.displayedIndex, null)
+    assert.deepEqual(paginator.getContents(), [])
+    const afterDestroy = messages.length
+    assert.ok(afterDestroy > 0)
+
+    paginator.destroy()
+    assert.equal(messages.length, afterDestroy, 'repeat teardown cannot invalidate a later owner')
+})
+
 test('destroy settles any pending endcap handoff immediately without leaking a 500ms timer', async t => {
     const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     endcap.publication = new FakeNode()

@@ -9315,14 +9315,22 @@ class Reader {
         const generation = this.#lifecycleGeneration;
         const runtime = this.bookReadingRuntime;
         const account = runtime?.state?.accountPresentation;
+        const turnOwnerIsCurrent = () => globalThis.reader === this
+            && this.#isRendererLifecycleCurrent(generation, renderer)
+            && lifetime === this.#pageLifetime && runtime === this.bookReadingRuntime
+            && account === runtime?.state?.accountPresentation;
+        const isLookupTurn = details.lookupRelocateSequence != null;
+        const lookupOriginIsCurrent = () => !isLookupTurn
+            || (turnOwnerIsCurrent() && details.lookupRelocateSequence === this.#relocateSequence);
+        const staleLookupTurn = () => ({
+            ignored: true,
+            reason: 'lookupNavigationSuperseded',
+            movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned,
+        });
         const waitForSlideInput = async () => {
             let pending;
             while ((pending = renderer.pendingSlideInput)) {
-                if (!await pending || !this.#isRendererLifecycleCurrent(generation, renderer)
-                    || lifetime !== this.#pageLifetime || runtime !== this.bookReadingRuntime
-                    || account !== runtime?.state?.accountPresentation
-                    || (details.lookupRelocateSequence != null
-                        && details.lookupRelocateSequence !== this.#relocateSequence)) return false;
+                if (!await pending || !turnOwnerIsCurrent() || !lookupOriginIsCurrent()) return false;
             }
             return true;
         };
@@ -9368,7 +9376,9 @@ class Reader {
                 (renderer?.pendingSlideInput && !await waitForSlideInput())
                 || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer));
             let preparedMove;
-            if (rendererOwnershipRefusedBeforeSetup) {
+            if (!lookupOriginIsCurrent()) {
+                result = staleLookupTurn();
+            } else if (rendererOwnershipRefusedBeforeSetup) {
                 result = {
                     ignored: true,
                     reason: 'rendererNavigationInFlight',
@@ -9383,6 +9393,8 @@ class Reader {
                     : undefined;
                 if (this.#closed) {
                     result = this.#readerClosedPageTurnResult('after-prepare');
+                } else if (!lookupOriginIsCurrent()) {
+                    result = staleLookupTurn();
                 } else {
                     const rendererOwnershipRefused =
                         (renderer?.pendingSlideInput && !await waitForSlideInput())
@@ -9413,6 +9425,7 @@ class Reader {
                                     rendererOwnershipPhase: 'renderer-attempt',
                                 };
                             }
+                            if (!lookupOriginIsCurrent()) return staleLookupTurn();
                             if (!deferVisiblePageResetUntilMovement) {
                                 visibleResetAttempted = true;
                                 this.#clearVisiblePageReadChrome(clearReadChromeReason);
@@ -9436,6 +9449,11 @@ class Reader {
             }
             if (this.#closed) {
                 result = this.#readerClosedPageTurnResult('after-renderer-attempt');
+            } else if (isLookupTurn && (!turnOwnerIsCurrent() || (!lookupOriginIsCurrent()
+                && pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.noMove))) {
+                // A move can relocate itself, while a late no-move receipt
+                // cannot declare a competing relocation's targets ready.
+                result = staleLookupTurn();
             }
             const movementDisposition = pageTurnMovementDisposition(result);
             if (shouldRequestConfirmedPageTurnProgress(movementDisposition)) {
@@ -9482,6 +9500,11 @@ class Reader {
                 const closedResult = this.#readerClosedPageTurnResult('turn-error');
                 publishCompletion(closedResult);
                 return closedResult;
+            }
+            if (!moveStarted && !lookupOriginIsCurrent()) {
+                const superseded = staleLookupTurn();
+                publishCompletion(superseded);
+                return superseded;
             }
             if (!moveStarted) {
                 const rendererOwnershipRefused =
@@ -11583,14 +11606,15 @@ class Reader {
                 return false;
             }
         }
-        if (!pending.animationReady
-            || !this.#isMarkReadOwnerCurrent(this.#successfulBookReadPublication?.owner)
-            || !committedVisibleMarkReadStateIsPresented({
+        const committedPageIsPresented = () =>
+            this.#isMarkReadOwnerCurrent(this.#successfulBookReadPublication?.owner)
+            && committedVisibleMarkReadStateIsPresented({
                 state: this.bookReadingRuntime?.state,
                 minimumSnapshotSequence: owner.minimumReadSnapshotSequence,
                 stableSegmentIDs: owner.committedVisibleStableSegmentIDs,
                 successfulPublicationSequence: this.#successfulBookReadPublication?.revision,
-            })) return false;
+            });
+        if (!pending.animationReady || !committedPageIsPresented()) return false;
         if (!current()) {
             this.#retireMarkReadAdvance(pending);
             return false;
@@ -11611,6 +11635,15 @@ class Reader {
                 return false;
             }
             return this.#tryMarkReadAdvance();
+        }
+        if (this.#pageActionFeedback?.generation === owner.diagnosticGeneration) {
+            // Full chapter progress can arrive after the animation. Publish
+            // the origin's native control before leaving it; the normal
+            // deferred geometry sample can otherwise run on its successor.
+            await this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document);
+            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
+            this.#renderPageTrackingButtons('mark-read-advance');
+            if (this.#pendingMarkReadAdvance !== pending || !current() || !committedPageIsPresented()) return false;
         }
         // Consume before invoking navigation: relocation and native publications
         // can reenter, and must never replay the action.
@@ -15185,10 +15218,10 @@ class Reader {
             const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
                 ? this.#isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult)
                 : false;
+            if (fallbackPageIsRead) {
+                this.#syncPageReadMarkerGeometry(doc);
+            }
             if (previousReadMarkerAttr !== fallbackPageIsRead) {
-                if (fallbackPageIsRead) {
-                    this.#syncPageReadMarkerGeometry(doc);
-                }
                 document.body.setAttribute('data-page-read-marker-transition', 'instant');
                 document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
                 if (flushLayout) void document.body.offsetHeight;

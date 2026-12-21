@@ -2731,7 +2731,7 @@ export class Paginator extends HTMLElement {
                 try { entry.resolveFinish?.(false) } catch {}
             }
         }
-        this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'destroy', reschedule: false })
+        this.#postNativeSlideControl({ action: 'invalidate', reason: 'destroy', reschedule: false })
         this.#settledSlideMetrics = null
         this.#lastDisplaySettlePromise = null
     }
@@ -7561,14 +7561,18 @@ export class Paginator extends HTMLElement {
         }
         // Publish the effective mode even when no controller transition was
         // needed. Viewer paper bleed follows this attribute, not preference.
-            this.setAttribute('page-turn', enabled ? 'slide' : 'instant')
+        this.setAttribute('page-turn', enabled ? 'slide' : 'instant')
         if (!enabled) {
-            this.#nativeSlideBridge()?.postMessage?.({ action: 'invalidate', reason: 'pageTurnStyleInstant', reschedule: false })
+            this.#postNativeSlideControl({ action: 'invalidate', reason: 'pageTurnStyleInstant', reschedule: false })
         }
     }
     #nativeSlideBridge() {
         if (this.#isCacheWarmer || typeof window === 'undefined') return null
         return window.webkit?.messageHandlers?.ebookSlideController ?? null
+    }
+    #postNativeSlideControl(message) {
+        // Local cleanup must finish if WebKit has already detached its handler.
+        try { this.#nativeSlideBridge()?.postMessage?.(message) } catch {}
     }
     get hasNativeSlideBridge() {
         return this.#nativeSlideBridge() !== null
@@ -8449,7 +8453,7 @@ export class Paginator extends HTMLElement {
         preview.sheet?.style?.removeProperty?.('will-change')
         this.removeAttribute('data-turn-progress')
         if (preview.nativeManaged && Number.isInteger(preview.nativeSeq) && !preview.nativeCompleted) {
-            this.#nativeSlideBridge()?.postMessage?.({ action: 'cancel', seq: preview.nativeSeq, force: !keepSurface })
+            this.#postNativeSlideControl({ action: 'cancel', seq: preview.nativeSeq, force: !keepSurface })
             preview.resolveNativeCancelled?.()
         }
         preview.abort.abort()
@@ -9067,10 +9071,10 @@ export class Paginator extends HTMLElement {
         this.#view?.document?.defaultView?.focus?.()
     }
     destroy() {
-        this.#resetSlideAndTurnRuntime()
         if (this.#destroyed) return
         const lifecycleGeneration = this.#lifecycleGeneration
         this.#destroyed = true
+        this.#resetSlideAndTurnRuntime()
         this.#lifecycleGeneration += 1
         this.#cancelLifecycleNavigation(lifecycleGeneration, 'rendererDestroyed')
         const directNavigationOwner = this.#directNavigationOwner

@@ -12,7 +12,7 @@ import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Reso
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
 import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-projection.js'
-import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
+import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, committedVisibleMarkReadStateIsPresented, PageActionReceipt, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 
 // Evaluate the complete shipping Reader class. Only the module/startup adapter
@@ -121,6 +121,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         getPrimaryRendererContentIndex,
         refreshCommittedVisibleMarkReadState,
         committedVisibleMarkReadStateIsPresented,
+        PageActionReceipt,
         captureVisibleMarkReadNavigation,
         debounce: (callback, delay) => {
             if (deferFractionNavigation && delay === 250) {
@@ -1075,6 +1076,42 @@ for (const command of ['keyboard', 'lookup', 'superseded lookup']) {
     })
 }
 
+for (const stage of ['metrics', 'terminal receipt', 'none']) {
+    test(`lookup edge keeps its original page across competing relocation: ${stage}`, async () => {
+        const f = fixture()
+        const ready = []
+        Object.assign(f.context, {
+            PAGE_TURN_MOVEMENT_DISPOSITION, pageTurnMovementDisposition,
+            rendererNavigationInFlight: renderer => !!renderer.navigationInFlight,
+            markRestorePositionSavePageTurnInput() {},
+            postNativeLookupPageTurnAttemptStarted() {},
+            postNativeLookupPageTurnDisplayReady: reason => ready.push(reason),
+            $: () => ({ classList: { contains: () => false } }),
+        })
+        f.seedPage('origin', true)
+        const original = f.reader.visiblePageSegmentSnapshot
+        f.reader.view.renderer.pageMetrics = async () => {
+            if (stage === 'metrics') f.reader.testAdvanceRelocation()
+            return { page: 3 }
+        }
+        f.reader.view.goRight = async options => {
+            assert.equal(options.allowBookEndcap, false)
+            f.moves.push('right')
+            if (stage === 'terminal receipt') f.reader.testAdvanceRelocation()
+            return { authoritativeNoMove: true }
+        }
+
+        const result = await f.reader.performLookupNavigationPageTurn({ direction: 'next', navigationToken: 'origin' })
+        const unchanged = stage === 'none'
+        assert.equal(result.navigationToken, 'origin')
+        assert.equal(result.movementDisposition, unchanged ? 'no-move' : 'not-owned')
+        assert.deepEqual(f.moves, stage === 'metrics' ? [] : ['right'])
+        assert.deepEqual(ready, unchanged ? ['lookup-navigation.terminal-edge'] : [])
+        assert.equal(f.reader.visiblePageSegmentSnapshot, original)
+        assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    })
+}
+
 test('same-page native lookup navigation vetoes pending automatic advance without changing native success', async t => {
     const f = fixture(), book = bookRuntimeFixture(f)
     t.after(() => book.runtime.close())
@@ -1196,11 +1233,11 @@ test('a fresh Mark after restoration can advance in its own page lifetime', asyn
     assert.equal(f.requests.length, 2)
 })
 
-function pendingNativeMark(t) {
+function pendingNativeMark(t, feedbackID = null) {
     const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
     t.after(() => book.runtime.close())
     f.seedPage('current-page')
-    const operation = f.reader.markVisiblePageAsRead()
+    const operation = f.context.manabi_markVisiblePageAsRead('native', null, feedbackID)
     // Observe rejection immediately while the test controls delivery/actor
     // continuations; the original operation still preserves its own result.
     const completion = operation.then(value => ({ value }), error => ({ error }))
@@ -1388,6 +1425,29 @@ for (const succeeded of [false, true]) {
     })
 }
 
+
+test('a delayed Mark advertises the settled origin page before automatically turning', async t => {
+    const f = pendingNativeMark(t, 'origin-tap')
+    const recorded = []
+    f.reader.view.goRight = async () => {
+        recorded.push(f.packets.at(-1))
+        f.reader.testInvalidate()
+        return true
+    }
+    assert.equal(f.deliver(), true)
+    assert.equal((await f.join()).value, true)
+    assert.deepEqual(recorded, [])
+
+    // A full publication normally waits for two frames to sample the visible
+    // page. Its microtask can advance before either frame has a chance to run.
+    f.installPage('current-page', true)
+    assert.equal(f.book.publish(2, ['current-page-segment']), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(recorded.length, 1)
+    assert.equal(recorded[0].available, true)
+    assert.equal(recorded[0].isRead, true)
+    assert.equal(recorded[0].settledPageActionID, 'origin-tap')
+})
 
 test('a slow full publication advances once after the animation without holding the committed result', async t => {
     const f = pendingNativeMark(t)
@@ -2306,6 +2366,20 @@ test('#updatePageReadMarker skips #reader-stage layout reads while marker stays 
     assert.equal(stageProps.get('--mnb-ebook-read-marker-side-left'), '30px')
     assert.equal(stageProps.get('--mnb-ebook-read-marker-side-height'), '844px')
 
+    // A staged relocation can keep the read bit while the committed
+    // chapter changes writing mode and geometry.
+    fakeStage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 390, height: 600 })
+    f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
+    assert.equal(f.reader.testSyncNativeSlideRelocateReadMarker(
+        f.doc, { visibleSegments: [{ segmentIdentifier: 'seg-read-fallback' }] }, 'navigation',
+    ), false)
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-height'), '600px')
+
+    fakeStage.getBoundingClientRect = () => {
+        stageRectReads += 1
+        return { left: 0, top: 0, width: 390, height: 844 }
+    }
     // Returning to an unread page and then seeding a read page via #updatePageReadMarker recomputes geometry.
     f.visibleRange.collapsed = false
     f.seedPage('unread-3', false)
