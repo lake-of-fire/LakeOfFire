@@ -2766,6 +2766,15 @@ for (const route of [
         const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence', j: [1], x: 'word' }
         const hydrating = route === 'mixed-viewport-hydrating'
         const mixedViewport = route === 'mixed-viewport' || hydrating
+        const markerWrites = []
+        if (hydrating) {
+            const body = f.context.document.body
+            const setAttribute = body.setAttribute
+            body.setAttribute = (name, value) => {
+                if (name === 'data-page-read-marker-read') markerWrites.push(value)
+                setAttribute(name, value)
+            }
+        }
         const priorSegments = mixedViewport ? Array.from({ length: 7 }, (_, index) => ({
             i: `prior-runtime-${index}`, sid: `prior-stable-${index}`, sentenceID: `prior-sentence-${index}`,
         })) : []
@@ -2807,6 +2816,7 @@ for (const route of [
             const unreadState = await samplePage()
             assert.deepEqual(Array.from(unreadState.payload.segments, item => item.stableSegmentID), [segment.sid])
         }
+        markerWrites.length = 0
         if ((route.startsWith('chapter') && route !== 'chapter-url-only') || route.startsWith('reloaded-frame')) {
             f.doc.body.dataset = { mnbNativeSidecarContentFingerprint: 'chapter-one' }
             reader.pageTrackingStates[0].payload.nativeSidecarContentFingerprint = 'chapter-one'
@@ -2823,6 +2833,11 @@ for (const route of [
         runtime.state.refresh()
         publish(3)
         assert.equal((await samplePage()).canUnmark, false)
+        if (hydrating) {
+            assert.deepEqual(markerWrites, ['true'])
+            assert.equal(f.packets.at(-1).isBusy, true)
+            assert.deepEqual(f.moves, [])
+        }
         if (route.startsWith('early-')) {
             const packet = f.packets.at(-1)
             assert.equal(packet.isRead, true)
@@ -2850,6 +2865,8 @@ for (const route of [
         assert.equal(await mark, true)
         if (hydrating) {
             assert.equal(f.packets.at(-1).canUnmark, true)
+            assert.deepEqual(markerWrites, ['true'], 'the receipt must not reset the published green bar')
+            assert.deepEqual(f.moves, [])
             const advance = [...f.timers.values()].find(timer => timer.delay === 430)
             assert.ok(advance)
             advance.callback()
@@ -2864,7 +2881,9 @@ for (const route of [
             assert.equal(offer.totalPages, metrics.pages)
             assert.equal(offer.currentPageIsRead, true)
             assert.equal(slideMessages.filter(m => m.action === 'pageUndoOffered').length, 1)
-            return
+            assert.deepEqual(markerWrites, ['true'], 'starting the turn leaves the green bar on the outgoing page')
+            f.doc.__manabiVisibleStatusHydrationActiveCount = 0
+            advance.callback()
         }
         if (route === 'early-neighbor') {
             assert.equal(f.packets.at(-1).canUnmark, false)
@@ -2924,7 +2943,7 @@ for (const route of [
             assert.equal(f.requests.length, 1)
             return
         }
-        if (['page', 'mixed-viewport', 'neighbor-revoked', 'failure'].includes(route) || route.startsWith('sync')) {
+        if (mixedViewport || ['page', 'neighbor-revoked', 'failure'].includes(route) || route.startsWith('sync')) {
             metrics.page = 3
             reader.testInvalidate()
             runtime.updateLocation(true)
@@ -2934,6 +2953,7 @@ for (const route of [
             } else {
                 f.seedPage('neighbor')
             }
+            if (hydrating) assert.deepEqual(markerWrites, ['true', 'false'])
             assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, false)
             if (route === 'neighbor-revoked') {
                 const signature = reader.getNativeSlideTrackingSignature()
@@ -2944,7 +2964,7 @@ for (const route of [
                 assert.equal(slideMessages.at(-1)?.pageUndoSequence, 0)
                 return
             }
-            if (route !== 'page' && route !== 'mixed-viewport') {
+            if (route !== 'page' && !mixedViewport) {
                 const expiry = [...f.timers.values()].find(timer => timer.delay === 12345)
                 const rejectSample = () => runtime.state.apply('native', {
                     ok: false, nativeRefresh: true, publicationReconciling: route !== 'failure',
@@ -3020,19 +3040,48 @@ for (const route of [
             f.doc.body.dataset.mnbNativeSidecarContentFingerprint = 'chapter-one'
         }
         const state = await samplePage(route === 'mixed-viewport' ? priorSegments : pageSegments)
-        const eligible = ['page', 'sync', 'endcap', 'chapter', 'chapter-url-only', 'chapter-late-sidecar', 'chapter-no-catalog', 'reloaded-frame', 'mixed-viewport'].includes(route)
+        const eligible = mixedViewport || ['page', 'sync', 'endcap', 'chapter', 'chapter-url-only', 'chapter-late-sidecar', 'chapter-no-catalog', 'reloaded-frame'].includes(route)
         assert.equal(state.canUnmark, eligible)
         assert.equal(slideMessages.at(-1)?.currentPageCanUnmark, eligible)
         assert.equal(f.packets.at(-1).canUnmark, eligible)
         if (!eligible) return
+        if (hydrating) {
+            assert.deepEqual(markerWrites, ['true', 'false', 'true'])
+            const state = runtime.state
+            assert.equal(state.apply('native', {
+                ok: false, nativeRefresh: true, publicationReconciling: true,
+                accountPresentation: state.accountPresentation,
+                location: { ...state.location, locationRevision: state.locationRevision },
+            }), false)
+            assert.equal(f.packets.at(-1).available, false)
+            assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'reconciliation must retain the returned page’s bar')
+            assert.equal(await reader.unmarkVisiblePageAsRead(), false)
+            assert.equal(f.requests.length, 1, 'a retained read marker must not authorize Undo')
+            state.refresh()
+            publish(6)
+            reader.testRender('producer-ready')
+            assert.deepEqual(markerWrites, ['true', 'false', 'true'], 'producer readiness must wait for the fresh sample')
+            assert.equal((await samplePage()).canUnmark, true)
+            assert.deepEqual(markerWrites, ['true', 'false', 'true'])
+        }
         const undo = reader.unmarkVisiblePageAsRead()
         assert.equal(f.requests.length, 2)
         const payload = f.requests.at(-1).context.payload
         assert.equal(payload.desiredState, 'unmarked')
         assert.equal(payload.expectedManualSupportRevision, 'support')
         assert.deepEqual(Array.from(payload.segments, item => item.stableSegmentID), [segment.sid])
-        acknowledge({ stateSnapshotSequence: 6 })
+        const undoRevision = hydrating ? 7 : 6
+        acknowledge({ stateSnapshotSequence: undoRevision })
         assert.equal(await undo, true)
+        if (hydrating) {
+            assert.deepEqual(markerWrites, ['true', 'false', 'true'])
+            publish(undoRevision, { marked: false })
+            const afterUndo = await samplePage()
+            assert.equal(afterUndo.isRead, false)
+            assert.equal(afterUndo.canUnmark, false)
+            assert.deepEqual(markerWrites, ['true', 'false', 'true', 'false'])
+            assert.deepEqual(f.moves, ['right'], 'later publications and Undo cannot replay the automatic turn')
+        }
     })
 }
 
