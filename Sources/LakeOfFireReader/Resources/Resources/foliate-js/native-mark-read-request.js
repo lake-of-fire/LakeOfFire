@@ -48,6 +48,27 @@ export const refreshCommittedVisibleMarkReadState = ({ outcome, state, isOwnerCu
     return current()
 };
 
+// Page feedback belongs to the submitted page tap. A later chapter
+// command can own the diagnostics while this receipt is still in flight.
+export class PageActionReceipt {
+    #minimumSnapshotSequence = null
+    constructor(id, generation, owner) {
+        this.id = id
+        this.generation = generation
+        this.owner = owner
+    }
+    accept(generation, outcome) {
+        if (this.generation !== generation || outcome?.success !== true
+            || outcome.stale || outcome.presentationAllowed === false) return false
+        this.#minimumSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence
+        return true
+    }
+    settledID(state, successfulPublicationSequence) {
+        return pageCommandHasFullPublication({ state, successfulPublicationSequence,
+            minimumSnapshotSequence: this.#minimumSnapshotSequence }) ? this.id : null
+    }
+}
+
 // Settling the tap needs a full publication, even when another write has
 // already superseded it. Advancing additionally requires the submitted IDs.
 export const pageCommandHasFullPublication = ({ state, minimumSnapshotSequence, successfulPublicationSequence }) => {

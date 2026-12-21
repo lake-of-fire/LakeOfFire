@@ -5,7 +5,7 @@ import {
     createNativeMarkReadRequestCoordinator,
     refreshCommittedVisibleMarkReadState,
     committedVisibleMarkReadStateIsPresented,
-    pageCommandHasFullPublication,
+    pageCommandHasFullPublication, PageActionReceipt,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 
 const sectionURL = 'https://reader.invalid/chapter.xhtml'
@@ -88,6 +88,17 @@ for (const nativeRefresh of [false, true]) {
         assert.equal(f.commands.length, 1)
     })
 }
+
+test('a chapter Mark overtaking page Undo settles the original tap without borrowing the chapter receipt', async t => {
+    const f = fixture(t)
+    const tap = new PageActionReceipt('undo', 7, {})
+    assert.equal(f.publish(3), true)
+    assert.equal(tap.accept(8, { success: true, nativeResult: { stateSnapshotSequence: 3 } }), false)
+    assert.equal(tap.settledID(f.state, 3), null)
+    assert.equal(tap.accept(7, await f.acknowledge(2)), true)
+    assert.equal(tap.settledID(f.state, 3), 'undo')
+    assert.equal(tap.settledID(f.state, 1), null)
+})
 
 test('a newer full Unmark snapshot still prevents advance from the older successful Mark', async t => {
     const f = fixture(t)

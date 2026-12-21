@@ -24,7 +24,7 @@ import {
     refreshNativeMarkReadBookStateForRecovery,
     refreshCommittedVisibleMarkReadState,
     committedVisibleMarkReadStateIsPresented,
-    pageCommandHasFullPublication,
+    PageActionReceipt,
     captureVisibleMarkReadNavigation,
 } from './native-mark-read-request.js'
 import {
@@ -6502,6 +6502,7 @@ class Reader {
         this.#markReadProducerReadiness = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
+        this.#pageActionFeedback = null;
         this.#renderPageTrackingButtons('reader-closed');
         this.#lifecycleGeneration += 1;
         this.#relocateSequence += 1;
@@ -7194,6 +7195,7 @@ class Reader {
         applyStoredChromeInsets('reader.constructor');
         this.#listen(window, 'pagehide', () => {
             this.#pageLifetime = {};
+            this.#pageActionFeedback = null;
             this.#retireMarkReadAdvance();
         });
         const historyRecoveryLocations = new WeakMap()
@@ -8441,6 +8443,16 @@ class Reader {
             }),
         });
         const completed = { success: outcome.success === true, mayAdvance: false };
+        const receipt = this.#pageActionFeedback;
+        if (receipt?.accept(diagnosticGeneration, outcome)
+            && diagnosticGeneration !== this.#markReadDiagnosticGeneration
+            && this.#isMarkReadOwnerCurrent(receipt.owner)) {
+            // A chapter command took the diagnostics. Still obtain the
+            // authoritative full projection, without reviving auto-advance.
+            refreshCommittedVisibleMarkReadState({ outcome, state: bookReadingRuntime?.state,
+                isOwnerCurrent: () => receipt === this.#pageActionFeedback
+                    && this.#isMarkReadOwnerCurrent(receipt.owner) });
+        }
         // A committed write can itself retire its producer. Preserve the native
         // outcome while preventing an old delivery from replacing a newer tap
         // or another reader's diagnostics; the coordinator still fences display.
@@ -8474,9 +8486,6 @@ class Reader {
         try {
             const current = this.#isMarkReadOwnerCurrent(owner);
             if (!current && !(captureRecentUndoOffer && this.#ownsSubmittedMarkReceipt(owner))) return completed;
-            if (this.#pageActionFeedback?.generation === diagnosticGeneration) {
-                this.#pageActionFeedback.minimumSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence;
-            }
             if (isUnmarkCommand) {
                 this.#retireRecentPageMarkUndoOffer('unmark-committed', false);
             } else if (captureRecentUndoOffer
@@ -8746,8 +8755,6 @@ class Reader {
     async #performPageReadAction(action, source, originAccountPresentation, feedbackID) {
         this.#retireMarkReadAdvance();
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
-        this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
-            ? { id: feedbackID, generation: diagnosticGeneration, minimumSnapshotSequence: null } : null;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
         if (this.#closed || globalThis.reader !== this) return false;
         if (this.bookEndcap?.visible || (this.bookReadingRuntime && !this.bookReadingRuntime.state.ready)) {
@@ -8775,6 +8782,9 @@ class Reader {
         });
         owner.diagnosticGeneration = diagnosticGeneration;
         owner.bookEvent = bookEvent;
+        this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
+            ? new PageActionReceipt(feedbackID, diagnosticGeneration, { ...owner, requireVisibleGeneration: false })
+            : null;
         const isMark = action === 'mark';
         const actionLabel = isMark ? 'mark-read' : 'unmark-read';
         const ownsPreparation = () => this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
@@ -9058,17 +9068,16 @@ class Reader {
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
             : (mayShowPage || holdSamePageAppearance) && this.#isPageTrackingBusy('visible-screen');
+        if (this.#pageActionFeedback && doc && this.#pageActionFeedback.owner.document !== doc) {
+            this.#pageActionFeedback = null;
+        }
         const feedback = this.#pageActionFeedback;
         const publication = this.#successfulBookReadPublication;
-        const settledPageActionID = feedback?.generation === this.#markReadDiagnosticGeneration
+        const settledPageActionID = feedback && this.#isMarkReadOwnerCurrent(feedback.owner)
             && nativeMarkReadAvailable && !nativeMarkReadBusy && !completionAction && !holdSamePageAppearance
             && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
             && this.#isMarkReadOwnerCurrent(publication?.owner)
-            && pageCommandHasFullPublication({
-                state: this.bookReadingRuntime?.state,
-                minimumSnapshotSequence: feedback.minimumSnapshotSequence,
-                successfulPublicationSequence: publication.revision,
-            }) ? feedback.id : null;
+            ? feedback.settledID(this.bookReadingRuntime?.state, publication.revision) : null;
         const renderSignature = JSON.stringify({
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
