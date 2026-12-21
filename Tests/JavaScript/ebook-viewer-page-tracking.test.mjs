@@ -1926,6 +1926,26 @@ for (const timing of ['before animation', 'after animation']) {
 }
 
 
+for (const commit of [2, 4]) {
+    test(`withdrawal before delayed Mark reply only cancels turns it supersedes (commit ${commit})`, async t => {
+        const f = pendingNativeMark(t, 'origin-tap')
+        f.installPage('current-page', true)
+        const state = f.book.runtime.state
+        for (const revision of [2, 3, 4]) {
+            const segments = revision === 3 ? [] : ['current-page-segment']
+            assert.equal(state.apply('native', {
+                ...f.book.response(revision, undefined, segments, []), nativeRefresh: true,
+                location: { ...state.location, locationRevision: state.locationRevision },
+            }), true)
+            await new Promise(resolve => setImmediate(resolve))
+        }
+        assert.equal(f.deliver({ stateSnapshotSequence: commit }), true)
+        assert.equal((await f.join()).value, true)
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(f.moves, commit === 2 ? [] : ['right'])
+    })
+}
+
 test('full native withdrawal already present when the Mark reply arrives consumes advance immediately', async t => {
     const f = pendingNativeMark(t)
     assert.equal(f.book.runtime.state.refresh(), true)
