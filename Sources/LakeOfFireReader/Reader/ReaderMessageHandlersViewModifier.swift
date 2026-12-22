@@ -1259,7 +1259,6 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             }
                             let defaults = UserDefaults.standard
                             let readerFontSize = defaults.object(forKey: "readerFontSize") as? Double ?? 16
-#if DEBUG
                             let rawWritingDirection = defaults.string(
                                 forKey: "bookWritingDirectionSetting"
                             ) ?? "original"
@@ -1267,9 +1266,6 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                 .contains(rawWritingDirection)
                                 ? rawWritingDirection
                                 : "original"
-#else
-                            let writingDirection = "original"
-#endif
                             let readerPresentationState: [String: any Sendable] = [
                                 "colorScheme": self.colorScheme == .dark ? "dark" : "light",
                                 "lightModeTheme": defaults.string(forKey: "lightModeTheme") ?? "white",
