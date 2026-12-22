@@ -2732,3 +2732,166 @@ test('same-page suppression preserves a newer stage installed on the same doc du
         'must not clear suppressTransition when a newer stage owns the same document'
     )
 })
+
+test('endSilentSnapshotPeek defers read-marker and local-paint transition restore until both outer and iframe 2-rAF fences complete', async () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const makeClassList = (initial = []) => {
+        const set = new Set(initial)
+        return {
+            contains: cls => set.has(cls),
+            add: cls => set.add(cls),
+            remove: cls => set.delete(cls),
+        }
+    }
+    const docAttrs = new Map([['data-mnb-subscription-is-active', 'true']])
+    doc.getElementById = id => (id === 'manabi-ebook-initial-paint-css' ? { id } : null)
+    doc.manabi_trackingMutationVersion = 0
+    doc.manabi_visibleTrackingPaintVersion = 0
+    doc.body.dataset = {
+        mnbTrackingEnabled: 'true',
+        mnbTrackingHighlightsEnabled: 'true',
+        mnbLearningStatusVisibility: 'automatic',
+        mnbJlptLevelsEnabled: 'false',
+        mnbShowKnown: 'false',
+        mnbShowFamiliar: 'false',
+    }
+    doc.body.getAttribute = name => (docAttrs.has(name) ? docAttrs.get(name) : null)
+    doc.body.setAttribute = (name, val) => docAttrs.set(name, String(val))
+    doc.body.removeAttribute = name => docAttrs.delete(name)
+
+    const outerAttrs = new Map([
+        ['data-page-read-marker-read', 'true'],
+        ['data-page-read-marker-transition', 'animated'],
+    ])
+    context.document.documentElement.classList = makeClassList([])
+    context.document.body.getAttribute = name => (outerAttrs.has(name) ? outerAttrs.get(name) : null)
+    context.document.body.setAttribute = (name, val) => outerAttrs.set(name, String(val))
+    context.document.body.removeAttribute = name => outerAttrs.delete(name)
+
+    const outerFrames = []
+    const iframeFrames = []
+    context.requestAnimationFrame = cb => { outerFrames.push(cb); return outerFrames.length }
+    context.setTimeout = () => 1
+    context.clearTimeout = () => {}
+
+    let localPaintColorsRestored = false
+    let localPaintTransitionsRestored = false
+    doc.defaultView = {
+        Set,
+        requestAnimationFrame: cb => { iframeFrames.push(cb); return iframeFrames.length },
+        manabi_applySnapshotNavigationPaint: () => (opts) => {
+            localPaintColorsRestored = true
+            if (opts?.deferTransitionRestore === true) {
+                return () => { localPaintTransitionsRestored = true }
+            }
+            localPaintTransitionsRestored = true
+            return null
+        },
+        manabi_refreshEbookTrackingPaintNavigationState: () => ({ previousTransitionSuppressed: false }),
+    }
+    const segNode = { id: 'seg-1' }
+    doc.createRange = () => ({
+        setStartBefore() {},
+        setEndAfter() {},
+        getBoundingClientRect: () => ({ left: 1000, right: 1100, top: 0, bottom: 10, width: 100, height: 10 }),
+    })
+    context.orderedSegmentNodesForDocument = () => ({ nodes: [segNode] })
+    context.viewportBoundsForReaderDocument = () => ({ visibleBounds: { left: 0, right: 390, top: 0, bottom: 800 } })
+    context.collectVisibleSegmentNodesFromRange = () => ({
+        visibleSegments: [{ node: segNode, segmentIdentifier: 'seg-p2', sentenceIdentifier: 'sent-2' }],
+        segmentCandidateSource: 'ordered-document-window',
+        seedWindowStart: 0,
+        seedWindowEnd: 0,
+        missingIdentifierCount: 0,
+        seedWindowUnknownProbeCount: 0,
+    })
+    context.prepareVisibleSegmentsResult = result => result
+    reader.navHUD = { hideNavigationDueToScroll: false, navBar: null }
+    reader.articleReadingProgress = {
+        readSegmentIdentifiers: ['seg-p1'],
+        sentenceIdentifiersRead: [],
+    }
+    reader.view.renderer.beginSnapshotPeek = page => {
+        reader.view.renderer.snapshotPeekActive = true
+        return { ok: true, page, totalPages: 10 }
+    }
+    reader.view.renderer.endSnapshotPeek = () => ({ ok: true, restored: true })
+    reader.view.renderer.finishSnapshotPeekSuppression = () => {
+        reader.view.renderer.snapshotPeekActive = false
+    }
+
+    const peekPromise = reader.beginSilentSnapshotPeek({ page: 2, simulatedNavHidden: true })
+    while (outerFrames.length || iframeFrames.length) {
+        outerFrames.shift()?.()
+        iframeFrames.shift()?.()
+    }
+    const peek = await peekPromise
+    assert.equal(peek.ok, true)
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'false')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+
+    // Start endSilentSnapshotPeek: colors & read-marker value restore immediately,
+    // while transition suppression stays active across BOTH outer and iframe 2-rAF fences.
+    let endResolved = false
+    const endPromise = reader.endSilentSnapshotPeek().then(() => { endResolved = true })
+    assert.equal(outerAttrs.get('data-page-read-marker-read'), 'true')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), true)
+    assert.equal(localPaintColorsRestored, true)
+    assert.equal(localPaintTransitionsRestored, false, 'segment transitions must stay suppressed until 2-rAF fence finishes')
+
+    // Flushing only the outer window's 2 rAFs must NOT release transition suppression
+    // while the chapter iframe still has pending frames.
+    const flushOne = async (queue) => {
+        for (let tick = 0; tick < 10 && queue.length === 0; tick += 1) {
+            await Promise.resolve()
+        }
+        assert.ok(queue.length > 0, 'expected a scheduled animation frame')
+        queue.shift()()
+        await Promise.resolve()
+    }
+    await flushOne(outerFrames)
+    await flushOne(outerFrames)
+    assert.equal(endResolved, false, 'endSilentSnapshotPeek must wait for chapter iframe rAFs too')
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'instant')
+    assert.equal(localPaintTransitionsRestored, false)
+
+    // Flushing the chapter iframe's 2 rAFs completes the paint fence and restores transitions.
+    await flushOne(iframeFrames)
+    await flushOne(iframeFrames)
+    await endPromise
+    assert.equal(endResolved, true)
+    assert.equal(outerAttrs.get('data-page-read-marker-transition'), 'animated')
+    assert.equal(context.document.documentElement.classList.contains('mnb-snapshot-peek-no-transition'), false)
+    assert.equal(localPaintTransitionsRestored, true)
+})
+
+test('canRunSilentSnapshotHarvest blocks while deferred page-tracking refresh or active tracking nav transition stage is pending', () => {
+    const { reader, doc } = loadReaderForHarvest()
+    let hasPendingTransitionStage = false
+    doc.defaultView = {
+        manabi_hasPendingEbookTrackingNavigationTransition: () => hasPendingTransitionStage,
+    }
+    assert.equal(reader.canRunSilentSnapshotHarvest().ok, true)
+
+    reader.nativeMarkReadStateRefreshHandle = 42
+    let blocked = reader.canRunSilentSnapshotHarvest()
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.reason, 'pendingPageTrackingRefresh')
+    reader.nativeMarkReadStateRefreshHandle = null
+
+    reader.pageTrackingDeferredHandle = 7
+    blocked = reader.canRunSilentSnapshotHarvest()
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.reason, 'pendingPageTrackingRefresh')
+    reader.pageTrackingDeferredHandle = null
+
+    hasPendingTransitionStage = true
+    blocked = reader.canRunSilentSnapshotHarvest()
+    assert.equal(blocked.ok, false)
+    assert.equal(blocked.reason, 'pendingNavTransition')
+    hasPendingTransitionStage = false
+
+    assert.equal(reader.canRunSilentSnapshotHarvest().ok, true)
+})

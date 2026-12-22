@@ -6184,6 +6184,8 @@ class Reader {
     #navHiddenHarvestRescheduleTimer = null;
     #snapshotPeekSavedState = null;
     #snapshotPeekSavedTransitionSuppressed = null;
+    #snapshotPeekSavedReadMarkerTransition = undefined;
+    #snapshotPeekPendingPagePaintTransitionRestore = null;
     #snapshotPeekEndTailPending = false;
     #lastPostedNativeSlideStateKey = null;
     #lastPostedNativeSlideTrackingState = null;
@@ -6467,8 +6469,21 @@ class Reader {
         this.#navHiddenHarvestRescheduleTimer = null;
         const savedPeekState = this.#snapshotPeekSavedState;
         savedPeekState?.restorePagePaint?.();
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        try { pendingPagePaintRestore?.(); } catch (_error) {}
         this.#snapshotPeekSavedState = null;
         this.#snapshotPeekSavedTransitionSuppressed = null;
+        if (this.#snapshotPeekSavedReadMarkerTransition !== undefined && document.body) {
+            try {
+                if (this.#snapshotPeekSavedReadMarkerTransition === null) {
+                    document.body.removeAttribute?.('data-page-read-marker-transition');
+                } else {
+                    document.body.setAttribute?.('data-page-read-marker-transition', this.#snapshotPeekSavedReadMarkerTransition);
+                }
+            } catch (_error) {}
+        }
+        this.#snapshotPeekSavedReadMarkerTransition = undefined;
         this.#snapshotPeekEndTailPending = false;
         this.#deferredTrackingStatusRefreshReason = null;
         this.#deferredPageTrackingSync = false;
@@ -10775,7 +10790,11 @@ class Reader {
         ) {
             return { ok: false, reason: 'lookupPresented' };
         }
-        if (this.#pendingSlideHighlights || doc.body.__manabiPendingEbookNavigationTransition != null) {
+        if (
+            this.#pendingSlideHighlights
+            || doc.body.__manabiPendingEbookNavigationTransition != null
+            || doc.defaultView?.manabi_hasPendingEbookTrackingNavigationTransition?.() === true
+        ) {
             return { ok: false, reason: 'pendingNavTransition' };
         }
         if (
@@ -10792,6 +10811,15 @@ class Reader {
         } catch (_error) {}
         if (this.#deferredTrackingStatusRefreshReason != null) {
             return { ok: false, reason: 'pendingTrackingRefresh' };
+        }
+        if (
+            this.nativeMarkReadStateRefreshHandle != null
+            || this.pageTrackingDeferredHandle != null
+            || this.pageTrackingDeferredFrameHandle != null
+            || this.pageTrackingRetryHandle != null
+            || this.#pendingCommittedUnmarkProjection != null
+        ) {
+            return { ok: false, reason: 'pendingPageTrackingRefresh' };
         }
         const activeHydrationCount = typeof doc.__manabiVisibleStatusHydrationActiveCount === 'number'
             ? doc.__manabiVisibleStatusHydrationActiveCount
@@ -10875,6 +10903,24 @@ class Reader {
     }
     #restorePendingPeekTransitionSuppression(source, targetDoc = null) {
         const renderer = this.view?.renderer ?? null;
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        if (typeof pendingPagePaintRestore === 'function') {
+            try { pendingPagePaintRestore(); } catch (_error) {}
+        }
+        if (this.#snapshotPeekSavedReadMarkerTransition !== undefined) {
+            const savedTransition = this.#snapshotPeekSavedReadMarkerTransition;
+            this.#snapshotPeekSavedReadMarkerTransition = undefined;
+            if (document.body) {
+                try {
+                    if (savedTransition === null) {
+                        document.body.removeAttribute?.('data-page-read-marker-transition');
+                    } else {
+                        document.body.setAttribute?.('data-page-read-marker-transition', savedTransition);
+                    }
+                } catch (_error) {}
+            }
+        }
         const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
         this.#snapshotPeekSavedTransitionSuppressed = null;
         if (!this.#closed && typeof transitionToRestore === 'boolean') {
@@ -11070,7 +11116,9 @@ class Reader {
                 didModifyNavBar: false,
                 didModifyPageReadMarker: false,
                 savedPageReadMarkerRead: document.body?.getAttribute?.('data-page-read-marker-read') ?? null,
-                savedPageReadMarkerTransition: document.body?.getAttribute?.('data-page-read-marker-transition') ?? null,
+                savedPageReadMarkerTransition: this.#snapshotPeekSavedReadMarkerTransition !== undefined
+                    ? this.#snapshotPeekSavedReadMarkerTransition
+                    : (document.body?.getAttribute?.('data-page-read-marker-transition') ?? null),
                 liveNavHidden: initialLiveNavHidden,
                 previousBodyNavHidden: body.__manabiNavigationHiddenDueToScroll,
                 previousBodyPrevNavHidden: body.__manabiPreviousNavigationHiddenDueToScroll,
@@ -11086,6 +11134,11 @@ class Reader {
             };
         }
         let docStyleMutated = false;
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        if (typeof pendingPagePaintRestore === 'function') {
+            try { pendingPagePaintRestore(); } catch (_error) {}
+        }
         const previous = this.#snapshotPeekSavedState;
         if (previous?.restorePagePaint) {
             previous.restorePagePaint();
@@ -11228,6 +11281,7 @@ class Reader {
                     if (peekPageIsRead) {
                         this.#syncPageReadMarkerGeometry(doc);
                     }
+                    document.documentElement?.classList?.add?.('mnb-snapshot-peek-no-transition');
                     document.body.setAttribute('data-page-read-marker-transition', 'instant');
                     document.body.setAttribute('data-page-read-marker-read', peekPageIsRead ? 'true' : 'false');
                     if (this.#snapshotPeekSavedState) {
@@ -11345,8 +11399,20 @@ class Reader {
         if (!saved || saved.doc !== doc) return null;
         return saved.savedVisibleTrackingSegments ?? null;
     }
-    #restoreSnapshotPeekDomState(saved, { refreshNavPaint = true } = {}) {
-        saved?.restorePagePaint?.();
+    #restoreSnapshotPeekDomState(saved, { refreshNavPaint = true, deferTransitionRestore = false } = {}) {
+        if (typeof saved?.restorePagePaint === 'function') {
+            if (deferTransitionRestore) {
+                const finish = saved.restorePagePaint({ deferTransitionRestore: true });
+                if (typeof finish === 'function') {
+                    const prev = this.#snapshotPeekPendingPagePaintTransitionRestore;
+                    this.#snapshotPeekPendingPagePaintTransitionRestore = prev
+                        ? () => { try { prev(); } finally { finish(); } }
+                        : finish;
+                }
+            } else {
+                saved.restorePagePaint();
+            }
+        }
         const didModifyNavPaint = saved?.didModifyNavPaint === true;
         const didModifyNavBar = saved?.didModifyNavBar === true;
         if (saved?.body) {
@@ -11419,6 +11485,7 @@ class Reader {
                 if (saved.savedPageReadMarkerRead === 'true') {
                     this.#syncPageReadMarkerGeometry(saved.doc);
                 }
+                document.documentElement?.classList?.add?.('mnb-snapshot-peek-no-transition');
                 document.body.setAttribute?.('data-page-read-marker-transition', 'instant');
                 if (saved.savedPageReadMarkerRead === null) {
                     document.body.removeAttribute?.('data-page-read-marker-read');
@@ -11426,7 +11493,11 @@ class Reader {
                     document.body.setAttribute?.('data-page-read-marker-read', saved.savedPageReadMarkerRead);
                 }
                 void document.body.offsetHeight;
-                if (saved.savedPageReadMarkerTransition === null) {
+                if (deferTransitionRestore) {
+                    if (this.#snapshotPeekSavedReadMarkerTransition === undefined) {
+                        this.#snapshotPeekSavedReadMarkerTransition = saved.savedPageReadMarkerTransition;
+                    }
+                } else if (saved.savedPageReadMarkerTransition === null) {
                     document.body.removeAttribute?.('data-page-read-marker-transition');
                 } else {
                     document.body.setAttribute?.('data-page-read-marker-transition', saved.savedPageReadMarkerTransition);
@@ -11456,19 +11527,40 @@ class Reader {
         renderer?.clearLiveSlideJumpTarget?.();
         const saved = this.#snapshotPeekSavedState;
         this.#snapshotPeekSavedState = null;
-        this.#restoreSnapshotPeekDomState(saved, { refreshNavPaint: true });
+        this.#restoreSnapshotPeekDomState(saved, {
+            refreshNavPaint: true,
+            deferTransitionRestore: !skipScrollRestore,
+        });
         renderer?.endSnapshotPeek?.({ keepSuppressedUntilCleared: !skipScrollRestore, skipScrollRestore });
         if (skipScrollRestore) {
             this.#restorePendingPeekTransitionSuppression('snapshot-peek-restore-flag', saved?.doc ?? null);
             this.#flushDeferredSnapshotPeekWork();
             return { ok: true };
         }
-        // Keep tracking transitions suppressed across the 2-rAF paint fence while the opaque
-        // native curtain is still raised; restoring transition synchronously before paint lets
-        // WebKit coalesce style writes and animate a highlight fade-out after the curtain drops.
+        // Keep tracking and read-marker transitions suppressed across the 2-rAF paint fence
+        // on both the outer document and chapter iframe while the opaque native curtain is raised.
         this.#snapshotPeekEndTailPending = true;
+        const docWin = saved?.doc?.defaultView ?? null;
+        const waitForDocFrames = async (count) => {
+            if (!docWin || docWin === window || typeof docWin.requestAnimationFrame !== 'function') return;
+            for (let i = 0; i < count; i += 1) {
+                await new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        resolve();
+                    };
+                    const timer = setTimeout(done, 50);
+                    docWin.requestAnimationFrame(() => {
+                        clearTimeout(timer);
+                        done();
+                    });
+                });
+            }
+        };
         try {
-            await this.#waitForAnimationFrames(2);
+            await Promise.all([this.#waitForAnimationFrames(2), waitForDocFrames(2)]);
         } finally {
             if (this.#snapshotPeekGeneration === generation || this.#closed) {
                 this.#snapshotPeekEndTailPending = false;

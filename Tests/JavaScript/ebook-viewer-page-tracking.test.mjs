@@ -2459,7 +2459,18 @@ test('beginSilentSnapshotPeek returns positionChanged (not aborted) when atTarge
     assert.equal(drifted.reason, 'positionChanged')
     assert.equal(f.reader.view.renderer.snapshotPeekActive, true)
 
-    await f.reader.endSilentSnapshotPeek()
+    const endPromise = f.reader.endSilentSnapshotPeek()
+    for (let i = 0; i < 2; i += 1) {
+        for (let tick = 0; tick < 10 && typeof pendingDocRaf !== 'function'; tick += 1) {
+            await Promise.resolve()
+        }
+        assert.equal(typeof pendingDocRaf, 'function', 'endSilentSnapshotPeek should await docWin rAF')
+        const cb = pendingDocRaf
+        pendingDocRaf = null
+        cb()
+        await Promise.resolve()
+    }
+    await endPromise
     assert.equal(f.reader.view.renderer.snapshotPeekActive, false)
 
     // 2. When snapshotPeekActive itself becomes false during the rAF wait, reason remains aborted.
