@@ -229,6 +229,44 @@ class LayeredPageTurnTests(unittest.TestCase):
                 self.assertFalse(page.evaluate('reader.view.hasAttribute("data-slide-pages")'))
                 self.assertEqual(page.evaluate('getComputedStyle(document.getElementById("reader-stage")).overflow'), 'hidden')
 
+    def test_harvest_waits_for_the_actual_read_bar_and_word_fades(self):
+        page = self.open_multipage_reader()
+        page.evaluate('setEbookViewerPageTurnStyle("slide")')
+        wait_for_reader(page, 'reader.canRunSilentSnapshotHarvest().ok')
+        samples = page.evaluate("""async () => {
+            const body = document.body;
+            const marker = document.getElementById('page-read-marker-top');
+            body.dataset.pageReadMarkerAxis = 'block';
+            body.dataset.pageReadMarkerTransition = 'instant';
+            body.dataset.pageReadMarkerRead = 'false';
+            void marker.offsetWidth;
+            body.dataset.pageReadMarkerTransition = 'animated';
+            body.dataset.pageReadMarkerRead = 'true';
+            const bar = marker.getAnimations();
+            const duringBar = reader.canRunSilentSnapshotHarvest().reason;
+            await Promise.all(bar.map(a => a.finished));
+            const afterBar = reader.canRunSilentSnapshotHarvest().ok;
+
+            const doc = originalDocument;
+            doc.defaultView.CSS.registerProperty({
+                name: '--mnb-seg-nav-color', syntax: '<color>', inherits: false, initialValue: 'transparent'
+            });
+            const word = doc.querySelector('m-m');
+            word.style.transition = '--mnb-seg-nav-color 300ms linear';
+            word.style.setProperty('--mnb-seg-nav-color', 'transparent');
+            void word.offsetWidth;
+            word.style.setProperty('--mnb-seg-nav-color', 'green');
+            const words = word.getAnimations();
+            const duringWord = reader.canRunSilentSnapshotHarvest().reason;
+            await Promise.all(words.map(a => a.finished));
+            return [bar.length, duringBar, afterBar, words.length, duringWord,
+                reader.canRunSilentSnapshotHarvest().ok];
+        }""")
+        self.assertGreater(samples[0], 0)
+        self.assertGreater(samples[3], 0)
+        self.assertEqual(samples[1:3], ['paintInFlight', True])
+        self.assertEqual(samples[4:], ['paintInFlight', True])
+
     def test_slide_paper_tracks_production_theme_during_drag_and_cleanup(self):
         page = self.open_reader()
         # Use the same palette stylesheet native injects into the viewer, not
@@ -1158,6 +1196,118 @@ class LayeredPageTurnTests(unittest.TestCase):
                     session.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
                     wait_for_reader(page, 'paginator.displayedIndex === 1 && !paginator.pageTurnPreviewActive')
                     self.assertEqual(page.evaluate('commits'), [1])
+                finally:
+                    session.detach()
+
+    def test_trusted_touch_recovers_when_a_previous_release_is_lost_during_native_commit(self):
+        if os.environ.get('PAGE_TURN_BROWSER', 'chromium') != 'chromium':
+            self.skipTest('Trusted touch injection uses the Chromium input protocol')
+        for direction in [-1, 1]:
+            with self.subTest(direction=direction):
+                page = self.open_long_reader()
+                before = page.evaluate("""async () => {
+                    window.paginator = view.renderer;
+                    await paginator.goTo({index:0, anchor:() => .5});
+                    paginator.setPageTurnStyle('slide');
+                    window.touchTargets = [];
+                    window.dropTouchRelease = false;
+                    Object.defineProperty(paginator, 'hasNativeSlideBridge', { value: true });
+                    paginator.reportNativeSlideTouchTarget = target => touchTargets.push(target);
+                    const chapter = paginator.getContents()[0].doc.defaultView;
+                    window.touchRelocations = [];
+                    paginator.addEventListener('relocate', event => touchRelocations.push(event.detail));
+                    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                        chapter.addEventListener(type, event => {
+                            if (dropTouchRelease) event.stopImmediatePropagation();
+                        }, true);
+                    }
+                    return paginator.pageMetrics();
+                }""")
+                session = page.context.new_cdp_session(page)
+                start = 195 - direction * 95
+
+                def touch(kind, x=None):
+                    points = [] if x is None else [{'x': x, 'y': 400}]
+                    session.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': points})
+
+                try:
+                    touch('touchStart', start)
+                    touch('touchMove', start + direction * 70)
+                    wait_for_reader(page, 'Math.abs(Number(paginator.dataset.turnProgress)) > .1')
+                    page.evaluate('window.finishCommit = paginator.beginNativeSlideCommit(); dropTouchRelease = true')
+                    touch('touchEnd')
+                    page.evaluate('dropTouchRelease = false')
+
+                    # Each subsequent contact must send its own target before
+                    # the old commit completes, including a held drag.
+                    for count in range(2, 5):
+                        touch('touchStart', start)
+                        touch('touchMove', start + direction * 120)
+                        wait_for_reader(page, f'touchTargets.length === {count}')
+                        touch('touchMove', start + direction * 245)
+                        self.assertEqual(page.evaluate('touchTargets.at(-1).allowLeft && touchTargets.at(-1).allowRight'), True)
+                        if count < 4:
+                            touch('touchEnd')
+                    page.evaluate('finishCommit()')
+                    wait_for_reader(page, 'Math.abs(Number(paginator.dataset.turnProgress)) > .6')
+                    touch('touchEnd')
+                    wait_for_reader(page, '!paginator.pageTurnPreviewActive')
+                    self.assertEqual(page.evaluate('async () => (await paginator.pageMetrics()).page'), before['page'] - direction)
+                    self.assertEqual(page.evaluate('touchRelocations.length'), 1)
+                    self.assertEqual(page.evaluate('new Set(touchTargets.map(target => target.startEpochMs)).size'), 4)
+                finally:
+                    session.detach()
+
+    def test_lost_release_does_not_bias_a_short_reverse_drag_after_native_commit(self):
+        if os.environ.get('PAGE_TURN_BROWSER', 'chromium') != 'chromium':
+            self.skipTest('Trusted touch injection uses the Chromium input protocol')
+        for direction in [-1, 1]:
+            with self.subTest(direction=direction):
+                page = self.open_long_reader()
+                before = page.evaluate("""async () => {
+                    window.paginator = view.renderer;
+                    await paginator.goTo({index:0, anchor:() => .5});
+                    window.messages = [];
+                    window.webkit = {messageHandlers: {ebookSlideController: {
+                        postMessage: message => messages.push(message)
+                    }}};
+                    paginator.setPageTurnStyle('slide');
+                    window.begins = () => messages.filter(m => m.action === 'begin');
+                    const chapter = paginator.getContents()[0].doc.defaultView;
+                    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                        chapter.addEventListener(type, event => {
+                            if (window.dropRelease) event.stopImmediatePropagation();
+                        }, true);
+                    }
+                    return (await paginator.pageMetrics()).page;
+                }""")
+                session = page.context.new_cdp_session(page)
+
+                def touch(kind, x=None):
+                    points = [] if x is None else [{'x': x, 'y': 400}]
+                    session.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': points})
+
+                try:
+                    touch('touchStart', 195)
+                    touch('touchMove', 195 - direction * 100)
+                    wait_for_reader(page, 'begins().length === 1')
+                    page.evaluate('window.finishCommit = paginator.beginNativeSlideCommit(); window.dropRelease = true')
+                    touch('touchEnd')
+                    page.evaluate('window.dropRelease = false')
+                    touch('touchStart', 195)
+                    touch('touchMove', 195 + direction * 50)
+                    wait_for_reader(page, 'messages.filter(m => m.action === "touchTarget").length === 2')
+                    self.assertFalse(page.evaluate('messages.some(m => m.action === "cancel")'))
+                    result = page.evaluate('paginator.completeNativeSlideTurn(begins()[0].seq, true)')
+                    self.assertTrue(result['moved'])
+                    page.evaluate('finishCommit()')
+                    wait_for_reader(page, 'begins().length === 2')
+                    second = page.evaluate('begins()[1]')
+                    self.assertEqual(second['page'], before + direction)
+                    self.assertEqual(second['direction'], -direction)
+                    self.assertAlmostEqual(second['progress'], 50 / 390, delta=.01)
+                    touch('touchEnd')
+                    page.evaluate('paginator.completeNativeSlideTurn(begins()[1].seq, false)')
                 finally:
                     session.detach()
 

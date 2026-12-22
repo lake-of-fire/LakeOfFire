@@ -2736,6 +2736,74 @@ test('a fresh primary touch can replace a stale unclaimed touch after a dropped 
     controller.destroy()
 })
 
+test('trusted contacts reclaim the native target after WebKit drops an owned touch release', async () => {
+    for (const direction of [-1, 1]) {
+        const { controller, renderer, doc, pointer, flush } = fixture()
+        const targets = []
+        renderer.hasNativeSlideBridge = true
+        renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+        doc.defaultView = { performance: { timeOrigin: 2_000 } }
+        const start = 400
+        const send = (type, x, timeStamp, pointerId = 1) => pointer(type, x, 200, {
+            pointerId, timeStamp, isTrusted: true, composedPath: () => [doc],
+        }, doc)
+
+        send('pointerdown', start, 10)
+        send('pointermove', start + 60 * direction, 40)
+        await flush()
+        assert.equal(controller.pointer?.claimed, true)
+
+        // The native transaction can outlive the DOM release. A distinct
+        // primary touch still needs eligibility, even when Safari reuses its ID.
+        const finishNativeCommit = controller.beginNativeSlideCommit()
+        for (const [time, id] of [[140, 1], [280, 2], [420, 2]]) {
+            send('pointerdown', start, time, id)
+            assert.deepEqual(targets.at(-1), {
+                startEpochMs: 2_000 + time, x: start, y: 200, allowLeft: true, allowRight: true,
+            })
+            const move = send('pointermove', start + 80 * direction, time + 40, id)
+            assert.equal(move.defaultPrevented, true)
+            assert.equal(controller.pointer?.claimed, false)
+            assert.equal(controller.pointer?.deferredCommit, true)
+            send('pointerup', start + 80 * direction, time + 100, id)
+        }
+        assert.equal(controller.queuedDeferredFlickDirection, -direction)
+        controller.clearDeferredSwipe()
+        finishNativeCommit()
+        controller.destroy()
+    }
+})
+
+test('a new trusted primary touch cannot cancel an older UIKit-owned settle', () => {
+    const { controller, renderer, doc, pointer } = fixture()
+    const targets = []
+    renderer.hasNativeSlideBridge = true
+    renderer.reportNativeSlideTouchTarget = target => targets.push(target)
+    doc.defaultView = { performance: { timeOrigin: 2_000 } }
+    const nativeTurn = { nativeManaged: true, update() {} }
+    renderer.preparePageTurnSync = () => nativeTurn
+    let cancelCount = 0
+    renderer.cancelPageTurn = () => { cancelCount++ }
+    const send = (type, x, timeStamp) => pointer(type, x, 200, {
+        timeStamp, isTrusted: true, composedPath: () => [doc],
+    }, doc)
+
+    send('pointerdown', 700, 10)
+    send('pointermove', 620, 40)
+    assert.equal(controller.pointer?.claimed, true)
+    assert.equal(controller.prepared, nativeTurn)
+    const preparationCancels = cancelCount
+
+    // UIKit already received lift-off and started settling, but its WebKit
+    // pointerup and commit dispatch have not arrived.
+    send('pointerdown', 700, 140)
+    assert.equal(targets.at(-1).startEpochMs, 2_140)
+    assert.equal(controller.pointer?.claimed, false)
+    assert.equal(controller.prepared, nativeTurn)
+    assert.equal(cancelCount, preparationCancels)
+    controller.destroy()
+})
+
 test('a deferred flick reversed at release yields to the authored nested scroller', () => {
     const { controller, renderer, doc, pointer } = fixture()
     renderer.navigationInFlight = true

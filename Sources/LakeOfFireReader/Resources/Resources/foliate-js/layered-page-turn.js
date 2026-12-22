@@ -319,6 +319,7 @@ function guardDragClick(pointer, env) {
 // the eventual commit. Every pending callback is fenced by this generation.
 export class LayeredPageTurnController {
     #nativeOnlyPointer
+    #primaryTouchDownEvents = new WeakSet()
     #nativeCommitDepth = 0
     #pendingSlideInput = null
 
@@ -630,13 +631,28 @@ export class LayeredPageTurnController {
         target.addEventListener('pointerdown', event => {
             const pointer = this.pointer
             const trustedPrimaryTouch = event.isTrusted && event.isPrimary && event.pointerType === 'touch'
+            if (trustedPrimaryTouch) {
+                if (this.#primaryTouchDownEvents.has(event)) return
+                this.#primaryTouchDownEvents.add(event)
+            }
             if (pointer) {
                 const replacesStaleTouch = trustedPrimaryTouch && pointer.type === 'touch'
-                    && pointer.id !== event.pointerId && !pointer.claimed
                 if (replacesStaleTouch || (pointer.suppressedByNativeChain && event.isPrimary)) {
-                    // The terminal event may have been dropped. A revocation
-                    // here could land within UIKit's matching window for the new touch.
+                    // A trusted primary touch is a new contact, even if the
+                    // browser dropped the old release or reused the pointer ID.
+                    // Leave any settling/committing turn alone and avoid a
+                    // revocation that could match the new UIKit contact.
                     this.releasePointer()
+                    if (pointer.claimed && !this.settling && !this.committing) {
+                        if (this.prepared?.nativeManaged && this.prepared.awaitNativeFinish) {
+                            // UIKit already owns lift-off. Await its decision through
+                            // the normal touch path without sending finish or cancel.
+                            // That clears the old pose before resuming a held drag.
+                            this.settle(true, 0, { __fromTouch: true })
+                        } else if (!this.prepared?.nativeManaged) {
+                            this.resetTurn()
+                        }
+                    }
                 } else {
                     // Ignore unrelated presses while another input owns the
                     // gesture. Only a second touch interrupts an owned touch drag.
@@ -649,10 +665,7 @@ export class LayeredPageTurnController {
                 }
             }
             if (!event.isPrimary) return
-            if (trustedPrimaryTouch && this.#nativeOnlyPointer) {
-                if (this.#nativeOnlyPointer.id === event.pointerId) return
-                this.#releaseNativeOnlyPointer(false)
-            }
+            if (trustedPrimaryTouch && this.#nativeOnlyPointer) this.#releaseNativeOnlyPointer(false)
             if (this.explicitTurn && (!trustedPrimaryTouch || !this.renderer.hasNativeSlideBridge)) return
             if (event.button !== 0 || this.renderer.scrolled
                 || this.inputControl(event.target) || this.selected()

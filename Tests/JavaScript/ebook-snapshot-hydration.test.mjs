@@ -158,6 +158,30 @@ test('orderedSeedWindowForVisibleBounds finds first and last vertical-rl segment
     assert.ok(ids.includes('p2-last'), 'must include last vertical-rl sentence on page')
 })
 
+test('idle capture follows live marker and highlight paint, not the nominal end of the fade', () => {
+    const { reader, doc, context } = loadReaderForHarvest()
+    const before = reader.canRunSilentSnapshotHarvest()
+    assert.equal(before.ok, true)
+    const marker = { playState: 'running', transitionProperty: 'opacity' }
+    for (const axis of ['top', 'side']) {
+        context.document.getElementById = id => id === 'page-read-marker-' + axis
+            ? { getAnimations: () => [marker] } : null
+        assert.equal(reader.canRunSilentSnapshotHarvest().reason, 'paintInFlight')
+    }
+    marker.playState = 'finished'
+    const fade = { playState: 'running', transitionProperty: '--mnb-seg-nav-color' }
+    doc.getAnimations = () => [fade, { playState: 'running', transitionProperty: 'transform' }]
+    assert.equal(reader.canRunSilentSnapshotHarvest().reason, 'paintInFlight')
+    fade.playState = 'finished'
+    assert.equal(reader.canRunSilentSnapshotHarvest().ok, true, 'unrelated animations must not starve the cache')
+    context.document.body.getAttribute = key => key === 'data-page-read-marker-read' ? 'true' : null
+    const marked = reader.canRunSilentSnapshotHarvest()
+    assert.notEqual(marked.stationaryPaint, before.stationaryPaint)
+    assert.equal(reader.canRunSilentSnapshotHarvest().stationaryPaint, marked.stationaryPaint)
+    reader.advanceRelocation()
+    assert.notEqual(reader.canRunSilentSnapshotHarvest().stationaryPaint, marked.stationaryPaint)
+})
+
 test('canRunSilentSnapshotHarvest blocks while hydrationInFlight and updates signature on paint version bump', () => {
     const { reader, doc, context, posted } = loadReaderForHarvest()
 

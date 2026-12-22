@@ -10767,11 +10767,26 @@ class Reader {
         ) {
             return { ok: false, reason: 'unsettledMetrics' };
         }
+        // The read bar has its own opacity transition. Highlight transitions
+        // can start several frames after a reveal, especially under load.
+        // Capture settled pixels only, ignoring unrelated book animations.
+        const active = animation => animation.pending || animation.playState === 'running';
+        const markerAnimating = id => document.getElementById?.(id)?.getAnimations?.().some(active);
+        if (markerAnimating('page-read-marker-top') || markerAnimating('page-read-marker-side')
+            || doc.getAnimations?.().some(animation => active(animation)
+                && (animation.transitionProperty === '--mnb-seg-nav-color'
+                    || animation.transitionProperty === '--mnb-seg-highlight-color'
+                    || animation.transitionProperty === '--mnb-tracking-highlight-alpha'
+                    || animation.transitionProperty === '--mnb-highlight-fill-opacity'))) {
+            return { ok: false, reason: 'paintInFlight' };
+        }
+        const currentPageIsRead = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
         const result = {
             ok: true,
             packageURL: String(globalThis.manabiLoadEBookURL || ''),
             sectionIndex: metrics.index,
             pageIndex: metrics.page,
+            stationaryPaint: `${this.#relocateSequence}:${currentPageIsRead ? 1 : 0}`,
             totalPages: metrics.pages,
             liveNavHidden: this.#liveNavigationHiddenState(),
             presentationSignature: this.#nativeSlidePresentationSignature(),
@@ -10780,7 +10795,7 @@ class Reader {
             reading: metrics.reading ?? renderer.pageTurnDirection,
             hasPrevSection: metrics.hasPrevSection === true,
             hasNextSection: metrics.hasNextSection === true,
-            currentPageIsRead: document.body?.getAttribute?.('data-page-read-marker-read') === 'true',
+            currentPageIsRead,
             currentPageCanUnmark: this.#hasCurrentPageUndoAppearance(),
             pageUndoSequence: this.#livePageUndoOffer()?.stateSnapshotSequence ?? 0,
         };
