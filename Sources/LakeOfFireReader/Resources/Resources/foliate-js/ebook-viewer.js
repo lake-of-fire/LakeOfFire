@@ -5209,6 +5209,7 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
     let lookupPayloadTargetCount = 0;
     let suppliedSuspiciousRectCount = 0;
     let droppedSuspiciousRectCount = 0;
+    const bookReadingScope = globalThis.reader?.bookReadingRuntime?.captureScope(doc) ?? null;
     const messageTargets = [];
     for (const target of targets) {
         if (target?.rectSource === 'surface-text') {
@@ -5231,7 +5232,9 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
                 rects: target.rects,
             };
             if (target.lookupPayload) {
-                messageTarget.lookupPayload = { ...target.lookupPayload, bookReadingScope: globalThis.reader?.bookReadingRuntime?.captureScope(doc) ?? null };
+                messageTarget.lookupPayload = { ...target.lookupPayload, bookReadingScope };
+            } else if (bookReadingScope) {
+                messageTarget.lookupPayload = { bookReadingScope };
             }
             messageTargets.push(messageTarget);
         }
@@ -5241,6 +5244,7 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
         reason,
         nativeLookupFrameKey,
         nativeLookupDocumentURL: publicationIdentity.documentURL,
+        bookReadingScope,
         isExplicitReset: false,
         isAuthoritativeTargetSet: true,
         visualViewportScale,

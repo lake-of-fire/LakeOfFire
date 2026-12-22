@@ -3498,3 +3498,66 @@ test('a slow native page Mark keeps polling without inserting a banner or repeat
     assert.equal(f.requests.length, 1)
     assert.equal(f.packets.at(-1).isBusy, false)
 })
+
+test('native lookup hit target publication attaches bookReadingScope even when builder omits lookupPayload', () => {
+    const start = source.indexOf('const postNativeLookupHitTargetsForVisibleSegments =')
+    const end = source.indexOf('const postNativeLookupPageTurnDisplayReady =', start)
+    assert.ok(start > 0 && end > start, 'expected postNativeLookupHitTargetsForVisibleSegments in ebook-viewer.js')
+    const fnSource = source.slice(start, end)
+    const scope = {
+        articleProgressID: 'book-article-1',
+        articleEpochID: 'epoch-1',
+        chapterKey: 'chapter-key-1',
+        chapterEpochID: null,
+    }
+    const posted = []
+    const ctx = vm.createContext({
+        performanceNowMs: () => 0,
+        ebookDocumentFrameIdentity: () => ({ frameKey: 'ebook://book/ch1.xhtml', documentURL: 'ebook://book/ch1.xhtml' }),
+        nativeLookupSharedStylePayloadForDocument: () => ({ isVerticalWriting: true }),
+        manabiTimelineMeasure() {},
+        document: { documentElement: { clientWidth: 390, clientHeight: 844 } },
+        window: {
+            innerWidth: 390,
+            innerHeight: 844,
+            visualViewport: { width: 390, height: 844, scale: 1 },
+            webkit: {
+                messageHandlers: {
+                    nativeLookupHitTargetsUpdated: { postMessage: payload => posted.push(payload) },
+                },
+            },
+        },
+        globalThis: {},
+    })
+    ctx.globalThis = ctx
+    ctx.reader = { bookReadingRuntime: { captureScope: () => scope } }
+    const postTargets = vm.runInContext(`${fnSource}; postNativeLookupHitTargetsForVisibleSegments`, ctx)
+
+    const doc = {
+        defaultView: {
+            webkit: ctx.window.webkit,
+            manabi_resetNativeLookupHitTargets() {},
+            manabi_nativeLookupHitTargetForSegment(node, rects) {
+                if (node.id === 'seg-cached') {
+                    return { elementId: 'seg-cached', rects, lookupPayload: null }
+                }
+                return { elementId: node.id, rects, lookupPayload: { isVerticalWriting: true } }
+            },
+        },
+    }
+    const count = postTargets(doc, {
+        visibleSegments: [
+            { node: { id: 'seg-cached' }, rects: [{ left: 10, top: 20, width: 30, height: 18 }] },
+            { node: { id: 'seg-style' }, rects: [{ left: 50, top: 20, width: 30, height: 18 }] },
+        ],
+        frameLeft: 0,
+        frameTop: 0,
+    }, 'chapter-pass-publication')
+
+    assert.equal(count, 2)
+    assert.equal(posted.length, 1)
+    const published = JSON.parse(JSON.stringify(posted[0]))
+    assert.deepEqual(published.bookReadingScope, scope)
+    assert.deepEqual(published.targets[0].lookupPayload, { bookReadingScope: scope })
+    assert.deepEqual(published.targets[1].lookupPayload, { isVerticalWriting: true, bookReadingScope: scope })
+})

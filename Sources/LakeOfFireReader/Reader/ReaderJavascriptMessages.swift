@@ -218,6 +218,7 @@ public struct NativeLookupHitTargetsMessage {
     public let scale: CGFloat
     public let nativeLookupFrameKey: String?
     public let nativeLookupDocumentURL: String?
+    public let bookReadingScope: [String: Any]?
     public let viewportWidth: Any?
     public let viewportHeight: Any?
     public let viewportLeft: Any?
@@ -240,6 +241,7 @@ public struct NativeLookupHitTargetsMessage {
             .flatMap { $0.isEmpty ? nil : $0 }
         self.nativeLookupDocumentURL = (payload["nativeLookupDocumentURL"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 }
+        self.bookReadingScope = payload["bookReadingScope"] as? [String: Any]
         self.viewportWidth = payload["viewportWidth"]
         self.viewportHeight = payload["viewportHeight"]
         self.viewportLeft = payload["viewportLeft"]
