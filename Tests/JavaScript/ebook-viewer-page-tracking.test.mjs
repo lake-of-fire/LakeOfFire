@@ -1455,6 +1455,29 @@ test('a fresh Mark after restoration can advance in its own page lifetime', asyn
     assert.equal(f.requests.length, 2)
 })
 
+// Control the viewer's rendering clock separately from native delivery and
+// the JS event loop, including the lazy page sample scheduled on publication.
+function pageFrameClock(f) {
+    const callbacks = new Map()
+    let nextID = 0
+    f.context.requestAnimationFrame = callback => {
+        callbacks.set(++nextID, callback)
+        return nextID
+    }
+    f.context.cancelAnimationFrame = id => callbacks.delete(id)
+    return async (count = 1) => {
+        await new Promise(resolve => setImmediate(resolve))
+        for (let i = 0; i < count; i++) {
+            for (const id of [...callbacks.keys()]) {
+                const callback = callbacks.get(id)
+                callbacks.delete(id)
+                callback?.()
+            }
+            await new Promise(resolve => setImmediate(resolve))
+        }
+    }
+}
+
 function pendingNativeMark(t, feedbackID = null) {
     const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
     t.after(() => book.runtime.close())
@@ -1711,6 +1734,7 @@ test('a collapsed origin range cannot hand off a Mark to the next page', async t
 
 test('Mark settlement and advance do not copy the full chapter to check a page', async t => {
     const f = pendingNativeMark(t, 'origin-tap')
+    const frame = pageFrameClock(f)
     assert.equal(f.deliver(), true)
     assert.equal((await f.join()).value, true)
     const state = f.book.runtime.state
@@ -1719,7 +1743,7 @@ test('Mark settlement and advance do not copy the full chapter to check a page',
     Object.defineProperty(state, 'state', { get() { copies++; return readSnapshot.call(this) } })
     f.installPage('current-page', true)
     assert.equal(f.book.publish(2, ['current-page-segment'], []), true)
-    await new Promise(resolve => setImmediate(resolve))
+    await frame(2)
     assert.deepEqual(f.moves, ['right'])
     assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
     assert.equal(copies, 0)
@@ -1728,6 +1752,7 @@ test('Mark settlement and advance do not copy the full chapter to check a page',
 for (const allowed of [true, false]) {
     test('a slide taking input during origin sampling controls Mark advance, allowed=' + allowed, async t => {
         const f = pendingNativeMark(t, 'origin-tap')
+        const frame = pageFrameClock(f)
         assert.equal(f.deliver(), true)
         assert.equal((await f.join()).value, true)
         const renderer = f.reader.view.renderer
@@ -1747,14 +1772,15 @@ for (const allowed of [true, false]) {
         assert.deepEqual(f.moves, [], 'Never start a turn underneath an active slide')
         renderer.pendingSlideInput = null
         release(allowed)
-        await new Promise(resolve => setImmediate(resolve))
+        await frame(2)
         assert.deepEqual(f.moves, allowed ? ['right'] : [])
         assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
     })
 }
 
-test('a delayed Mark advertises the settled origin page before automatically turning', async t => {
+test('a native Mark paints its settled origin and turns in two frames after full coverage', async t => {
     const f = pendingNativeMark(t, 'origin-tap')
+    const frame = pageFrameClock(f)
     const recorded = []
     f.reader.view.goRight = async () => {
         recorded.push(f.packets.at(-1))
@@ -1762,19 +1788,51 @@ test('a delayed Mark advertises the settled origin page before automatically tur
         return true
     }
     assert.equal(f.deliver(), true)
-    assert.equal((await f.join()).value, true)
+    await frame(2)
     assert.deepEqual(recorded, [])
 
-    // A full publication normally waits for two frames to sample the visible
-    // page. Its microtask can advance before either frame has a chance to run.
+    // Never fire a wall-clock timer. The originating control should already
+    // be settled by the first paint and movement can start on the second.
     f.installPage('current-page', true)
     assert.equal(f.book.publish(2, ['current-page-segment']), true)
-    await new Promise(resolve => setImmediate(resolve))
+    await frame()
+    assert.deepEqual(recorded, [])
+    assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+    assert.equal(f.attributes.get('data-page-read-marker-read'), 'true')
+    assert.equal(f.attributes.get('data-page-read-marker-transition'), 'instant')
+    await frame()
     assert.equal(recorded.length, 1)
     assert.equal(recorded[0].available, true)
     assert.equal(recorded[0].isRead, true)
     assert.equal(recorded[0].settledPageActionID, 'origin-tap')
+    assert.equal((await f.join()).value, true)
 })
+
+for (const interruption of ['navigation', 'withdrawal', 'slide']) {
+    test(`a native Mark rechecks ${interruption} between paint and movement`, async t => {
+        const f = pendingNativeMark(t, 'origin-tap')
+        const frame = pageFrameClock(f)
+        assert.equal(f.deliver(), true)
+        f.installPage('current-page', true)
+        assert.equal((await f.join({ publish: true })).value, true)
+        await frame()
+        assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+        let release
+        if (interruption === 'navigation') f.retireNavigation()
+        if (interruption === 'withdrawal') {
+            assert.equal(f.book.runtime.state.refresh(), true)
+            assert.equal(f.book.publish(3, [], []), true)
+        }
+        if (interruption === 'slide') release = holdSlideInput(f.reader.view.renderer)
+        await frame(2)
+        assert.deepEqual(f.moves, [])
+        release?.()
+        assert.equal(f.book.runtime.state.refresh(), true)
+        assert.equal(f.book.publish(4, ['current-page-segment']), true)
+        await frame(3)
+        assert.deepEqual(f.moves, release ? ['right'] : [])
+    })
+}
 
 test('a slow full publication advances once after the animation without holding the committed result', async t => {
     const f = pendingNativeMark(t)
@@ -1932,6 +1990,7 @@ for (const timing of ['before animation', 'after animation']) {
 for (const commit of [2, 4]) {
     test(`withdrawal before delayed Mark reply only cancels turns it supersedes (commit ${commit})`, async t => {
         const f = pendingNativeMark(t, 'origin-tap')
+        const frame = pageFrameClock(f)
         f.installPage('current-page', true)
         const state = f.book.runtime.state
         for (const revision of [2, 3, 4]) {
@@ -1944,7 +2003,7 @@ for (const commit of [2, 4]) {
         }
         assert.equal(f.deliver({ stateSnapshotSequence: commit }), true)
         assert.equal((await f.join()).value, true)
-        await new Promise(resolve => setImmediate(resolve))
+        await frame(2)
         assert.deepEqual(f.moves, commit === 2 ? [] : ['right'])
     })
 }
@@ -3087,6 +3146,7 @@ for (const route of [
                 }
             }
         }
+        const frame = hydrating ? pageFrameClock(f) : null
         if (hydrating) f.doc.__manabiVisibleStatusHydrationActiveCount = 1
         acknowledge({ stateSnapshotSequence: 2, recentMarkUndoAvailable: true,
             recentMarkUndoRemainingMilliseconds: 12345, manualSupportRevision: 'support' })
@@ -3096,10 +3156,11 @@ for (const route of [
             assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
             assert.deepEqual(markerWrites, ['true'], 'the receipt must not reset the published green bar')
             assert.deepEqual(f.moves, [])
-            const advance = [...f.timers.values()].find(timer => timer.delay === 430)
-            assert.ok(advance)
-            advance.callback()
-            await new Promise(resolve => setImmediate(resolve))
+            await frame()
+            assert.equal(f.attributes.get('data-page-read-marker-transition'), 'instant',
+                'an early publication must finish its fade before capture')
+            assert.deepEqual(f.moves, [])
+            await frame()
             assert.deepEqual(f.moves, ['right'])
             const offer = slideMessages.at(-1)
             assert.equal(offer.currentPageCanUnmark, true, 'the outgoing card must get Undo before advance')
@@ -3112,7 +3173,8 @@ for (const route of [
             assert.equal(slideMessages.filter(m => m.action === 'pageUndoOffered').length, 1)
             assert.deepEqual(markerWrites, ['true'], 'starting the turn leaves the green bar on the outgoing page')
             f.doc.__manabiVisibleStatusHydrationActiveCount = 0
-            advance.callback()
+            await frame(2)
+            assert.deepEqual(f.moves, ['right'])
         }
         if (route === 'early-neighbor') {
             assert.equal(f.packets.at(-1).canUnmark, false)

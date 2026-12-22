@@ -11981,6 +11981,15 @@ class Reader {
                 ? () => this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document)
                 : null,
             render: () => this.#renderPageTrackingButtons('mark-read-advance'),
+            // WebKit runs frame callbacks before painting. Give the outgoing
+            // page one paint with its read marker and Undo before the slide.
+            waitForPaint: needsFeedback ? () => {
+                // An early publication can already have started the marker's
+                // fade. An unchanged read bit skips rendering, so finish that
+                // fade here before taking the outgoing snapshot.
+                document.body?.setAttribute?.('data-page-read-marker-transition', 'instant');
+                return this.#waitForAnimationFrames(2);
+            } : null,
             move: () => this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.(),
         });
     }

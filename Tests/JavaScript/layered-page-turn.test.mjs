@@ -1926,6 +1926,34 @@ test('fast horizontal flick released during in-flight commit queues and runs onc
     controller.destroy()
 })
 
+for (const direction of [1, -1]) {
+    test(`native peek during a claimed drag keeps direction ${direction} through restoration`, async () => {
+        const { doc, controller, renderer, pointer } = fixture()
+        let left = -800
+        doc.defaultView = { frameElement: { getBoundingClientRect: () => ({ left, top: 0 }) } }
+        doc.ownerDocument = doc
+        const starts = []
+        renderer.preparePageTurnSync = dir => {
+            starts.push(dir)
+            return { nativeManaged: true, update: () => true, cancel() {} }
+        }
+        const drag = (travel, timeStamp) => pointer(travel ? 'pointermove' : 'pointerdown',
+            400 - left - direction * travel, 200, { pointerType: 'touch', timeStamp }, doc)
+        drag(0, 0)
+        drag(50, 20)
+        renderer.snapshotPeekActive = true
+        left -= direction * 800
+        drag(100, 40)
+        drag(120, 55)
+        renderer.snapshotPeekActive = false
+        left = -800
+        drag(150, 70)
+        assert.deepEqual(starts, [direction])
+        assert.equal(controller.progress, 150 / renderer.getBoundingClientRect().width)
+        controller.destroy()
+    })
+}
+
 test('rapid swipe started before commit scrolls iframe refreshes frameLeft0 instead of flipping direction backwards', async () => {
     const { doc, controller, renderer, pointer, flush } = fixture()
     let frameLeft = 0

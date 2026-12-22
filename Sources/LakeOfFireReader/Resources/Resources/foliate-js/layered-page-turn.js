@@ -454,6 +454,10 @@ export class LayeredPageTurnController {
         const frame = event.target?.ownerDocument?.defaultView?.frameElement ?? null
         if (frame && pointer && pointer.frame === frame) {
             const translateX = Number(this.renderer?.currentSlideTopTranslateX) || 0
+            // An already claimed drag can start a native neighbor peek.
+            // Its iframe then scrolls under a stationary finger. Use the
+            // current origin through the first event after restoration.
+            if (this.renderer.snapshotPeekActive) pointer.frameRectNeedsRefresh = true
             if (pointer.frameRectNeedsRefresh) {
                 const rect = frame.getBoundingClientRect()
                 const scrollStillChanging = this.committing

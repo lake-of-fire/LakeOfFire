@@ -12,16 +12,17 @@ export class PageMarkAdvance {
         if (timer != null) clearTimer(timer)
     }
 
-    start({ schedule, clearTimer, isCurrent, publication, coverage, input, sample, render, move }) {
+    start({ schedule, clearTimer, isCurrent, publication, coverage, input, sample, render, waitForPaint, move }) {
         this.cancel()
         // Clearing the previous timer can itself admit a newer command.
         if (this.#pending) return
-        const turn = { isCurrent, publication, coverage, input, sample, render, move, clearTimer,
-            phase: 'animating', timer: null }
+        const turn = { isCurrent, publication, coverage, input, sample, render, waitForPaint, move, clearTimer,
+            phase: waitForPaint ? 'ready' : 'animating', timer: null }
         this.#pending = turn
         try {
-            // The animation is a minimum duration. Only an actual publication
-            // can resume a Mark that is still waiting for its chapter data.
+            // The native control hands off after painting the settled page.
+            // Only the standalone animation needs a fixed delay.
+            if (waitForPaint) return this.reconsider()
             turn.timer = schedule(() => {
                 if (turn !== this.#pending || turn.phase !== 'animating') return
                 turn.timer = null
@@ -86,6 +87,10 @@ export class PageMarkAdvance {
                 if (!await turn.sample()) return this.cancel(turn)
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
                 turn.render()
+                if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
+            }
+            if (turn.waitForPaint) {
+                await turn.waitForPaint()
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
             }
             // Consume before navigation, which can synchronously start another
