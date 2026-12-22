@@ -120,29 +120,50 @@
 }
 .manabi-endcap-card {
     visibility: visible !important;
-    z-index: 5;
+    z-index: 6;
 }
 #reader-stage:has(> .manabi-endcap-card) {
     overflow: visible;
 }
-.manabi-endcap-card::before {
-    content: "";
-    position: absolute;
+/* Real sibling backdrop because <foliate-view> is a shadow host where ::before does not render. */
+.manabi-endcap-chapter-backdrop {
+    position: fixed;
+    inset: 0;
     pointer-events: none;
-    z-index: -1;
-    inset: calc(0px - var(--mnb-ebook-top-gutter-height, 28px) - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px))
-        0 calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
+    z-index: 5;
     background: var(--theme-background-color, Canvas);
+    border-radius: var(--mnb-sheet-corner-radius-tl, 0px) var(--mnb-sheet-corner-radius-tr, 0px)
+        var(--mnb-sheet-corner-radius-br, 0px) var(--mnb-sheet-corner-radius-bl, 0px);
     box-shadow: 0 0 16px rgb(0 0 0 / 20%);
+}
+#reader-stage:has(> foliate-view[data-native-slide]) .manabi-endcap-chapter-backdrop {
+    box-shadow: 0 0 0 0.5px rgb(128 128 128 / 22%);
+}
+body[data-mnb-dark-theme="black"][data-mnb-color-scheme="dark"] #reader-stage .manabi-endcap-chapter-backdrop {
+    box-shadow: 0 0 0 0.5px rgb(128 128 128 / 26%);
 }
 .manabi-book-endcap[data-preview] {
     display: grid !important;
     pointer-events: none;
 }
+.manabi-book-endcap[data-endcap-sliding] {
+    overflow: visible;
+    --endcap-bleed-top: calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px));
+    --endcap-bleed-bottom: calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
+}
+.manabi-book-endcap[data-endcap-sliding]::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: -1;
+    inset: var(--endcap-bleed-top) 0 var(--endcap-bleed-bottom);
+    background: var(--theme-background-color, Canvas);
+}
 .manabi-endcap-shade {
     position: absolute;
-    inset: calc(0px - var(--mnb-ebook-top-gutter-height, 28px) - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px))
-        0 calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
+    z-index: 1;
+    inset: var(--endcap-bleed-top, calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px)))
+        0 var(--endcap-bleed-bottom, calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px)));
     pointer-events: none;
     background: black;
 }

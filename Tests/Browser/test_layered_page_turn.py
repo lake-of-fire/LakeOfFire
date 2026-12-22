@@ -1938,12 +1938,42 @@ class LayeredPageTurnTests(unittest.TestCase):
                     drag('pointermove', 70)
                 }""")
                 wait_for_reader(page, 'cap.element.hasAttribute("data-preview")')
-                self.assertLessEqual(page.evaluate('sheet.getBoundingClientRect().top + parseFloat(getComputedStyle(sheet, "::before").top)'), 0.5)
+                slide_geometry = page.evaluate("""() => {
+                    const backdrop = document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop');
+                    const shade = cap.element.querySelector('.manabi-endcap-shade');
+                    const backdropRect = backdrop?.getBoundingClientRect();
+                    const sheetRect = sheet.getBoundingClientRect();
+                    const shadeRect = shade?.getBoundingClientRect();
+                    return {
+                        hasBackdrop: !!backdrop,
+                        backdropTop: backdropRect?.top ?? 999,
+                        backdropBottom: backdropRect?.bottom ?? 0,
+                        backdropLeftDelta: backdropRect ? Math.abs(backdropRect.left - sheetRect.left) : 999,
+                        backdropZ: backdrop ? Number(getComputedStyle(backdrop).zIndex) : 0,
+                        sheetZ: Number(getComputedStyle(sheet).zIndex),
+                        endcapZ: Number(getComputedStyle(cap.element).zIndex),
+                        endcapOverflow: getComputedStyle(cap.element).overflow,
+                        shadeTop: shadeRect?.top ?? 999,
+                        shadeBottom: shadeRect?.bottom ?? 0,
+                        viewportHeight: window.innerHeight,
+                    };
+                }""")
+                self.assertTrue(slide_geometry['hasBackdrop'])
+                self.assertLessEqual(slide_geometry['backdropTop'], 0.5)
+                self.assertGreaterEqual(slide_geometry['backdropBottom'], slide_geometry['viewportHeight'] - 0.5)
+                self.assertLessEqual(slide_geometry['backdropLeftDelta'], 0.5)
+                self.assertGreater(slide_geometry['backdropZ'], slide_geometry['endcapZ'])
+                self.assertGreater(slide_geometry['sheetZ'], slide_geometry['backdropZ'])
+                self.assertEqual(slide_geometry['endcapOverflow'], 'visible')
+                self.assertLessEqual(slide_geometry['shadeTop'], 0.5)
+                self.assertGreaterEqual(slide_geometry['shadeBottom'], slide_geometry['viewportHeight'] - 0.5)
                 for offset in (125, 240):
                     page.evaluate("x => drag('pointermove', x)", offset)
                     self.assertAlmostEqual(page.evaluate('sign * paginator.currentSlideTopTranslateX'), offset, delta=2)
                 page.evaluate("drag('pointerup', 250)")
                 wait_for_reader(page, 'cap.visible && !paginator.pageTurnPreviewActive')
+                self.assertIsNone(page.evaluate("document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop')"))
+                self.assertEqual(page.evaluate('getComputedStyle(cap.element).overflow'), 'auto')
                 self.assertEqual(page.evaluate('getComputedStyle(cap.heading).fontWeight'), '500')
             else:
                 page.evaluate("""() => {

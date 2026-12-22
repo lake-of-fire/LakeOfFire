@@ -8770,6 +8770,7 @@ export class Paginator extends HTMLElement {
             action: 'endcapSlide', seq: ++endcapSlideSequence, direction, reading,
             documentStartedAtMs: readerDocumentStartedAtMs(element.ownerDocument.defaultView),
             packageURL: String(globalThis.manabiLoadEBookURL || ''),
+            themeBackground: this.#resolvedSlideThemeBackground(),
         }
         const publishMotion = motion => {
             try { bridge?.postMessage?.({ ...motionIdentity, ...motion }) } catch {}
@@ -8777,6 +8778,8 @@ export class Paginator extends HTMLElement {
         let lastProgress = null
         const shade = element.ownerDocument.createElement('div')
         shade.className = 'manabi-endcap-shade'
+        const chapterBackdrop = element.ownerDocument.createElement('div')
+        chapterBackdrop.className = 'manabi-endcap-chapter-backdrop'
         // Transfer pending motion from the inner sheet to its ancestor.
         this.#top.style.removeProperty('transform')
         this.#top.style.removeProperty('z-index')
@@ -8784,7 +8787,9 @@ export class Paginator extends HTMLElement {
         preview.abort.signal.addEventListener('abort', () => {
             publication.style.transform = originalTransform
             publication.classList.remove('manabi-endcap-card')
+            chapterBackdrop.remove()
             element.style.removeProperty('transform')
+            element.removeAttribute('data-endcap-sliding')
             element.removeAttribute('data-preview')
             element.removeAttribute('aria-hidden')
             shade.remove()
@@ -8812,14 +8817,18 @@ export class Paginator extends HTMLElement {
             element.setAttribute('aria-hidden', 'true')
             element.setAttribute('data-preview', '')
         }
+        element.setAttribute('data-endcap-sliding', '')
         element.append(shade)
+        publication.parentNode?.insertBefore(chapterBackdrop, publication)
         publication.classList.add('manabi-endcap-card')
         const update = progress => {
             if (!current() || this.bookEndcap !== endcap || endcap.visible !== (direction < 0)) return false
             const pose = slideGeometry(progress, direction, reading, width)
             const forward = direction > 0
             this.#currentSlideTopTranslateX = forward ? pose.currentX : pose.neighborX
-            publication.style.transform = `translate3d(${this.#currentSlideTopTranslateX}px,0,0)`
+            const chapterTransform = `translate3d(${this.#currentSlideTopTranslateX}px,0,0)`
+            publication.style.transform = chapterTransform
+            chapterBackdrop.style.transform = chapterTransform
             const endcapOffsetX = forward ? pose.neighborX : pose.currentX
             const endcapShade = forward ? pose.neighborShade : pose.currentShade
             element.style.transform = `translate3d(${endcapOffsetX}px,0,0)`
