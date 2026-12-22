@@ -5334,6 +5334,14 @@ export class Paginator extends HTMLElement {
         }
         return await this.#scrollTo(offset, reason, smooth, metrics, requireCurrent)
     }
+    async scrollToReadAloudSentence(node, requireCurrent) {
+        requireCurrent()
+        const { rect } = this.#rectForAnchorNode(node, 'navigation')
+        if (!rect) return
+        // A cancelled move must never become the destination on resize.
+        // Paginated turns already commit their reflow anchor in #afterScroll.
+        await this.#scrollToRect(rect, 'page', requireCurrent)
+    }
     async scrollToAnchor(anchor, select, requireCurrent = null) {
         //            await new Promise(resolve => requestAnimationFrame(resolve));
         requireCurrent?.()

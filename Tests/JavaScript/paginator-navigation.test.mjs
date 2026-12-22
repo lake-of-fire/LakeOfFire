@@ -1165,6 +1165,36 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
+test('closing Read Aloud during page measurement cannot redirect a later reflow', async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.visible = false
+    const metrics = paginator.pageMetrics.bind(paginator)
+    let current = true
+    let reads = 0
+    const sentence = {
+        nodeType: 1,
+        getBoundingClientRect() {
+            reads++
+            return { left: 1600, right: 1620, top: 0, bottom: 30, width: 20, height: 30 }
+        },
+    }
+    paginator.pageMetrics = async () => {
+        current = false
+        return metrics()
+    }
+    await assert.rejects(paginator.scrollToReadAloudSentence(sentence, () => {
+        if (!current) throw new DOMException('closed', 'AbortError')
+    }), { name: 'AbortError' })
+    paginator.pageMetrics = metrics
+    assert.equal(events.length, 0)
+    const initialReads = reads
+    assert.ok(initialReads > 0)
+    paginator.sizes = async () => ({ width: 600, height: 1000 })
+    await paginator.render()
+    assert.ok(events.length > 0, 'expected a reflow relocation')
+    assert.equal(reads, initialReads, 'reflow reused a cancelled sentence')
+})
+
 test('only a committed backward slide leaves the endcap with page-turn direction', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     endcap.publication = new FakeNode()

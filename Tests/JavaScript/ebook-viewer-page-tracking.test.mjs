@@ -236,6 +236,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         testSuccessfulPublication() { return this.#successfulBookReadPublication }
         testDispatchUpdateReadingProgress(message) { return this.#dispatchUpdateReadingProgressMessage(message) }
         testPostUpdateReadingProgress(message) { return this.#postUpdateReadingProgressMessage(message) }
+        testPreviewEnded() { return this.#flushReadAloudMarker() }
         testAdvanceRelocation() { this.#relocateSequence++ }
         testOnRelocate(detail) { return this.#onRelocate({ detail }) }
         testIsBookPositionRefreshNeeded() { return this.#bookPositionRefreshNeeded }
@@ -274,8 +275,9 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
 }
 
-test('Read Aloud clips lookup neighbors and rejects a hidden document or preview', async () => {
-    const { reader, doc, context, installPage } = fixture()
+function readAloudFixture() {
+    const result = fixture()
+    const { context } = result
     const start = source.indexOf('const rectHasPositiveFiniteSize =')
     const end = source.indexOf('const visibleClientRectsForNode =', start)
     assert.ok(start >= 0 && end > start)
@@ -283,6 +285,115 @@ test('Read Aloud clips lookup neighbors and rejects a hidden document or preview
     context.viewportBoundsForReaderDocument = () => ({
         visibleBounds: { left: 360, right: 720, top: 0, bottom: 640 },
     })
+    context.CSS = { escape: value => value }
+    return result
+}
+
+test('Read Aloud follows only a visible previous sentence in the playing chapter', async () => {
+    const { reader, doc, context, installPage, retireNavigation } = readAloudFixture()
+    installPage('current')
+    const marked = new Set()
+    const makeSentence = (id, left) => ({
+        ownerDocument: doc, isConnected: true, id, left,
+        classList: { add: () => marked.add(id), remove: () => marked.delete(id) },
+    })
+    const nodes = [makeSentence('first', 680), makeSentence('second', 610), makeSentence('third', 320)]
+    doc.querySelector = selector => nodes.find(node => selector === `m-s[sid="${node.id}"]`) ?? null
+    doc.createRange = () => ({
+        selectNodeContents(node) { this.node = node },
+        getClientRects() {
+            const { left } = this.node
+            return [{ left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 }]
+        },
+    })
+    const moves = []
+    const renderer = reader.view.renderer
+    let beforeMove = () => {}
+    renderer.scrollToReadAloudSentence = async (node, requireCurrent) => {
+        beforeMove()
+        requireCurrent()
+        moves.push(node.id)
+    }
+    context.DOMException = DOMException
+    const mark = (id, follow = true) => reader.setReadAloudSentence(id, 0, 'queue', follow)
+    assert.equal(await mark('first', false), true)
+    assert.equal(await mark('second'), true)
+    assert.deepEqual([...marked], ['second'])
+    assert.equal(await reader.setReadAloudSentence('third', 1, 'queue', true), false)
+    assert.deepEqual([...marked], ['second'])
+    assert.deepEqual(moves, [])
+    assert.equal(await mark('third'), true)
+    assert.deepEqual(moves, ['third'])
+    assert.deepEqual([...marked], ['third'])
+    assert.equal(reader.clearReadAloudSentence('retired'), false)
+    assert.deepEqual([...marked], ['third'])
+    // The user has moved away from the previous sentence. Never snap back.
+    nodes[0].left = 740
+    await mark('first')
+    await mark('second')
+    await mark('third', false)
+    assert.deepEqual(moves, ['third'])
+    await mark('second')
+    renderer.scrolled = true
+    await mark('third')
+    assert.deepEqual([...marked], ['third'])
+    assert.deepEqual(moves, ['third'], 'page turns only apply to paginated books')
+    renderer.scrolled = false
+    await mark('second')
+    renderer.pageTurnPreviewActive = true
+    assert.equal(await mark('third'), false)
+    renderer.pageTurnPreviewActive = false
+    beforeMove = retireNavigation
+    await mark('third')
+    assert.deepEqual(moves, ['third'], 'newer user navigation must win during an asynchronous turn')
+    assert.equal(reader.clearReadAloudSentence('queue'), true)
+    assert.deepEqual([...marked], [])
+})
+
+test('Read Aloud restores only the latest preview marker in the same document and queue', async () => {
+    const { reader, doc } = readAloudFixture()
+    const renderer = reader.view.renderer
+    const marked = new Set()
+    doc.querySelector = selector => ({
+        ownerDocument: doc, isConnected: true,
+        classList: { add: () => marked.add(selector), remove: () => marked.delete(selector) },
+    })
+    renderer.scrollToReadAloudSentence = () => assert.fail('preview ended with an unsolicited turn')
+    const mark = (id, owner = 'a') => reader.setReadAloudSentence(id, 0, owner, true)
+    await mark('first')
+    renderer.pageTurnPreviewActive = true
+    await mark('second')
+    await mark('third')
+    assert.deepEqual([...marked], ['m-s[sid="first"]'])
+    renderer.snapshotPeekActive = true
+    renderer.pageTurnPreviewActive = false
+    await reader.testPreviewEnded()
+    renderer.snapshotPeekActive = false
+    reader.handleRendererSnapshotPeekEnd()
+    assert.deepEqual([...marked], ['m-s[sid="third"]'])
+
+    renderer.pageTurnPreviewActive = true
+    await mark('fourth', 'b')
+    assert.equal(reader.clearReadAloudSentence('a'), false)
+    assert.equal(reader.clearReadAloudSentence('b'), true)
+    renderer.pageTurnPreviewActive = false
+    await reader.testPreviewEnded()
+    assert.equal(marked.size, 0, 'Close during preview retires the old and pending highlights')
+
+    for (const replace of [() => { renderer.displayedIndex = 1 },
+        () => { renderer.getContents = () => [{ index: 0, doc: { ...doc } }] }]) {
+        renderer.displayedIndex = 0
+        renderer.pageTurnPreviewActive = true
+        await mark('fifth')
+        replace()
+        renderer.pageTurnPreviewActive = false
+        await reader.testPreviewEnded()
+        assert.equal(marked.size, 0, 'a replacement chapter must never inherit a pending highlight')
+    }
+})
+
+test('Read Aloud clips lookup neighbors and rejects a hidden document or preview', async () => {
+    const { reader, doc, installPage } = readAloudFixture()
     const segment = (id, left) => ({
         segmentMetadata: { sentenceID: id },
         node: { getClientRects: () => [{ left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 }] },

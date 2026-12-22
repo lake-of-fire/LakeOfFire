@@ -6321,6 +6321,10 @@ class Reader {
     #releaseDocumentScope(doc, _reason = 'document-unload') {
         const scope = doc ? this.#documentScopes.get(doc) : null;
         if (!scope) return false;
+        if (this.#pendingReadAloudMarker?.doc === doc) this.#pendingReadAloudMarker = null;
+        if (this.#readAloudMarker?.node.ownerDocument === doc) {
+            this.clearReadAloudSentence(this.#readAloudMarker.owner);
+        }
         this.#documentScopes.delete(doc);
         for (const handle of scope.animationFrames) cancelAnimationFrame(handle);
         scope.animationFrames.clear();
@@ -6462,6 +6466,8 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
+        this.#pendingReadAloudMarker = null;
+        this.clearReadAloudSentence(this.#readAloudMarker?.owner);
         this.#snapshotPeekGeneration += 1;
         clearTimeout(this.#pendingSlideHighlights?.fallback);
         this.#pendingSlideHighlights = null;
@@ -10066,6 +10072,79 @@ class Reader {
         // paint. The deferred visible-target refresh finishes that work after reveal.
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
+    #readAloudMarker = null;
+    #pendingReadAloudMarker = null;
+    #flushReadAloudMarker() {
+        const pending = this.#pendingReadAloudMarker;
+        if (!pending) return;
+        this.#pendingReadAloudMarker = null;
+        if (this.view?.renderer !== pending.renderer || this.#currentPageTrackingDocument() !== pending.doc) return;
+        // The preview belongs to the user. Restore only the latest highlight,
+        // without starting a second turn, whether they committed or cancelled.
+        return this.setReadAloudSentence(pending.id, pending.sectionIndex, pending.owner, false);
+    }
+    clearReadAloudSentence(owner) {
+        if (!owner) return false;
+        const queued = this.#pendingReadAloudMarker?.owner === owner;
+        if (queued) this.#pendingReadAloudMarker = null;
+        if (this.#readAloudMarker?.owner !== owner) return queued;
+        this.#readAloudMarker.node.classList.remove('mnb-tts-current-sentence');
+        this.#readAloudMarker = null;
+        return true;
+    }
+    async setReadAloudSentence(id, sectionIndex, owner, follow) {
+        const renderer = this.view?.renderer;
+        const doc = this.#currentPageTrackingDocument();
+        if (!doc || !id || !owner || this.#closed || globalThis.reader !== this
+            || this.bookEndcap?.visible || getPrimaryRendererContentIndex(renderer) !== sectionIndex) return false;
+        this.#pendingReadAloudMarker = null;
+        const previous = this.#readAloudMarker;
+        if (renderer.snapshotPeekActive || renderer.pageTurnPreviewActive) {
+            if (previous && previous.owner !== owner) this.clearReadAloudSentence(previous.owner);
+            this.#pendingReadAloudMarker = { renderer, doc, id, sectionIndex, owner };
+            return false;
+        }
+        const node = doc.querySelector(`m-s[sid="${CSS.escape(id)}"]`);
+        if (previous?.node === node && previous.owner === owner) return true;
+        this.clearReadAloudSentence(previous?.owner);
+        if (!node) return false;
+        const marker = { node, owner };
+        this.#readAloudMarker = marker;
+        node.classList.add('mnb-tts-current-sentence');
+
+        // Only follow continuous playback from a sentence still on screen.
+        // Starting, restoring, or reading ahead by hand must never pull the
+        // reader back to the beginning of a sentence on the previous page.
+        if (!follow || previous?.owner !== owner || previous.node.ownerDocument !== doc
+            || !previous.node.isConnected || !renderer.scrollToReadAloudSentence) return true;
+        const navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
+        const canFollow = () => navigationIsCurrent?.() === true
+            && this.#readAloudMarker === marker && !this.#closed && globalThis.reader === this
+            && this.view?.renderer === renderer && this.#currentPageTrackingDocument() === doc
+            && !this.bookEndcap?.visible && !this.#pageTurnInFlight && !this.#markAdvance.pending
+            && !renderer.scrolled && !renderer.navigationInFlight && !renderer.pageTurnPreviewActive
+            && !renderer.snapshotPeekActive && !renderer.pendingSlideInput
+            && document.body?.dataset?.mnbEbookLookupPresented !== 'true'
+            && document.body?.dataset?.mnbLookupPopoverPresented !== 'true';
+        if (!canFollow()) return true;
+        const { visibleBounds } = viewportBoundsForReaderDocument(doc);
+        // Sentence wrappers use display:contents. Measure their painted text.
+        const isVisible = sentence => {
+            const range = doc.createRange();
+            range.selectNodeContents(sentence);
+            return positiveClientRectsForNode(range, { includeBoundingFallback: false })
+                .some(rect => rectIntersectsBounds(rect, visibleBounds));
+        };
+        if (!visibleBounds || isVisible(node) || !isVisible(previous.node)) return true;
+        try {
+            await renderer.scrollToReadAloudSentence(node, () => {
+                if (!canFollow()) throw new DOMException('Read Aloud navigation superseded', 'AbortError');
+            });
+        } catch (error) {
+            if (error?.name !== 'AbortError' && canFollow()) throw error;
+        }
+        return this.#readAloudMarker === marker;
+    }
     async readAloudPage(doc) {
         const renderer = this.view?.renderer;
         const sequence = this.#relocateSequence;
@@ -11506,6 +11585,7 @@ class Reader {
         }
     }
     handleRendererSnapshotPeekEnd() {
+        this.#flushReadAloudMarker();
         // When Reader itself ended the peek (`endSilentSnapshotPeek` or
         // `finalizePeekForCommittedTurn`), `#snapshotPeekSavedState` is already cleared.
         // Only clean up when the renderer terminated a peek externally (e.g. `#goTo`).
@@ -12279,6 +12359,7 @@ class Reader {
             this.#invalidateVisiblePageSegmentSnapshot('page-turn-swipe-intent');
         });
         this.#listen(this.view.renderer, 'pageturnpreviewend', () => {
+            this.#flushReadAloudMarker();
             this.#lastSlidePreviewEndedAtMs = Date.now();
             globalThis.__manabiLastSlidePreviewEndedAtMs = this.#lastSlidePreviewEndedAtMs;
             if (this.#slideCoverSuppressedLoadingIndicator) {

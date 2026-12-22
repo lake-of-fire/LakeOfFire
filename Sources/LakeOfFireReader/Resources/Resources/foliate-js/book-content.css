@@ -310,6 +310,11 @@ body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
 }
+/* m-s has no painted box. Keep its pagination and ruby layout intact. */
+m-s.mnb-tts-current-sentence m-m:not(.mnb-selected) {
+    background-color: rgba(255, 77, 79, 0.16);
+}
+
 body.reader-vertical-writing[data-mnb-lookup-highlight-mode="word"] m-m.mnb-selected,
 body.reader-vertical-writing:not([data-mnb-lookup-highlight-mode]) m-m.mnb-selected {
     background: transparent !important;
