@@ -10052,15 +10052,26 @@ class Reader {
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
     async readAloudPage(doc) {
+        const renderer = this.view?.renderer;
+        const sequence = this.#relocateSequence;
         const generation = this.visiblePageCollectionGeneration;
         const isCurrent = () => !this.#closed && globalThis.reader === this
-            && generation === this.visiblePageCollectionGeneration
-            && !this.view?.renderer?.pageTurnPreviewActive && !this.view?.renderer?.snapshotPeekActive
+            && renderer === this.view?.renderer && this.#relocateSequence === sequence
+            && generation === this.visiblePageCollectionGeneration && !renderer.pageTurnPreviewActive
             && !this.bookEndcap?.visible && this.#currentPageTrackingDocument() === doc;
-        if (!isCurrent()) return null;
-        // Only wait for the displayed chapter. Its frame can survive a page turn.
+        if (!renderer || !isCurrent()) return null;
+        // Snapshot capture scrolls the live frame under a cover. Text can
+        // finish loading during capture, so check the page again before sampling.
+        let pending = renderer.pendingSlideInput;
+        if (renderer.snapshotPeekActive && !pending) return null;
         await doc.defaultView?.manabi_waitForExternalSegmentSidecar?.();
         if (!isCurrent()) return null;
+        pending ??= renderer.pendingSlideInput;
+        while (pending) {
+            if (!await pending || !isCurrent()) return null;
+            pending = renderer.pendingSlideInput;
+        }
+        if (renderer.snapshotPeekActive) return null;
         // A chapter iframe can span many vertical pages. Use the same clipped
         // page geometry as lookup, without publishing targets or painting.
         const result = this.#visiblePageSegmentResult(doc, this.#visibleRangeForDocument(doc), 'read-aloud', {

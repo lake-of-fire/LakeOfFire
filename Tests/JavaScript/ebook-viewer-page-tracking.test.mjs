@@ -295,6 +295,24 @@ test('Read Aloud clips lookup neighbors and rejects a hidden document or preview
     const page = await reader.readAloudPage(doc)
     assert.equal(page.sectionIndex, 0)
     assert.deepEqual([...page.sentenceIdentifiers], ['current'])
+    const renderer = reader.view.renderer
+    for (const outcome of ['restored', 'cancelled', 'relocated', 'peek-during-load']) {
+        let finish
+        const beginPeek = () => {
+            renderer.pendingSlideInput = new Promise(resolve => { finish = resolve })
+            renderer.snapshotPeekActive = true
+        }
+        if (outcome === 'peek-during-load') doc.defaultView.manabi_waitForExternalSegmentSidecar = beginPeek
+        else beginPeek()
+        const request = reader.readAloudPage(doc)
+        await Promise.resolve()
+        if (outcome === 'relocated') reader.testAdvanceRelocation()
+        renderer.snapshotPeekActive = false
+        renderer.pendingSlideInput = null
+        finish(outcome !== 'cancelled')
+        const expected = outcome === 'restored' || outcome === 'peek-during-load' ? page : null
+        assert.deepEqual(await request, expected, outcome)
+    }
     let waits = 0
     doc.defaultView.manabi_waitForExternalSegmentSidecar = async () => {
         waits++

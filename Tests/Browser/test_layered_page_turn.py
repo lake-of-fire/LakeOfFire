@@ -229,6 +229,25 @@ class LayeredPageTurnTests(unittest.TestCase):
                 self.assertFalse(page.evaluate('reader.view.hasAttribute("data-slide-pages")'))
                 self.assertEqual(page.evaluate('getComputedStyle(document.getElementById("reader-stage")).overflow'), 'hidden')
 
+    def test_read_aloud_waits_for_the_visible_page_during_background_snapshot_capture(self):
+        page = self.open_multipage_reader(page_turn='slide')
+        wait_for_reader(page, 'reader.canRunSilentSnapshotHarvest().ok')
+        sample = page.evaluate("""async () => {
+            const before = await reader.readAloudPage(originalDocument);
+            const peek = paginator.beginSnapshotPeek(2);
+            if (!peek.ok) throw Error(peek.reason);
+            let resolved = false;
+            const read = Promise.resolve(reader.readAloudPage(originalDocument))
+                .then(page => { resolved = true; return page; });
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            const duringPeek = resolved;
+            paginator.endSnapshotPeek();
+            return { before, duringPeek, after: await read };
+        }""")
+        self.assertTrue(sample['before']['sentenceIdentifiers'], sample)
+        self.assertFalse(sample['duringPeek'], sample)
+        self.assertEqual(sample['after'], sample['before'])
+
     def test_harvest_waits_for_the_actual_read_bar_and_word_fades(self):
         page = self.open_multipage_reader()
         page.evaluate('setEbookViewerPageTurnStyle("slide")')
