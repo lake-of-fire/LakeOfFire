@@ -2749,7 +2749,7 @@ for (const route of [
     'endcap', 'endcap-account-change', 'endcap-chapter-reset', 'endcap-support-change',
     'chapter', 'chapter-url-only', 'chapter-new-content', 'chapter-new-pass', 'chapter-support-change',
     'chapter-late-sidecar', 'chapter-no-catalog', 'chapter-error',
-    'reloaded-frame', 'reloaded-frame-new-content', 'mixed-viewport', 'mixed-viewport-hydrating',
+    'reloaded-frame', 'reloaded-frame-new-content', 'mixed-viewport', 'mixed-viewport-hydrating', 'mixed-viewport-collapsed-undo',
 ]) {
     test(`recent native Mark revalidates only the original offer after returning from ${route}`, async t => {
         const f = fixture()
@@ -2764,7 +2764,8 @@ for (const route of [
         reader.view.renderer.getAttribute = name => name === 'page-turn' ? 'slide' : null
         const metrics = reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 2, pages: 8 }
         const segment = { i: 'runtime', sid: 'marked-segment', sentenceID: 'sentence', j: [1], x: 'word' }
-        const hydrating = route === 'mixed-viewport-hydrating'
+        const collapsedUndo = route === 'mixed-viewport-collapsed-undo'
+        const hydrating = route === 'mixed-viewport-hydrating' || collapsedUndo
         const mixedViewport = route === 'mixed-viewport' || hydrating
         const markerWrites = []
         if (hydrating) {
@@ -3067,7 +3068,19 @@ for (const route of [
             assert.equal((await samplePage()).canUnmark, true)
             assert.deepEqual(markerWrites, ['true', 'false', 'true'])
         }
-        const undo = reader.unmarkVisiblePageAsRead()
+        const frames = new Map()
+        if (collapsedUndo) {
+            // The displayed page has a valid sidecar sample. Its live DOM
+            // Range can collapse before the post-Undo publication arrives.
+            f.visibleRange.collapsed = true
+            let nextFrame = 0
+            f.context.requestAnimationFrame = callback => {
+                frames.set(++nextFrame, callback)
+                return nextFrame
+            }
+            f.context.cancelAnimationFrame = id => frames.delete(id)
+        }
+        const undo = reader.unmarkVisiblePageAsRead('native', null, 'returned-page-undo')
         assert.equal(f.requests.length, 2)
         const payload = f.requests.at(-1).context.payload
         assert.equal(payload.desiredState, 'unmarked')
@@ -3079,6 +3092,23 @@ for (const route of [
         if (hydrating) {
             assert.deepEqual(markerWrites, ['true', 'false', 'true'])
             publish(undoRevision, { marked: false })
+            if (collapsedUndo) {
+                for (let i = 0; i < 4 && frames.size; i++) {
+                    const callbacks = Array.from(frames.values())
+                    frames.clear()
+                    for (const frame of callbacks) frame(0)
+                    await Promise.resolve()
+                }
+                // No demand resample, tap, or new navigation may be needed.
+                const settled = f.packets.at(-1)
+                assert.equal(settled.available, true)
+                assert.equal(settled.isBusy, false)
+                assert.equal(settled.isRead, false)
+                assert.equal(settled.canUnmark, false)
+                assert.equal(settled.settledPageActionID, 'returned-page-undo')
+                assert.deepEqual(markerWrites, ['true', 'false', 'true', 'false'])
+                return
+            }
             const afterUndo = await samplePage()
             assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
             assert.equal(afterUndo.isRead, false)

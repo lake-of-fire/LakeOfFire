@@ -9088,10 +9088,11 @@ class Reader {
         if (this.#deferPageTrackingDuringPeek()) return null;
         const syncGeneration = this.visiblePageCollectionGeneration;
         const visibleRange = this.#visibleRangeForDocument(doc);
-        if (visibleRange?.collapsed === true) {
-            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
-            return null;
-        }
+        // A collapsed range cannot authorize a new action or advance. A
+        // committed Undo already owns this document and page generation.
+        // Reproject it using the same snapshot/viewport geometry as button
+        // sync, so a missing range never consumes the only publication.
+        if (visibleRange?.collapsed === true && !pendingUnmark) return null;
         const visibleSegmentsResult = this.#visiblePageSegmentResult(
             doc,
             visibleRange,
@@ -9112,10 +9113,7 @@ class Reader {
         const sample = this.#samplePageTrackingState(
             doc, visibleRange, visibleSegmentsResult, syncGeneration, reason, 'pageTracking.ensureState.cache'
         );
-        if (!sample) {
-            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
-            return null;
-        }
+        if (!sample) return null;
         const { states } = sample;
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
