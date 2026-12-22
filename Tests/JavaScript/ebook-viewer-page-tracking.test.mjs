@@ -3481,3 +3481,20 @@ test('viewer suppresses top DOM pending notices for ordinary saves while keeping
         ['recovery-failed', 'finished']
     )
 })
+
+test('a slow native page Mark keeps polling without inserting a banner or repeating the write', async t => {
+    const f = pendingNativeMark(t, 'slow-tap')
+    const slow = [...f.timers.values()].find(timer => timer.delay === 15_000)
+    assert.ok(slow)
+    slow.callback()
+    assert.deepEqual(f.pendingNotices, [])
+    assert.equal(f.controls.at(-1).manualReadPendingOperation, 'status')
+    assert.equal(f.packets.at(-1).isBusy, true)
+    assert.equal(f.requests.length, 1)
+    assert.equal(f.deliver(), true)
+    f.installPage('current-page', true)
+    assert.equal((await f.join({ publish: true })).value, true)
+    assert.deepEqual(f.pendingNotices.map(state => state.phase), ['finished'])
+    assert.equal(f.requests.length, 1)
+    assert.equal(f.packets.at(-1).isBusy, false)
+})
