@@ -274,7 +274,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
 }
 
-test('Read Aloud clips lookup neighbors and rejects a hidden document or preview', () => {
+test('Read Aloud clips lookup neighbors and rejects a hidden document or preview', async () => {
     const { reader, doc, context, installPage } = fixture()
     const start = source.indexOf('const rectHasPositiveFiniteSize =')
     const end = source.indexOf('const visibleClientRectsForNode =', start)
@@ -291,12 +291,25 @@ test('Read Aloud clips lookup neighbors and rejects a hidden document or preview
     reader.visiblePageSegmentSnapshot.result.visibleSegments = [
         segment('previous', 720), segment('current', 690), segment('current', 650), segment('next', 340),
     ]
-    assert.equal(reader.readAloudPage({}), null)
-    const page = reader.readAloudPage(doc)
+    assert.equal(await reader.readAloudPage({}), null)
+    const page = await reader.readAloudPage(doc)
     assert.equal(page.sectionIndex, 0)
     assert.deepEqual([...page.sentenceIdentifiers], ['current'])
+    let waits = 0
+    doc.defaultView.manabi_waitForExternalSegmentSidecar = async () => {
+        waits++
+        reader.visiblePageCollectionGeneration++
+    }
+    assert.equal(await reader.readAloudPage({}), null)
+    reader.view.renderer.pageTurnPreviewActive = true
+    assert.equal(await reader.readAloudPage(doc), null)
+    reader.view.renderer.pageTurnPreviewActive = false
     reader.view.renderer.snapshotPeekActive = true
-    assert.equal(reader.readAloudPage(doc), null)
+    assert.equal(await reader.readAloudPage(doc), null)
+    assert.equal(waits, 0)
+    reader.view.renderer.snapshotPeekActive = false
+    assert.equal(await reader.readAloudPage(doc), null, 'the page changed while waiting for text')
+    assert.equal(waits, 1)
 })
 
 test('a TOC jump to the chapter behind the endcap reaches the renderer', async () => {

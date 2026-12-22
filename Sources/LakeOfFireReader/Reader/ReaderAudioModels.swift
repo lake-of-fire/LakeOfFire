@@ -74,6 +74,11 @@ public enum ReaderReadAloudSettings {
     public static let voiceIdentifierKey = "readAloudVoiceIdentifier"
     public static let defaultRate = Double(AVSpeechUtteranceDefaultSpeechRate)
     public static let supportedRateRange = 0.35...0.65
+
+    public static func normalizedRate(_ rate: Double) -> Double {
+        guard rate.isFinite else { return defaultRate }
+        return min(max(rate, supportedRateRange.lowerBound), supportedRateRange.upperBound)
+    }
 }
 
 public enum ReaderReadAloudAvailability {

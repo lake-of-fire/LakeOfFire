@@ -10051,9 +10051,16 @@ class Reader {
         // paint. The deferred visible-target refresh finishes that work after reveal.
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
-    readAloudPage(doc) {
-        if (this.#closed || globalThis.reader !== this || this.#currentPageTrackingDocument() !== doc
-            || this.view?.renderer?.snapshotPeekActive || this.bookEndcap?.visible) return null;
+    async readAloudPage(doc) {
+        const generation = this.visiblePageCollectionGeneration;
+        const isCurrent = () => !this.#closed && globalThis.reader === this
+            && generation === this.visiblePageCollectionGeneration
+            && !this.view?.renderer?.pageTurnPreviewActive && !this.view?.renderer?.snapshotPeekActive
+            && !this.bookEndcap?.visible && this.#currentPageTrackingDocument() === doc;
+        if (!isCurrent()) return null;
+        // Only wait for the displayed chapter. Its frame can survive a page turn.
+        await doc.defaultView?.manabi_waitForExternalSegmentSidecar?.();
+        if (!isCurrent()) return null;
         // A chapter iframe can span many vertical pages. Use the same clipped
         // page geometry as lookup, without publishing targets or painting.
         const result = this.#visiblePageSegmentResult(doc, this.#visibleRangeForDocument(doc), 'read-aloud', {
