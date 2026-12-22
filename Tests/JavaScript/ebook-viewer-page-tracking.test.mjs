@@ -343,11 +343,59 @@ test('Read Aloud follows only a visible previous sentence in the playing chapter
     renderer.pageTurnPreviewActive = true
     assert.equal(await mark('third'), false)
     renderer.pageTurnPreviewActive = false
+    // The opening word arrives while the renderer measures the next page.
+    // Its sentence already owns a turn from the visible page.
+    beforeMove = () => { void reader.setReadAloudSentence('third', 0, 'queue', true, 0, 1) }
+    await mark('third')
+    assert.deepEqual(moves, ['third', 'third'])
+    moves.pop()
+    await mark('second')
     beforeMove = retireNavigation
     await mark('third')
     assert.deepEqual(moves, ['third'], 'newer user navigation must win during an asynchronous turn')
     assert.equal(reader.clearReadAloudSentence('queue'), true)
     assert.deepEqual([...marked], [])
+})
+
+test('Read Aloud follows a word across a split sentence and keeps the latest preview offset', async () => {
+    const { reader, doc, installPage } = readAloudFixture()
+    installPage('split')
+    const renderer = reader.view.renderer
+    const moves = []
+    const offsets = []
+    const sentence = { ownerDocument: doc, isConnected: true, classList: { add() {}, remove() {} } }
+    doc.querySelector = () => sentence
+    let cleared = 0
+    doc.defaultView.manabi_clearReadAloudWord = () => { cleared++ }
+    doc.defaultView.manabi_updateReadAloudWord = (node, start, length) => {
+        assert.equal(node, sentence)
+        offsets.push([start, length])
+        if (!length) return null
+        const left = start === 3 ? 540 : 300
+        return { startContainer: node, start, getClientRects: () => [
+            { left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 },
+        ] }
+    }
+    renderer.scrollToReadAloudSentence = async (target, requireCurrent) => {
+        requireCurrent()
+        moves.push(target.start)
+    }
+    const mark = (start, length) => reader.setReadAloudSentence('split', 0, 'voice', true, start, length)
+    await mark(0, 0)
+    await mark(0, 3)
+    assert.deepEqual(moves, [], 'never return to an offscreen opening word')
+    await mark(3, 2)
+    await mark(5, 1)
+    assert.deepEqual(moves, [5])
+    renderer.pageTurnPreviewActive = true
+    await mark(6, 2)
+    await mark(8, 1)
+    renderer.pageTurnPreviewActive = false
+    await reader.testPreviewEnded()
+    assert.deepEqual(offsets, [[0, 0], [0, 3], [3, 2], [5, 1], [8, 1]])
+    assert.deepEqual(moves, [5])
+    reader.clearReadAloudSentence('voice')
+    assert.equal(cleared, 1)
 })
 
 test('Read Aloud restores only the latest preview marker in the same document and queue', async () => {

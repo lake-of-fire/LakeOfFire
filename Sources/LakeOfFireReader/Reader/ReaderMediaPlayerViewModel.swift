@@ -26,10 +26,17 @@ private struct ReaderReadAloudVoiceConfiguration: Equatable {
     let language: String
 }
 
+/// Published with progress so that a word can never belong to the previous
+/// sentence. Offsets match JavaScript strings, even after speaking a suffix.
+public struct ReaderSpeechHighlight: Equatable, Sendable {
+    public let sentenceIdentifier: String?
+    public let utf16Range: NSRange?
+}
+
 private struct ReaderTTSProgressPresentation: Equatable {
     var value: Double = 0
     var upperBound: Double = 1
-    var sentenceIdentifier: String?
+    var highlight = ReaderSpeechHighlight(sentenceIdentifier: nil, utf16Range: nil)
     var sentenceText: String?
 }
 
@@ -74,7 +81,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @Published private var ttsProgressPresentation = ReaderTTSProgressPresentation()
     public var ttsProgressValue: Double { ttsProgressPresentation.value }
     public var ttsProgressUpperBound: Double { ttsProgressPresentation.upperBound }
-    public var ttsCurrentSentenceIdentifier: String? { ttsProgressPresentation.sentenceIdentifier }
+    public var ttsCurrentHighlight: ReaderSpeechHighlight { ttsProgressPresentation.highlight }
+    public var ttsCurrentSentenceIdentifier: String? { ttsCurrentHighlight.sentenceIdentifier }
     public var ttsCurrentSentenceText: String? { ttsProgressPresentation.sentenceText }
     @Published public private(set) var ttsUtteranceCount: Int = 0
     @Published public private(set) var hasPreparedAITTS = false
@@ -1153,10 +1161,12 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         sentenceIdentifier: String?,
         sentenceText: String?
     ) {
+        // Zero-length ranges are internal seek and completion positions.
+        let spoken = ttsCurrentCharacterRange.flatMap { $0.length > 0 ? $0 : nil }
         let presentation = ReaderTTSProgressPresentation(
             value: value,
             upperBound: upperBound,
-            sentenceIdentifier: sentenceIdentifier,
+            highlight: ReaderSpeechHighlight(sentenceIdentifier: sentenceIdentifier, utf16Range: spoken),
             sentenceText: sentenceText
         )
         guard presentation != ttsProgressPresentation else { return }

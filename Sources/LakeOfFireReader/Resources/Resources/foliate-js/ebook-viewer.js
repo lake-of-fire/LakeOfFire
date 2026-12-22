@@ -10081,18 +10081,19 @@ class Reader {
         if (this.view?.renderer !== pending.renderer || this.#currentPageTrackingDocument() !== pending.doc) return;
         // The preview belongs to the user. Restore only the latest highlight,
         // without starting a second turn, whether they committed or cancelled.
-        return this.setReadAloudSentence(pending.id, pending.sectionIndex, pending.owner, false);
+        return this.setReadAloudSentence(pending.id, pending.sectionIndex, pending.owner, false, pending.start, pending.length);
     }
     clearReadAloudSentence(owner) {
         if (!owner) return false;
         const queued = this.#pendingReadAloudMarker?.owner === owner;
         if (queued) this.#pendingReadAloudMarker = null;
         if (this.#readAloudMarker?.owner !== owner) return queued;
+        this.#readAloudMarker.node.ownerDocument.defaultView?.manabi_clearReadAloudWord?.();
         this.#readAloudMarker.node.classList.remove('mnb-tts-current-sentence');
         this.#readAloudMarker = null;
         return true;
     }
-    async setReadAloudSentence(id, sectionIndex, owner, follow) {
+    async setReadAloudSentence(id, sectionIndex, owner, follow, start = 0, length = 0) {
         const renderer = this.view?.renderer;
         const doc = this.#currentPageTrackingDocument();
         if (!doc || !id || !owner || this.#closed || globalThis.reader !== this
@@ -10101,16 +10102,25 @@ class Reader {
         const previous = this.#readAloudMarker;
         if (renderer.snapshotPeekActive || renderer.pageTurnPreviewActive) {
             if (previous && previous.owner !== owner) this.clearReadAloudSentence(previous.owner);
-            this.#pendingReadAloudMarker = { renderer, doc, id, sectionIndex, owner };
+            this.#pendingReadAloudMarker = { renderer, doc, id, sectionIndex, owner, start, length };
             return false;
         }
-        const node = doc.querySelector(`m-s[sid="${CSS.escape(id)}"]`);
-        if (previous?.node === node && previous.owner === owner) return true;
-        this.clearReadAloudSentence(previous?.owner);
+        const sameSentence = previous?.id === id && previous.owner === owner
+            && previous.node.ownerDocument === doc && previous.node.isConnected;
+        if (sameSentence && previous.start === start && previous.length === length) return true;
+        const node = sameSentence ? previous.node : doc.querySelector(`m-s[sid="${CSS.escape(id)}"]`);
+        if (!sameSentence) this.clearReadAloudSentence(previous?.owner);
         if (!node) return false;
-        const marker = { node, owner };
+        if (!sameSentence) node.classList.add('mnb-tts-current-sentence');
+        const word = doc.defaultView?.manabi_updateReadAloudWord?.(node, start, length);
+        // didFinish may already be turning to this sentence when its first
+        // willSpeak arrives. Share that turn only during continuous playback.
+        const turn = sameSentence && follow ? previous.turn : {};
+        const marker = { id, node, owner, start, length, word, turn };
         this.#readAloudMarker = marker;
-        node.classList.add('mnb-tts-current-sentence');
+        // The first word can be on the previous page of a split sentence.
+        // Follow only after a spoken word was actually visible here.
+        if (sameSentence && (!previous.word || !word || previous.word === word)) return true;
 
         // Only follow continuous playback from a sentence still on screen.
         // Starting, restoring, or reading ahead by hand must never pull the
@@ -10119,7 +10129,7 @@ class Reader {
             || !previous.node.isConnected || !renderer.scrollToReadAloudSentence) return true;
         const navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
         const canFollow = () => navigationIsCurrent?.() === true
-            && this.#readAloudMarker === marker && !this.#closed && globalThis.reader === this
+            && this.#readAloudMarker?.turn === turn && !this.#closed && globalThis.reader === this
             && this.view?.renderer === renderer && this.#currentPageTrackingDocument() === doc
             && !this.bookEndcap?.visible && !this.#pageTurnInFlight && !this.#markAdvance.pending
             && !renderer.scrolled && !renderer.navigationInFlight && !renderer.pageTurnPreviewActive
@@ -10129,21 +10139,22 @@ class Reader {
         if (!canFollow()) return true;
         const { visibleBounds } = viewportBoundsForReaderDocument(doc);
         // Sentence wrappers use display:contents. Measure their painted text.
-        const isVisible = sentence => {
-            const range = doc.createRange();
-            range.selectNodeContents(sentence);
+        const isVisible = target => {
+            const range = target.startContainer ? target : doc.createRange();
+            if (range !== target) range.selectNodeContents(target);
             return positiveClientRectsForNode(range, { includeBoundingFallback: false })
                 .some(rect => rectIntersectsBounds(rect, visibleBounds));
         };
-        if (!visibleBounds || isVisible(node) || !isVisible(previous.node)) return true;
+        const target = word || node;
+        if (!visibleBounds || isVisible(target) || !isVisible(previous.word || previous.node)) return true;
         try {
-            await renderer.scrollToReadAloudSentence(node, () => {
+            await renderer.scrollToReadAloudSentence(target, () => {
                 if (!canFollow()) throw new DOMException('Read Aloud navigation superseded', 'AbortError');
             });
         } catch (error) {
             if (error?.name !== 'AbortError' && canFollow()) throw error;
         }
-        return this.#readAloudMarker === marker;
+        return this.#readAloudMarker?.turn === turn;
     }
     async readAloudPage(doc) {
         const renderer = this.view?.renderer;

@@ -315,6 +315,15 @@ m-s.mnb-tts-current-sentence m-m:not(.mnb-selected) {
     background-color: rgba(255, 77, 79, 0.16);
 }
 
+/* Use the platform's text paint layer. Older WebKit falls back to the
+   matching dictionary segment without introducing inline boxes. */
+::highlight(manabi-speech) {
+    background-color: rgba(255, 164, 41, 0.58);
+}
+m-s.mnb-tts-current-sentence m-m.mnb-tts-word:not(.mnb-selected) {
+    background-color: rgba(255, 164, 41, 0.58) !important;
+}
+
 body.reader-vertical-writing[data-mnb-lookup-highlight-mode="word"] m-m.mnb-selected,
 body.reader-vertical-writing:not([data-mnb-lookup-highlight-mode]) m-m.mnb-selected {
     background: transparent !important;
