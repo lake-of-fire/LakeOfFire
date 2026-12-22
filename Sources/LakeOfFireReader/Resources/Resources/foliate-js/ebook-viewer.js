@@ -7234,7 +7234,15 @@ class Reader {
                 if (!handler) throw new Error("Pending command control bridge unavailable")
                 handler.postMessage(packet)
             },
-            onPending: presentNativeMarkReadPending,
+            onPending: state => {
+                // Ordinary slow saves and in-flight recovery keep feedback on the
+                // native Mark Read control rather than injecting an unstyled DOM
+                // banner at the top of the book. Only surface fatal recovery-failed
+                // guidance (and always allow finished cleanup).
+                if (state?.phase === 'recovery-failed' || state?.phase === 'finished') {
+                    presentNativeMarkReadPending(state)
+                }
+            },
             onRecovery: ({ owner, context, message, isCurrent, observation }) => {
                 // The viewer owns a separate native chapter-state query. A
                 // frame-local Core history projection cannot renew its context.

@@ -106,6 +106,8 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     }
     const visibleRange = { collapsed: false }
     const producerOwner = { required: false }
+    const pendingNotices = []
+    let onPendingCallback = null
     class Element {}
     const context = vm.createContext({
         console, Map, Set, Promise, HTMLElement: Element, Element,
@@ -144,23 +146,26 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         runWithNavigationIntent: async (_intent, operation) => operation(),
         applyStoredChromeInsets() {},
         NavigationHUD: class { refreshAuxiliaryLayout() {} },
-        createNativeMarkReadRequestCoordinator: options => realCoordinator
-            ? createNativeMarkReadRequestCoordinator({ ...options, lifecycleTarget: lifecycle,
-                makeRequestID: () => 'viewer-fixture-' + ++coordinatorSequence,
-                postMessage: message => requests.push({ message }),
-                postControlMessage: message => { controls.push(message); onControl?.(message) },
-                scheduleTimeout: (callback, delay) => {
-                    const id = ++timerSequence
-                    timers.set(id, { callback, delay })
-                    return id
-                },
-                cancelTimeout: id => timers.delete(id),
-            })
-            : ({ cancelAll() {}, request: async request => {
-                requests.push(request)
-                return { success: false, errorCode: 'fixture-rejection' }
-            } }),
-        presentNativeMarkReadPending() {},
+        createNativeMarkReadRequestCoordinator: options => {
+            onPendingCallback = options.onPending
+            return realCoordinator
+                ? createNativeMarkReadRequestCoordinator({ ...options, lifecycleTarget: lifecycle,
+                    makeRequestID: () => 'viewer-fixture-' + ++coordinatorSequence,
+                    postMessage: message => requests.push({ message }),
+                    postControlMessage: message => { controls.push(message); onControl?.(message) },
+                    scheduleTimeout: (callback, delay) => {
+                        const id = ++timerSequence
+                        timers.set(id, { callback, delay })
+                        return id
+                    },
+                    cancelTimeout: id => timers.delete(id),
+                })
+                : ({ cancelAll() {}, request: async request => {
+                    requests.push(request)
+                    return { success: false, errorCode: 'fixture-rejection' }
+                } })
+        },
+        presentNativeMarkReadPending(state) { pendingNotices.push(state) },
         refreshNativeMarkReadBookStateForRecovery,
         bookScopeKey, PageMarkUndoOffer,
         nativeMarkReadCommandMessage: (payload, identity) => ({ ...identity,
@@ -272,7 +277,8 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         reader.testRender('fixture-current-page')
     }
     return { reader, Reader, packets, requests, controls, attributes, seedPage, installPage, visibleRange,
-        context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
+        context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks,
+        pendingNotices, getOnPending: () => onPendingCallback }
 }
 
 function readAloudFixture() {
@@ -3456,4 +3462,22 @@ test('a chapter projection before relocation detaches Undo and requires a verifi
     }
     const blank = new PageMarkUndoOffer({ ...receipt, document: doc('about:blank') }, 10000)
     assert.equal(blank.retainOnInvalidation({ chapterTransition: true }), false)
+})
+
+test('viewer suppresses top DOM pending notices for ordinary saves while keeping recovery-failed and finished', () => {
+    const f = fixture()
+    const onPending = f.getOnPending()
+    assert.equal(typeof onPending, 'function')
+
+    onPending({ requestID: 'req-1', phase: 'pending', recoveryOnly: false, cancel() {} })
+    onPending({ requestID: 'req-1', phase: 'cancelling', recoveryOnly: false, cancel() {} })
+    onPending({ requestID: 'req-1', phase: 'pending', recoveryOnly: true, cancel() {} })
+    assert.deepEqual(f.pendingNotices, [], 'ordinary slow/pending/recovery saves must not inject top DOM notice')
+
+    onPending({ requestID: 'req-1', phase: 'recovery-failed', recoveryOnly: true, outcomeKnown: false })
+    onPending({ requestID: 'req-1', phase: 'finished' })
+    assert.deepEqual(
+        f.pendingNotices.map(entry => entry.phase),
+        ['recovery-failed', 'finished']
+    )
 })
