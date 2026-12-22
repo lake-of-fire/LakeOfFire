@@ -404,6 +404,35 @@ test('Read Aloud follows a word across a split sentence and keeps the latest pre
     assert.equal(cleared, 1)
 })
 
+test('a playing seek within one sentence follows the next spoken word unless navigation intervenes', async () => {
+    const { reader, doc, installPage, retireNavigation } = readAloudFixture()
+    installPage('split')
+    const sentence = { ownerDocument: doc, isConnected: true, classList: { add() {}, remove() {} } }
+    doc.querySelector = () => sentence
+    doc.defaultView.manabi_updateReadAloudWord = (node, start, length) => {
+        if (!length) return null
+        const left = start === 3 ? 540 : 300
+        return { startContainer: node, start, getClientRects: () => [
+            { left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 },
+        ] }
+    }
+    const moves = []
+    reader.view.renderer.scrollToReadAloudSentence = async (target, requireCurrent) => {
+        requireCurrent()
+        moves.push(target.start)
+    }
+    const mark = (start, length, follow = true) => reader.setReadAloudSentence('split', 0, 'voice', follow, start, length)
+    for (const mode of ['manual', 'paused', 'playing']) {
+        await mark(3, 1)
+        await mark(0, 0, mode !== 'paused')
+        if (mode === 'manual') retireNavigation()
+        assert.deepEqual(moves, [], 'the empty marker itself cannot turn a page')
+        await mark(25, 2)
+        await mark(27, 1)
+        assert.deepEqual(moves, mode === 'playing' ? [25] : [])
+    }
+})
+
 test('Read Aloud restores only the latest preview marker in the same document and queue', async () => {
     const { reader, doc } = readAloudFixture()
     const renderer = reader.view.renderer

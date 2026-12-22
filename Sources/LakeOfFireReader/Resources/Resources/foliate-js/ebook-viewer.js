@@ -10133,19 +10133,25 @@ class Reader {
         const word = doc.defaultView?.manabi_updateReadAloudWord?.(node, start, length);
         // didFinish may already be turning to this sentence when its first
         // willSpeak arrives. Share that turn only during continuous playback.
-        const turn = sameSentence && follow ? previous.turn : {};
-        const marker = { id, node, owner, start, length, word, turn };
+        const turn = sameSentence && follow && length > 0 ? previous.turn : {};
+        // A playing seek briefly clears the spoken range. Keep its origin
+        // for the first real word, subject to navigation since the seek.
+        const seekOrigin = sameSentence && follow && !length && previous.word
+            ? { word: previous.word, isCurrent: captureVisibleMarkReadNavigation(doc) } : null;
+        const marker = { id, node, owner, start, length, word, turn, seekOrigin };
         this.#readAloudMarker = marker;
         // The first word can be on the previous page of a split sentence.
         // Follow only after a spoken word was actually visible here.
-        if (sameSentence && (!previous.word || !word || previous.word === word)) return true;
+        const origin = sameSentence ? previous.word ?? previous.seekOrigin?.word : previous?.word;
+        if (sameSentence && (!origin || !word || origin === word)) return true;
 
         // Only follow continuous playback from a sentence still on screen.
         // Starting, restoring, or reading ahead by hand must never pull the
         // reader back to the beginning of a sentence on the previous page.
         if (!follow || previous?.owner !== owner || previous.node.ownerDocument !== doc
             || !previous.node.isConnected || !renderer.scrollToReadAloudSentence) return true;
-        const navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
+        const navigationIsCurrent = sameSentence && previous.seekOrigin
+            ? previous.seekOrigin.isCurrent : captureVisibleMarkReadNavigation(doc);
         const canFollow = () => navigationIsCurrent?.() === true
             && this.#readAloudMarker?.turn === turn && !this.#closed && globalThis.reader === this
             && this.view?.renderer === renderer && this.#currentPageTrackingDocument() === doc
@@ -10164,7 +10170,7 @@ class Reader {
                 .some(rect => rectIntersectsBounds(rect, visibleBounds));
         };
         const target = word || node;
-        if (!visibleBounds || isVisible(target) || !isVisible(previous.word || previous.node)) return true;
+        if (!visibleBounds || isVisible(target) || !isVisible(origin || previous.node)) return true;
         try {
             await renderer.scrollToReadAloudSentence(target, () => {
                 if (!canFollow()) throw new DOMException('Read Aloud navigation superseded', 'AbortError');
