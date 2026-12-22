@@ -5231,10 +5231,16 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
                 elementId: target.elementId,
                 rects: target.rects,
             };
-            if (target.lookupPayload) {
-                messageTarget.lookupPayload = { ...target.lookupPayload, bookReadingScope };
-            } else if (bookReadingScope) {
-                messageTarget.lookupPayload = { bookReadingScope };
+            // Cached words omit their semantic payload. Writing direction belongs
+            // to this render pass and cannot be reconstructed from the sidecar.
+            const isVerticalWriting = target.lookupPayload?.isVerticalWriting
+                ?? target.stylePayload?.isVerticalWriting
+                ?? viewportPayload.stylePayload?.isVerticalWriting;
+            if (target.lookupPayload || bookReadingScope || typeof isVerticalWriting === 'boolean') {
+                const payload = { ...target.lookupPayload };
+                if (target.lookupPayload || bookReadingScope) payload.bookReadingScope = bookReadingScope;
+                if (typeof isVerticalWriting === 'boolean') payload.isVerticalWriting = isVerticalWriting;
+                messageTarget.lookupPayload = payload;
             }
             messageTargets.push(messageTarget);
         }

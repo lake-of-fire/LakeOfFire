@@ -3499,7 +3499,7 @@ test('a slow native page Mark keeps polling without inserting a banner or repeat
     assert.equal(f.packets.at(-1).isBusy, false)
 })
 
-test('native lookup hit target publication attaches bookReadingScope even when builder omits lookupPayload', () => {
+test('EPUB hit targets retain live writing direction and scope when cached words omit lookupPayload', () => {
     const start = source.indexOf('const postNativeLookupHitTargetsForVisibleSegments =')
     const end = source.indexOf('const postNativeLookupPageTurnDisplayReady =', start)
     assert.ok(start > 0 && end > start, 'expected postNativeLookupHitTargetsForVisibleSegments in ebook-viewer.js')
@@ -3541,23 +3541,31 @@ test('native lookup hit target publication attaches bookReadingScope even when b
                 if (node.id === 'seg-cached') {
                     return { elementId: 'seg-cached', rects, lookupPayload: null }
                 }
-                return { elementId: node.id, rects, lookupPayload: { isVerticalWriting: true } }
+                return { elementId: node.id, rects, lookupPayload: { isVerticalWriting: true, bookReadingScope: { chapterKey: 'stale' } } }
             },
         },
     }
-    const count = postTargets(doc, {
+    const visiblePage = {
         visibleSegments: [
             { node: { id: 'seg-cached' }, rects: [{ left: 10, top: 20, width: 30, height: 18 }] },
             { node: { id: 'seg-style' }, rects: [{ left: 50, top: 20, width: 30, height: 18 }] },
         ],
         frameLeft: 0,
         frameTop: 0,
-    }, 'chapter-pass-publication')
+    }
+    const count = postTargets(doc, visiblePage, 'chapter-pass-publication')
 
     assert.equal(count, 2)
     assert.equal(posted.length, 1)
     const published = JSON.parse(JSON.stringify(posted[0]))
     assert.deepEqual(published.bookReadingScope, scope)
-    assert.deepEqual(published.targets[0].lookupPayload, { bookReadingScope: scope })
+    assert.deepEqual(published.targets[0].lookupPayload, { isVerticalWriting: true, bookReadingScope: scope })
     assert.deepEqual(published.targets[1].lookupPayload, { isVerticalWriting: true, bookReadingScope: scope })
+
+    ctx.reader = null
+    ctx.nativeLookupSharedStylePayloadForDocument = () => ({ isVerticalWriting: false })
+    postTargets(doc, visiblePage, 'relayout')
+    const [cached, explicit] = JSON.parse(JSON.stringify(posted[1])).targets
+    assert.deepEqual(cached.lookupPayload, { isVerticalWriting: false })
+    assert.deepEqual(explicit.lookupPayload, { isVerticalWriting: true, bookReadingScope: null })
 })
