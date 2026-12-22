@@ -307,15 +307,19 @@ const getMetadata = opf => {
     } = childGetter(opf, NS.OPF)
     const $metadata = $(opf.documentElement, 'metadata')
     const els = $metadata ? Array.from($metadata.children) : []
-    const getValue = (obj, el) => {
-        if (!el) return null
+    const getValue = (obj, el, visited = new Set()) => {
+        if (!el || visited.has(el)) return null
+        const nextVisited = new Set(visited)
+        nextVisited.add(el)
         const {
             props = [], attrs = []
         } = obj
         const value = getElementText(el)
         if (!props.length && !attrs.length) return value
         const id = el.getAttribute('id')
-        const refines = id ? els.filter(filterAttribute('refines', '#' + id)) : []
+        const refines = id
+            ? els.filter(candidate => !nextVisited.has(candidate) && filterAttribute('refines', '#' + id)(candidate))
+            : []
         const result = Object.fromEntries([
                 ['value', value]
             ]
@@ -328,8 +332,8 @@ const getMetadata = opf => {
                 const filter = filterAttribute('property', name)
                 const subobj = recursive ? obj : prop
                 return [camel(name), many ?
-                    refines.filter(filter).map(el => getValue(subobj, el)) :
-                    getValue(subobj, refines.find(filter))
+                    refines.filter(filter).map(el => getValue(subobj, el, nextVisited)) :
+                    getValue(subobj, refines.find(filter), nextVisited)
                 ]
             }))
             .concat(attrs.map(attr => [camel(attr), el.getAttribute(attr)])))

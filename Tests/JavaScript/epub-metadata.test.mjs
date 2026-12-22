@@ -309,3 +309,35 @@ test('explicit EPUB 3 refinements override legacy role and sort attributes', asy
         assert.deepEqual(book.metadata.editor, [{ name: 'Editor', sortAs: 'New name' }])
     } finally { book.destroy() }
 })
+
+test('cyclic belongs-to-collection refinements do not overflow the stack', async () => {
+    const book = makeMetadataBook([
+        element('meta', metadataNamespace.opf, {
+            id: 'a', property: 'belongs-to-collection',
+        }, [], 'Root Series'),
+        element('meta', metadataNamespace.opf, {
+            id: 'b', property: 'belongs-to-collection', refines: '#a',
+        }, [], 'Sub Series'),
+        element('meta', metadataNamespace.opf, {
+            id: 'a', property: 'belongs-to-collection', refines: '#b',
+        }, [], 'Duplicate Cycle Anchor'),
+        element('meta', metadataNamespace.opf, {
+            id: 'self', property: 'belongs-to-collection', refines: '#self',
+        }, [], 'Self Cycle'),
+    ])
+    try {
+        await book.init()
+        assert.ok(Array.isArray(book.rawMetadata.belongsToCollection))
+        assert.equal(book.rawMetadata.belongsToCollection.length, 1)
+        assert.equal(book.rawMetadata.belongsToCollection[0].value, 'Root Series')
+        assert.equal(book.rawMetadata.belongsToCollection[0].belongsToCollection.value, 'Sub Series')
+        assert.equal(
+            book.rawMetadata.belongsToCollection[0].belongsToCollection.belongsToCollection.value,
+            'Duplicate Cycle Anchor'
+        )
+        assert.equal(
+            book.rawMetadata.belongsToCollection[0].belongsToCollection.belongsToCollection.belongsToCollection,
+            null
+        )
+    } finally { book.destroy() }
+})
