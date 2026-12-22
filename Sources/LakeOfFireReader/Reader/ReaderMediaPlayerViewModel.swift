@@ -833,33 +833,56 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         stopAITTSPlayback(clearQueue: false)
     }
 
-    /// A speech utterance has no media timeline. Estimate the distance at
-    /// the selected rate, then snap to the nearest sentence we can speak.
+    private func estimatedSpeechDuration(at index: Int, speed: Double) -> Double {
+        let charactersPerSecond = ttsVoiceLanguage.lowercased().hasPrefix("ja") ? 6.0 : 15.0
+        return (Double(ttsUtterances[index].text.count) / charactersPerSecond + 0.2) / speed
+    }
+
+    private var speechSpeedMultiplier: Double {
+        ReaderReadAloudSettings.speed(for: Double(configuredReadAloudRate())).multiplier
+    }
+
+    public func canSkipAITTSForward(bySeconds seconds: Double, rate: Double? = nil) -> Bool {
+        guard seconds.isFinite, seconds > 0, hasPreparedAITTS,
+              ttsUtterances.indices.contains(ttsCurrentUtteranceIndex) else { return false }
+        if ttsCurrentUtteranceIndex + 1 < ttsUtterances.count { return true }
+        let speed = rate.map { ReaderReadAloudSettings.speed(for: $0).multiplier } ?? speechSpeedMultiplier
+        let duration = estimatedSpeechDuration(at: ttsCurrentUtteranceIndex, speed: speed)
+        return (ttsProgressUpperBound - ttsProgressValue) * duration > seconds
+    }
+
+    /// Walk only the sentences crossed by the skip. A long sentence, even
+    /// the last one, can contain several independent fifteen-second jumps.
     public func skipAITTS(bySeconds seconds: Double, shouldPlay: Bool) {
         guard seconds.isFinite, seconds != 0, hasPreparedAITTS,
               ttsUtterances.indices.contains(ttsCurrentUtteranceIndex) else { return }
-        let charactersPerSecond = ttsVoiceLanguage.lowercased().hasPrefix("ja") ? 6.0 : 15.0
-        let speed = Double(configuredReadAloudRate()) / ReaderReadAloudSettings.defaultRate
-        func duration(_ index: Int) -> Double {
-            (Double(ttsUtterances[index].text.count) / charactersPerSecond + 0.2) / speed
-        }
-        var index = ttsCurrentUtteranceIndex
-        var remaining = seconds + (ttsProgressValue - Double(index)) * duration(index)
         if seconds > 0 {
-            guard index + 1 < ttsUtterances.count else { return }
-            repeat {
-                remaining -= duration(index)
-                index += 1
-            } while index + 1 < ttsUtterances.count && remaining > duration(index) / 2
-        } else {
-            guard ttsProgressValue > 0 else { return }
-            while index > 0 && (remaining < -duration(index - 1) / 2
-                || (index == ttsCurrentUtteranceIndex && remaining < 0)) {
-                index -= 1
-                remaining += duration(index)
-            }
+            guard canSkipAITTSForward(bySeconds: seconds) else { return }
+        } else if ttsProgressValue <= 0 { return }
+
+        let speed = speechSpeedMultiplier
+        var index = ttsCurrentUtteranceIndex
+        var duration = estimatedSpeechDuration(at: index, speed: speed)
+        var remaining = seconds + (ttsProgressValue - Double(index)) * duration
+        while remaining >= duration && index + 1 < ttsUtterances.count {
+            remaining -= duration
+            index += 1
+            duration = estimatedSpeechDuration(at: index, speed: speed)
         }
-        seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
+        while remaining < 0 && index > 0 {
+            index -= 1
+            duration = estimatedSpeechDuration(at: index, speed: speed)
+            remaining += duration
+        }
+        // Prefer complete sentences near a boundary. Overshooting the queue
+        // still plays the last sentence instead of publishing a completion.
+        if remaining >= duration || remaining <= 0.5 {
+            seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
+        } else if duration - remaining <= 0.5 && index + 1 < ttsUtterances.count {
+            seekAITTS(toUtteranceIndex: index + 1, shouldPlay: shouldPlay)
+        } else {
+            seekAITTS(toUtteranceIndex: index, fraction: remaining / duration, shouldPlay: shouldPlay)
+        }
     }
 
     public func refreshAITTSSpeechRate() {
@@ -888,7 +911,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             return
         }
         let boundedIndex = min(max(Int(floor(clamped)), 0), ttsUtterances.count - 1)
-        seekAITTS(toUtteranceIndex: boundedIndex, shouldPlay: shouldPlay)
+        seekAITTS(toUtteranceIndex: boundedIndex, fraction: clamped - Double(boundedIndex), shouldPlay: shouldPlay)
     }
 
     @MainActor
@@ -960,7 +983,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func seekAITTS(toUtteranceIndex index: Int, shouldPlay: Bool) {
+    private func seekAITTS(toUtteranceIndex index: Int, fraction: Double = 0, shouldPlay: Bool) {
         guard !ttsUtterances.isEmpty else { return }
         playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
@@ -970,7 +993,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         ttsPlaybackCompletedQueueGeneration = nil
         let boundedIndex = min(max(index, 0), ttsUtterances.count - 1)
         ttsCurrentUtteranceIndex = boundedIndex
-        ttsCurrentCharacterRange = nil
+        let text = ttsUtterances[boundedIndex].text
+        let offset = ReaderTTSProgressEvaluator.wordStart(in: text, fraction: fraction)
+        ttsCurrentCharacterRange = offset == 0 ? nil : NSRange(location: offset, length: 0)
         updateAITTSProgress()
         persistReadAloudPosition()
 
