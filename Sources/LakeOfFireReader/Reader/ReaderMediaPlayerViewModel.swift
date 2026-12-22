@@ -594,6 +594,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         utterances: [ReaderTTSUtterance],
         preferredLanguage: String = "ja-JP",
         ebookSectionIndex: Int? = nil,
+        startSentenceIdentifier: String? = nil,
         autoplay: Bool
     ) -> Bool {
         mediaDebugPrint(
@@ -608,7 +609,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         }
         transitionToReadAloudPresentation()
         ttsPreparedEbookSectionIndex = ebookSectionIndex
-        restoreReadAloudPositionIfAvailable()
+        // Resolve before enqueueing anything. Seeking after autoplay can leak
+        // the beginning of the chapter and interrupts the new speech queue.
+        if let startSentenceIdentifier, let index = ttsSentenceIdentifierToIndex[startSentenceIdentifier] {
+            ttsCurrentUtteranceIndex = index
+            updateAITTSProgress()
+        } else {
+            restoreReadAloudPositionIfAvailable()
+        }
         if autoplay {
             mediaDebugPrint("# LISTEN ai.autoplay.direct")
             playAITTS()
@@ -823,6 +831,49 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         stopAITTSPlayback(clearQueue: false)
     }
 
+    /// A speech utterance has no media timeline. Estimate the distance at
+    /// the selected rate, then snap to the nearest sentence we can speak.
+    public func skipAITTS(bySeconds seconds: Double, shouldPlay: Bool) {
+        guard seconds.isFinite, seconds != 0, hasPreparedAITTS,
+              ttsUtterances.indices.contains(ttsCurrentUtteranceIndex) else { return }
+        let charactersPerSecond = ttsVoiceLanguage.lowercased().hasPrefix("ja") ? 6.0 : 15.0
+        let speed = Double(configuredReadAloudRate()) / ReaderReadAloudSettings.defaultRate
+        func duration(_ index: Int) -> Double {
+            (Double(ttsUtterances[index].text.count) / charactersPerSecond + 0.2) / speed
+        }
+        var index = ttsCurrentUtteranceIndex
+        var remaining = seconds + (ttsProgressValue - Double(index)) * duration(index)
+        if seconds > 0 {
+            guard index + 1 < ttsUtterances.count else { return }
+            repeat {
+                remaining -= duration(index)
+                index += 1
+            } while index + 1 < ttsUtterances.count && remaining > duration(index) / 2
+        } else {
+            while index > 0 && (remaining < -duration(index - 1) / 2
+                || (index == ttsCurrentUtteranceIndex && remaining < 0)) {
+                index -= 1
+                remaining += duration(index)
+            }
+        }
+        seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
+    }
+
+    public func refreshAITTSSpeechRate() {
+        guard playbackSource == .aiTextToSpeech, hasPreparedAITTS,
+              !isPreparingReadAloud, ttsPlaybackCompletedQueueGeneration == nil,
+              !ttsUtteranceObjectIdentifierToIndex.isEmpty else { return }
+        if isPlaying {
+            playbackInteractionRevision &+= 1
+            beginSpeakingFromCurrentUtterance()
+        } else {
+            // Invalidate the paused native window without consuming lookup or
+            // audio-interruption resume intent. Play will rebuild at the new rate.
+            stopAITTSSynthesizerForQueueSwap()
+            needsReadAloudQueueRebuild = true
+        }
+    }
+
     @MainActor
     public func seekAITTS(toProgressValue value: Double, shouldPlay: Bool) {
         guard value.isFinite, !ttsUtterances.isEmpty else { return }
@@ -920,11 +971,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         updateAITTSProgress()
         persistReadAloudPosition()
 
-        stopAITTSSynthesizerForQueueSwap()
-
         if shouldPlay {
             beginSpeakingFromCurrentUtterance()
         } else {
+            stopAITTSSynthesizerForQueueSwap()
             deactivateReadAloudAudioSession()
             isPlaying = false
         }
@@ -1100,7 +1150,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
               let number = UserDefaults.standard.dictionary(forKey: Self.readAloudPositionsKey)?[storageKey] as? NSNumber,
               !ttsUtterances.isEmpty
         else { return }
-        let index = min(max(Int(floor(number.doubleValue)), 0), ttsUtterances.count - 1)
+        let value = number.doubleValue
+        guard value.isFinite, value >= 0, value < Double(ttsUtterances.count) else { return }
+        let index = Int(value)
         ttsCurrentUtteranceIndex = index
         ttsCurrentCharacterRange = nil
         updateAITTSProgress()
@@ -1182,6 +1234,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let storedRate = defaults.object(forKey: ReaderReadAloudSettings.rateKey) == nil
             ? ReaderReadAloudSettings.defaultRate
             : defaults.double(forKey: ReaderReadAloudSettings.rateKey)
+        guard storedRate.isFinite else { return Float(ReaderReadAloudSettings.defaultRate) }
         return Float(min(
             max(storedRate, ReaderReadAloudSettings.supportedRateRange.lowerBound),
             ReaderReadAloudSettings.supportedRateRange.upperBound

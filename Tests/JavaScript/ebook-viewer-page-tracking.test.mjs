@@ -274,6 +274,31 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks }
 }
 
+test('Read Aloud clips lookup neighbors and rejects a hidden document or preview', () => {
+    const { reader, doc, context, installPage } = fixture()
+    const start = source.indexOf('const rectHasPositiveFiniteSize =')
+    const end = source.indexOf('const visibleClientRectsForNode =', start)
+    assert.ok(start >= 0 && end > start)
+    vm.runInContext(source.slice(start, end), context)
+    context.viewportBoundsForReaderDocument = () => ({
+        visibleBounds: { left: 360, right: 720, top: 0, bottom: 640 },
+    })
+    const segment = (id, left) => ({
+        segmentMetadata: { sentenceID: id },
+        node: { getClientRects: () => [{ left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 }] },
+    })
+    installPage('current')
+    reader.visiblePageSegmentSnapshot.result.visibleSegments = [
+        segment('previous', 720), segment('current', 690), segment('current', 650), segment('next', 340),
+    ]
+    assert.equal(reader.readAloudPage({}), null)
+    const page = reader.readAloudPage(doc)
+    assert.equal(page.sectionIndex, 0)
+    assert.deepEqual([...page.sentenceIdentifiers], ['current'])
+    reader.view.renderer.snapshotPeekActive = true
+    assert.equal(reader.readAloudPage(doc), null)
+})
+
 test('a TOC jump to the chapter behind the endcap reaches the renderer', async () => {
     const { reader } = fixture()
     const { renderer } = reader.view

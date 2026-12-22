@@ -10051,6 +10051,31 @@ class Reader {
         // paint. The deferred visible-target refresh finishes that work after reveal.
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
+    readAloudPage(doc) {
+        if (this.#closed || globalThis.reader !== this || this.#currentPageTrackingDocument() !== doc
+            || this.view?.renderer?.snapshotPeekActive || this.bookEndcap?.visible) return null;
+        // A chapter iframe can span many vertical pages. Use the same clipped
+        // page geometry as lookup, without publishing targets or painting.
+        const result = this.#visiblePageSegmentResult(doc, this.#visibleRangeForDocument(doc), 'read-aloud', {
+            includeClientRects: false, postLookupTargets: false,
+            prepareLookupIndex: false, hydrateStatuses: false,
+        });
+        // Lookup sampling includes neighboring segments to avoid misses at
+        // page boundaries. Only painted fragments on this page can start speech.
+        const { visibleBounds } = viewportBoundsForReaderDocument(doc);
+        const sentenceIdentifiers = new Set();
+        for (const item of result.visibleSegments) {
+            const id = item.segmentMetadata?.sentenceID || item.sentenceIdentifier;
+            if (!id || sentenceIdentifiers.has(id)) continue;
+            if (positiveClientRectsForNode(item.node).some(rect => rectIntersectsBounds(rect, visibleBounds))) {
+                sentenceIdentifiers.add(id);
+            }
+        }
+        return {
+            sectionIndex: getPrimaryRendererContentIndex(this.view?.renderer),
+            sentenceIdentifiers: [...sentenceIdentifiers],
+        };
+    }
     visiblePageSegmentResult(doc, visibleRange = null, reason = 'visible-page-segment-result', options = {}) {
         return this.#visiblePageSegmentResult(doc, visibleRange, reason, options);
     }
