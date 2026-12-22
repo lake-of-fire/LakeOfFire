@@ -1478,9 +1478,10 @@ function pageFrameClock(f) {
     }
 }
 
-function pendingNativeMark(t, feedbackID = null) {
+function pendingNativeMark(t, feedbackID = null, metrics = null) {
     const f = fixture({ realCoordinator: true }), book = bookRuntimeFixture(f)
     t.after(() => book.runtime.close())
+    f.reader.view.renderer.settledSlideMetricsSnapshot = metrics
     f.seedPage('current-page')
     const operation = f.context.manabi_markVisiblePageAsRead('native', null, feedbackID)
     // Observe rejection immediately while the test controls delivery/actor
@@ -1806,6 +1807,35 @@ test('a native Mark paints its settled origin and turns in two frames after full
     assert.equal(recorded[0].isRead, true)
     assert.equal(recorded[0].settledPageActionID, 'origin-tap')
     assert.equal((await f.join()).value, true)
+})
+
+test('an equivalent chapter refresh during native Mark paint does not add two more frames', async t => {
+    const f = pendingNativeMark(t, 'origin-tap')
+    const frame = pageFrameClock(f)
+    assert.equal(f.deliver(), true)
+    f.installPage('current-page', true)
+    assert.equal((await f.join({ publish: true })).value, true)
+    await frame()
+    assert.deepEqual(f.moves, [])
+    assert.equal(f.book.runtime.state.refresh(), true)
+    assert.equal(f.book.publish(3, ['current-page-segment'], ['native-completed-current-page']), true)
+    await frame()
+    assert.deepEqual(f.moves, ['right'])
+    await frame(3)
+    assert.deepEqual(f.moves, ['right'])
+})
+
+test('a native Mark cannot advance a different settled page before relocate is delivered', async t => {
+    const f = pendingNativeMark(t, 'origin-tap', { index: 0, page: 2 })
+    const frame = pageFrameClock(f)
+    assert.equal(f.deliver(), true)
+    f.installPage('current-page', true)
+    assert.equal((await f.join({ publish: true })).value, true)
+    await frame()
+    assert.equal(f.packets.at(-1).settledPageActionID, 'origin-tap')
+    f.reader.view.renderer.settledSlideMetricsSnapshot = { index: 0, page: 3 }
+    await frame(3)
+    assert.deepEqual(f.moves, [])
 })
 
 for (const interruption of ['navigation', 'withdrawal', 'slide']) {

@@ -72,6 +72,7 @@ export class PageMarkAdvance {
     async #prepare(turn) {
         // Only one preparation can be in flight. Resume on the exact input
         // promise or sample, then recheck both publication and slide ownership.
+        let paintedSignature
         while (turn === this.#pending) {
             const publication = this.#eligiblePublication(turn)
             if (!publication) {
@@ -80,17 +81,22 @@ export class PageMarkAdvance {
             }
             const input = turn.input()
             if (input) {
+                paintedSignature = undefined
                 if (!await input) return this.cancel(turn)
                 continue
             }
+            let signature
             if (turn.sample) {
                 if (!await turn.sample()) return this.cancel(turn)
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
-                turn.render()
+                signature = turn.render()
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
             }
-            if (turn.waitForPaint) {
+            // Revalidate and resample every replacement publication, but an
+            // identical control and marker already had their outgoing paint.
+            if (turn.waitForPaint && (signature == null || signature !== paintedSignature)) {
                 await turn.waitForPaint()
+                paintedSignature = signature
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
             }
             // Consume before navigation, which can synchronously start another

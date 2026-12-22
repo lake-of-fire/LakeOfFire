@@ -11980,7 +11980,10 @@ class Reader {
             sample: needsFeedback
                 ? () => this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document)
                 : null,
-            render: () => this.#renderPageTrackingButtons('mark-read-advance'),
+            render: () => {
+                this.#renderPageTrackingButtons('mark-read-advance');
+                return this.lastRenderedPageTrackingSignature;
+            },
             // WebKit runs frame callbacks before painting. Give the outgoing
             // page one paint with its read marker and Undo before the slide.
             waitForPaint: needsFeedback ? () => {
@@ -11990,7 +11993,16 @@ class Reader {
                 document.body?.setAttribute?.('data-page-read-marker-transition', 'instant');
                 return this.#waitForAnimationFrames(2);
             } : null,
-            move: () => this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.(),
+            move: () => {
+                // Settled metrics can change before relocate retires the
+                // visible generation. Never advance from the next page.
+                if (owner.pendingPage) {
+                    const metrics = owner.renderer.settledSlideMetricsSnapshot;
+                    if (owner.renderer.stagingDifferentSection || metrics?.index !== owner.pendingPage.index
+                        || metrics.page !== owner.pendingPage.page) return;
+                }
+                return this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.();
+            },
         });
     }
     #releaseSideNavChevronHoverSuppression(key) {

@@ -79,3 +79,23 @@ test('disposing a timer cannot overwrite a reentrant successor', async () => {
     await flush()
     assert.deepEqual(f.events, ['render 3', 'move 3'])
 })
+
+test('a changed Undo appearance requires a fresh paint before the slide', async () => {
+    const f = fixture()
+    const paints = []
+    let appearance = 'undoable'
+    f.start(1, {
+        render: () => appearance,
+        waitForPaint: () => new Promise(resolve => paints.push(resolve)),
+    })
+    await flush()
+    appearance = 'read'
+    f.publish('covered')
+    paints.shift()()
+    await flush()
+    assert.deepEqual(f.events, [])
+    assert.equal(paints.length, 1)
+    paints.shift()()
+    await flush()
+    assert.deepEqual(f.events, ['move 1'])
+})

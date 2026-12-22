@@ -9,19 +9,21 @@ successful command previously missed the one-time advance check permanently.
 The Mark remained saved, but the advertised page advance disappeared.
 
 Reader now retains one optional continuation for that committed page Mark.
-The existing 430-millisecond interval is a minimum animation duration. Once it
-elapses, an accepted full native publication can resume the action. Publication
-retries run after `onState` returns so navigation cannot interrupt that same
-state acceptance. The native Mark result returns without waiting for the optional
-publication or page turn.
+The standalone button keeps its 430 ms animation. The native control can
+advance after two animation frames once the outgoing page has a read marker
+and settled feedback. If a chapter refresh lands during those frames, Reader
+rechecks coverage and measures the page again. An unchanged control can use
+the completed paint. A changed control or intervening slide needs a fresh paint.
+The native Mark result returns without waiting for publication or movement.
 
 Advancement still requires the original Reader, renderer, document, visible-page
 generation, account, chapter pass, runtime event, Mark generation, and child
 navigation receipt. The current successfully applied full publication must have
 at least the command's snapshot sequence and contain every submitted stable
 segment. Request-scoped success fields do not supply this evidence. Reader
-consumes the exact continuation before calling the renderer, so later
-publications cannot replay it.
+checks the original settled section and page again before moving, even when
+relocation has yet to arrive. It consumes the continuation before calling the
+renderer, so later publications cannot replay it.
 
 A new page Mark or Mark All retires the continuation at admission. Close, reopen,
 pagehide, visible-page invalidation, and unavailable chapter/account state retire

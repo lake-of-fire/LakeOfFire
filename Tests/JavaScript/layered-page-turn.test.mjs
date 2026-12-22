@@ -1597,6 +1597,59 @@ test('LayeredPageTurnController reverses mid-drag touch nativeManaged turn acros
     controller.destroy()
 })
 
+for (const direction of [1, -1]) {
+    for (const end of ['lift', 'held', 'coalesced', 'paused', 'consumed', 'commit']) {
+        test(`a claimed drag reverses toward ${direction} during neighbor peek (${end})`, async () => {
+            const { renderer, controller, pointer, flush } = fixture()
+            const starts = [], commits = [], cancelled = []
+            renderer.cancelPageTurn = () => controller.prepared?.cancel()
+            renderer.preparePageTurn = async () => null
+            renderer.preparePageTurnSync = (dir, meta) => {
+                if (renderer.snapshotPeekActive) return null
+                starts.push({ dir, meta })
+                return {
+                    nativeManaged: true,
+                    update: () => true,
+                    cancel: () => cancelled.push(dir),
+                    awaitNativeFinish: async ({ commit }) => { if (commit) commits.push(dir) },
+                }
+            }
+            pointer('pointerdown', 400, 200, { timeStamp: 0 })
+            const epoch = controller.pointer.startEpochMs
+            pointer('pointermove', 400 + direction * 40, 200, { timeStamp: 16 })
+            renderer.snapshotPeekActive = true
+            const x = 400 - direction * 240
+            if (end !== 'coalesced') pointer('pointermove', x, 200, { timeStamp: 32 })
+            const finishCommit = end === 'commit' ? controller.beginNativeSlideCommit() : null
+            if (end !== 'held' && !finishCommit) {
+                pointer('pointerup', x, 200, { timeStamp: end === 'paused' ? 300 : 48 })
+            }
+            await flush()
+            assert.deepEqual(cancelled, [-direction])
+            assert.equal(starts.length, 1)
+            if (end === 'consumed') controller.clearDeferredSwipe({ maxTouchStartEpochMs: epoch })
+            renderer.snapshotPeekActive = false
+            renderer.dispatchEvent(new Event('snapshotpeekend'))
+            if (finishCommit) {
+                pointer('pointermove', x, 200, { timeStamp: 40 })
+                pointer('pointerup', x, 200, { timeStamp: 48 })
+                assert.equal(starts.length, 1, 'Snapshot restoration alone cannot release a claimed reversal')
+                finishCommit()
+            }
+            if (end === 'held') pointer('pointerup', x, 200, { timeStamp: 48 })
+            await flush()
+            const turns = end !== 'paused' && end !== 'consumed'
+            assert.deepEqual(commits, turns ? [direction] : [])
+            assert.equal(starts.length, turns ? 2 : 1)
+            if (turns) {
+                assert.equal(starts[1].meta.touchStartEpochMs, epoch)
+                assert.equal(starts[1].meta.deferredTouchFlick, end !== 'held')
+            }
+            controller.destroy()
+        })
+    }
+}
+
 test('LayeredPageTurnController allows fresh drag or turn during uncommitted nativeManaged snap-back', async () => {
     const { renderer, controller, pointer, flush } = fixture()
     const preparedTurns = []
@@ -1930,7 +1983,11 @@ for (const direction of [1, -1]) {
     test(`native peek during a claimed drag keeps direction ${direction} through restoration`, async () => {
         const { doc, controller, renderer, pointer } = fixture()
         let left = -800
-        doc.defaultView = { frameElement: { getBoundingClientRect: () => ({ left, top: 0 }) } }
+        let reads = 0
+        doc.defaultView = { frameElement: { getBoundingClientRect() {
+            reads++
+            return { left, top: 0 }
+        } } }
         doc.ownerDocument = doc
         const starts = []
         renderer.preparePageTurnSync = dir => {
@@ -1948,6 +2005,7 @@ for (const direction of [1, -1]) {
         renderer.snapshotPeekActive = false
         left = -800
         drag(150, 70)
+        assert.equal(reads, 4, 'One origin per contact, peek move and restoration')
         assert.deepEqual(starts, [direction])
         assert.equal(controller.progress, 150 / renderer.getBoundingClientRect().width)
         controller.destroy()
@@ -2279,6 +2337,24 @@ test('a held touch resumed before the commit reply carries its original epoch wi
     assert.equal(metadata?.isTouch, true)
     assert.equal(metadata.deferredTouchFlick, false)
     assert.equal(metadata.touchStartEpochMs, epoch)
+    controller.destroy()
+})
+
+test('a resumed touch keeps its epoch if an expired preview requires another preparation', () => {
+    const { controller, renderer, pointer } = fixture()
+    const epochs = []
+    renderer.preparePageTurnSync = (_, meta) => {
+        epochs.push(meta.touchStartEpochMs)
+        let first = true
+        return { update() { const current = first; first = false; return current } }
+    }
+    const finish = controller.beginNativeSlideCommit()
+    pointer('pointerdown', 700, 200, { timeStamp: 0 })
+    const epoch = controller.pointer.startEpochMs
+    pointer('pointermove', 680, 200, { timeStamp: 10 })
+    finish()
+    pointer('pointermove', 650, 200, { timeStamp: 20 })
+    assert.deepEqual(epochs, [epoch, epoch])
     controller.destroy()
 })
 

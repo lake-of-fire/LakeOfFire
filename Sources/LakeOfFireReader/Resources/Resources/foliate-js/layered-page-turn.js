@@ -325,8 +325,11 @@ export class LayeredPageTurnController {
 
     // A speculative peek temporarily changes page geometry. Hold commands
     // until both the peek and any enclosing native commit have released it.
+    get #slideInputHeld() {
+        return this.#nativeCommitDepth > 0 || this.renderer.snapshotPeekActive === true
+    }
     get pendingSlideInput() {
-        if (!this.#nativeCommitDepth && !this.renderer.snapshotPeekActive) return null
+        if (!this.#slideInputHeld) return null
         if (!this.#pendingSlideInput) {
             let resolve
             const ready = new Promise(done => { resolve = done })
@@ -350,7 +353,7 @@ export class LayeredPageTurnController {
         }
     }
     get #blocksSwipe() {
-        return this.#nativeCommitDepth > 0 || this.renderer.navigationInFlight || this.renderer.snapshotPeekActive === true
+        return this.#slideInputHeld || this.renderer.navigationInFlight
     }
 
     constructor(renderer, environment = globalThis) {
@@ -475,11 +478,11 @@ export class LayeredPageTurnController {
         const rect = frame?.getBoundingClientRect()
         return { x: event.clientX + (rect?.left ?? 0), y: event.clientY + (rect?.top ?? 0) }
     }
-    pointerProgress(pointer, event) {
+    pointerProgress(pointer, point) {
         const reading = pointer.reading ?? this.renderer.pageTurnDirection
         const width = pointer.dragWidth ?? this.width()
         const sign = reading === 'rtl' ? 1 : -1
-        return pointer.base + sign * (this.point(event, pointer).x - pointer.x) / width
+        return pointer.base + sign * (point.x - pointer.x) / width
     }
     recordDragSample(pointer, signed, timeStamp) {
         if (!Number.isFinite(signed) || !Number.isFinite(timeStamp)) return
@@ -723,9 +726,9 @@ export class LayeredPageTurnController {
                 return
             }
             event.preventDefault()
-            const signed = this.pointerProgress(pointer, event)
+            const signed = this.pointerProgress(pointer, movePoint)
             this.recordDragSample(pointer, signed, event.timeStamp)
-            this.move(signed, { isTouch: pointer.type === 'touch' })
+            this.#moveDrag(pointer, signed)
         }, { signal, passive: false })
         target.addEventListener('pointerup', event => {
             this.#endNativeOnlyPointer(event)
@@ -736,16 +739,27 @@ export class LayeredPageTurnController {
                 // A final coalesced movement need not arrive as pointermove.
                 // Ignore sub-2px lift-off jitter so a paused finger does not
                 // defeat the pause guard.
-                const signed = this.pointerProgress(pointer, event)
+                const endPoint = this.point(event, pointer)
+                const signed = this.pointerProgress(pointer, endPoint)
                 const lastSample = pointer.samples?.at(-1)
                 if (!lastSample || Math.abs(signed - lastSample.signed) > 0.005) {
                     this.recordDragSample(pointer, signed, event.timeStamp)
                 }
                 const isTouch = pointer.type === 'touch'
-                this.move(signed, { isTouch })
+                this.#moveDrag(pointer, signed)
                 const velocity = this.releaseVelocity(pointer, event.timeStamp)
                 const commit = shouldCommitSlideDrag({ progress: this.progress, velocity })
                 this.traceTouchDragEnd(pointer, event.type, commit)
+                if (pointer.deferredProgress != null) {
+                    // A reversal can arrive as the final coalesced sample.
+                    // Use the normal velocity/pause decision for claimed drags.
+                    if (commit && !this.selected() && (!pointer.scrollPath || !nestedScrollOwnsInput(
+                        pointer.scrollPath, pointer.surface, pointer.x - endPoint.x, pointer.y - endPoint.y))) {
+                        this.#queueDeferredFlick(pointer, this.direction)
+                    }
+                    this.progress = 0
+                    return
+                }
                 this.settle(commit, velocity, isTouch ? { __fromTouch: true } : {})
             } else if (pointer.deferredCommit && !pointer.suppressedByNativeChain) {
                 this.#maybeQueueDeferredFlick(pointer, event)
@@ -865,70 +879,60 @@ export class LayeredPageTurnController {
         if (!allowBookEndcap) meta.allowBookEndcap = false
         return meta
     }
+    #moveDrag(pointer, signed) {
+        const ready = this.move(signed, {
+            isTouch: pointer.type === 'touch',
+            touchStartEpochMs: pointer.resumedTouchEpoch,
+        })
+        pointer.deferredProgress = ready ? null : signed
+        if (!ready) pointer.resumedTouchEpoch = pointer.startEpochMs
+    }
     move(signed, options = {}) {
-        const { isTouch = false } = options
         const direction = signed < 0 ? -1 : 1
         if (direction !== this.direction) this.resetTurn()
         this.direction = direction
         this.progress = Math.min(1, Math.abs(signed))
-        if (!this.pending && !this.prepared) {
-            const prepMeta = this.#preparationMetadata(options)
-            const syncTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
-            if (syncTurn) {
-                this.prepared = syncTurn
-            } else {
-                const generation = this.generation
-                let pendingPromise
-                pendingPromise = Promise.resolve(this.renderer.preparePageTurn(direction, prepMeta)).then(turn => {
-                    if (this.pending === pendingPromise) this.pending = undefined
-                    if (generation !== this.generation) { turn?.cancel(); return null }
-                    this.prepared = turn
-                    turn?.update(this.progress, { isTouch })
-                    return turn
-                }).catch(error => {
-                    if (this.pending === pendingPromise) this.pending = undefined
-                    if (generation === this.generation) {
-                        this.cancel()
-                        this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
-                    }
-                    return null
-                })
-                this.pending = pendingPromise
-            }
-        }
+        if (!this.pending && !this.prepared && !this.#prepareMove(direction, options)) return false
         if (this.prepared) {
-            const updated = this.prepared.update(this.progress, { isTouch })
-            if (updated === false) {
+            const isTouch = options.isTouch === true
+            if (this.prepared.update(this.progress, { isTouch }) === false) {
                 const targetProgress = this.progress
                 this.resetTurn()
                 this.direction = direction
                 this.progress = targetProgress
-                const prepMeta = this.#preparationMetadata(options)
-                const retryTurn = this.renderer.preparePageTurnSync?.(direction, prepMeta)
-                if (retryTurn) {
-                    this.prepared = retryTurn
-                    this.prepared.update(this.progress, { isTouch })
-                } else {
-                    const generation = this.generation
-                    let pendingPromise
-                    pendingPromise = Promise.resolve(this.renderer.preparePageTurn(direction, prepMeta)).then(turn => {
-                        if (this.pending === pendingPromise) this.pending = undefined
-                        if (generation !== this.generation) { turn?.cancel(); return null }
-                        this.prepared = turn
-                        turn?.update(this.progress, { isTouch })
-                        return turn
-                    }).catch(error => {
-                        if (this.pending === pendingPromise) this.pending = undefined
-                        if (generation === this.generation) {
-                            this.cancel()
-                            this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
-                        }
-                        return null
-                    })
-                    this.pending = pendingPromise
-                }
+                if (!this.#prepareMove(direction, options)) return false
+                this.prepared?.update(this.progress, { isTouch })
             }
         } else if (this.pending) this.renderer.paintPendingPageTurn?.(direction, this.progress)
+        return true
+    }
+    #prepareMove(direction, options) {
+        // Keep updating the current pose during a peek, but a reversal or
+        // retry needs settled metrics from both the peek and its commit.
+        if (this.#slideInputHeld) return false
+        const meta = this.#preparationMetadata(options)
+        const turn = this.renderer.preparePageTurnSync?.(direction, meta)
+        if (turn) {
+            this.prepared = turn
+            return true
+        }
+        const generation = this.generation
+        const pending = Promise.resolve(this.renderer.preparePageTurn(direction, meta)).then(turn => {
+            if (this.pending === pending) this.pending = undefined
+            if (generation !== this.generation) { turn?.cancel(); return null }
+            this.prepared = turn
+            turn?.update(this.progress, { isTouch: meta.isTouch })
+            return turn
+        }).catch(error => {
+            if (this.pending === pending) this.pending = undefined
+            if (generation === this.generation) {
+                this.cancel()
+                this.renderer.dispatchEvent(new CustomEvent('pageturnerror', { detail: error }))
+            }
+            return null
+        })
+        this.pending = pending
+        return true
     }
     get phase() { return this._phase }
     get committing() { return this._phase === 'committing' }
@@ -974,17 +978,27 @@ export class LayeredPageTurnController {
             && (!pointer.scrollPath || !nestedScrollOwnsInput(pointer.scrollPath, pointer.surface, -dx, -dy))) {
             const reading = this.renderer.pageTurnDirection
             const signed = (reading === 'rtl' ? 1 : -1) * dx
-            this.queuedDeferredFlickDirection = signed < 0 ? -1 : 1
-            this.queuedDeferredFlickIsTouch = pointer.type === 'touch'
-            this.queuedDeferredFlickStartEpochMs = Number.isFinite(pointer.startEpochMs) ? pointer.startEpochMs : null
+            this.#queueDeferredFlick(pointer, signed < 0 ? -1 : 1)
         }
     }
+    #queueDeferredFlick(pointer, direction) {
+        this.queuedDeferredFlickDirection = direction
+        this.queuedDeferredFlickIsTouch = pointer.type === 'touch'
+        this.queuedDeferredFlickStartEpochMs = Number.isFinite(pointer.startEpochMs) ? pointer.startEpochMs : null
+    }
     #resumeDeferredSwipeAfterTurn() {
-        if (!this.#nativeCommitDepth && !this.renderer.snapshotPeekActive) {
-            this.#releaseSlideInput(!this.pointer?.deferredCommit && this.queuedDeferredFlickDirection == null)
+        if (!this.#slideInputHeld) {
+            this.#releaseSlideInput(!this.pointer?.deferredCommit && this.pointer?.deferredProgress == null
+                && this.queuedDeferredFlickDirection == null)
         }
         if (this._phase !== 'idle' || this.#blocksSwipe || this.renderer.scrolled) return
         const pointer = this.pointer
+        // The original preparation was retired when the drag crossed zero.
+        // A still-held contact resumes at the latest pose, without re-claiming.
+        if (pointer?.claimed && pointer.deferredProgress != null) {
+            this.#moveDrag(pointer, pointer.deferredProgress)
+            return
+        }
         if (pointer && !pointer.claimed && pointer.deferredCommit && pointer.lastPoint) {
             if (pointer.frame && pointer.frameRectNeedsRefresh) {
                 const rect = pointer.frame.getBoundingClientRect?.()
@@ -999,12 +1013,10 @@ export class LayeredPageTurnController {
             const resumePoint = pointer.lastPoint
             const resumeTime = pointer.lastTime ?? pointer.time
             if (this.claimDrag(pointer, resumePoint, resumeTime)) {
-                const reading = pointer.reading ?? this.renderer.pageTurnDirection
-                const width = pointer.dragWidth ?? this.width()
-                const sign = reading === 'rtl' ? 1 : -1
-                const signed = pointer.base + sign * (resumePoint.x - pointer.x) / width
+                const signed = this.pointerProgress(pointer, resumePoint)
                 this.recordDragSample(pointer, signed, resumeTime)
-                this.move(signed, { isTouch: pointer.type === 'touch', touchStartEpochMs: pointer.startEpochMs })
+                pointer.resumedTouchEpoch = pointer.startEpochMs
+                this.#moveDrag(pointer, signed)
             }
             return
         }
