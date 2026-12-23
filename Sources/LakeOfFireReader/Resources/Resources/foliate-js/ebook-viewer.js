@@ -10111,13 +10111,19 @@ class Reader {
         this.#readAloudMarker = null;
         return true;
     }
-    async setReadAloudSentence(id, sectionIndex, owner, follow, start = 0, length = 0) {
+    async setReadAloudSentence(id, sectionIndex, owner, follow, start = 0, length = 0, paused = false) {
         const renderer = this.view?.renderer;
         const doc = this.#currentPageTrackingDocument();
         if (!doc || !id || !owner || this.#closed || globalThis.reader !== this
             || this.bookEndcap?.visible || getPrimaryRendererContentIndex(renderer) !== sectionIndex) return false;
         this.#pendingReadAloudMarker = null;
         const previous = this.#readAloudMarker;
+        if (paused && previous?.owner === owner) {
+            // Pause can arrive with the same spoken range while a turn is
+            // waiting to commit. Retire the turn without clearing that paint.
+            previous.turn = {};
+            previous.seekOrigin = null;
+        }
         if (renderer.snapshotPeekActive || renderer.pageTurnPreviewActive) {
             if (previous && previous.owner !== owner) this.clearReadAloudSentence(previous.owner);
             this.#pendingReadAloudMarker = { renderer, doc, id, sectionIndex, owner, start, length };

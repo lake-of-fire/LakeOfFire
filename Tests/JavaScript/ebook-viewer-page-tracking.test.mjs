@@ -404,6 +404,43 @@ test('Read Aloud follows a word across a split sentence and keeps the latest pre
     assert.equal(cleared, 1)
 })
 
+test('pausing an unchanged spoken range cancels its pending page turn and keeps it highlighted', async () => {
+    const { reader, doc, context, installPage } = readAloudFixture()
+    installPage('split')
+    context.DOMException = DOMException
+    const sentence = { ownerDocument: doc, isConnected: true, classList: { add() {}, remove() {} } }
+    doc.querySelector = () => sentence
+    const painted = []
+    doc.defaultView.manabi_updateReadAloudWord = (node, start, length) => {
+        painted.push([start, length])
+        const left = start === 3 ? 540 : 300
+        return { startContainer: node, start, getClientRects: () => [
+            { left, right: left + 20, top: 10, bottom: 50, width: 20, height: 40 },
+        ] }
+    }
+    const moves = []
+    let allowMove
+    reader.view.renderer.scrollToReadAloudSentence = async (target, requireCurrent) => {
+        await new Promise(resolve => { allowMove = resolve })
+        requireCurrent()
+        moves.push(target.start)
+    }
+    const mark = (start, follow, paused = false) =>
+        reader.setReadAloudSentence('split', 0, 'voice', follow, start, 1, paused)
+
+    for (const paused of [false, true]) {
+        await mark(3, true)
+        const pending = mark(5, true)
+        assert.equal(typeof allowMove, 'function', 'the renderer must be waiting before the update')
+        assert.equal(await mark(5, false, paused), true)
+        allowMove()
+        allowMove = undefined
+        assert.equal(await pending, !paused)
+        assert.deepEqual(moves, [5], 'a paint-only update preserves the first turn; a pause cancels the second')
+    }
+    assert.deepEqual(painted, [[3, 1], [5, 1], [3, 1], [5, 1]], 'pause preserves the current highlight')
+})
+
 test('a split spoken word stays on either visible page and anchors a turn at its first fragment', async () => {
     const { reader, doc, installPage } = readAloudFixture()
     installPage('split')
