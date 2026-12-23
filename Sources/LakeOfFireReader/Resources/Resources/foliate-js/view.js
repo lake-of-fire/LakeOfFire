@@ -166,7 +166,7 @@ const languageInfo = lang => {
     try {
         const canonical = Intl.getCanonicalLocales(lang)[0]
         const locale = new Intl.Locale(canonical)
-        const isCJK = ['zh', 'ja', 'kr'].includes(locale.language)
+        const isCJK = ['zh', 'ja', 'ko'].includes(locale.language)
         const direction = (locale.getTextInfo?.() ?? locale.textInfo)?.direction
         return { canonical, locale, isCJK, direction }
     } catch (e) {
@@ -454,7 +454,7 @@ export class View extends HTMLElement {
     }
     async goToTextStart() {
         return await this.goTo(this.book.landmarks
-                               ?.find(m => m.type.includes('bodymatter') || m.type.includes('text'))
+                               ?.find(m => m.type?.includes('bodymatter') || m.type?.includes('text'))
                                ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'))
     }
     async init({ lastLocation, showTextStart }) {
@@ -634,8 +634,10 @@ export class View extends HTMLElement {
             return overlayer
             }
     async showAnnotation(annotation) {
+        const openGeneration = this.#openGeneration
         const { value } = annotation
         const resolved = await this.goTo(value)
+        if (this.#openGeneration !== openGeneration) return
         if (resolved) {
             const { index, anchor } = resolved
             const entry = this.#getOverlayer(index)
@@ -682,6 +684,7 @@ export class View extends HTMLElement {
     async goTo(target, options = {}) {
         //        this.#emit('is-loading', true)
         const resolved = this.resolveNavigation(target)
+        if (!resolved) return null
         try {
             const accepted = await this.#navigateAndPush(
                 renderer => renderer.goTo(resolved, options),
@@ -707,6 +710,7 @@ export class View extends HTMLElement {
     async select(target, options = {}) {
         try {
             const obj = await this.resolveNavigation(target)
+            if (!obj) return false
             return await this.#navigateAndPush(
                 renderer => renderer.goTo({ ...obj, select: true }, options),
                 target

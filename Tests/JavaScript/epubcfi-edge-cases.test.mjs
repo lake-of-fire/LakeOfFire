@@ -317,3 +317,51 @@ test('Overlayer.copyImage returns an empty SVG group when rects is empty', () =>
         globalThis.document = originalDocument
     }
 })
+
+test('epubcfi.parse ignores leading qualifier tokens without a step', () => {
+    for (const cfi of ['epubcfi(:0)', 'epubcfi([id])', 'epubcfi(@0:0)', 'epubcfi(~1)', 'epubcfi(/6/4;s=b)']) {
+        assert.doesNotThrow(() => CFI.parse(cfi), cfi)
+    }
+    assert.deepEqual(CFI.parse('epubcfi(:0)'), [[]])
+    assert.deepEqual(CFI.parse('epubcfi([id])'), [[]])
+    assert.deepEqual(CFI.parse('epubcfi(@0:0)'), [[]])
+})
+
+test('epubcfi.fromRange keeps offset 0 in start/end rather than pushing into parent', () => {
+    const text = makeNode({ nodeType: 3, nodeValue: 'abcdef' })
+    makeDocument([makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })])
+
+    const zeroToZero = CFI.fromRange({
+        startContainer: text,
+        startOffset: 0,
+        endContainer: text,
+        endOffset: 0,
+        collapsed: false,
+    })
+    assert.equal(zeroToZero.includes(',,'), false, `unexpected empty start/end in ${zeroToZero}`)
+    assert.equal(zeroToZero, 'epubcfi(/2/2,/1:0,/1:0)')
+
+    const zeroToFive = CFI.fromRange({
+        startContainer: text,
+        startOffset: 0,
+        endContainer: text,
+        endOffset: 5,
+        collapsed: false,
+    })
+    assert.equal(zeroToFive.includes(',,'), false, `unexpected empty start/end in ${zeroToFive}`)
+    assert.equal(zeroToFive, 'epubcfi(/2/2,/1:0,/1:5)')
+})
+
+test('epubcfi.fake.toIndex returns undefined for empty step arrays', () => {
+    assert.equal(CFI.fake.toIndex([]), undefined)
+    assert.equal(CFI.fake.toIndex(null), undefined)
+    assert.equal(CFI.fake.toIndex(undefined), undefined)
+})
+
+test('epubcfi.fromCalibrePos safely collapses range CFIs and guards short paths', () => {
+    assert.equal(
+        CFI.fromCalibrePos('epubcfi(/2/4,/2/1:0,/2/1:5)'),
+        'epubcfi(/6/2!/2/1:0)'
+    )
+    assert.equal(CFI.fromCalibrePos('epubcfi(/2)'), null)
+})

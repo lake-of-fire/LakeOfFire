@@ -84,6 +84,7 @@ const parser = tokens => {
         if (type === '/') parts.push({ index: val })
             else {
                 const last = parts[parts.length - 1]
+                if (!last) continue
                 if (type === ':') last.offset = val
                     else if (type === '~') last.temporal = val
                         else if (type === '@') last.spatial = (last.spatial ?? []).concat(val)
@@ -149,7 +150,7 @@ const buildRange = (from, to) => {
             const len = Math.max(localFrom.length, localTo.length)
             for (let i = 0; i < len; i++) {
                 const a = localFrom[i], b = localTo[i]
-                pushToParent &&= a?.index === b?.index && !a?.offset && !b?.offset
+                pushToParent &&= a?.index === b?.index && a?.offset == null && b?.offset == null
                 if (pushToParent) localParent.push(a)
                     else {
                         if (a) localStart.push(a)
@@ -427,7 +428,7 @@ export const toElement = (doc, parts) => {
 // turn indices into standard CFIs when you don't have an actual package document
 export const fake = {
     fromIndex: index => `/6/${(index + 1) * 2}`,
-    toIndex: parts => parts == null
+    toIndex: parts => parts == null || !parts.length
         ? undefined
         : parts[parts.length - 1].index / 2 - 1,
 }
@@ -435,7 +436,9 @@ export const fake = {
 // get CFI from Calibre bookmarks
 // see https://github.com/johnfactotum/foliate/issues/849
 export const fromCalibrePos = pos => {
-    const [parts] = parse(pos)
+    const collapsed = collapse(parse(pos))
+    const [parts] = Array.isArray(collapsed) ? collapsed : []
+    if (!Array.isArray(parts) || parts.length < 2) return null
     const item = parts.shift()
     parts.shift()
     return toString([[{ index: 6 }, item], parts])

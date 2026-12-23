@@ -964,3 +964,89 @@ test('View.getNavigationProgressOf returns null instead of undefined when target
         view.close()
     }
 })
+
+test('View treats Korean (ko and ko-KR) as CJK and preserves dir on load', async () => {
+    for (const lang of ['ko', 'ko-KR']) {
+        const renderer = new FakeRenderer()
+        globalThis.__viewRendererFactory = () => renderer
+        const view = new View()
+        const doc = makeSearchDocument('가')
+        doc.body = makeLanguageElement({})
+        doc.documentElement = makeLanguageElement({ lang })
+        const book = makeBook()
+        book.metadata.language = lang
+        book.sections = [{ createDocument: async () => doc }]
+        try {
+            await view.open(book)
+            assert.equal(view.language.isCJK, true, `expected isCJK for ${lang}`)
+            renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0 } }))
+            assert.equal(doc.documentElement.dir, '')
+        } finally {
+            view.close()
+        }
+    }
+})
+
+test('View.goToTextStart skips landmarks without type', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    book.landmarks = [
+        { href: 'cover.xhtml' },
+        { type: null, href: 'toc.xhtml' },
+        { type: ['bodymatter'], href: 'chapter1.xhtml' },
+    ]
+    book.sections = [{ linear: 'yes' }]
+    book.resolveHref = href => ({ index: 0, href })
+    try {
+        await view.open(book)
+        const resolved = await view.goToTextStart()
+        assert.deepEqual(resolved, { index: 0, href: 'chapter1.xhtml' })
+        assert.deepEqual(renderer.goToCalls, [{ index: 0, href: 'chapter1.xhtml' }])
+    } finally {
+        view.close()
+    }
+})
+
+test('View.showAnnotation does not emit show-annotation after close during goTo', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    let releaseGoTo
+    renderer.goToOperation = () => new Promise(resolve => {
+        releaseGoTo = resolve
+    })
+    renderer.getContents = () => [{ index: 0, doc: {} }]
+    view.resolveNavigation = () => ({ index: 0, anchor: () => ({}) })
+    const events = []
+    view.addEventListener('show-annotation', e => events.push(e.detail))
+    try {
+        await view.open(book)
+        const pending = view.showAnnotation({ value: 'target' })
+        while (!releaseGoTo) await new Promise(resolve => setImmediate(resolve))
+        view.close()
+        releaseGoTo(true)
+        await pending
+        assert.deepEqual(events, [])
+    } finally {
+        view.close()
+    }
+})
+
+test('View.goTo and select return null/false without calling renderer.goTo on unresolved target', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    book.resolveHref = () => null
+    try {
+        await view.open(book)
+        assert.strictEqual(await view.goTo('missing.xhtml'), null)
+        assert.strictEqual(await view.select('missing.xhtml'), false)
+        assert.deepEqual(renderer.goToCalls, [])
+    } finally {
+        view.close()
+    }
+})

@@ -290,9 +290,11 @@ const manabiBlobResourceInfo = url => {
     }
 };
 // https://learnersbucket.com/examples/interview/debouncing-with-leading-and-trailing-options/
-const debounce = (fn, delay) => {
+export const debounce = (fn, delay) => {
     let timeout;
     let isLeadingInvoked = false;
+    let trailingContext;
+    let trailingArgs;
 
     const debounced = function (...args) {
         const context = this;
@@ -304,17 +306,25 @@ const debounce = (fn, delay) => {
             timeout = setTimeout(() => {
                 timeout = null;
                 if (!isLeadingInvoked) {
-                    fn.apply(context, args);
+                    const ctx = trailingContext;
+                    const callArgs = trailingArgs;
+                    trailingContext = undefined;
+                    trailingArgs = undefined;
+                    fn.apply(ctx, callArgs);
                 }
             }, delay);
         } else {
             isLeadingInvoked = false;
+            trailingContext = context;
+            trailingArgs = args;
         }
     }
     debounced.cancel = () => {
         if (timeout) clearTimeout(timeout)
         timeout = null
         isLeadingInvoked = false
+        trailingContext = undefined
+        trailingArgs = undefined
     }
     return debounced
 };
@@ -347,7 +357,7 @@ export const manabiRunAnimationFrameOperation = operation => new Promise((resolv
 
 // collapsed range doesn't return client rects sometimes (or always?)
 // try make get a non-collapsed range or element
-const uncollapse = range => {
+export const uncollapse = range => {
     if (!range?.collapsed) return range
     const {
         endOffset,
@@ -358,10 +368,11 @@ const uncollapse = range => {
         if (node?.nodeType === 1) return node
         return endContainer
     }
-    if (endOffset + 1 < endContainer.length) range.setEnd(endContainer, endOffset + 1)
-    else if (endOffset > 1) range.setStart(endContainer, endOffset - 1)
+    const targetRange = typeof range.cloneRange === 'function' ? range.cloneRange() : range
+    if (endOffset + 1 <= endContainer.length) targetRange.setEnd(endContainer, endOffset + 1)
+    else if (endOffset >= 1) targetRange.setStart(endContainer, endOffset - 1)
     else return endContainer.parentNode
-    return range
+    return targetRange
 }
 
 const {
