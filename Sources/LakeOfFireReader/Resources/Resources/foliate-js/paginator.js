@@ -8855,6 +8855,8 @@ export class Paginator extends HTMLElement {
             const chapterTransform = `translate3d(${this.#currentSlideTopTranslateX}px,0,0)`
             publication.style.transform = chapterTransform
             chapterBackdrop.style.transform = chapterTransform
+            if (pose.progress <= 0 || pose.progress >= 1) chapterBackdrop.setAttribute?.('data-resting', '')
+            else chapterBackdrop.removeAttribute?.('data-resting')
             const endcapOffsetX = forward ? pose.neighborX : pose.currentX
             const endcapShade = forward ? pose.neighborShade : pose.currentShade
             element.style.transform = `translate3d(${endcapOffsetX}px,0,0)`

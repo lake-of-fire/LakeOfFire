@@ -2213,6 +2213,117 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertFalse(result['afterDestroySliding'])
         self.assertFalse(result['afterDestroyCard'])
 
+    def test_endcap_resting_and_native_sheet_suppress_backdrop_shadow_and_tap_turns_clean_up(self):
+        page = self.open_reader(page_turn='slide')
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        result = page.evaluate("""async () => {
+            const cap = reader.bookEndcap;
+            const sheet = cap.publication;
+            const motion = [];
+            webkit.messageHandlers.ebookSlideController = { postMessage(payload) {
+                if (payload.action === 'endcapSlide') motion.push(payload);
+            } };
+
+            // 1. Verify resting suppression (progress == 0 and 1) and native-sheet suppression across themes.
+            document.body.setAttribute('data-mnb-color-scheme', 'dark');
+            document.body.setAttribute('data-mnb-dark-theme', 'black');
+            sheet.setAttribute('data-native-slide', '');
+            const turn = await paginator.preparePageTurn(1);
+            const backdrop = document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop');
+            const atZero = {
+                resting: backdrop?.hasAttribute('data-resting') ?? false,
+                shadow: backdrop ? getComputedStyle(backdrop).boxShadow : null,
+            };
+            turn.update(0.4);
+            const midWithoutNativeSheet = {
+                resting: backdrop?.hasAttribute('data-resting') ?? false,
+                shadow: backdrop ? getComputedStyle(backdrop).boxShadow : null,
+            };
+            document.documentElement.dataset.mnbNativeEndcapSheet = '1';
+            const midWithNativeSheet = {
+                shadow: backdrop ? getComputedStyle(backdrop).boxShadow : null,
+            };
+            delete document.documentElement.dataset.mnbNativeEndcapSheet;
+            turn.update(1);
+            const atOne = {
+                resting: backdrop?.hasAttribute('data-resting') ?? false,
+                shadow: backdrop ? getComputedStyle(backdrop).boxShadow : null,
+            };
+            turn.cancel();
+
+            // 2. Verify #reader-stage stacking context keeps backdrop below visible #nav-bar (macOS/non-iOS).
+            sheet.removeAttribute('data-native-slide');
+            const navBar = document.getElementById('nav-bar');
+            const stage = document.getElementById('reader-stage');
+            const prevNavVis = navBar?.style.visibility ?? '';
+            if (navBar) navBar.style.visibility = 'visible';
+            const macTurn = await paginator.preparePageTurn(1);
+            macTurn.update(0.35);
+            const stacking = {
+                stageZ: stage ? Number(getComputedStyle(stage).zIndex) : null,
+                navBarZ: navBar ? Number(getComputedStyle(navBar).zIndex) : null,
+                backdropInStage: Boolean(stage?.querySelector(':scope > .manabi-endcap-chapter-backdrop')),
+                navBarSiblingOfStage: navBar?.parentElement === stage?.parentElement,
+            };
+            macTurn.cancel();
+            if (navBar) navBar.style.visibility = prevNavVis;
+
+            // 3. Verify tap turns (next -> End of Book, prev -> last page) clean up cleanly and emit settled.
+            motion.length = 0;
+            await paginator.next();
+            const afterTapNext = {
+                endcapVisible: cap.visible,
+                hasBackdrop: Boolean(document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop')),
+                hasShade: Boolean(cap.element.querySelector('.manabi-endcap-shade')),
+                hasSliding: cap.element.hasAttribute('data-endcap-sliding'),
+                lastPhase: motion.at(-1)?.phase ?? null,
+                lastVisible: motion.at(-1)?.endcapVisible ?? null,
+            };
+
+            motion.length = 0;
+            await paginator.prev();
+            paginator.pageTrackingDidPublish(true);
+            const afterTapPrev = {
+                endcapVisible: cap.visible,
+                hasBackdrop: Boolean(document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop')),
+                hasShade: Boolean(cap.element.querySelector('.manabi-endcap-shade')),
+                hasSliding: cap.element.hasAttribute('data-endcap-sliding'),
+                lastPhase: motion.at(-1)?.phase ?? null,
+                lastVisible: motion.at(-1)?.endcapVisible ?? null,
+            };
+
+            return {
+                atZero, midWithoutNativeSheet, midWithNativeSheet, atOne,
+                stacking, afterTapNext, afterTapPrev,
+            };
+        }""")
+        self.assertTrue(result['atZero']['resting'])
+        self.assertEqual(result['atZero']['shadow'], 'none')
+        self.assertFalse(result['midWithoutNativeSheet']['resting'])
+        self.assertIn('0.26', result['midWithoutNativeSheet']['shadow'])
+        self.assertEqual(result['midWithNativeSheet']['shadow'], 'none')
+        self.assertTrue(result['atOne']['resting'])
+        self.assertEqual(result['atOne']['shadow'], 'none')
+
+        self.assertEqual(result['stacking']['stageZ'], 1)
+        self.assertGreater(result['stacking']['navBarZ'], result['stacking']['stageZ'])
+        self.assertTrue(result['stacking']['backdropInStage'])
+        self.assertTrue(result['stacking']['navBarSiblingOfStage'])
+
+        self.assertTrue(result['afterTapNext']['endcapVisible'])
+        self.assertFalse(result['afterTapNext']['hasBackdrop'])
+        self.assertFalse(result['afterTapNext']['hasShade'])
+        self.assertFalse(result['afterTapNext']['hasSliding'])
+        self.assertEqual(result['afterTapNext']['lastPhase'], 'settled')
+        self.assertTrue(result['afterTapNext']['lastVisible'])
+
+        self.assertFalse(result['afterTapPrev']['endcapVisible'])
+        self.assertFalse(result['afterTapPrev']['hasBackdrop'])
+        self.assertFalse(result['afterTapPrev']['hasShade'])
+        self.assertFalse(result['afterTapPrev']['hasSliding'])
+        self.assertEqual(result['afterTapPrev']['lastPhase'], 'settled')
+        self.assertFalse(result['afterTapPrev']['lastVisible'])
+
     def test_vertical_direction_keeps_captioned_figure_on_one_page(self):
         def chapter(name):
             # The image fits on page one but its caption would spill onto page two.

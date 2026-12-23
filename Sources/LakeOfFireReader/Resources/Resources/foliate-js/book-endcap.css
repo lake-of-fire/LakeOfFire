@@ -147,6 +147,10 @@
 body[data-mnb-dark-theme="black"][data-mnb-color-scheme="dark"] #reader-stage .manabi-endcap-chapter-backdrop {
     box-shadow: 0 0 0 0.5px rgb(128 128 128 / 26%);
 }
+html[data-mnb-native-endcap-sheet="1"] #reader-stage .manabi-endcap-chapter-backdrop,
+#reader-stage .manabi-endcap-chapter-backdrop[data-resting] {
+    box-shadow: none !important;
+}
 .manabi-book-endcap[data-preview] {
     display: grid !important;
     pointer-events: none;
