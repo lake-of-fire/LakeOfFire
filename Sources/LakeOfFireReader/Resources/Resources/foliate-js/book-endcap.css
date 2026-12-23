@@ -4,6 +4,8 @@
     position: absolute;
     inset: 0;
     z-index: 4;
+    --endcap-bleed-top: calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px));
+    --endcap-bleed-bottom: calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
     display: grid;
     place-items: center;
     box-sizing: border-box;
@@ -128,7 +130,10 @@
 /* Real sibling backdrop because <foliate-view> is a shadow host where ::before does not render. */
 .manabi-endcap-chapter-backdrop {
     position: fixed;
-    inset: 0;
+    top: calc(0px - var(--mnb-webview-obscured-top-inset, 0px));
+    right: 0;
+    bottom: calc(0px - var(--mnb-webview-obscured-bottom-inset, 0px));
+    left: 0;
     pointer-events: none;
     z-index: 5;
     background: var(--theme-background-color, Canvas);
@@ -148,8 +153,6 @@ body[data-mnb-dark-theme="black"][data-mnb-color-scheme="dark"] #reader-stage .m
 }
 .manabi-book-endcap[data-endcap-sliding] {
     overflow: visible;
-    --endcap-bleed-top: calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px));
-    --endcap-bleed-bottom: calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
 }
 .manabi-book-endcap[data-endcap-sliding]::before {
     content: "";
@@ -162,8 +165,7 @@ body[data-mnb-dark-theme="black"][data-mnb-color-scheme="dark"] #reader-stage .m
 .manabi-endcap-shade {
     position: absolute;
     z-index: 1;
-    inset: var(--endcap-bleed-top, calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px)))
-        0 var(--endcap-bleed-bottom, calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px)));
+    inset: var(--endcap-bleed-top) 0 var(--endcap-bleed-bottom);
     pointer-events: none;
     background: black;
 }

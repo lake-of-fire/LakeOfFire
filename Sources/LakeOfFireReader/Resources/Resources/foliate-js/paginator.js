@@ -7794,8 +7794,10 @@ export class Paginator extends HTMLElement {
                 for (const el of [document.body, document.documentElement, contentDoc?.body, contentDoc?.documentElement, paper]) {
                     if (!el) continue
                     const view = el.ownerDocument?.defaultView ?? globalThis
-                    const bg = view?.getComputedStyle?.(el)?.backgroundColor || ''
-                    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg
+                    const bg = (view?.getComputedStyle?.(el)?.backgroundColor || '').trim()
+                    if (bg && bg !== 'transparent'
+                        && !/^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\)$/i.test(bg)
+                        && !/\/\s*0(?:\.0+)?%?\s*\)$/.test(bg)) return bg
                 }
             }
         } catch {}
@@ -8761,21 +8763,26 @@ export class Paginator extends HTMLElement {
         this.#pendingEndcapHandoff?.()
         // Only a publication for this return can replace the moving controls.
         if (direction < 0) this.#hasPageTrackingSample = false
+        if (preview.abort.signal.aborted) {
+            return { update: () => false, cancel: () => cleanup(false), commit: async () => false }
+        }
         const { publication, element } = endcap
         const width = this.getBoundingClientRect().width
         const reading = this.pageTurnDirection
         const bridge = this.#nativeSlideBridge()
+        const resolvedThemeBackground = this.#resolvedSlideThemeBackground()
         // The native receiver outlives replaced paginator instances.
         const motionIdentity = bridge && {
             action: 'endcapSlide', seq: ++endcapSlideSequence, direction, reading,
             documentStartedAtMs: readerDocumentStartedAtMs(element.ownerDocument.defaultView),
             packageURL: String(globalThis.manabiLoadEBookURL || ''),
-            themeBackground: this.#resolvedSlideThemeBackground(),
+            themeBackground: resolvedThemeBackground || null,
         }
         const publishMotion = motion => {
             try { bridge?.postMessage?.({ ...motionIdentity, ...motion }) } catch {}
         }
         let lastProgress = null
+        let domCleaned = false
         const shade = element.ownerDocument.createElement('div')
         shade.className = 'manabi-endcap-shade'
         const chapterBackdrop = element.ownerDocument.createElement('div')
@@ -8784,15 +8791,27 @@ export class Paginator extends HTMLElement {
         this.#top.style.removeProperty('transform')
         this.#top.style.removeProperty('z-index')
         const originalTransform = publication.style.transform
+        const teardownDom = () => {
+            if (domCleaned) return
+            domCleaned = true
+            try { publication.style.transform = originalTransform } catch {}
+            try { publication.classList.remove('manabi-endcap-card') } catch {}
+            try { chapterBackdrop.remove() } catch {}
+            try { element.style.removeProperty('transform') } catch {}
+            try { element.removeAttribute('data-endcap-sliding') } catch {}
+            try { element.removeAttribute('data-preview') } catch {}
+            try { element.removeAttribute('aria-hidden') } catch {}
+            try { shade.remove() } catch {}
+        }
+        const finishTurn = () => {
+            if (this.#slidePreview === preview) cleanup(false)
+            else {
+                teardownDom()
+                if (!preview.abort.signal.aborted) preview.abort.abort()
+            }
+        }
         preview.abort.signal.addEventListener('abort', () => {
-            publication.style.transform = originalTransform
-            publication.classList.remove('manabi-endcap-card')
-            chapterBackdrop.remove()
-            element.style.removeProperty('transform')
-            element.removeAttribute('data-endcap-sliding')
-            element.removeAttribute('data-preview')
-            element.removeAttribute('aria-hidden')
-            shade.remove()
+            teardownDom()
             if (lastProgress === null) return
             const visible = endcap.visible
             const settle = () => publishMotion({ phase: 'settled', endcapVisible: visible })
@@ -8813,14 +8832,6 @@ export class Paginator extends HTMLElement {
             this.#pendingEndcapHandoff = release
             const deadline = setTimeout(release, 500)
         }, { once: true })
-        if (direction > 0) {
-            element.setAttribute('aria-hidden', 'true')
-            element.setAttribute('data-preview', '')
-        }
-        element.setAttribute('data-endcap-sliding', '')
-        element.append(shade)
-        publication.parentNode?.insertBefore(chapterBackdrop, publication)
-        publication.classList.add('manabi-endcap-card')
         const update = progress => {
             if (!current() || this.bookEndcap !== endcap || endcap.visible !== (direction < 0)) return false
             const pose = slideGeometry(progress, direction, reading, width)
@@ -8842,16 +8853,29 @@ export class Paginator extends HTMLElement {
             }
             return true
         }
-        update(0)
+        try {
+            if (direction > 0) {
+                element.setAttribute('aria-hidden', 'true')
+                element.setAttribute('data-preview', '')
+            }
+            element.setAttribute('data-endcap-sliding', '')
+            element.append(shade)
+            publication.parentNode?.insertBefore(chapterBackdrop, publication)
+            publication.classList.add('manabi-endcap-card')
+            update(0)
+        } catch (error) {
+            teardownDom()
+            throw error
+        }
         return {
             update,
-            cancel: () => cleanup(false),
+            cancel: finishTurn,
             commit: async options => {
                 try {
                     if (!update(1)) return false
                     element.removeAttribute('aria-hidden')
                     return await commitTurn(options)
-                } finally { cleanup(false) }
+                } finally { finishTurn() }
             },
         }
     }
@@ -8919,7 +8943,10 @@ export class Paginator extends HTMLElement {
                 this.#dispatchForegroundPageTurnActivity(direction > 0 ? 'forward' : 'backward', {
                     input: 'slide', source: 'paginator.slide',
                 })
-                requireCurrent()
+                if (!current()) {
+                    turn?.cancel?.()
+                    return null
+                }
                 return turn
             }
             const bridge = this.#nativeSlideBridge()

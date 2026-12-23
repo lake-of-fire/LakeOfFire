@@ -2077,6 +2077,142 @@ class LayeredPageTurnTests(unittest.TestCase):
         self.assertGreater(forward[1]['endcapOffsetX'], 0)
         self.assertGreater(reverse[1]['endcapOffsetX'], 0)
 
+    def test_endcap_backdrop_obscured_insets_themes_and_destroy_cleanup(self):
+        page = self.open_reader(page_turn='slide')
+        page.evaluate('paginator.goTo({index:1,anchor:1})')
+        result = page.evaluate("""async () => {
+            const cap = reader.bookEndcap;
+            const sheet = cap.publication;
+            const motion = [];
+            webkit.messageHandlers.ebookSlideController = { postMessage(payload) {
+                if (payload.action === 'endcapSlide') motion.push(payload);
+            } };
+
+            const inspectTheme = async (attrs, nativeSlide) => {
+                for (const key of ['data-mnb-color-scheme', 'data-mnb-light-theme', 'data-mnb-dark-theme'])
+                    document.body.removeAttribute(key);
+                for (const [k, v] of Object.entries(attrs)) document.body.setAttribute(k, v);
+                if (nativeSlide) sheet.setAttribute('data-native-slide', '');
+                else sheet.removeAttribute('data-native-slide');
+                motion.length = 0;
+                const turn = await paginator.preparePageTurn(1);
+                turn.update(0.4);
+                const backdrop = document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop');
+                const style = backdrop ? getComputedStyle(backdrop) : null;
+                const rect = backdrop?.getBoundingClientRect();
+                const shadeRect = cap.element.querySelector('.manabi-endcap-shade')?.getBoundingClientRect();
+                const info = {
+                    bg: style?.backgroundColor ?? null,
+                    shadow: style?.boxShadow ?? null,
+                    top: rect?.top ?? 999,
+                    bottom: rect?.bottom ?? 0,
+                    shadeTop: shadeRect?.top ?? 999,
+                    shadeBottom: shadeRect?.bottom ?? 0,
+                    viewportHeight: window.innerHeight,
+                    themeBackground: motion[0]?.themeBackground ?? null,
+                };
+                turn.cancel();
+                return info;
+            };
+
+            // 1. obscuredTopInset == 0 / obscuredBottomInset == 0 across themes
+            const lightNoNative = await inspectTheme(
+                { 'data-mnb-color-scheme': 'light', 'data-mnb-light-theme': 'white' }, false);
+            const beigeNative = await inspectTheme(
+                { 'data-mnb-color-scheme': 'light', 'data-mnb-light-theme': 'beige' }, true);
+            const darkGrayNative = await inspectTheme(
+                { 'data-mnb-color-scheme': 'dark', 'data-mnb-dark-theme': 'gray' }, true);
+            const darkBlackNative = await inspectTheme(
+                { 'data-mnb-color-scheme': 'dark', 'data-mnb-dark-theme': 'black' }, true);
+
+            // 2. obscuredTopInset > 0 & obscuredBottomInset > 0
+            document.documentElement.style.setProperty('--mnb-webview-obscured-top-inset', '59px');
+            document.documentElement.style.setProperty('--mnb-webview-obscured-bottom-inset', '34px');
+            const withObscured = await inspectTheme(
+                { 'data-mnb-color-scheme': 'dark', 'data-mnb-dark-theme': 'gray' }, true);
+            document.documentElement.style.removeProperty('--mnb-webview-obscured-top-inset');
+            document.documentElement.style.removeProperty('--mnb-webview-obscured-bottom-inset');
+
+            // 3. Transparent backgrounds normalize themeBackground to null (never empty string)
+            const contentDoc = paginator.getContents()[0]?.doc;
+            const bgTargets = [
+                document.body,
+                document.documentElement,
+                contentDoc?.body,
+                contentDoc?.documentElement,
+            ].filter(Boolean);
+            const prevStyles = bgTargets.map(el => [
+                el,
+                el.style.getPropertyValue('background-color'),
+                el.style.getPropertyPriority('background-color'),
+                el.style.getPropertyValue('--theme-background-color'),
+                el.style.getPropertyPriority('--theme-background-color'),
+            ]);
+            for (const el of bgTargets) {
+                el.style.setProperty('background-color', 'rgba(255, 255, 255, 0)', 'important');
+                el.style.setProperty('--theme-background-color', 'transparent', 'important');
+            }
+            motion.length = 0;
+            const transparentTurn = await paginator.preparePageTurn(1);
+            const transparentThemeBg = motion[0] ? motion[0].themeBackground : 'missing';
+            transparentTurn.cancel();
+            for (const [el, val, prio, varVal, varPrio] of prevStyles) {
+                if (val) el.style.setProperty('background-color', val, prio);
+                else el.style.removeProperty('background-color');
+                if (varVal) el.style.setProperty('--theme-background-color', varVal, varPrio);
+                else el.style.removeProperty('--theme-background-color');
+            }
+
+            // 4. Mid-slide paginator.destroy() cleans up backdrop, shade, and data-endcap-sliding
+            const midTurn = await paginator.preparePageTurn(1);
+            midTurn.update(0.35);
+            const beforeDestroyBackdrop = !!document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop');
+            const beforeDestroySliding = cap.element.hasAttribute('data-endcap-sliding');
+            paginator.destroy();
+            const afterDestroyBackdrop = !!document.querySelector('#reader-stage > .manabi-endcap-chapter-backdrop');
+            const afterDestroyShade = !!cap.element.querySelector('.manabi-endcap-shade');
+            const afterDestroySliding = cap.element.hasAttribute('data-endcap-sliding');
+            const afterDestroyCard = sheet.classList.contains('manabi-endcap-card');
+
+            return {
+                lightNoNative, beigeNative, darkGrayNative, darkBlackNative, withObscured,
+                transparentThemeBg,
+                beforeDestroyBackdrop, beforeDestroySliding,
+                afterDestroyBackdrop, afterDestroyShade, afterDestroySliding, afterDestroyCard,
+            };
+        }""")
+        self.assertAlmostEqual(result['lightNoNative']['top'], 0, delta=0.5)
+        self.assertAlmostEqual(result['lightNoNative']['bottom'], result['lightNoNative']['viewportHeight'], delta=0.5)
+        self.assertEqual(result['lightNoNative']['bg'], 'rgb(255, 255, 255)')
+        self.assertIn('16px', result['lightNoNative']['shadow'])
+        self.assertEqual(result['lightNoNative']['themeBackground'], 'rgb(255, 255, 255)')
+
+        self.assertEqual(result['beigeNative']['bg'], 'rgb(247, 240, 216)')
+        self.assertIn('0.5px', result['beigeNative']['shadow'])
+        self.assertNotIn('16px', result['beigeNative']['shadow'])
+        self.assertEqual(result['beigeNative']['themeBackground'], 'rgb(247, 240, 216)')
+
+        self.assertEqual(result['darkGrayNative']['bg'], 'rgb(49, 50, 52)')
+        self.assertIn('0.22', result['darkGrayNative']['shadow'])
+        self.assertEqual(result['darkGrayNative']['themeBackground'], 'rgb(49, 50, 52)')
+
+        self.assertEqual(result['darkBlackNative']['bg'], 'rgb(0, 0, 0)')
+        self.assertIn('0.26', result['darkBlackNative']['shadow'])
+        self.assertEqual(result['darkBlackNative']['themeBackground'], 'rgb(0, 0, 0)')
+
+        self.assertAlmostEqual(result['withObscured']['top'], -59, delta=0.5)
+        self.assertAlmostEqual(result['withObscured']['bottom'], result['withObscured']['viewportHeight'] + 34, delta=0.5)
+        self.assertLessEqual(result['withObscured']['shadeTop'], -58.5)
+        self.assertGreaterEqual(result['withObscured']['shadeBottom'], result['withObscured']['viewportHeight'] + 33.5)
+
+        self.assertIsNone(result['transparentThemeBg'])
+        self.assertTrue(result['beforeDestroyBackdrop'])
+        self.assertTrue(result['beforeDestroySliding'])
+        self.assertFalse(result['afterDestroyBackdrop'])
+        self.assertFalse(result['afterDestroyShade'])
+        self.assertFalse(result['afterDestroySliding'])
+        self.assertFalse(result['afterDestroyCard'])
+
     def test_vertical_direction_keeps_captioned_figure_on_one_page(self):
         def chapter(name):
             # The image fits on page one but its caption would spill onto page two.
