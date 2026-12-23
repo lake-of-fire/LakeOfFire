@@ -4003,8 +4003,9 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
 
         let fastMarkerDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
         let oracleMarkerDoc = try SwiftSoup.parse(String(decoding: oraclePayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
-        let fastDigest = try fastMarkerDoc.select("meta[name=\(ReaderPretransformedEbookSidecarContract.transportMarkerName)]").attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)
-        let oracleDigest = try oracleMarkerDoc.select("meta[name=\(ReaderPretransformedEbookSidecarContract.transportMarkerName)]").attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute)
+        let markerSelector = "meta[name=mnb-pretransformed-ebook-sidecar]"
+        let fastDigest = try fastMarkerDoc.select(markerSelector).attr("data-mnb-reader-coverage-digest")
+        let oracleDigest = try oracleMarkerDoc.select(markerSelector).attr("data-mnb-reader-coverage-digest")
         XCTAssertFalse(fastDigest.isEmpty)
         XCTAssertEqual(fastDigest, oracleDigest)
     }
