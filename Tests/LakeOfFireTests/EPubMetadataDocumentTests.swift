@@ -184,6 +184,43 @@ final class EPubMetadataDocumentTests: XCTestCase {
         }
     }
 
+    func testPartialDatesUseUTCYearAndMonth() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let yearOnly = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+            "<dc:title>Book</dc:title><dc:date>2020</dc:date>"
+        ))?.publicationDate)
+        let yearComponents = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: yearOnly)
+        XCTAssertEqual(yearComponents.year, 2020)
+        XCTAssertEqual(yearComponents.month, 1)
+        XCTAssertEqual(yearComponents.day, 1)
+        XCTAssertEqual(yearComponents.hour, 0)
+        XCTAssertEqual(yearComponents.minute, 0)
+        XCTAssertEqual(yearComponents.second, 0)
+
+        let yearMonth = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+            "<dc:title>Book</dc:title><dc:date>2020-05</dc:date>"
+        ))?.publicationDate)
+        let ymComponents = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: yearMonth)
+        XCTAssertEqual(ymComponents.year, 2020)
+        XCTAssertEqual(ymComponents.month, 5)
+        XCTAssertEqual(ymComponents.day, 1)
+        XCTAssertEqual(ymComponents.hour, 0)
+        XCTAssertEqual(ymComponents.minute, 0)
+        XCTAssertEqual(ymComponents.second, 0)
+    }
+
+    func testInvalidPartialDatesAreRejected() throws {
+        for date in ["2020-13", "2020-00", "2020-5", "0000", "99999", "2020-01-32"] {
+            let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+                "<dc:title>Book</dc:title><dc:date>\(date)</dc:date>"
+            )))
+            XCTAssertNil(value.publicationDate, date)
+            XCTAssertEqual(value.title, "Book")
+        }
+    }
+
     func testInvalidDateDoesNotEraseOtherMetadata() throws {
         let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
             "<dc:title>Book</dc:title><dc:date>not a date</dc:date>"

@@ -178,9 +178,11 @@ const makeLayoutDocument = () => {
 
 const {
     Paginator,
+    debounce,
     manabiAnimate,
     manabiCommitPaginatorDocumentState,
     manabiRunAnimationFrameOperation,
+    uncollapse,
 } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/paginator.js'
 )
@@ -2487,4 +2489,84 @@ test('failed paginator.render does not poison #lastTypographyRenderSignature and
         document.createRange = originalCreateRange
         globalThis.requestAnimationFrame = originalRAF
     }
+})
+
+test('debounce trailing invocation uses the latest arguments and this context', async () => {
+    const calls = []
+    const fn = function (...args) {
+        calls.push({ ctx: this, args })
+    }
+    const debounced = debounce(fn, 25)
+    const firstCtx = { name: 'first' }
+    const secondCtx = { name: 'second' }
+    const thirdCtx = { name: 'third' }
+
+    debounced.call(firstCtx, 'a', 1)
+    debounced.call(secondCtx, 'b', 2)
+    debounced.call(thirdCtx, 'c', 3)
+
+    assert.deepEqual(calls, [{ ctx: firstCtx, args: ['a', 1] }])
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(calls, [
+        { ctx: firstCtx, args: ['a', 1] },
+        { ctx: thirdCtx, args: ['c', 3] },
+    ])
+
+    // Cancel clears pending trailing call and arguments.
+    calls.length = 0
+    debounced.call(firstCtx, 'x')
+    debounced.call(secondCtx, 'y')
+    debounced.cancel()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(calls, [{ ctx: firstCtx, args: ['x'] }])
+})
+
+test('uncollapse clones collapsed text ranges without mutating the caller and handles boundary offsets', () => {
+    const makeTextRange = (text, offset) => {
+        const parent = { nodeType: 1, tagName: 'P' }
+        const node = { nodeType: 3, length: text.length, parentNode: parent }
+        const make = (start, end) => ({
+            collapsed: start === end,
+            startContainer: node,
+            startOffset: start,
+            endContainer: node,
+            endOffset: end,
+            setStart(c, o) { this.startContainer = c; this.startOffset = o; this.collapsed = this.startOffset === this.endOffset },
+            setEnd(c, o) { this.endContainer = c; this.endOffset = o; this.collapsed = this.startOffset === this.endOffset },
+            cloneRange() { return make(this.startOffset, this.endOffset) },
+        })
+        return { range: make(offset, offset), node, parent }
+    }
+
+    // 1-char text node at offset 0 expands to [0, 1] without mutating original
+    const singleStart = makeTextRange('a', 0)
+    const expandedStart = uncollapse(singleStart.range)
+    assert.notEqual(expandedStart, singleStart.range)
+    assert.equal(singleStart.range.collapsed, true)
+    assert.equal(singleStart.range.startOffset, 0)
+    assert.equal(singleStart.range.endOffset, 0)
+    assert.equal(expandedStart.startOffset, 0)
+    assert.equal(expandedStart.endOffset, 1)
+
+    // 1-char text node at offset 1 expands backwards to [0, 1] without mutating original
+    const singleEnd = makeTextRange('a', 1)
+    const expandedEnd = uncollapse(singleEnd.range)
+    assert.notEqual(expandedEnd, singleEnd.range)
+    assert.equal(singleEnd.range.collapsed, true)
+    assert.equal(singleEnd.range.startOffset, 1)
+    assert.equal(singleEnd.range.endOffset, 1)
+    assert.equal(expandedEnd.startOffset, 0)
+    assert.equal(expandedEnd.endOffset, 1)
+
+    // Multi-char text node at final character (offset = length - 1) expands to [length - 1, length]
+    const multiLastChar = makeTextRange('abc', 2)
+    const expandedLast = uncollapse(multiLastChar.range)
+    assert.notEqual(expandedLast, multiLastChar.range)
+    assert.equal(multiLastChar.range.collapsed, true)
+    assert.equal(expandedLast.startOffset, 2)
+    assert.equal(expandedLast.endOffset, 3)
+
+    // Empty text node falls back to parentNode
+    const empty = makeTextRange('', 0)
+    assert.equal(uncollapse(empty.range), empty.parent)
 })
