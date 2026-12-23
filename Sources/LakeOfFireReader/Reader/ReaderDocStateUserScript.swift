@@ -36,10 +36,16 @@ struct ReaderDocStateUserScript {
         const isEbookDocument = window.location.href.startsWith("ebook://");
         window.__swiftUIWebViewNavigationScrollSemantics = function() {
             const body = document.body;
+            const isNonEBookReaderMode = !isEbookDocument
+                && Boolean(body?.classList?.contains("readability-mode"))
+                && body?.dataset?.isEbook !== "true";
             const content = document.getElementById("reader-content") || body || document.documentElement;
             const writingMode = content
                 ? String(getComputedStyle(content)?.writingMode || "").toLowerCase()
                 : "";
+            if (isNonEBookReaderMode && !writingMode.startsWith("vertical")) {
+                return { axis: "vertical", horizontalForwardSign: 1 };
+            }
             const resolved = typeof window.manabiResolveReaderWritingDirection === "function"
                 ? window.manabiResolveReaderWritingDirection()
                 : null;

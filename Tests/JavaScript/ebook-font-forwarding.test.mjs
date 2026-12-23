@@ -406,3 +406,13 @@ test('download completion carries resolved faces and new stylesheet revision to 
     copyCustomReaderFontStyleToDocument(source, docs[0], 'explicit-selection', families)
     assert.equal(docs[0].body.style.getPropertyValue('--mnb-content-font'), "'Hiragino Mincho ProN', system-ui")
 })
+
+test('explicit horizontal writing direction overrides stale reader-vertical-writing body class', () => {
+    const doc = makeDocument('horizontal')
+    doc.body.classList = {
+        contains: name => name === 'reader-vertical-writing',
+    }
+    doc.body.dataset.mnbWritingDirection = 'horizontal'
+    assert.equal(copyCustomReaderFontStyleToDocument(sourceFontStyle(), doc, 'override-to-horizontal', families), true)
+    assert.equal(doc.documentElement.dataset.mnbInjectedFontFamily, 'YuKyokasho Yoko')
+})
