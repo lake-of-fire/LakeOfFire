@@ -289,6 +289,36 @@ final class ReaderFileInitializationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testIdempotentInitializePreservesLocalDriveIdentity() async throws {
+        try await withDriveFixture { f in
+            let localURL = f.root.appendingPathComponent("local")
+            let manager = ReaderFileManager(
+                payloadStateProvider: { _ in .current },
+                directoryContentsProvider: { _ in [] },
+                cloudDriveFactory: { _ in
+                    throw ReaderFileInitializationTestError.unexpectedFactoryContinuation
+                },
+                localDriveFactory: {
+                    try await CloudDrive(storage: .localDirectory(rootURL: localURL))
+                }
+            )
+            manager.historyRealmConfigurationOverride = f.configuration
+
+            try await manager.initializeShared(
+                ubiquityContainerIdentifier: "iCloud.local-identity",
+                refreshInventory: false
+            )
+            let initialLocalDrive = try XCTUnwrap(manager.localDrive)
+
+            try await manager.initializeShared(
+                ubiquityContainerIdentifier: "iCloud.local-identity",
+                refreshInventory: false
+            )
+            XCTAssertTrue(manager.localDrive === initialLocalDrive)
+        }
+    }
+
 }
 
 

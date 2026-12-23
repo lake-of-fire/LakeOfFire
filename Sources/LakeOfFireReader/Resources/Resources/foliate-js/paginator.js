@@ -738,6 +738,8 @@ class View {
     #isCacheWarmer
     #isPreview = false
     #loadCleanup = null
+    #coldRenderMetrics = null
+    #coldPreIframeMs = -1
     constructor({
         container,
         onBeforeExpand,
@@ -862,6 +864,16 @@ class View {
                     this.#iframe.removeEventListener('error', onError)
                     this.#loadCleanup = null
                     try {
+                        const coldPerfRoot = (!this.#isCacheWarmer && !this.#isPreview
+                            && (globalThis.__manabiColdTrace === true || globalThis.top?.__manabiColdTrace === true))
+                            ? (globalThis.top?.__manabiLoadEBookPerf ?? globalThis.__manabiLoadEBookPerf)
+                            : null;
+                        const coldPag = (coldPerfRoot && !coldPerfRoot.paginator)
+                            ? (coldPerfRoot.paginator = {
+                                iframeLoadMs: Math.round(manabiPerfNow() - loadStartedAt),
+                                preIframeMs: this.#coldPreIframeMs ?? -1,
+                            })
+                            : null;
                         const eventPayload = {
                             ...basePayload,
                             elapsedMs: manabiRound(manabiPerfNow() - loadStartedAt, 1),
@@ -911,25 +923,71 @@ class View {
                         })
 
                         const externalSidecarStartedAt = manabiPerfNow();
-                        const externalSidecar = await doc?.defaultView?.manabi_waitForExternalSegmentSidecar?.();
+                        const waitForExternalSidecar = doc?.defaultView?.manabi_waitForExternalSegmentSidecar;
                         const externalSidecarState = doc?.defaultView?.manabi_externalSegmentSidecarState ?? null;
-                        MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.view.externalSidecar', externalSidecarStartedAt, {
-                            ...basePayload,
-                            force: true,
-                            source: externalSidecar?.source ?? 'none',
-                            textBytes: externalSidecar?.byteCount ?? 0,
-                            fetchElapsedMs: externalSidecar?.fetchElapsedMs ?? null,
-                            parseElapsedMs: externalSidecar?.parseElapsedMs ?? null,
-                            descriptorFound: externalSidecarState?.descriptor != null,
-                            error: externalSidecarState?.error?.message || null,
-                        }, 0);
+                        const shouldDeferExternalSidecar =
+                            doc?.body?.dataset?.mnbNativeSidecarDelivery === 'external'
+                            && externalSidecarState != null
+                            && externalSidecarState.entry == null
+                            && externalSidecarState.error == null
+                            && typeof waitForExternalSidecar === 'function';
+                        if (shouldDeferExternalSidecar) {
+                            if (coldPag) {
+                                coldPag.sidecarMs = 0;
+                                coldPag.sidecarFetchMs = -1;
+                                coldPag.sidecarParseMs = -1;
+                                coldPag.sidecarDeferred = 1;
+                            }
+                            Promise.resolve(waitForExternalSidecar())
+                                .then((resolvedSidecar) => {
+                                    const settledState = doc?.defaultView?.manabi_externalSegmentSidecarState ?? null;
+                                    MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.view.externalSidecar', externalSidecarStartedAt, {
+                                        ...basePayload,
+                                        force: true,
+                                        deferred: true,
+                                        source: resolvedSidecar?.source ?? 'none',
+                                        textBytes: resolvedSidecar?.byteCount ?? 0,
+                                        fetchElapsedMs: resolvedSidecar?.fetchElapsedMs ?? null,
+                                        parseElapsedMs: resolvedSidecar?.parseElapsedMs ?? null,
+                                        descriptorFound: settledState?.descriptor != null,
+                                        error: settledState?.error?.message || null,
+                                    }, 0);
+                                    if (loadIsCurrent() && doc === this.document) {
+                                        try {
+                                            doc.dispatchEvent(new CustomEvent('manabi-external-segment-sidecar-ready'));
+                                        } catch (_error) {}
+                                    }
+                                })
+                                .catch(() => {});
+                        } else {
+                            const externalSidecar = await waitForExternalSidecar?.();
+                            if (coldPag) {
+                                coldPag.sidecarMs = Math.round(manabiPerfNow() - externalSidecarStartedAt);
+                                coldPag.sidecarFetchMs = externalSidecar?.fetchElapsedMs != null ? Math.round(externalSidecar.fetchElapsedMs) : -1;
+                                coldPag.sidecarParseMs = externalSidecar?.parseElapsedMs != null ? Math.round(externalSidecar.parseElapsedMs) : -1;
+                            }
+                            MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.view.externalSidecar', externalSidecarStartedAt, {
+                                ...basePayload,
+                                force: true,
+                                source: externalSidecar?.source ?? 'none',
+                                textBytes: externalSidecar?.byteCount ?? 0,
+                                fetchElapsedMs: externalSidecar?.fetchElapsedMs ?? null,
+                                parseElapsedMs: externalSidecar?.parseElapsedMs ?? null,
+                                descriptorFound: externalSidecarState?.descriptor != null,
+                                error: externalSidecarState?.error?.message || null,
+                            }, 0);
+                        }
 
+                        const coldAfterLoadStartedAt = coldPag ? manabiPerfNow() : 0;
                         await manabiRunPaginatorBoundary(
                             'paginator.view.afterLoad',
                             { ...basePayload, href: doc?.location?.href ?? null },
                             () => afterLoad?.(doc),
                             { logReaderLoad }
                         )
+                        if (coldPag) {
+                            coldPag.afterLoadMs = Math.round(manabiPerfNow() - coldAfterLoadStartedAt);
+                        }
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.lifecycle', {
                                 phase: 'afterLoad.finish',
@@ -944,6 +1002,7 @@ class View {
                         }
 
                         if (!loadIsCurrent()) return finishResolve(false)
+                        const coldDirStartedAt = coldPag ? manabiPerfNow() : 0;
                         let direction = await manabiRunPaginatorBoundary(
                             'paginator.view.direction.document',
                             {
@@ -1002,6 +1061,9 @@ class View {
                         }
                         direction = this.applyWritingDirection(direction);
                         this.#directionReadyResolve?.();
+                        if (coldPag) {
+                            coldPag.dirMs = Math.round(manabiPerfNow() - coldDirStartedAt);
+                        }
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.lifecycle', {
                                 phase: 'direction.resolved',
@@ -1052,6 +1114,9 @@ class View {
                             } catch (error) {
                                 fontLoadError = error?.message || String(error);
                             }
+                            if (coldPag) {
+                                coldPag.fontMs = Math.round(manabiPerfNow() - fontLoadStartedAt);
+                            }
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.view.directionalFontReady', fontLoadStartedAt, {
                                 ...basePayload,
                                 family: directionalFontFamily,
@@ -1064,6 +1129,7 @@ class View {
                         if (!loadIsCurrent()) return finishResolve(false)
                         this.#contentRange.selectNodeContents(doc.body)
 
+                        const coldBeforeRenderStartedAt = coldPag ? manabiPerfNow() : 0;
                         const layout = await manabiRunPaginatorBoundary(
                             'paginator.view.beforeRender',
                             {
@@ -1081,6 +1147,9 @@ class View {
                             }),
                             { logReaderLoad }
                         )
+                        if (coldPag) {
+                            coldPag.beforeRenderMs = Math.round(manabiPerfNow() - coldBeforeRenderStartedAt);
+                        }
                         if (logReaderLoad) {
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.lifecycle', {
                                 phase: 'beforeRender.finish',
@@ -1092,18 +1161,32 @@ class View {
                             });
                         }
                         if (!loadIsCurrent()) return finishResolve(false)
-                        await manabiRunPaginatorBoundary(
-                            'paginator.view.render',
-                            {
-                                ...basePayload,
-                                href: doc?.location?.href ?? null,
-                                flow: layout?.flow ?? null,
-                                vertical: this.#vertical,
-                                rtl: this.#rtl,
-                            },
-                            () => this.render(layout),
-                            { logReaderLoad }
-                        )
+                        const coldRenderStartedAt = coldPag ? manabiPerfNow() : 0;
+                        const coldRenderSub = coldPag ? (coldPag.renderSub = {}) : null;
+                        this.#coldRenderMetrics = coldRenderSub;
+                        try {
+                            await manabiRunPaginatorBoundary(
+                                'paginator.view.render',
+                                {
+                                    ...basePayload,
+                                    href: doc?.location?.href ?? null,
+                                    flow: layout?.flow ?? null,
+                                    vertical: this.#vertical,
+                                    rtl: this.#rtl,
+                                },
+                                () => this.render(layout),
+                                { logReaderLoad }
+                            )
+                        } finally {
+                            if (this.#coldRenderMetrics === coldRenderSub) {
+                                this.#coldRenderMetrics = null;
+                            }
+                        }
+                        if (coldPag) {
+                            const doneAt = manabiPerfNow();
+                            coldPag.renderMs = Math.round(doneAt - coldRenderStartedAt);
+                            coldPag.renderDoneAt = doneAt;
+                        }
                         if (logReaderLoad) {
                             const includeLiveLayoutMetrics = manabiShouldIncludeLivePaginatorLayoutMetrics()
                             MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.lifecycle', {
@@ -1219,6 +1302,13 @@ class View {
                 if (logReaderLoad) {
                     MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiPaginatorReaderLoadLog('paginator.view.assignSrc', basePayload);
                 }
+                const coldPreRoot = (!this.#isCacheWarmer && !this.#isPreview
+                    && (globalThis.__manabiColdTrace === true || globalThis.top?.__manabiColdTrace === true))
+                    ? (globalThis.top?.__manabiLoadEBookPerf ?? globalThis.__manabiLoadEBookPerf)
+                    : null;
+                if (coldPreRoot && !coldPreRoot.paginator && typeof coldPreRoot.tStart === 'number') {
+                    this.#coldPreIframeMs = Math.round(manabiPerfNow() - coldPreRoot.tStart);
+                }
                 this.#iframe.src = src
             }
         })
@@ -1328,14 +1418,24 @@ class View {
         }
     }
     #prepareTextLayout(doc) {
+        const coldSub = this.#coldRenderMetrics;
+        const prepStartedAt = coldSub ? manabiPerfNow() : 0;
         // Native chapters start with display:none. Resolve publisher font
         // features after the direction class and final styles are in place,
         // before measuring either the foreground page or its slide preview.
         manabiRevealPaginatorDocument(doc)
         // A same-direction reflow can toggle a publisher media query too.
-        if (this.#isCacheWarmer || this.isSingleMediaElementWithoutText()) return
+        if (this.#isCacheWarmer || this.isSingleMediaElementWithoutText()) {
+            if (coldSub) {
+                coldSub.prepMs = Math.round(manabiPerfNow() - prepStartedAt);
+                coldSub.kernMs = 0;
+            }
+            return
+        }
         const typography = globalThis.manabiTategakiText ?? doc.defaultView?.manabiTategakiText
+        const kernStartedAt = coldSub ? manabiPerfNow() : 0;
         typography?.kernJapanesePunctuation?.(doc.body)
+        const kernMs = coldSub ? (manabiPerfNow() - kernStartedAt) : 0;
         if (this._column && doc.body.dataset.mnbForcedWritingDirection && doc.defaultView) {
             // WebKit needs a fit allowance even with break-after:avoid.
             // Respect chapter breaks and publisher-generated decorations.
@@ -1359,6 +1459,10 @@ class View {
         } else {
             for (const heading of doc.body.querySelectorAll('[data-mnb-keep-heading]'))
                 heading.removeAttribute('data-mnb-keep-heading')
+        }
+        if (coldSub) {
+            coldSub.kernMs = Math.round(kernMs);
+            coldSub.prepMs = Math.max(0, Math.round((manabiPerfNow() - prepStartedAt) - kernMs));
         }
     }
     async scrolled({
@@ -1470,13 +1574,18 @@ class View {
             manabiSetStyleIfChanged(this.#iframe.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
+        const coldSub = this.#coldRenderMetrics;
         this.#prepareTextLayout(doc)
+        const imgStartedAt = coldSub ? manabiPerfNow() : 0;
         this.setImageSize()
+        if (coldSub) coldSub.imgMs = Math.round(manabiPerfNow() - imgStartedAt);
+        const closeStartedAt = coldSub ? manabiPerfNow() : 0;
         if (!this.#isCacheWarmer) this.#keepClosingPair(doc)
+        if (coldSub) coldSub.closeMs = Math.round(manabiPerfNow() - closeStartedAt);
         // Don't infinite loop.
         //        if (!this.needsRenderForMutation) {
         //        console.log("columnize... await expand")
-        await this.expand()
+        await this.expand({ immediate: this.#lastExpandSignature == null })
         //        console.log("columnize... await'd expand")
         //            //            this.#debouncedExpand()
         //        }
@@ -1540,6 +1649,18 @@ class View {
         const doc = this.document;
         const view = doc?.defaultView;
         if (!view) return;
+        const media = doc?.body?.querySelectorAll?.('img, svg, video') || []
+        const forcedVertical = vertical && !this.#isCacheWarmer
+            && doc?.body?.dataset.mnbForcedWritingDirection === 'vertical'
+            && !doc.body.classList.contains('reader-is-single-media-element-without-text')
+        if (media.length === 0) {
+            if (forcedVertical && this._column && Number.isFinite(height) && Number.isFinite(width) && height > width) {
+                for (const figure of doc.body.querySelectorAll('figure[data-mnb-wrap-illustration]')) {
+                    figure.removeAttribute('data-mnb-wrap-illustration')
+                }
+            }
+            return;
+        }
         const numericWidth = Number.isFinite(width) ? width : 0;
         const numericHeight = Number.isFinite(height) ? height : 0;
         const verticalMaxWidth = Math.max(1, numericWidth - margin * 2);
@@ -1588,7 +1709,6 @@ class View {
             // !important width would survive a return to horizontal writing.
             element.setAttribute('data-mnb-vertical-media-wrapper', '')
         };
-        const media = doc?.body?.querySelectorAll?.('img, svg, video') || []
         // Restore the publisher's limits before resolving stylesheet rules
         // (including em-sized inline symbols) at the current font and viewport.
         for (const el of media) {
@@ -1600,9 +1720,6 @@ class View {
                     [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]))
             }
         }
-        const forcedVertical = vertical && !this.#isCacheWarmer
-            && doc?.body?.dataset.mnbForcedWritingDirection === 'vertical'
-            && !doc.body.classList.contains('reader-is-single-media-element-without-text')
         const columnLength = Math.trunc(this.layout?.columnWidth || 0)
         const illustrationHeight = Math.min(horizontalMaxHeight, columnLength) * 0.32
         const wrappedImages = new Map()
@@ -1778,7 +1895,7 @@ class View {
             href: doc?.location?.href ?? null,
         })
     }
-    expand({ skipIfSignatureUnchanged = false } = {}) {
+    expand({ skipIfSignatureUnchanged = false, immediate = false } = {}) {
         // Resize/font callbacks commonly converge before the next frame. Share that
         // scheduled pass, while clearing the slot as soon as work starts so a real
         // geometry change during expansion can enqueue a follow-up pass.
@@ -1787,10 +1904,15 @@ class View {
         }
         const expandGeneration = this.#expandGeneration
         const expandStartedAt = manabiPerfNow();
+        const coldSub = this.#coldRenderMetrics;
+        const scheduleExpand = immediate
+            ? callback => Promise.resolve().then(callback)
+            : callback => requestAnimationFrame(callback)
         //        console.log("expand...")
         const scheduledPromise = new Promise((resolve, reject) => {
-            requestAnimationFrame(async () => {
+            scheduleExpand(async () => {
                 const rafStartedAt = manabiPerfNow();
+                if (coldSub) coldSub.rafMs = Math.round(rafStartedAt - expandStartedAt);
                 MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.rafWait', expandStartedAt, {
                     cacheWarmer: this.#isCacheWarmer,
                     column: this._column,
@@ -1911,6 +2033,7 @@ class View {
                         })
                         const expandedSize = pageCount * this._size
                         const remainder = this._size > 0 ? contentSize % this._size : null
+                        if (coldSub) coldSub.measMs = Math.round(manabiPerfNow() - contentMeasureStartedAt);
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.contentMeasure', contentMeasureStartedAt, {
                             cacheWarmer: this.#isCacheWarmer,
                             vertical: this.#vertical,
@@ -1958,6 +2081,7 @@ class View {
                                 this.#overlayer.redraw()
                             }
                         }
+                        if (coldSub) coldSub.geomMs = Math.round(manabiPerfNow() - geometryApplyStartedAt);
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.geometryApply', geometryApplyStartedAt, {
                             cacheWarmer: this.#isCacheWarmer,
                             vertical: this.#vertical,
@@ -2032,6 +2156,7 @@ class View {
                     this.#lastExpandedMetrics = expandedMetrics
                     const onExpandStartedAt = manabiPerfNow();
                     await this.onExpand(expandedMetrics)
+                    if (coldSub) coldSub.onExpMs = Math.round(manabiPerfNow() - onExpandStartedAt);
                     MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.onExpand', onExpandStartedAt, {
                         cacheWarmer: this.#isCacheWarmer,
                         column: this._column,

@@ -190,6 +190,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
     ]
     
     @MainActor
+    public static func readerCoreUserScripts(systemScripts: [WebViewUserScript]) -> [WebViewUserScript] {
+        Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
+            + systemScripts + LibraryConfiguration.defaultSystemScripts
+    }
+
+    @MainActor
     public var allScripts: [WebViewUserScript] {
         Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
             + systemScripts + webViewUserScripts

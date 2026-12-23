@@ -19,5 +19,10 @@ export function installEbookViewerInitialization(window) {
         postedID = hostID
         handler.postMessage({ hostID })
     }
+    window.manabiRetryEbookViewerInitializedIfNeeded = () => {
+        if (retired || window.manabiLoadEBookStarted || !window.manabiEbookHostID || postedID === window.manabiEbookHostID) return false
+        window.manabiEbookViewerHostReady()
+        return postedID === window.manabiEbookHostID
+    }
     window.manabiEbookViewerHostReady()
 }

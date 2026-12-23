@@ -576,8 +576,18 @@ public class ReaderFileManager: ObservableObject {
         }
 
         try validateInitialization(identifier)
-        let nextLocalDrive = try await localDriveFactory()
+        let preparedLocalDrive = try await localDriveFactory()
         try validateInitialization(identifier)
+        let nextLocalDrive: CloudDrive
+        if let existingLocal = stateLock.withLock({ _localDrive }),
+           existingLocal.rootDirectory.standardizedFileURL == preparedLocalDrive.rootDirectory.standardizedFileURL {
+            // Preserve the existing localDrive instance when reinitializing the
+            // same standardized root so in-flight ebook dispatch prewarms keep
+            // matching `alreadyReadableEBookLookupContext()`.
+            nextLocalDrive = existingLocal
+        } else {
+            nextLocalDrive = preparedLocalDrive
+        }
 
         nextCloudDrive?.observer = self
         nextLocalDrive.observer = self

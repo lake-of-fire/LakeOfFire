@@ -939,7 +939,7 @@ export class NavigationHUD {
         }
     }
 
-    _postNativeOverlayState(source = 'refresh') {
+    _postNativeOverlayState(source = 'refresh', extra = null) {
         if (this.destroyed) return;
         const percentLabel = this.navHiddenOverlay?.percent?.textContent
             || this.navPrimaryTextCompact?.textContent
@@ -996,6 +996,7 @@ export class NavigationHUD {
                 totalPages,
                 isLoading,
                 source,
+                ...(extra && typeof extra === 'object' ? extra : null),
             });
         } catch (_error) {}
     }

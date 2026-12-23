@@ -4441,6 +4441,12 @@ public func encodedEbookProcessedSectionCacheValue(
 public func decodedEbookProcessedSectionCacheRawParts(
     _ bytes: [UInt8]
 ) -> (documentHTML: Data, segmentSidecar: Data, isAuthoritative: Bool)? {
+    decodedEbookProcessedSectionCacheRawParts(bytes[...])
+}
+
+public func decodedEbookProcessedSectionCacheRawParts(
+    _ bytes: ArraySlice<UInt8>
+) -> (documentHTML: Data, segmentSidecar: Data, isAuthoritative: Bool)? {
     let headerByteCount = readerProcessedSegmentSidecarEnvelopePrefix.count
         + (readerProcessedSegmentSidecarEnvelopeLengthByteCount * 2)
         + readerProcessedSegmentSidecarEnvelopeAuthorityByteCount
@@ -4448,21 +4454,22 @@ public func decodedEbookProcessedSectionCacheRawParts(
           bytes.starts(with: readerProcessedSegmentSidecarEnvelopePrefix) else {
         return nil
     }
-    var cursor = readerProcessedSegmentSidecarEnvelopePrefix.count
+    var cursor = bytes.startIndex + readerProcessedSegmentSidecarEnvelopePrefix.count
     guard let documentLength = readLittleEndianUInt64(from: bytes, cursor: &cursor),
           let sidecarLength = readLittleEndianUInt64(from: bytes, cursor: &cursor),
           documentLength <= UInt64(Int.max),
           sidecarLength <= UInt64(Int.max) else {
         return nil
     }
-    guard cursor < bytes.count else { return nil }
+    guard cursor < bytes.endIndex else { return nil }
     let authorityByte = bytes[cursor]
     guard authorityByte == 0 || authorityByte == 1 else { return nil }
     cursor += readerProcessedSegmentSidecarEnvelopeAuthorityByteCount
+    let remainingByteCount = bytes.endIndex - cursor
     let documentByteCount = Int(documentLength)
     let sidecarByteCount = Int(sidecarLength)
-    guard documentByteCount <= bytes.count - cursor,
-          sidecarByteCount == bytes.count - cursor - documentByteCount else {
+    guard documentByteCount <= remainingByteCount,
+          sidecarByteCount == remainingByteCount - documentByteCount else {
         return nil
     }
     let documentEnd = cursor + documentByteCount
@@ -4473,6 +4480,12 @@ public func decodedEbookProcessedSectionCacheRawParts(
 
 public func decodedEbookProcessedSectionCacheValue(
     _ bytes: [UInt8]
+) -> EbookProcessedSectionPayload? {
+    decodedEbookProcessedSectionCacheValue(bytes[...])
+}
+
+public func decodedEbookProcessedSectionCacheValue(
+    _ bytes: ArraySlice<UInt8>
 ) -> EbookProcessedSectionPayload? {
     guard let parts = decodedEbookProcessedSectionCacheRawParts(bytes) else {
         return nil
@@ -5029,8 +5042,8 @@ private func appendLittleEndianUInt64(_ value: UInt64, to bytes: inout [UInt8]) 
 }
 
 @inline(__always)
-private func readLittleEndianUInt64(from bytes: [UInt8], cursor: inout Int) -> UInt64? {
-    guard cursor <= bytes.count - readerProcessedSegmentSidecarEnvelopeLengthByteCount else {
+private func readLittleEndianUInt64(from bytes: ArraySlice<UInt8>, cursor: inout Int) -> UInt64? {
+    guard cursor <= bytes.endIndex - readerProcessedSegmentSidecarEnvelopeLengthByteCount else {
         return nil
     }
     var value: UInt64 = 0

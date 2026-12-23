@@ -452,6 +452,24 @@ export class View extends HTMLElement {
         this.lastLocation = null
         this.history.clear()
     }
+    refreshNavigationProgress() {
+        const book = this.book
+        if (!book?.splitTOCHref || !book?.getTOCFragment || !Array.isArray(book.sections)) return
+        const ids = book.sections.map(s => s.id)
+        const splitHref = book.splitTOCHref.bind(book)
+        const getFragment = book.getTOCFragment.bind(book)
+        this.#tocProgress = new TOCProgress({
+            toc: book.toc ?? [], ids, splitHref, getFragment })
+        this.#pageProgress = new TOCProgress({
+            toc: book.pageList ?? [], ids, splitHref, getFragment })
+        if (this.lastLocation && Number.isInteger(this.lastLocation.index)) {
+            this.lastLocation = {
+                ...this.lastLocation,
+                tocItem: this.#tocProgress?.getProgress(this.lastLocation.index, this.lastLocation.range),
+                pageItem: this.#pageProgress?.getProgress(this.lastLocation.index, this.lastLocation.range),
+            }
+        }
+    }
     async goToTextStart() {
         return await this.goTo(this.book.landmarks
                                ?.find(m => (typeof m.type === 'string' || Array.isArray(m.type))

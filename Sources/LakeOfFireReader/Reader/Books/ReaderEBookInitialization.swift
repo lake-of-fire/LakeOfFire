@@ -38,7 +38,8 @@ enum ReaderEBookInitialization {
             layoutMode,
             pageTurnStyle,
             initialRestore,
-            readerPresentationState
+            readerPresentationState,
+            nativeBootstrap
         });
         return window.manabiLoadEBookReady === true
             && window.manabiLoadEBookURL === url
@@ -54,7 +55,8 @@ enum ReaderEBookInitialization {
             layoutMode,
             pageTurnStyle,
             initialRestore,
-            readerPresentationState
+            readerPresentationState,
+            nativeBootstrap
         });
         const ready = window.manabiLoadEBookReady === true
             && window.manabiLoadEBookURL === url

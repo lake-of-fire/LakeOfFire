@@ -184,6 +184,10 @@ public class ReaderModeViewModel: ObservableObject {
     /// `EbookURLSchemeHandler`'s shared `EBookSectionProcessingDeduper`.
     @MainActor
     public var ebookInitialSectionPrewarmer: ((URL, String, ReaderContentEbookInitialRestore?) -> Task<Void, Never>?)? = nil
+    /// Supplies inlined EPUB entries and small XML bootstrap texts directly to
+    /// `window.loadEBook(...)` to skip initial `/entries` and `/entry` round-trips.
+    @MainActor
+    public var ebookNativeBootstrapProvider: ((URL, String) async -> [String: any Sendable]?)? = nil
     /// Non-blocking host hook invoked as soon as a reader content URL is about
     /// to load or enter local Swift readability extraction so dictionary/MeCab/
     /// EPUB prewarming overlaps WebKit and Readability work.

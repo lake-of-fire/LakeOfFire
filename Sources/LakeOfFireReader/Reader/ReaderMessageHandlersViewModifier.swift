@@ -1243,6 +1243,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                 }
                         },
                         publish: { bindingToken, preparedOpen, initialRestore in
+#if DEBUG
+                            let publishColdTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+                            let tPubStart = publishColdTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
                             if let packageSessionID = preparedOpen?.packageSessionID,
                                let prewarmer = self.readerModeViewModel.ebookInitialSectionPrewarmer {
                                 initialSectionPrewarmTask = prewarmer(
@@ -1257,6 +1261,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                 }
 #endif
                             }
+#if DEBUG
+                            let tAfterPrewarm = publishColdTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
                             let defaults = UserDefaults.standard
                             let readerFontSize = defaults.object(forKey: "readerFontSize") as? Double ?? 16
                             let writingDirection = EBookWritingDirectionPreference.resolvedRawValue(
@@ -1288,6 +1295,17 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
+                            let nativeBootstrap: [String: any Sendable]?
+                            if let packageSessionID = preparedOpen?.packageSessionID,
+                               let bootstrapProvider = self.readerModeViewModel.ebookNativeBootstrapProvider {
+                                nativeBootstrap = await bootstrapProvider(loaderURL, packageSessionID)
+                            } else {
+                                nativeBootstrap = nil
+                            }
+                            loadArguments["nativeBootstrap"] = nativeBootstrap ?? NSNull()
+#if DEBUG
+                            let tAfterBootstrap = publishColdTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
                             let ready: Any?
 #if DEBUG
                             if ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
@@ -1297,6 +1315,9 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                                     in: message.frameInfo,
                                     requiring: bindingToken
                                 )
+                                let tAfterEval = CFAbsoluteTimeGetCurrent()
+                                let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                                print("[COLD-PERF] ebookInit.publish prewarm=\(ms(tAfterPrewarm - tPubStart))ms bootstrap=\(ms(tAfterBootstrap - tAfterPrewarm))ms eval=\(ms(tAfterEval - tAfterBootstrap))ms")
                                 if let dict = traceResult as? [String: Any] {
                                     ready = dict["ready"]
                                     if let perf = dict["perf"] as? String {

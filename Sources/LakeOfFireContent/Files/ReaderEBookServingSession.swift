@@ -16,6 +16,7 @@ public final class ReaderEBookServingPackage: Sendable {
     public let sourceURL: URL
     public let fingerprint: ReaderEBookPackageFingerprint
     public let entries: [ReaderPackageEntryMetadata]
+    public let preloadedBootstrapTexts: [String: String]
     private let snapshot: ReaderEBookPackageSnapshot
     private let source: ReaderPackageEntrySource
     private let resources: [Data: ReaderEBookPackageFingerprint.Resource]
@@ -46,10 +47,45 @@ public final class ReaderEBookServingPackage: Sendable {
                   return UInt64(entry.size) == resource.byteCount
               }) else { throw ReaderEBookServingError.mismatchedResource }
         try snapshot.validateObservation(snapshot.observationToken)
+        let bootstrapMaxBytes = 512 * 1024
+        var cachedBootstrapBytes = [String: Data]()
+        let readCachedEntry: (String) throws -> Data = { path in
+            if let cached = cachedBootstrapBytes[path] {
+                return cached
+            }
+            let data = try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
+            if data.count <= bootstrapMaxBytes {
+                switch path {
+                case "META-INF/container.xml", selectedPath, "META-INF/encryption.xml":
+                    cachedBootstrapBytes[path] = data
+                default:
+                    break
+                }
+            }
+            return data
+        }
         let fontObfuscation = try ReaderEBookFontObfuscation.prepare(
-            entries: entries, packageDocumentPath: selectedPath
-        ) { path in
-            try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
+            entries: entries, packageDocumentPath: selectedPath,
+            readEntry: readCachedEntry
+        )
+        var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
+        var seenBootstrap = Set<String>()
+        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert($0).inserted }
+        var preloadedBootstrapTexts = [String: String]()
+        for subpath in bootstrapCandidates {
+            guard let resource = resources[Data(subpath.utf8)],
+                  resource.byteCount <= UInt64(bootstrapMaxBytes) else {
+                continue
+            }
+            if let data = try? readCachedEntry(subpath),
+               data.count <= bootstrapMaxBytes {
+                // Match TextDecoder('utf-8') default behavior (strip UTF-8 BOM) so DOMParser
+                // does not reject XML declarations preceded by U+FEFF.
+                let textData = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
+                if let utf8Text = String(data: textData, encoding: .utf8) {
+                    preloadedBootstrapTexts[subpath] = utf8Text
+                }
+            }
         }
         try snapshot.validateObservation(snapshot.observationToken)
         self.fontObfuscation = fontObfuscation
@@ -59,6 +95,7 @@ public final class ReaderEBookServingPackage: Sendable {
         self.source = source
         self.entries = entries
         self.resources = resources
+        self.preloadedBootstrapTexts = preloadedBootstrapTexts
     }
 
     /// Stable content observation for binding enrollment, unlike a session's

@@ -5,10 +5,27 @@ import LakeOfFireContentUI
 import LakeOfFireContent
 import LakeOfFireCore
 
+internal enum ReaderLoadingOverlayTimingPolicy {
+    static func hideDelayNanoseconds(
+        elapsedNanoseconds: UInt64,
+        minimumVisibleNanoseconds: UInt64,
+        hideDebounceNanoseconds: UInt64,
+        hidesImmediately: Bool
+    ) -> UInt64 {
+        let remainingNanoseconds = minimumVisibleNanoseconds > elapsedNanoseconds
+            ? (minimumVisibleNanoseconds - elapsedNanoseconds)
+            : 0
+        return hidesImmediately
+            ? remainingNanoseconds
+            : max(remainingNanoseconds, hideDebounceNanoseconds)
+    }
+}
+
 public struct ReaderLoadingProgressOverlayViewModifier: ViewModifier {
     let isLoading: Bool
     let statusMessage: String?
     let showsImmediately: Bool
+    let hidesImmediately: Bool
     let failureMessage: String?
     let retry: (() -> Void)?
 
@@ -16,12 +33,14 @@ public struct ReaderLoadingProgressOverlayViewModifier: ViewModifier {
         isLoading: Bool,
         statusMessage: String? = nil,
         showsImmediately: Bool = false,
+        hidesImmediately: Bool = false,
         failureMessage: String? = nil,
         retry: (() -> Void)? = nil
     ) {
         self.isLoading = isLoading
         self.statusMessage = statusMessage
         self.showsImmediately = showsImmediately
+        self.hidesImmediately = hidesImmediately
         self.failureMessage = failureMessage
         self.retry = retry
     }
@@ -33,7 +52,8 @@ public struct ReaderLoadingProgressOverlayViewModifier: ViewModifier {
                     isLoading: isLoading && failureMessage == nil,
                     statusMessage: statusMessage,
                     showDelayNanoseconds: showsImmediately ? 0 : 200_000_000,
-                    showsImmediately: showsImmediately
+                    showsImmediately: showsImmediately,
+                    hidesImmediately: hidesImmediately
                 )
             }
             .overlay {
@@ -59,6 +79,7 @@ private struct ReaderLoadingOverlay: View {
     let statusMessage: String?
     let showDelayNanoseconds: UInt64
     let showsImmediately: Bool
+    let hidesImmediately: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
@@ -87,6 +108,7 @@ private struct ReaderLoadingOverlay: View {
         var showVisibilityTask: Task<Void, Never>?
         var hideVisibilityTask: Task<Void, Never>?
         var visibleSince: Date?
+        var latestHidesImmediately = false
         var statusDisplayGeneration = 0
 
         deinit {
@@ -126,21 +148,30 @@ private struct ReaderLoadingOverlay: View {
     @State private var latestStatusMessage: String?
     @StateObject private var scheduler = OverlayScheduler()
 
-    init(isLoading: Bool, statusMessage: String?, showDelayNanoseconds: UInt64, showsImmediately: Bool) {
+    init(
+        isLoading: Bool,
+        statusMessage: String?,
+        showDelayNanoseconds: UInt64,
+        showsImmediately: Bool,
+        hidesImmediately: Bool = false
+    ) {
         self.isLoading = isLoading
         self.statusMessage = statusMessage
         self.showDelayNanoseconds = showDelayNanoseconds
         self.showsImmediately = showsImmediately
+        self.hidesImmediately = hidesImmediately
         let initiallyVisible = isLoading && showsImmediately
         _isVisible = State(initialValue: initiallyVisible)
         let initialScheduler = OverlayScheduler()
         initialScheduler.visibleSince = initiallyVisible ? Date() : nil
+        initialScheduler.latestHidesImmediately = hidesImmediately
         _scheduler = StateObject(wrappedValue: initialScheduler)
         _latestIsLoading = State(initialValue: isLoading)
         _latestStatusMessage = State(initialValue: statusMessage)
     }
 
     var body: some View {
+        let _ = { scheduler.latestHidesImmediately = hidesImmediately }()
         ZStack {
             Rectangle()
                 .fill(overlayColor)
@@ -177,10 +208,19 @@ private struct ReaderLoadingOverlay: View {
             latestIsLoading = newValue
             latestStatusMessage = statusMessage
 #if DEBUG
-            Self.trace("onChange.isLoading", isLoading: newValue, isVisible: isVisible, showsImmediately: showsImmediately)
+            Self.trace("onChange.isLoading", isLoading: newValue, isVisible: isVisible, showsImmediately: showsImmediately, detail: "hideImm=\(hidesImmediately || scheduler.latestHidesImmediately)")
 #endif
             syncVisibility()
             syncStatusDisplay()
+        }
+        .onChange(of: hidesImmediately) { newValue in
+            scheduler.latestHidesImmediately = newValue
+            if newValue && !latestIsLoading && isVisible {
+#if DEBUG
+                Self.trace("onChange.hidesImmediately", isLoading: latestIsLoading, isVisible: isVisible, showsImmediately: showsImmediately, detail: "hideImm=true")
+#endif
+                syncVisibility(hidesImmediately: true)
+            }
         }
         .onChange(of: showsImmediately) { newValue in
             if newValue && latestIsLoading && !isVisible {
@@ -225,7 +265,7 @@ private struct ReaderLoadingOverlay: View {
     }
 
     @MainActor
-    private func syncVisibility() {
+    private func syncVisibility(hidesImmediately overrideHidesImmediately: Bool? = nil) {
         scheduler.cancelVisibilityWork()
 
         if latestIsLoading {
@@ -264,10 +304,22 @@ private struct ReaderLoadingOverlay: View {
         let shownAt = scheduler.visibleSince ?? Date()
         let elapsedSeconds = Date().timeIntervalSince(shownAt)
         let elapsedNanoseconds = UInt64(max(0, elapsedSeconds) * 1_000_000_000)
-        let remainingNanoseconds = minimumVisibleNanoseconds > elapsedNanoseconds
-            ? (minimumVisibleNanoseconds - elapsedNanoseconds)
-            : 0
-        let hideDelayNanoseconds = max(remainingNanoseconds, hideDebounceNanoseconds)
+        let effectiveHidesImmediately = overrideHidesImmediately ?? (hidesImmediately || scheduler.latestHidesImmediately)
+        let hideDelayNanoseconds = ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
+            elapsedNanoseconds: elapsedNanoseconds,
+            minimumVisibleNanoseconds: minimumVisibleNanoseconds,
+            hideDebounceNanoseconds: hideDebounceNanoseconds,
+            hidesImmediately: effectiveHidesImmediately
+        )
+
+        if hideDelayNanoseconds == 0 {
+            isVisible = false
+            scheduler.visibleSince = nil
+#if DEBUG
+            Self.trace("hidden", isLoading: latestIsLoading, isVisible: false, showsImmediately: showsImmediately, detail: "hideDelayMs=0 hideImm=\(effectiveHidesImmediately)")
+#endif
+            return
+        }
 
         scheduler.hideVisibilityTask = Task { @MainActor in
             if hideDelayNanoseconds > 0 {
@@ -278,7 +330,7 @@ private struct ReaderLoadingOverlay: View {
             isVisible = false
             scheduler.visibleSince = nil
 #if DEBUG
-            Self.trace("hidden", isLoading: latestIsLoading, isVisible: false, showsImmediately: showsImmediately, detail: "hideDelayMs=\(hideDelayNanoseconds / 1_000_000)")
+            Self.trace("hidden", isLoading: latestIsLoading, isVisible: false, showsImmediately: showsImmediately, detail: "hideDelayMs=\(hideDelayNanoseconds / 1_000_000) hideImm=\(effectiveHidesImmediately)")
 #endif
         }
     }

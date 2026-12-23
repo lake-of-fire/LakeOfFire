@@ -33,7 +33,7 @@
         if (window.top.location.protocol === "https:" && excludedDomains.has(window.top.location.host.toLowerCase())) {
             return false
         }
-        if (window.top.location.protocol === "about:") {
+        if (window.top.location.protocol === "about:" || window.top.location.protocol === "ebook:") {
             return false
         }
         return true
@@ -459,7 +459,7 @@
     }
 
     let initialize = function () {
-        if (window.location.protocol === 'about:') {
+        if (window.location.protocol === 'about:' || window.location.protocol === 'ebook:') {
             return
         }
         manabi_installReadabilityLocationObserver()
