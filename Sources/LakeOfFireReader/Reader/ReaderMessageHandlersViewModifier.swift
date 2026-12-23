@@ -1259,13 +1259,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             }
                             let defaults = UserDefaults.standard
                             let readerFontSize = defaults.object(forKey: "readerFontSize") as? Double ?? 16
-                            let rawWritingDirection = defaults.string(
-                                forKey: "bookWritingDirectionSetting"
-                            ) ?? "original"
-                            let writingDirection = ["original", "horizontal", "vertical"]
-                                .contains(rawWritingDirection)
-                                ? rawWritingDirection
-                                : "original"
+                            let writingDirection = EBookWritingDirectionPreference.resolvedRawValue(
+                                for: url,
+                                in: defaults
+                            )
                             let readerPresentationState: [String: any Sendable] = [
                                 "colorScheme": self.colorScheme == .dark ? "dark" : "light",
                                 "lightModeTheme": defaults.string(forKey: "lightModeTheme") ?? "white",
