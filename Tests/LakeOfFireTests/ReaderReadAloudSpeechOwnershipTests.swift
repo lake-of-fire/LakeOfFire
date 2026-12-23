@@ -284,6 +284,57 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
     }
 
+    func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() {
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = "speech-restored-position-\(UUID().uuidString)"
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        defer {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
+        let viewModel = makeModel(
+            synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
+            lease: SpeechOwnershipTestAudioSessionLease()
+        )
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        viewModel.beginPlaybackContentLoad(
+            contentKey: contentKey,
+            contentURL: URL(string: "https://example.com/shortened-article")!
+        )
+
+        let original = utterances + [ReaderTTSUtterance(sentenceIdentifier: "admission-3", text: "三文目です。")]
+        XCTAssertTrue(viewModel.presentAITTS(utterances: original, autoplay: false))
+        viewModel.seekAITTS(toSentenceIdentifier: "admission-3", shouldPlay: false)
+        XCTAssertEqual(viewModel.ttsProgressValue, 2)
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2")
+
+        let cases: [(value: Any, expected: String)] = [
+            (1.75, "admission-2"),
+            (2.75, "admission-2"),
+            (true, "admission-1"),
+            (-1, "admission-1"),
+            ("1", "admission-1"),
+            (Double.nan, "admission-1"),
+            (Double.infinity, "admission-1"),
+            (Double.greatestFiniteMagnitude, "admission-1"),
+        ]
+        for (value, expected) in cases {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions[storageKey] = value
+            defaults.set(positions, forKey: positionsKey)
+            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, expected, "Saved position: \(value)")
+        }
+    }
+
     func testResumeRechecksLeaseAfterSynchronousContinueAndRefill() {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let firstLease = SpeechOwnershipTestAudioSessionLease()

@@ -8,6 +8,7 @@ import SwiftUIWebView
 import SwiftSoup
 import RealmSwift
 import Combine
+import CoreFoundation
 import RealmSwiftGaps
 import WebKit
 import AVFoundation
@@ -1212,12 +1213,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private func restoreReadAloudPositionIfAvailable() {
         guard let storageKey = readAloudPositionStorageKey,
               let number = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey)?[storageKey] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
               !ttsUtterances.isEmpty
         else { return }
         let value = number.doubleValue
-        guard value.isFinite, value >= 0, value < Double(ttsUtterances.count) else { return }
-        let index = Int(value)
-        ttsCurrentUtteranceIndex = index
+        // Older positions included a fractional word offset. A valid saved
+        // index can also outlive a longer rendering of the same article.
+        guard value >= 0, let index = Int(exactly: value.rounded(.down)) else { return }
+        ttsCurrentUtteranceIndex = min(index, ttsUtterances.count - 1)
         ttsCurrentCharacterRange = nil
         updateAITTSProgress()
     }
