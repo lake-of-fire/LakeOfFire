@@ -404,6 +404,54 @@ test('Read Aloud follows a word across a split sentence and keeps the latest pre
     assert.equal(cleared, 1)
 })
 
+test('a split spoken word stays on either visible page and anchors a turn at its first fragment', async () => {
+    const { reader, doc, installPage } = readAloudFixture()
+    installPage('split')
+    const sentence = { ownerDocument: doc, isConnected: true, classList: { add() {}, remove() {} } }
+    doc.querySelector = () => sentence
+    doc.createRange = () => ({
+        selectNodeContents(node) { this.node = node },
+        getClientRects() { return this.node.getClientRects() },
+    })
+    const fragment = (id, left) => ({ id, left, getClientRects() {
+        return [{ left: this.left, right: this.left + 20, top: 10, bottom: 50, width: 20, height: 40 }]
+    } })
+    const first = fragment('fallback', 400)
+    const second = { ...fragment('range', 300), startContainer: sentence }
+    const words = [fragment('before', 540), [first, second], fragment('after', 260)]
+    doc.defaultView.manabi_updateReadAloudWord = (_, start, length, options) => {
+        assert.equal(options.includeFragments, true)
+        return length ? words[start] : null
+    }
+    const moves = []
+    reader.view.renderer.scrollToReadAloudSentence = async (target, requireCurrent) => {
+        requireCurrent()
+        moves.push(target.id)
+    }
+    const mark = (start, length = 1) => reader.setReadAloudSentence('split', 0, 'voice', true, start, length)
+    await mark(0)
+    await mark(1, 2)
+    assert.deepEqual(moves, [])
+    await mark(2)
+    assert.deepEqual(moves, ['after'])
+
+    first.left = 740
+    second.left = 680
+    words[2].left = 640
+    words[0].left = 800
+    await mark(0, 0)
+    await mark(1, 2)
+    assert.deepEqual(moves, ['after'], 'the later fragment is visible on the new page')
+    await mark(0)
+    assert.deepEqual(moves, ['after', 'before'])
+
+    words[0].left = 540
+    first.left = 320
+    second.left = 280
+    await mark(1, 2)
+    assert.deepEqual(moves, ['after', 'before', 'fallback'])
+})
+
 test('a playing seek within one sentence follows the next spoken word unless navigation intervenes', async () => {
     const { reader, doc, installPage, retireNavigation } = readAloudFixture()
     installPage('split')

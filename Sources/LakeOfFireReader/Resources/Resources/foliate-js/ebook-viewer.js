@@ -10130,7 +10130,7 @@ class Reader {
         if (!sameSentence) this.clearReadAloudSentence(previous?.owner);
         if (!node) return false;
         if (!sameSentence) node.classList.add('mnb-tts-current-sentence');
-        const word = doc.defaultView?.manabi_updateReadAloudWord?.(node, start, length);
+        const word = doc.defaultView?.manabi_updateReadAloudWord?.(node, start, length, { includeFragments: true });
         // didFinish may already be turning to this sentence when its first
         // willSpeak arrives. Share that turn only during continuous playback.
         const turn = sameSentence && follow && length > 0 ? previous.turn : {};
@@ -10164,6 +10164,7 @@ class Reader {
         const { visibleBounds } = viewportBoundsForReaderDocument(doc);
         // Sentence wrappers use display:contents. Measure their painted text.
         const isVisible = target => {
+            if (Array.isArray(target)) return target.some(isVisible);
             const range = target.startContainer ? target : doc.createRange();
             if (range !== target) range.selectNodeContents(target);
             return positiveClientRectsForNode(range, { includeBoundingFallback: false })
@@ -10172,7 +10173,7 @@ class Reader {
         const target = word || node;
         if (!visibleBounds || isVisible(target) || !isVisible(origin || previous.node)) return true;
         try {
-            await renderer.scrollToReadAloudSentence(target, () => {
+            await renderer.scrollToReadAloudSentence(Array.isArray(target) ? target[0] : target, () => {
                 if (!canFollow()) throw new DOMException('Read Aloud navigation superseded', 'AbortError');
             });
         } catch (error) {
