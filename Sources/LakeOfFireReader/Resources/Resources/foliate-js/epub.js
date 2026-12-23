@@ -1283,6 +1283,9 @@ export class EPUB {
     #loader
     #sourceDestroy
     #nativePackageDocumentPath
+    #deferNavigationParsing = false
+    #navigationLoaded = false
+    #navigationLoadPromise = null
     #destroyed = false
     #encryption
     constructor({
@@ -1293,9 +1296,11 @@ export class EPUB {
         replaceURL,
         sha1,
         packageDocumentPath = null,
+        deferNavigationParsing = false,
         destroy: destroySource,
     }) {
         this.#nativePackageDocumentPath = packageDocumentPath
+        this.#deferNavigationParsing = deferNavigationParsing === true
         this.loadText = loadText
         this.loadBlob = loadBlob
         this.getSize = getSize
@@ -1320,6 +1325,45 @@ export class EPUB {
             throw new Error(`XML parsing error: ${uri}
 ${doc.querySelector('parsererror').innerText}`)
         return doc
+    }
+    async ensureNavigationLoaded() {
+        if (this.#navigationLoaded) return
+        if (this.#navigationLoadPromise) return await this.#navigationLoadPromise
+        this.#navigationLoadPromise = (async () => {
+            this.#assertActive()
+            const {
+                navPath,
+                ncxPath
+            } = this.resources
+            if (navPath) try {
+                const resolve = url => resolveURL(url, navPath)
+                const nav = parseNav(await this.#loadXML(navPath), resolve)
+                this.toc = nav.toc
+                this.pageList = nav.pageList
+                this.landmarks = nav.landmarks
+            } catch (e) {
+                this.#assertActive()
+                console.warn(e)
+            }
+            this.#assertActive()
+            if (!this.toc && ncxPath) try {
+                const resolve = url => resolveURL(url, ncxPath)
+                const ncx = parseNCX(await this.#loadXML(ncxPath), resolve)
+                this.toc = ncx.toc
+                this.pageList = ncx.pageList
+            } catch (e) {
+                this.#assertActive()
+                console.warn(e)
+            }
+            this.#assertActive()
+            this.landmarks ??= this.resources.guide
+            this.#navigationLoaded = true
+        })()
+        try {
+            await this.#navigationLoadPromise
+        } finally {
+            this.#navigationLoadPromise = null
+        }
     }
     async init() {
         this.#assertActive()
@@ -1395,32 +1439,12 @@ ${doc.querySelector('parsererror').innerText}`)
             }
         }).filter(s => s)
 
-        const {
-            navPath,
-            ncxPath
-        } = this.resources
-        if (navPath) try {
-            const resolve = url => resolveURL(url, navPath)
-            const nav = parseNav(await this.#loadXML(navPath), resolve)
-            this.toc = nav.toc
-            this.pageList = nav.pageList
-            this.landmarks = nav.landmarks
-        } catch (e) {
-            this.#assertActive()
-            console.warn(e)
+        if (this.#deferNavigationParsing) {
+            this.landmarks = this.resources.guide
+        } else {
+            await this.ensureNavigationLoaded()
         }
         this.#assertActive()
-        if (!this.toc && ncxPath) try {
-            const resolve = url => resolveURL(url, ncxPath)
-            const ncx = parseNCX(await this.#loadXML(ncxPath), resolve)
-            this.toc = ncx.toc
-            this.pageList = ncx.pageList
-        } catch (e) {
-            this.#assertActive()
-            console.warn(e)
-        }
-        this.#assertActive()
-        this.landmarks ??= this.resources.guide
 
         const {
             metadata,

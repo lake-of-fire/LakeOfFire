@@ -3692,4 +3692,163 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             "OEBPS/sub/../nav.xhtml"
         )
     }
+
+    func testViewerAssetCacheServesPrewarmedAssetsSynchronously() throws {
+        let cache = EbookViewerAssetCache()
+        XCTAssertNil(cache.cachedViewerHTMLAsset())
+        let html = try XCTUnwrap(cache.viewerHTMLAsset())
+        XCTAssertEqual(html.mimeType, "text/html")
+        XCTAssertEqual(html.textEncodingName, "utf-8")
+        XCTAssertFalse(html.data.isEmpty)
+        XCTAssertEqual(cache.cachedViewerHTMLAsset()?.data, html.data)
+
+        let moduleURL = try XCTUnwrap(
+            URL(string: "ebook://ebook/load/viewer-assets/foliate-js/paginator.js")
+        )
+        XCTAssertNil(cache.cachedAsset(forWebPath: moduleURL.path))
+        let moduleAsset = try XCTUnwrap(cache.asset(forWebURL: moduleURL))
+        XCTAssertFalse(moduleAsset.data.isEmpty)
+        XCTAssertEqual(cache.cachedAsset(forWebPath: moduleURL.path)?.data, moduleAsset.data)
+    }
+
+    func testDecodedEbookProcessedSectionCacheSliceMatchesArray() throws {
+        let payload = EbookProcessedSectionPayload(
+            documentHTML: Data("<html><body>slice</body></html>".utf8),
+            segmentSidecar: Data("{\"v\":1}".utf8)
+        )
+        let prefix: [UInt8] = [0xAA, 0xBB, 0xCC]
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let combined = prefix + encoded
+        let slice = combined[prefix.count...]
+        let decodedArray = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(slice))
+        XCTAssertEqual(decodedSlice.documentHTML, decodedArray.documentHTML)
+        XCTAssertEqual(decodedSlice.segmentSidecar, decodedArray.segmentSidecar)
+        XCTAssertEqual(decodedSlice.isAuthoritativelyProcessed, decodedArray.isAuthoritativelyProcessed)
+    }
+
+    @MainActor
+    func testNativeBootstrapPayloadPopulatesEntriesAndPreloadedTexts() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/bootstrap-fixture.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = "<package><spine/></package>"
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
+            .init(name: Data("OPS/chapter.xhtml".utf8), bytes: Data("<html><body>hi</body></html>".utf8)),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(pkg)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+
+        let payload = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id
+        )
+        guard let unwrapped = payload else {
+            XCTFail("Expected native bootstrap payload")
+            return
+        }
+        XCTAssertEqual(unwrapped["packageDocumentPath"] as? String, "OPS/book.opf")
+        guard let entries = unwrapped["entries"] as? [[String: any Sendable]] else {
+            XCTFail("Expected entries array")
+            return
+        }
+        XCTAssertEqual(entries.count, 4)
+        let preloaded = try XCTUnwrap(unwrapped["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(preloaded["META-INF/container.xml"], containerXML)
+        XCTAssertEqual(preloaded["OPS/book.opf"], opfXML)
+        XCTAssertNil(preloaded["OPS/chapter.xhtml"])
+        XCTAssertEqual(pkg.preloadedBootstrapTexts, preloaded)
+
+        let mismatched = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: UUID().uuidString
+        )
+        XCTAssertNil(mismatched)
+    }
+
+    func testPreloadedBootstrapTextsSkipsNonUTF8XML() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/non-utf8-bootstrap.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let invalidUTF8OPF = Data([0xFF, 0xFE, 0x3C, 0x00, 0x70, 0x00])
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: invalidUTF8OPF),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        XCTAssertEqual(pkg.preloadedBootstrapTexts["META-INF/container.xml"], containerXML)
+        XCTAssertNil(pkg.preloadedBootstrapTexts["OPS/book.opf"])
+    }
+
+    func testPreloadedBootstrapTextsStripsUTF8BOM() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/utf8-bom-bootstrap.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = "<?xml version=\"1.0\"?><package><spine/></package>"
+        let bomOPF = Data([0xEF, 0xBB, 0xBF]) + Data(opfXML.utf8)
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: bomOPF),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        XCTAssertEqual(pkg.preloadedBootstrapTexts["OPS/book.opf"], opfXML)
+        XCTAssertFalse(pkg.preloadedBootstrapTexts["OPS/book.opf"]?.hasPrefix("\u{FEFF}") ?? true)
+    }
 }

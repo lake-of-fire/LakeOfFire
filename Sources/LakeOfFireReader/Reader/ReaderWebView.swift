@@ -487,6 +487,38 @@ fileprivate final class ReaderWebViewCallbackRelay: ObservableObject {
     var handler: ReaderWebViewHandler?
 }
 
+@MainActor
+fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
+    let ebookURLSchemeHandler: EbookURLSchemeHandler
+    let readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
+    let internalURLSchemeHandler: InternalURLSchemeHandler
+    let webViewPrewarmer: WebViewPrewarmer?
+    private let retainedStartupNavigationDelegate: AnyObject?
+
+    init() {
+        let claimed = ReaderStartupEBookWebViewBootstrap.shared.claimIfAvailable()
+        self.ebookURLSchemeHandler = claimed?.ebookURLSchemeHandler ?? EbookURLSchemeHandler()
+        self.readerFileURLSchemeHandler = claimed?.readerFileURLSchemeHandler ?? ReaderFileURLSchemeHandler()
+        self.internalURLSchemeHandler = claimed?.internalURLSchemeHandler ?? InternalURLSchemeHandler()
+        self.retainedStartupNavigationDelegate = claimed?.retainedNavigationDelegate
+#if os(iOS)
+        let prewarmer = WebViewPrewarmer(
+            warmUpCount: 1,
+            keepAliveCount: 0,
+            totalCountTarget: 1,
+            skipsResetLoadOnImmediateCheckout: true,
+            defaultResetURL: URL(string: "about:blank")
+        )
+        if let preloadedWebView = claimed?.webView {
+            prewarmer.pool.seedPreloadedStartupWebView(preloadedWebView)
+        }
+        self.webViewPrewarmer = prewarmer
+#else
+        self.webViewPrewarmer = nil
+#endif
+    }
+}
+
 public struct ReaderWebView: View {
     var persistentWebViewID: String? = nil
     let obscuredInsets: EdgeInsets?
@@ -510,10 +542,11 @@ public struct ReaderWebView: View {
     let lightModeTheme: LightModeTheme
     let darkModeTheme: DarkModeTheme
     
-    @State private var ebookURLSchemeHandler = EbookURLSchemeHandler()
+    @StateObject private var startupOwner = ReaderWebViewStartupOwner()
+    private var ebookURLSchemeHandler: EbookURLSchemeHandler { startupOwner.ebookURLSchemeHandler }
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
-    @State private var readerFileURLSchemeHandler = ReaderFileURLSchemeHandler()
+    private var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler { startupOwner.readerFileURLSchemeHandler }
     // SwiftUI can rebuild this value-type view while a navigation callback is
     // suspended. Keep one task owner across those rebuilds so a newer callback,
     // failure, process termination, or disappearance can cancel older work.
@@ -645,6 +678,12 @@ public struct ReaderWebView: View {
                 initialRestore: initialRestore
             )
         }
+        readerModeViewModel.ebookNativeBootstrapProvider = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID in
+            await ebookURLSchemeHandler?.nativeBootstrapPayload(
+                loaderURL: loaderURL,
+                packageSessionID: packageSessionID
+            )
+        }
     }
 
     
@@ -676,6 +715,8 @@ public struct ReaderWebView: View {
             readerContentPageURLString: readerContent.pageURL.absoluteString,
             ebookURLSchemeHandler: ebookURLSchemeHandler,
             readerFileURLSchemeHandler: readerFileURLSchemeHandler,
+            internalURLSchemeHandler: startupOwner.internalURLSchemeHandler,
+            webViewPrewarmer: startupOwner.webViewPrewarmer,
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
             callbackRelay: callbackRelay
         )
@@ -729,18 +770,12 @@ fileprivate struct ReaderWebViewInternal: View {
     let readerContentPageURLString: String
     var ebookURLSchemeHandler: EbookURLSchemeHandler
     var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
+    var internalURLSchemeHandler: InternalURLSchemeHandler
+    var webViewPrewarmer: WebViewPrewarmer?
     let sharedReaderFontAsset: SharedReaderFontAsset?
     let callbackRelay: ReaderWebViewCallbackRelay
 
-    @State private var internalURLSchemeHandler = InternalURLSchemeHandler()
     @State private var containerCornerRadii: EBookSlideCornerRadii?
-#if os(iOS)
-    @StateObject private var webViewPrewarmer = WebViewPrewarmer(
-        warmUpCount: 1,
-        keepAliveCount: 0,
-        defaultResetURL: URL(string: "about:blank")
-    )
-#endif
     
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme

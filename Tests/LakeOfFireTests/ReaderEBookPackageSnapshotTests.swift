@@ -226,7 +226,7 @@ final class ReaderEBookPackageSnapshotTests: XCTestCase {
             for boundary in 1...6 {
                 var count = 0
                 XCTAssertThrowsError(try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: source,
-                    maximumBytes: 200_000, temporaryParent: parent, checkCancellation: {
+                    maximumBytes: 200_000, temporaryParent: parent, allowAPFSClone: false, checkCancellation: {
                         count += 1
                         if count == boundary { throw CancellationError() }
                     })) { XCTAssertTrue($0 is CancellationError) }
@@ -255,6 +255,48 @@ final class ReaderEBookPackageSnapshotTests: XCTestCase {
             var count = 0
             XCTAssertThrowsError(try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: source,
                 maximumBytes: 200_000, temporaryParent: parent, checkCancellation: {
+                    count += 1
+                    if count == 3 {
+                        let writer = try FileHandle(forWritingTo: source)
+                        defer { try? writer.close() }
+                        try writer.truncate(atOffset: 2)
+                    }
+                })) { XCTAssertEqual($0 as? ReaderEBookPackageSnapshotError, .sourceChanged) }
+            XCTAssertTrue(try retainedDirectories(parent).isEmpty)
+        }
+    }
+
+    func testAPFSCloneCancellationAndChunkedFallbackInPlaceEditCleansUp() throws {
+        try withFixture { source, parent in
+            try Data(repeating: 9, count: 150_000).write(to: source)
+            for boundary in 1...4 {
+                var count = 0
+                XCTAssertThrowsError(try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: source,
+                    maximumBytes: 200_000, temporaryParent: parent, allowAPFSClone: true, checkCancellation: {
+                        count += 1
+                        if count == boundary { throw CancellationError() }
+                    })) { XCTAssertTrue($0 is CancellationError) }
+                XCTAssertTrue(try retainedDirectories(parent).isEmpty, "clone boundary \(boundary)")
+                XCTAssertEqual(try Data(contentsOf: source).count, 150_000)
+            }
+
+            let retained = try ReaderEBookPackageSnapshot.retainCoordinatedFile(
+                at: source, maximumBytes: 200_000, temporaryParent: parent, allowAPFSClone: true
+            )
+            var sourceStat = stat()
+            var retainedStat = stat()
+            XCTAssertEqual(source.withUnsafeFileSystemRepresentation { lstat($0!, &sourceStat) }, 0)
+            XCTAssertEqual(retained.packageURL.withUnsafeFileSystemRepresentation { lstat($0!, &retainedStat) }, 0)
+            XCTAssertTrue(retainedStat.st_ino != sourceStat.st_ino || retainedStat.st_dev != sourceStat.st_dev)
+            XCTAssertEqual(retainedStat.st_mode & 0o777, 0o400)
+            XCTAssertEqual(try Data(contentsOf: retained.packageURL).count, 150_000)
+        }
+
+        try withFixture { source, parent in
+            try Data(repeating: 7, count: 150_000).write(to: source)
+            var count = 0
+            XCTAssertThrowsError(try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: source,
+                maximumBytes: 200_000, temporaryParent: parent, allowAPFSClone: false, checkCancellation: {
                     count += 1
                     if count == 3 {
                         let writer = try FileHandle(forWritingTo: source)

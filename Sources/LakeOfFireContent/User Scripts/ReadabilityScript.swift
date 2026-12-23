@@ -55,7 +55,13 @@ public struct Readability: Sendable {
 //            .replacingOccurrences(of: "##SCRIPT##", with: escapedScripts)
             .replacingOccurrences(of: "##SCRIPT##", with: scripts)
         
-        userScriptSource = readabilityJS + domPurifyJS + readabilityInitializationJS
+        userScriptSource = """
+        \(domPurifyJS)
+        if (window.location.protocol !== 'ebook:') {
+        \(readabilityJS)
+        \(readabilityInitializationJS)
+        }
+        """
     }
     
     public var userScript: WebViewUserScript {

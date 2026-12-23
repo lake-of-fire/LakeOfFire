@@ -96,6 +96,7 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         at coordinatedURL: URL,
         maximumBytes: Int64,
         temporaryParent: URL = FileManager.default.temporaryDirectory,
+        allowAPFSClone: Bool = true,
         checkCancellation: () throws -> Void = { try Task.checkCancellation() }
     ) throws -> ReaderEBookPackageSnapshot {
         guard coordinatedURL.isFileURL, coordinatedURL.baseURL == nil,
@@ -117,39 +118,68 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         var committed = false
         defer { if !committed { try? FileManager.default.removeItem(at: directory) } }
         let outputURL = directory.appendingPathComponent("package.epub", isDirectory: false)
-        let fd = outputURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else {
-                errno = EINVAL
-                return -1
-            }
-            return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        }
-        guard fd >= 0 else { throw posixError() }
-        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? output.close() }
-        var copied: Int64 = 0
-        while let chunk = try input.read(upToCount: 65_536), !chunk.isEmpty {
+        var usedAPFSClone = false
+#if canImport(Darwin)
+        if allowAPFSClone {
             try checkCancellation()
-            guard Int64(chunk.count) <= maximumBytes - copied else {
-                throw ReaderEBookPackageSnapshotError.limitExceeded
+            let dirFD = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             }
-            guard Int64(chunk.count) <= original.size - copied else {
+            if dirFD >= 0 {
+                defer { close(dirFD) }
+                let cloneResult = fclonefileat(input.fileDescriptor, dirFD, "package.epub", UInt32(CLONE_NOFOLLOW))
+                if cloneResult == 0 {
+                    usedAPFSClone = true
+                }
+            }
+        }
+#endif
+        if !usedAPFSClone {
+            let fd = outputURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else {
+                    errno = EINVAL
+                    return -1
+                }
+                return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            }
+            guard fd >= 0 else { throw posixError() }
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? output.close() }
+            var copied: Int64 = 0
+            while let chunk = try input.read(upToCount: 65_536), !chunk.isEmpty {
+                try checkCancellation()
+                guard Int64(chunk.count) <= maximumBytes - copied else {
+                    throw ReaderEBookPackageSnapshotError.limitExceeded
+                }
+                guard Int64(chunk.count) <= original.size - copied else {
+                    throw ReaderEBookPackageSnapshotError.sourceChanged
+                }
+                try output.write(contentsOf: chunk)
+                copied += Int64(chunk.count)
+            }
+            try checkCancellation()
+            guard copied == original.size, try fileObservation(input.fileDescriptor) == original else {
                 throw ReaderEBookPackageSnapshotError.sourceChanged
             }
-            try output.write(contentsOf: chunk)
-            copied += Int64(chunk.count)
+            try output.close()
+        } else {
+            try checkCancellation()
+            guard try fileObservation(input.fileDescriptor) == original else {
+                throw ReaderEBookPackageSnapshotError.sourceChanged
+            }
         }
-        try checkCancellation()
-        guard copied == original.size, try fileObservation(input.fileDescriptor) == original else {
-            throw ReaderEBookPackageSnapshotError.sourceChanged
-        }
-        try output.close()
         // Readers get a private read-only file, never a hard link to provider data.
         try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: outputURL.path)
         let retained = try openRegularFile(outputURL)
         defer { try? retained.close() }
+        let retainedObservation = try fileObservation(retained.fileDescriptor)
+        guard retainedObservation.size == original.size,
+              retainedObservation.inode != original.inode || retainedObservation.device != original.device else {
+            throw ReaderEBookPackageSnapshotError.sourceChanged
+        }
         let result = ReaderEBookPackageSnapshot(directory: directory, packageURL: outputURL,
-            retainedFile: try fileObservation(retained.fileDescriptor))
+            retainedFile: retainedObservation)
         try checkCancellation()
         committed = true
         return result

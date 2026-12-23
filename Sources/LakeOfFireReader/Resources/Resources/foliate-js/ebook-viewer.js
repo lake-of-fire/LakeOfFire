@@ -5656,22 +5656,32 @@ const readNativeEntryBlob = async (response) => {
     return new Blob([arrayBuffer], mimeType ? { type: mimeType } : undefined)
 }
 
-const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => {
+const makeNativeEpubLoader = async (source, { isCurrent = () => true, nativeBootstrap = null } = {}) => {
     const url = source.url
     if (!isCurrent()) throw readerOpenSupersededError()
+    const hasValidBootstrap =
+        source.packageSessionID != null
+        && nativeBootstrap != null
+        && Array.isArray(nativeBootstrap.entries)
+        && typeof nativeBootstrap.packageDocumentPath === 'string'
+        && nativeBootstrap.packageDocumentPath.length > 0
     const {
         entries: rawEntries = [],
         packageDocumentPath = null,
         preloadedTextEntries: rawPreloadedTextEntries = null,
-    } = await fetchNativeEntries(source)
+        preloadedTexts: rawBootstrapPreloadedTexts = null,
+    } = hasValidBootstrap
+        ? nativeBootstrap
+        : await fetchNativeEntries(source)
     if (source.packageSessionID != null && (typeof packageDocumentPath !== 'string' || !packageDocumentPath)) {
         throw new Error('Missing native EPUB rendition')
     }
     if (!isCurrent()) throw readerOpenSupersededError()
     const preloadedTextEntries = new Map()
-    if (rawPreloadedTextEntries && typeof rawPreloadedTextEntries === 'object') {
-        for (const [key, value] of Object.entries(rawPreloadedTextEntries)) {
-            if (typeof value === 'string') {
+    const bootstrapTexts = rawBootstrapPreloadedTexts ?? rawPreloadedTextEntries
+    if (bootstrapTexts && typeof bootstrapTexts === 'object') {
+        for (const [key, value] of Object.entries(bootstrapTexts)) {
+            if (typeof key === 'string' && typeof value === 'string') {
                 preloadedTextEntries.set(key, value)
             }
         }
@@ -5829,8 +5839,8 @@ const destroyReaderSource = source => {
     } catch (_error) {}
 }
 
-const initializeEPUBBook = async (EPUB, loader) => {
-    const book = new EPUB(loader)
+const initializeEPUBBook = async (EPUB, loader, { deferNavigationParsing = false } = {}) => {
+    const book = new EPUB(deferNavigationParsing ? { ...loader, deferNavigationParsing: true } : loader)
     try {
         return await book.init()
     } catch (error) {
@@ -5842,6 +5852,8 @@ const initializeEPUBBook = async (EPUB, loader) => {
 const getView = async (source, {
     isCurrent = () => true,
     onViewCreated = null,
+    deferNavigationParsing = false,
+    nativeBootstrap = null,
 } = {}) => {
     let book
     const perf = globalThis.__manabiLoadEBookPerf
@@ -5849,11 +5861,11 @@ const getView = async (source, {
         const t0 = perf ? performance.now() : 0
         const [{ EPUB }, loader] = await Promise.all([
             import('./epub.js'),
-            makeNativeEpubLoader(source, { isCurrent }),
+            makeNativeEpubLoader(source, { isCurrent, nativeBootstrap }),
         ])
         if (perf) perf.loaderMs = Math.round(performance.now() - t0)
         const t1 = perf ? performance.now() : 0
-        book = await initializeEPUBBook(EPUB, loader)
+        book = await initializeEPUBBook(EPUB, loader, { deferNavigationParsing })
         if (perf) perf.bookInitMs = Math.round(performance.now() - t1)
     } else if (source?.kind === 'file' && source.file?.size) {
         const file = source.file
@@ -6229,6 +6241,7 @@ class Reader {
     #nativePackageSource = null
     #lastPublishedCurrentContentPageKey = null;
     #postInitialOpenWorkHandle = null;
+    #pendingPostInitialOpenWork = null;
     #sidebarCloseHandle = null;
     #navButtonOperations = new Set();
     #navButtonOperationSequence = 0;
@@ -6560,6 +6573,7 @@ class Reader {
         this.loadingVisualTimer = null;
         clearTimeout(this.#postInitialOpenWorkHandle);
         this.#postInitialOpenWorkHandle = null;
+        this.#pendingPostInitialOpenWork = null;
         clearTimeout(this.#sidebarCloseHandle);
         this.#sidebarCloseHandle = null;
 
@@ -6654,6 +6668,7 @@ class Reader {
     setLoadingIndicator(visible, reason = 'unspecified', {
         paintCommitted = false,
         terminal = false,
+        didDisplayPerf = null,
     } = {}) {
         if (this.#closed) return;
         const body = document.body;
@@ -6710,14 +6725,16 @@ class Reader {
         }
         if (previousVisible !== nextVisible || (terminal && !nextVisible) || (nextVisible && reason === 'loadEBook.start')) {
             const loadingSource = nextVisible ? 'loading-started' : 'loading-cleared';
+            const extra = didDisplayPerf ? { didDisplayPerf } : null;
             if (typeof this.navHUD?._postNativeOverlayState === 'function') {
-                this.navHUD._postNativeOverlayState(loadingSource);
+                this.navHUD._postNativeOverlayState(loadingSource, extra);
             } else {
                 try {
                     window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
                         isLoading: nextVisible,
                         loadingOnly: true,
                         source: loadingSource,
+                        ...(extra || null),
                     });
                 } catch (_error) {}
             }
@@ -10417,6 +10434,27 @@ class Reader {
             let primaryVisibleResult = null;
             try {
                 for (const doc of currentDocs) {
+                    if (
+                        doc?.body?.dataset?.mnbNativeSidecarDelivery === 'external'
+                        && !doc.manabiExternalSegmentSidecar
+                        && typeof doc.defaultView?.manabi_waitForExternalSegmentSidecar === 'function'
+                    ) {
+                        await doc.defaultView.manabi_waitForExternalSegmentSidecar();
+                        if (this.#closed || generation !== this.nativeLookupHitTargetRefreshGeneration) {
+                            return;
+                        }
+                        const refreshedDocuments = this.#lookupContentWindows()
+                            .map((view) => view.document)
+                            .filter(isDocumentLike);
+                        if (!shouldPublishForDocumentFrame({
+                            scheduledGeneration: generation,
+                            currentGeneration: this.nativeLookupHitTargetRefreshGeneration,
+                            explicitDocument: isDocumentLike(explicitDoc) ? explicitDoc : null,
+                            currentDocuments: refreshedDocuments,
+                        })) {
+                            return;
+                        }
+                    }
                     const visibleRange = this.#visibleRangeForDocument(doc);
                     const result = this.#visiblePageSegmentResult(
                         doc,
@@ -12340,8 +12378,14 @@ class Reader {
         }
         this.hasSettledInitialPaginatorLayout = false;
         if (file?.kind === 'native') this.#nativePackageSource = file
+        const initialRestoreOption = options?.initialRestore ?? null;
+        const deferNavigationParsing = Boolean(
+            initialRestoreOption && resolveRestoreLocator(initialRestoreOption).kind !== 'none'
+        );
         const view = await getView(file, {
             isCurrent,
+            deferNavigationParsing,
+            nativeBootstrap: options?.nativeBootstrap ?? null,
             onViewCreated: candidate => {
                 if (isCurrent()) this.view = candidate
             },
@@ -13074,17 +13118,45 @@ class Reader {
 
     #schedulePostInitialOpenWork(book, lifecycleGeneration) {
         clearTimeout(this.#postInitialOpenWorkHandle)
-        this.#postInitialOpenWorkHandle = setTimeout(() => {
+        const run = () => {
+            if (this.#pendingPostInitialOpenWork !== run) return
+            this.#pendingPostInitialOpenWork = null
+            clearTimeout(this.#postInitialOpenWorkHandle)
             this.#postInitialOpenWorkHandle = null
             if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
             void this.#runPostInitialOpenWork(book, lifecycleGeneration).catch((error) => {
                 if (error?.code !== 'reader-open-superseded') console.error(error);
             });
-        }, 0);
+        };
+        this.#pendingPostInitialOpenWork = run;
+        if (this.hasReachedLoadingDidDisplayBoundary) {
+            this.#postInitialOpenWorkHandle = setTimeout(run, 0);
+            return;
+        }
+        // Wait for `didDisplay` to clear loading before parsing nav/TOC so it
+        // never competes with initial iframe load or `paginator.js render()`.
+        this.#postInitialOpenWorkHandle = setTimeout(run, 2500);
+    }
+
+    #flushPendingPostInitialOpenWork() {
+        const run = this.#pendingPostInitialOpenWork;
+        if (!run) return;
+        clearTimeout(this.#postInitialOpenWorkHandle);
+        this.#postInitialOpenWorkHandle = setTimeout(run, 0);
     }
 
     async #runPostInitialOpenWork(book, lifecycleGeneration) {
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+        if (book.ensureNavigationLoaded) {
+            await book.ensureNavigationLoaded()
+            if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+            this.view?.refreshNavigationProgress?.()
+            this.navHUD?.setPageTargets(book.pageList ?? [])
+            if (this.view?.lastLocation) {
+                this.navHUD?.refreshSpreadProgress?.(this.view.lastLocation)
+            }
+            this.#syncSidebarChapter(true)
+        }
         const toc = book.toc
         if (toc && !this.#tocView) {
             this.#tocView = createTOCView(toc, async (href) => {
@@ -14757,26 +14829,33 @@ class Reader {
             if (!isCurrentDidDisplay()) return;
             markLoadingPaintBoundary('after-frame-1-before-clear');
             if (didDisplayVisibleContentState?.hasRenderableContent === true) {
+                let didDisplayPerf = null;
                 if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf && !globalThis.__manabiLoadEBookPerf.ddPerfPosted) {
                     const p = globalThis.__manabiLoadEBookPerf;
                     p.ddPerfPosted = true;
                     p.ddClearMs = Math.round(performanceNowMs() - tDidDisplayStart);
                     p.ddSinceLoadStartMs = Math.round(performanceNowMs() - (p.tStart || tDidDisplayStart));
-                    try {
-                        window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
-                            loadingOnly: true,
-                            source: 'didDisplay-cold-perf',
-                            didDisplayPerf: `settle=${p.ddSettleMs ?? -1}ms(${p.ddSettleRendered ? 'ren' : p.ddSettleReason ?? '?'}) raf1=${p.ddAfterRaf1Ms ?? -1}ms sample=${p.ddAfterSampleMs ?? -1}ms clear=${p.ddClearMs ?? -1}ms sinceLoad=${p.ddSinceLoadStartMs ?? -1}ms`,
-                        });
-                    } catch (_error) {}
+                    const postRenderMs = typeof p.paginator?.renderDoneAt === 'number'
+                        ? Math.round(tDidDisplayStart - p.paginator.renderDoneAt)
+                        : -1;
+                    const preIframeMs = p.paginator?.preIframeMs ?? -1;
+                    const renderSub = p.paginator?.renderSub;
+                    const renderSubStr = renderSub
+                        ? `[prep=${renderSub.prepMs ?? -1},kern=${renderSub.kernMs ?? -1},img=${renderSub.imgMs ?? -1},close=${renderSub.closeMs ?? -1},raf=${renderSub.rafMs ?? -1},meas=${renderSub.measMs ?? -1},geom=${renderSub.geomMs ?? -1},onExp=${renderSub.onExpMs ?? -1}]`
+                        : '';
+                    const pagStr = p.paginator
+                        ? ` pag=(pre=${preIframeMs}ms iframe=${p.paginator.iframeLoadMs ?? -1}ms sidecar=${p.paginator.sidecarMs ?? -1}ms[f=${p.paginator.sidecarFetchMs ?? -1},p=${p.paginator.sidecarParseMs ?? -1}${p.paginator.sidecarDeferred ? ',def' : ''}] after=${p.paginator.afterLoadMs ?? -1}ms dir=${p.paginator.dirMs ?? -1}ms font=${p.paginator.fontMs ?? -1}ms before=${p.paginator.beforeRenderMs ?? -1}ms render=${p.paginator.renderMs ?? -1}ms${renderSubStr} post=${postRenderMs}ms)`
+                        : '';
+                    didDisplayPerf = `settle=${p.ddSettleMs ?? -1}ms(${p.ddSettleRendered ? 'ren' : p.ddSettleReason ?? '?'}) raf1=${p.ddAfterRaf1Ms ?? -1}ms sample=${p.ddAfterSampleMs ?? -1}ms clear=${p.ddClearMs ?? -1}ms sinceLoad=${p.ddSinceLoadStartMs ?? -1}ms${pagStr}`;
                 }
-                this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true });
+                this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true, didDisplayPerf });
                 markReaderRenderReady('didDisplay.loading-cleared');
                 markLoadingPaintBoundary('after-clear');
             }
         }
         if (!isCurrentDidDisplay()) return;
         this.hasReachedLoadingDidDisplayBoundary = true;
+        this.#flushPendingPostInitialOpenWork();
         try {
             const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
             if (isDocumentLike(doc) && !(Number.isFinite(didDisplayNativeLookupTargetCount) && didDisplayNativeLookupTargetCount > 0)) {
@@ -14933,6 +15012,11 @@ class Reader {
             }).catch(() => {
             });
         }
+        this.#listenInDocumentScope(scope, doc, 'manabi-external-segment-sidecar-ready', () => {
+            if (this.#closed || !this.#isDocumentScopeCurrent(scope)) return;
+            this.#invalidateVisiblePageSegmentSnapshot('external-sidecar-ready');
+            this.#scheduleNativeLookupHitTargetRefreshSettle('external-sidecar-ready', doc);
+        });
         this.#listenInDocumentScope(scope, doc, 'keydown', this.#handleKeydown.bind(this))
         if (
             doc
@@ -16344,6 +16428,7 @@ window.loadEBook = ({
     pageTurnStyle,
     initialRestore,
     readerPresentationState,
+    nativeBootstrap = null,
 }) => {
     packageSessionID = normalizeEbookPackageSessionID(packageSessionID);
     const requestedURL = typeof url === 'string' ? url : '';
@@ -16620,6 +16705,7 @@ window.loadEBook = ({
             await reader.open(source, {
                 initialRestore: initialRestoreForOpen,
                 readerPresentationState: normalizedReaderPresentationState,
+                nativeBootstrap,
             })
             if (!isCurrentLoad()) {
                 reader.close('loadEBook.superseded-after-open')
