@@ -228,7 +228,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
     }
 
     func testTerminalFinishDuringSynchronousPausePreservesSavedCursorAndRebuilds() throws {
-        let defaults = UserDefaults.standard
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-terminal-pause-\(UUID().uuidString)"
         let storageKey = "\(contentKey)|article"
@@ -628,7 +628,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
     }
 
     func testIntermediateFinishRestoresNextSentenceBeforeDidStartAndRejectsObsoletePersistence() throws {
-        let defaults = UserDefaults.standard
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-finish-checkpoint-\(UUID().uuidString)"
         let storageKey = "\(contentKey)|article"
@@ -899,7 +899,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
     }
 
     func testDelayedFinishAfterRefusedResumeRebuildsFromRetainedCursor() throws {
-        let defaults = UserDefaults.standard
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-refused-resume-\(UUID().uuidString)"
         let storageKey = "\(contentKey)|article"
