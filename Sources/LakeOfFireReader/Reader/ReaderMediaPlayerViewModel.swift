@@ -21,6 +21,24 @@ private func mediaDebugPrint(_ values: Any..., separator: String = " ", terminat
 #endif
 }
 
+public enum LakeOfFireTestDefaults {
+    public static func isolatedIfEnabled(suiteName: String? = nil) -> UserDefaults {
+#if DEBUG
+        if ProcessInfo.processInfo.environment["MANABI_TEST_APP_GROUP_PER_PID"] == "1" {
+            let base = (suiteName?.isEmpty == false ? suiteName! : "standard")
+            let isolatedSuite = "io.manabi.test-defaults.\(getpid()).\(base)"
+            if let defaults = UserDefaults(suiteName: isolatedSuite) {
+                return defaults
+            }
+        }
+#endif
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            return suite
+        }
+        return .standard
+    }
+}
+
 private struct ReaderReadAloudVoiceConfiguration: Equatable {
     let selectedIdentifier: String
     let language: String
@@ -127,6 +145,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var isReadAloudAudioInterruptionActive = false
     private var didPublishCompletionForCurrentQueue = false
     private static let readAloudPositionsKey = "readerReadAloudPlaybackPositions"
+
+    public static var readAloudDefaults: UserDefaults {
+        LakeOfFireTestDefaults.isolatedIfEnabled()
+    }
 
     public override convenience init() {
         self.init(readAloudController: ReaderReadAloudController())
@@ -1182,14 +1204,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private func persistReadAloudPosition() {
         guard let storageKey = readAloudPositionStorageKey, hasPreparedAITTS,
               ttsProgressValue < ttsProgressUpperBound else { return }
-        var positions = UserDefaults.standard.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
+        var positions = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
         positions[storageKey] = ttsCurrentUtteranceIndex
-        UserDefaults.standard.set(positions, forKey: Self.readAloudPositionsKey)
+        Self.readAloudDefaults.set(positions, forKey: Self.readAloudPositionsKey)
     }
 
     private func restoreReadAloudPositionIfAvailable() {
         guard let storageKey = readAloudPositionStorageKey,
-              let number = UserDefaults.standard.dictionary(forKey: Self.readAloudPositionsKey)?[storageKey] as? NSNumber,
+              let number = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey)?[storageKey] as? NSNumber,
               !ttsUtterances.isEmpty
         else { return }
         let value = number.doubleValue
@@ -1202,9 +1224,9 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     private func clearPersistedReadAloudPosition() {
         guard let storageKey = readAloudPositionStorageKey else { return }
-        var positions = UserDefaults.standard.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
+        var positions = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
         positions.removeValue(forKey: storageKey)
-        UserDefaults.standard.set(positions, forKey: Self.readAloudPositionsKey)
+        Self.readAloudDefaults.set(positions, forKey: Self.readAloudPositionsKey)
     }
 
     @MainActor
@@ -1255,7 +1277,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func configuredReadAloudVoice() -> AVSpeechSynthesisVoice? {
-        let selectedIdentifier = UserDefaults.standard.string(
+        let selectedIdentifier = Self.readAloudDefaults.string(
             forKey: ReaderReadAloudSettings.voiceIdentifierKey
         )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let configuration = ReaderReadAloudVoiceConfiguration(
@@ -1280,7 +1302,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func configuredReadAloudRate() -> Float {
-        let defaults = UserDefaults.standard
+        let defaults = Self.readAloudDefaults
         let storedRate = defaults.object(forKey: ReaderReadAloudSettings.rateKey) == nil
             ? ReaderReadAloudSettings.defaultRate
             : defaults.double(forKey: ReaderReadAloudSettings.rateKey)
