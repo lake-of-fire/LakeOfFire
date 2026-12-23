@@ -346,4 +346,42 @@ final class ReaderEBookPackageSnapshotTests: XCTestCase {
         do { _ = try await task.value; XCTFail("Cancellation must fail before filesystem access") }
         catch { XCTAssertTrue(error is CancellationError) }
     }
+
+#if canImport(Darwin)
+    func testRetainCoordinatedFileFallsBackFromAppendOnlySourceAndCleansUpOnDeinit() throws {
+        try withFixture { source, parent in
+            let setStatus = source.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { errno = EINVAL; return -1 }
+                return chflags(path, UInt32(UF_APPEND))
+            }
+            if setStatus != 0 {
+                let err = errno
+                if err == ENOTSUP || err == EPERM {
+                    throw XCTSkip("UF_APPEND not supported on temporary volume (errno=\(err))")
+                }
+                XCTFail("Failed to set UF_APPEND: errno=\(err)")
+                return
+            }
+            defer {
+                _ = source.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { return -1 }
+                    return chflags(path, 0)
+                }
+            }
+            do {
+                let owned = try snapshot(source, parent)
+                try owned.validateObservation(owned.observationToken)
+                XCTAssertEqual(try Data(contentsOf: owned.packageURL), Data("original bytes".utf8))
+                var snapshotStat = stat()
+                let statRC = owned.packageURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { return -1 }
+                    return stat(path, &snapshotStat)
+                }
+                XCTAssertEqual(statRC, 0)
+                XCTAssertEqual(snapshotStat.st_flags & UInt32(UF_APPEND), 0)
+            }
+            XCTAssertTrue(try retainedDirectories(parent).isEmpty)
+        }
+    }
+#endif
 }

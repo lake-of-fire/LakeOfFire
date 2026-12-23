@@ -6634,6 +6634,7 @@ class Reader {
             URL.revokeObjectURL(this.#sidebarCoverObjectURL);
             this.#sidebarCoverObjectURL = null;
         }
+        $('#side-bar-cover')?.removeAttribute?.('src');
 
         this.#retireRecentPageMarkUndoOffer('reader-closed');
         this.bookReadingRuntime?.close();
@@ -6906,7 +6907,8 @@ class Reader {
         const book = this.#bookForSidebarCover
         if (typeof book?.getCover !== 'function') return Promise.resolve()
         const lifecycleGeneration = this.#lifecycleGeneration
-        this.#sidebarCoverLoadPromise = Promise.resolve(book.getCover())
+        const loadPromise = Promise.resolve()
+            .then(() => book.getCover())
             .then(blob => {
                 if (!blob || !this.#isLifecycleCurrent(lifecycleGeneration)) return
                 if (this.#sidebarCoverObjectURL) {
@@ -6915,8 +6917,13 @@ class Reader {
                 this.#sidebarCoverObjectURL = URL.createObjectURL(blob)
                 coverElement.src = this.#sidebarCoverObjectURL
             })
-            .catch(() => {})
-        return this.#sidebarCoverLoadPromise
+            .catch(() => {
+                if (this.#sidebarCoverLoadPromise === loadPromise) {
+                    this.#sidebarCoverLoadPromise = null
+                }
+            })
+        this.#sidebarCoverLoadPromise = loadPromise
+        return loadPromise
     }
     closeSideBar() {
         if (this.#closed) return false

@@ -121,9 +121,11 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         var usedAPFSClone = false
 #if canImport(Darwin)
         var sourceStat = stat()
+        let nonCloneableFlags = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
         let canClone = allowAPFSClone
             && fstat(input.fileDescriptor, &sourceStat) == 0
-            && (sourceStat.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE)) == 0
+            && sourceStat.st_uid == geteuid()
+            && (sourceStat.st_flags & nonCloneableFlags) == 0
         if canClone {
             try checkCancellation()
             let dirFD = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -134,7 +136,12 @@ public final class ReaderEBookPackageSnapshot: Sendable {
                 defer { close(dirFD) }
                 let cloneResult = fclonefileat(input.fileDescriptor, dirFD, "package.epub", UInt32(CLONE_NOFOLLOW))
                 if cloneResult == 0 {
-                    usedAPFSClone = true
+                    do {
+                        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: outputURL.path)
+                        usedAPFSClone = true
+                    } catch {
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
                 }
             }
         }
@@ -174,7 +181,9 @@ public final class ReaderEBookPackageSnapshot: Sendable {
             }
         }
         // Readers get a private read-only file, never a hard link to provider data.
-        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: outputURL.path)
+        if !usedAPFSClone {
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: outputURL.path)
+        }
         let retained = try openRegularFile(outputURL)
         defer { try? retained.close() }
         let retainedObservation = try fileObservation(retained.fileDescriptor)
