@@ -496,12 +496,12 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
     private let retainedStartupNavigationDelegate: AnyObject?
 
     init() {
+#if os(iOS)
         let claimed = ReaderStartupEBookWebViewBootstrap.shared.claimIfAvailable()
         self.ebookURLSchemeHandler = claimed?.ebookURLSchemeHandler ?? EbookURLSchemeHandler()
         self.readerFileURLSchemeHandler = claimed?.readerFileURLSchemeHandler ?? ReaderFileURLSchemeHandler()
         self.internalURLSchemeHandler = claimed?.internalURLSchemeHandler ?? InternalURLSchemeHandler()
         self.retainedStartupNavigationDelegate = claimed?.retainedNavigationDelegate
-#if os(iOS)
         let prewarmer = WebViewPrewarmer(
             warmUpCount: 1,
             keepAliveCount: 0,
@@ -514,6 +514,11 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
         }
         self.webViewPrewarmer = prewarmer
 #else
+        ReaderStartupEBookWebViewBootstrap.shared.discardUnclaimedIfNeeded()
+        self.ebookURLSchemeHandler = EbookURLSchemeHandler()
+        self.readerFileURLSchemeHandler = ReaderFileURLSchemeHandler()
+        self.internalURLSchemeHandler = InternalURLSchemeHandler()
+        self.retainedStartupNavigationDelegate = nil
         self.webViewPrewarmer = nil
 #endif
     }

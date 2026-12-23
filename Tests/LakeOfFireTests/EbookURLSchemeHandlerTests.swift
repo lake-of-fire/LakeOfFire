@@ -4076,4 +4076,27 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             ["styles/main.css", "styles/book.css"]
         )
     }
+
+    @MainActor
+    func testDiscardUnclaimedStartupBootstrapClearsStateAndClosesWindow() {
+        let bootstrap = ReaderStartupEBookWebViewBootstrap.makeForTesting()
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/discard.epub")!
+        bootstrap.prepareIfNeeded(
+            targetURL: targetURL,
+            userScripts: [],
+            sharedReaderFontAsset: nil
+        )
+        XCTAssertTrue(bootstrap.hasUnclaimedBootstrap)
+        bootstrap.discardUnclaimedIfNeeded()
+        XCTAssertFalse(bootstrap.hasUnclaimedBootstrap)
+        XCTAssertNil(bootstrap.claimIfAvailable())
+
+        // Window is closed after discard, so subsequent prepareIfNeeded is a no-op.
+        bootstrap.prepareIfNeeded(
+            targetURL: targetURL,
+            userScripts: [],
+            sharedReaderFontAsset: nil
+        )
+        XCTAssertFalse(bootstrap.hasUnclaimedBootstrap)
+    }
 }
