@@ -991,7 +991,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 setActivePackageURL(requestedPackageURL)
             }
         }
-        if url.pathComponents.starts(with: ["/", "load"]),
+        if url.scheme == "ebook",
+           url.host == "ebook",
+           url.pathComponents.starts(with: ["/", "load"]),
            !url.path.hasPrefix("/load/viewer-assets/"),
            url.query == nil,
            request.value(forHTTPHeaderField: "X-Ebook-Package-Session") == nil,
