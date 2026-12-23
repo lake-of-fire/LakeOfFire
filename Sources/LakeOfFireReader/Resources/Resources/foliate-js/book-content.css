@@ -1,13 +1,9 @@
 @namespace epub "http://www.idpf.org/2007/ops";
-@namespace xml "http://www.w3.org/XML/1998/namespace";
 html {
     color-scheme: light dark;
     cursor: inherit;
 }
-html:lang(ja),
-body:lang(ja),
-[lang]:lang(ja),
-[xml|lang]:lang(ja) {
+:lang(ja) {
     line-break: strict;
     -webkit-line-break: strict;
     word-break: normal;
@@ -18,7 +14,7 @@ body:lang(ja),
 :where(body[data-mnb-forced-writing-direction]:lang(ja)) {
     overflow-wrap: anywhere;
 }
-:where(body:not([data-mnb-forced-writing-direction]), body:not([data-mnb-forced-writing-direction]) [lang], body:not([data-mnb-forced-writing-direction]) [xml|lang]):lang(ja),
+:where(body:not([data-mnb-forced-writing-direction]), body:not([data-mnb-forced-writing-direction]) *):lang(ja),
 :where(ruby, rt, pre, table):lang(ja) {
     overflow-wrap: normal;
 }

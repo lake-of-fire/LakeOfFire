@@ -4068,4 +4068,12 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(try cache.asset(forWebURL: evilBundleURL))
         XCTAssertNil(cache.cachedAsset(forWebPath: "/load/viewer-assets/foliate-js/../Info.plist"))
     }
+
+    func testExtractLinkedStylesheetHrefsStripsSelfClosingSlashOnUnquotedHref() {
+        let html = #"<head><link rel=stylesheet href=styles/main.css/><link rel="stylesheet" href="styles/book.css" /><link rel="alternate stylesheet" href="styles/alt.css"/><link rel="stylesheet" href="https://example.com/remote.css"/></head>"#
+        XCTAssertEqual(
+            EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html),
+            ["styles/main.css", "styles/book.css"]
+        )
+    }
 }

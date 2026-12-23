@@ -1853,7 +1853,12 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 if i < end { i = slice.index(after: i) }
             } else {
                 let valStart = i
-                while i < end && !slice[i].isWhitespace { i = slice.index(after: i) }
+                while i < end && !slice[i].isWhitespace {
+                    if slice[i] == "/" && slice.index(after: i) == end {
+                        break
+                    }
+                    i = slice.index(after: i)
+                }
                 value = String(slice[valStart..<i])
             }
             if result[name] == nil {
