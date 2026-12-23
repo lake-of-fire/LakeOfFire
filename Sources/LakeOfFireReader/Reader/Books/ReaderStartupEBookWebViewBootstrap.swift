@@ -82,6 +82,10 @@ public final class ReaderStartupEBookWebViewBootstrap {
 
     private init() {}
 
+    internal static func makeForTesting() -> ReaderStartupEBookWebViewBootstrap {
+        ReaderStartupEBookWebViewBootstrap()
+    }
+
     public var hasUnclaimedBootstrap: Bool {
         claimed != nil
     }
