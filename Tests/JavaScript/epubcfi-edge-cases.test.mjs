@@ -356,6 +356,8 @@ test('epubcfi.fake.toIndex returns undefined for empty step arrays', () => {
     assert.equal(CFI.fake.toIndex([]), undefined)
     assert.equal(CFI.fake.toIndex(null), undefined)
     assert.equal(CFI.fake.toIndex(undefined), undefined)
+    assert.equal(CFI.fake.toIndex([{}]), undefined)
+    assert.equal(CFI.fake.toIndex([{ index: Number.NaN }]), undefined)
 })
 
 test('epubcfi.fromCalibrePos safely collapses range CFIs and guards short paths', () => {
@@ -364,4 +366,31 @@ test('epubcfi.fromCalibrePos safely collapses range CFIs and guards short paths'
         'epubcfi(/6/2!/2/1:0)'
     )
     assert.equal(CFI.fromCalibrePos('epubcfi(/2)'), null)
+})
+
+test('epubcfi.buildRange keeps differing temporal, spatial, and side assertions out of parent', () => {
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2~1',
+            end_cfi: '/2/4/2~2',
+        }),
+        'epubcfi(/6/2!/4,/2~1,/2~2)'
+    )
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2@0:0',
+            end_cfi: '/2/4/2@1:1',
+        }),
+        'epubcfi(/6/2!/4,/2@0:0,/2@1:1)'
+    )
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2[;s=b]',
+            end_cfi: '/2/4/2[;s=a]',
+        }),
+        'epubcfi(/6/2!/4,/2[;s=b],/2[;s=a])'
+    )
 })

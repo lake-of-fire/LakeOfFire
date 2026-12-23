@@ -273,9 +273,17 @@ test('makeFB2 resolveHref validates numeric TOC indices and known internal fragm
         assert.equal(book.resolveHref('https://example.com/page'), null)
         assert.equal(book.resolveHref('not-a-number#0'), null)
         assert.equal(book.resolveHref('1.5#0'), null)
+        assert.equal(book.resolveHref('   #0'), null)
+        assert.equal(book.resolveHref('-1#0'), null)
+        assert.equal(book.resolveHref('99#0'), null)
         assert.equal(book.resolveHref('#missing-id'), null)
 
-        // Valid TOC link
+        // Top-level TOC link without fragment does not query [data-id="undefined"]
+        const topLevelResolved = book.resolveHref('0')
+        assert.equal(topLevelResolved.index, 0)
+        assert.equal(topLevelResolved.anchor, null)
+
+        // Valid TOC link with fragment
         const tocResolved = book.resolveHref('0#2')
         assert.equal(tocResolved.index, 0)
         assert.equal(typeof tocResolved.anchor, 'function')

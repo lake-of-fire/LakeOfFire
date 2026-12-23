@@ -995,6 +995,7 @@ test('View.goToTextStart skips landmarks without type', async () => {
     book.landmarks = [
         { href: 'cover.xhtml' },
         { type: null, href: 'toc.xhtml' },
+        { type: { bogus: true }, href: 'bad.xhtml' },
         { type: ['bodymatter'], href: 'chapter1.xhtml' },
     ]
     book.sections = [{ linear: 'yes' }]

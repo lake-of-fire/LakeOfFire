@@ -1054,22 +1054,24 @@ class KF8 {
     async #loadRawSerialized(start, end) {
         // here we load either from the front or back until we have reached the
         // required offsets; at worst you'd have to load half the book at once
+        const clampedStart = Math.max(0, start)
+        const clampedEnd = Math.max(clampedStart, end)
         const numTextRecords = this.mobi.headers.palmdoc.numTextRecords
-        const distanceHead = end - this.#rawHead.length
+        const distanceHead = clampedEnd - this.#rawHead.length
         const distanceEnd = this.#fullRawLength == null ? Infinity
-            : (this.#fullRawLength - this.#rawTail.length) - start
+            : (this.#fullRawLength - this.#rawTail.length) - clampedStart
         // load from the start
         if (distanceHead < 0 || distanceHead < distanceEnd) {
-            while (this.#rawHead.length < end && this.#lastLoadedHead + 1 < numTextRecords) {
+            while (this.#rawHead.length < clampedEnd && this.#lastLoadedHead + 1 < numTextRecords) {
                 const index = this.#lastLoadedHead + 1
                 const data = await this.mobi.loadText(index)
                 this.#lastLoadedHead = index
                 this.#rawHead = concatTypedArray(this.#rawHead, data)
             }
-            return this.#rawHead.slice(start, end)
+            return this.#rawHead.slice(clampedStart, clampedEnd)
         }
         // load from the end
-        while (this.#fullRawLength - this.#rawTail.length > start) {
+        while (this.#fullRawLength - this.#rawTail.length > clampedStart) {
             const nextTail = this.#lastLoadedTail + 1
             const index = numTextRecords - 1 - nextTail
             if (index < 0) break
@@ -1078,7 +1080,9 @@ class KF8 {
             this.#rawTail = concatTypedArray(data, this.#rawTail)
         }
         const rawTailStart = this.#fullRawLength - this.#rawTail.length
-        return this.#rawTail.slice(start - rawTailStart, end - rawTailStart)
+        const sliceStart = Math.max(0, clampedStart - rawTailStart)
+        const sliceEnd = Math.max(sliceStart, clampedEnd - rawTailStart)
+        return this.#rawTail.slice(sliceStart, sliceEnd)
     }
     loadFlow(index) {
         if (index < 0xffffffff)
