@@ -16,7 +16,7 @@ const fragment = 'sentence %20#?'
 const encodedFragment = encodeURIComponent(fragment)
 
 const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, manifestRefs = null,
-    textFragment = 'sentence-1', navigationRefs = null } = {}) => {
+    textFragment = 'sentence-1', navigationRefs = null, deferNavigationParsing = false } = {}) => {
     const path = name => directory ? `${directory}/${name}` : name
     const docs = new Map()
     const reads = [], sizes = [], processed = [], blobs = []
@@ -55,6 +55,7 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
     globalThis.DOMParser = class { parseFromString(text) { assert.ok(docs.has(text), `Missing raw archive entry: ${text}`); return docs.get(text) } }
     const loadBlob = async href => { blobs.push(href); assert.equal(href, path('image#?%20.png')); return new Blob(['asset']) }
     const book = new EPUB({
+        deferNavigationParsing,
         loadText: async href => { reads.push(href); return texts.get(href) ?? null }, loadBlob,
         getSize: href => { sizes.push(href); return 123 },
         replaceURL: async href => { processed.push(href); return `ebook://processed/${encodeURIComponent(href)}` },
@@ -303,7 +304,7 @@ test('internal content links omit query strings while preserving encoded fragmen
     } finally { f.close() }
 })
 
-const makeLinkViewFixture = async (hrefs, svgAnchors = []) => {
+const makeLinkViewFixture = async (hrefs, svgAnchors = [], options = {}) => {
     globalThis.HTMLElement = DOMElement
     globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
     globalThis.CSSStyleSheet = class { replaceSync() {} }
@@ -318,7 +319,7 @@ const makeLinkViewFixture = async (hrefs, svgAnchors = []) => {
         createTreeWalker: () => ({}),
     }
     const { View } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/view.js')
-    const f = makeURIFixture({ names: ['chapter.xhtml'] })
+    const f = makeURIFixture({ names: ['chapter.xhtml'], ...options })
     const view = new View()
     await f.book.init()
     f.book.rendition.layout = 'pre-paginated'
@@ -342,6 +343,30 @@ const makeLinkViewFixture = async (hrefs, svgAnchors = []) => {
     return { ...f, view, renderer, anchors, opened,
         close() { view.close(); f.close(); globalThis.open = originalOpen } }
 }
+
+test('deferred navigation enriches the restored location without replacing its receipt', async () => {
+    for (const ncx of [false, true]) {
+        const f = await makeLinkViewFixture([], [], { deferNavigationParsing: true, ncx })
+        try {
+            const { view, renderer, book } = f
+            const locations = []
+            view.addEventListener('relocate', event => locations.push(event.detail))
+            const relocate = () => renderer.dispatchEvent(new CustomEvent('relocate', {
+                detail: { index: 0, fraction: 0, size: 1, reason: 'goTo' },
+            }))
+            relocate()
+            const original = locations[0]
+            assert.equal(original.tocItem, null)
+            await book.ensureNavigationLoaded()
+            view.refreshNavigationProgress()
+            assert.equal(view.lastLocation, original)
+            assert.equal(original.tocItem.label, 'chapter.xhtml')
+            assert.equal(locations.length, 1)
+            relocate()
+            assert.notEqual(view.lastLocation, original, 'real navigation still advances identity')
+        } finally { f.close() }
+    }
+})
 
 test('real View forwards complete external scheme links to callbacks and the default open handoff', async () => {
     const hrefs = [

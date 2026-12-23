@@ -3753,6 +3753,7 @@ const shouldInvalidateVisibleSegmentGeometryForReason = (sourceReason = 'unspeci
     return reason === 'page-turn-start'
         || reason === 'page-turn-swipe-intent'
         || reason === 'document-load'
+        || reason === 'external-sidecar-ready'
         || reason === 'font-family-change'
         || reason === 'font-family-change-child'
         || reason === 'font-size-change'
@@ -10449,9 +10450,15 @@ class Reader {
                         if (!shouldPublishForDocumentFrame({
                             scheduledGeneration: generation,
                             currentGeneration: this.nativeLookupHitTargetRefreshGeneration,
-                            explicitDocument: isDocumentLike(explicitDoc) ? explicitDoc : null,
+                            // A refresh without an explicit target still captured a
+                            // specific frame before yielding to the sidecar load.
+                            explicitDocument: doc,
                             currentDocuments: refreshedDocuments,
                         })) {
+                            return;
+                        }
+                        if (this.#shouldDeferNativeLookupHitTargetRefresh(reason)) {
+                            this.#deferNativeLookupHitTargetRefresh(reason, explicitDoc);
                             return;
                         }
                     }
@@ -13615,6 +13622,7 @@ class Reader {
                 markReaderRenderReady('initialDisplay.restoreSatisfied');
                 recordHandledRestore(location, {
                     usedFraction: initialRestoreUsesFraction,
+                    requestedFraction: initialRestoreFraction,
                     cfi: typeof initialRestore?.cfi === 'string' ? initialRestore.cfi : '',
                     fractionalCompletion: terminalRestoreResult.handledFractionalCompletion,
                     sectionIndex: syntheticInitialRestore?.sectionIndex ?? settledSectionIndex,
@@ -15013,7 +15021,7 @@ class Reader {
             });
         }
         this.#listenInDocumentScope(scope, doc, 'manabi-external-segment-sidecar-ready', () => {
-            if (this.#closed || !this.#isDocumentScopeCurrent(scope)) return;
+            if (!this.#isDocumentScopeCurrent(scope, { requireCommitted: true, requirePrimary: true })) return;
             this.#invalidateVisiblePageSegmentSnapshot('external-sidecar-ready');
             this.#scheduleNativeLookupHitTargetRefreshSettle('external-sidecar-ready', doc);
         });
@@ -17318,24 +17326,20 @@ window.loadLastPosition = async ({
             });
             return;
         }
-        const initialRestoreCfiMatches = typeof cfi === 'string'
-            && cfi.length > 0
-            && initialRestoreHandled?.cfi === cfi;
+        // A fraction-only request has no CFI. Match its original anchor,
+        // then verify the current page, whose completion is its trailing edge.
+        const requestedCFI = typeof cfi === 'string' ? cfi : '';
+        const initialRestoreCfiMatches = (requestedCFI.length > 0 || restoreUsesFraction)
+            && initialRestoreHandled?.cfi === requestedCFI;
         const initialRestoreFractionMatches = !restoreUsesFraction
-            || (
-                Number.isFinite(initialRestoreHandled?.fractionalCompletion)
-                && Math.abs(initialRestoreHandled.fractionalCompletion - fractionalCompletion) <= 0.003
-            );
+            || (hasFractionalCompletion && initialRestoreHandled?.requestedFraction === fractionalCompletion);
         const initialState = initialRestoreHandled
             ? captureRestoreState('initial-restore-already-handled', {
                 sectionIndex: initialRestoreHandled.sectionIndex ?? null,
             })
             : null;
         const initialRestoreCurrentFractionMatches = !restoreUsesFraction
-            || (
-                typeof initialState?.currentFraction === 'number'
-                && Math.abs(initialState.currentFraction - fractionalCompletion) <= 0.003
-            );
+            || (!!initialState?.detail && restoreStateFractionSatisfied(initialState));
         const initialRestoreHandledFractionDelta = hasFractionalCompletion && Number.isFinite(initialRestoreHandled?.fractionalCompletion)
             ? Math.abs(initialRestoreHandled.fractionalCompletion - fractionalCompletion)
             : null;
@@ -17608,6 +17612,7 @@ window.loadLastPosition = async ({
         if (restoredExplicitPosition) {
             recordHandledRestore(doneState.detail, {
                 usedFraction: restoreUsesFraction,
+                requestedFraction: fractionalCompletion,
                 cfi: typeof cfi === 'string' ? cfi : '',
                 fractionalCompletion: typeof doneState.currentFraction === 'number'
                     ? doneState.currentFraction

@@ -2106,6 +2106,17 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
 
+        # Deferred TOC parsing must keep the receipt for the displayed page.
+        wait_for_reader(page, 'reader.view.lastLocation.tocItem?.label === "First Chapter"')
+        self.assertEqual(page.evaluate("""async () => {
+            const view = reader.view
+            const navigate = view.goToFraction.bind(view)
+            let attempts = 0
+            view.goToFraction = (...args) => { attempts++; return navigate(...args) }
+            await loadLastPosition({ cfi: "", fractionalCompletion: 0, stateSettleTimeoutMs: 1500 })
+            return attempts
+        }"""), 0)
+
     def test_actual_viewer_end_page_does_not_mark_skipped_content(self):
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)

@@ -15,9 +15,15 @@ export function installEbookViewerInitialization(window) {
         // host may supersede that work until loadEBook starts in this window.
         if (retired || window.manabiLoadEBookStarted || !hostID || postedID === hostID) return
         const handler = window.webkit?.messageHandlers?.ebookViewerInitialized
-        if (!handler) return
+        if (typeof handler?.postMessage !== 'function') return
         postedID = hostID
-        handler.postMessage({ hostID })
+        try {
+            handler.postMessage({ hostID })
+        } catch {
+            // A disconnected WebKit handler can still be present. Keep
+            // the invitation retryable without retiring a replacement host.
+            if (postedID === hostID) postedID = null
+        }
     }
     window.manabiRetryEbookViewerInitializedIfNeeded = () => {
         if (retired || window.manabiLoadEBookStarted || !window.manabiEbookHostID || postedID === window.manabiEbookHostID) return false

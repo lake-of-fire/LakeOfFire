@@ -1,3 +1,4 @@
+import * as restoreCoordination from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-restore-coordination.js'
 import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
 import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
 import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
@@ -7,7 +8,8 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { PAGE_TURN_MOVEMENT_DISPOSITION, pageTurnMovementDisposition } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
 import { installBookReadingRuntime } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-runtime.js'
-import { getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
+import { shouldPublishForDocumentFrame } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-document-frame-identity.js'
+import { activeRendererContentsForLookup, getPrimaryRendererContentIndex } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
 import { PageMarkUndoOffer } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-undo.js'
 import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
@@ -217,6 +219,8 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
             if (busy) this.#markReadBusyOwners.set('visible-screen', this.#markReadOwner({ document: this.view.renderer.getContents()[0].doc }))
             else this.#markReadBusyOwners.delete('visible-screen')
         }
+        testLoadDocument(doc) { this.#onLoad({ detail: { doc, index: 0 } }) }
+        testCommitLoadedDocument(doc) { this.#onDocumentCommitted({ detail: { doc } }) }
         testInstallGoToGuard() { this.#installVisibleRendererGoToGuard() }
         testStartChapterTurn() { this.#onGoTo({ detail: { willLoadNewIndex: true } }) }
         testInvalidate(reason = 'renderer.relocate') { this.#invalidateVisiblePageSegmentSnapshot(reason) }
@@ -280,6 +284,116 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         context, doc, timers, moves, lifecycle, retireNavigation, fractionSchedulers, userInputMarks,
         pendingNotices, getOnPending: () => onPendingCallback }
 }
+
+function sidecarFixture() {
+    const f = fixture()
+    const { context, doc } = f
+    const events = new EventTarget()
+    doc.addEventListener = events.addEventListener.bind(events)
+    doc.removeEventListener = events.removeEventListener.bind(events)
+    doc.defaultView.document = doc
+    doc.body.dataset = { mnbNativeSidecarDelivery: 'external' }
+    Object.assign(context, {
+        activeRendererContentsForLookup, shouldPublishForDocumentFrame,
+        applyLayoutSettingsToEbookDocument() {}, applyReaderPresentationStateToDocument() {},
+        applyNavigationHiddenStateToEbookDocument() {}, classifySingleMediaDocumentForInitialLayout() {},
+        normalizeManabiSegmentWhitespace() {}, installRestorePositionSaveUserInputTracking() {},
+        MANABI_TEMP_DISABLE_EBOOK_NATIVE_LOOKUP_HIT_TARGETS: false,
+        isEbookContentDocument: () => true,
+        visiblePageSegmentCollectionOptions: () => ({
+            postLookupTargets: false, prepareLookupIndex: false, hydrateStatuses: false,
+            includeSegmentMetadata: false,
+        }),
+        collectVisibleSegmentNodesFromRange: () => ({ visibleSegments: [] }),
+    })
+    const start = source.indexOf('const shouldInvalidateVisibleSegmentGeometryForReason =')
+    context.shouldInvalidateVisibleSegmentGeometryForReason = vm.runInContext(
+        source.slice(start, source.indexOf('const cachedVisibleSegmentCollection', start))
+            + 'shouldInvalidateVisibleSegmentGeometryForReason', vm.createContext({}))
+    return { ...f, ready: () => events.dispatchEvent(new Event('manabi-external-segment-sidecar-ready')) }
+}
+
+test('late sidecar refresh discards geometry only for the displayed, committed chapter', () => {
+    const { reader, doc, installPage, ready } = sidecarFixture()
+    reader.testLoadDocument(doc)
+    installPage('before-sidecar')
+    const snapshot = reader.visiblePageSegmentSnapshot
+    const generation = reader.nativeLookupHitTargetRefreshGeneration
+    ready()
+    assert.equal(reader.nativeLookupHitTargetRefreshGeneration, generation)
+    reader.testCommitLoadedDocument(doc)
+    const { renderer } = reader.view
+    const contents = renderer.getContents
+    renderer.getContents = () => []
+    ready()
+    assert.equal(reader.nativeLookupHitTargetRefreshGeneration, generation)
+    assert.equal(reader.visiblePageSegmentSnapshot, snapshot)
+    renderer.getContents = contents
+    doc.__manabiVisibleSegmentCollectionCache = { key: 'before-sidecar' }
+    ready()
+    assert.equal(reader.visiblePageSegmentSnapshot, null)
+    assert.equal(doc.__manabiVisibleSegmentCollectionCache, null)
+})
+
+test('a lookup waiting on a sidecar rechecks the visible chapter and preview state', async () => {
+    for (const outcome of ['detached', 'preview', 'current']) {
+        const { reader, Reader, doc, timers } = sidecarFixture()
+        let release
+        doc.defaultView.manabi_waitForExternalSegmentSidecar = () => new Promise(resolve => { release = resolve })
+        Reader.prototype.refreshNativeLookupHitTargets.call(reader)
+        timers.get(reader.nativeLookupHitTargetRefreshFallbackHandle).callback()
+        assert.equal(typeof release, 'function')
+        if (outcome === 'detached') reader.view.renderer.getContents = () => []
+        if (outcome === 'preview') reader.view.renderer.snapshotPeekActive = true
+        release()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(reader.visiblePageSegmentSnapshot?.doc, outcome === 'current' ? doc : undefined, outcome)
+        if (outcome === 'preview') assert.ok(reader.pendingNativeLookupHitTargetRefresh)
+    }
+})
+
+test('fraction-only restore skips an identical request only while its page is still current', async () => {
+    const moves = []
+    const view = {
+        renderer: { localName: 'foliate-paginator' },
+        resolveNavigation: ({ fraction }) => ({ index: 0, anchor: fraction }),
+        goToFraction: async fraction => {
+            moves.push(fraction)
+            const page = Math.round(fraction * 3)
+            view.lastLocation = { sectionIndex: 0, fraction: (page + 1) / 4,
+                fractionInSection: page / 4, pageFraction: 1 / 4 }
+            return true
+        },
+    }
+    const context = vm.createContext({
+        ...restoreCoordination, console, manabiLoadEBookToken: 1,
+        reader: { view, completeLastPositionLoad() {}, completeLastPositionLoadAttempt() {} },
+        lastPositionRestoreCoordinator: new restoreCoordination.LatestRestoreTransactionCoordinator(),
+        requestAnimationFrame: callback => callback(),
+        ensureRestorePositionSaveUserInputTracking() {},
+        runWithNavigationIntent: (_intent, operation) => operation(),
+        manabiPublishInitialRestoreResult() {}, manabiCreateInitialRestoreResult: value => value,
+        finishInitialRestoreRenderReadyGateWithTerminalResult() {},
+    })
+    context.window = context
+    vm.runInContext(source.slice(source.indexOf('const resolveBookRestoreLocator ='),
+        source.indexOf('const manabiCreateInitialRestoreResult =')), context)
+    vm.runInContext(source.slice(source.indexOf('window.loadLastPosition = async'),
+        source.indexOf('window.refreshBookReadingProgress = async')), context)
+    const restore = fractionalCompletion => context.loadLastPosition({ cfi: '', fractionalCompletion })
+    await restore(0)
+    assert.equal(view.lastLocation.fraction, 0.25)
+    await restore(0)
+    assert.deepEqual(moves, [0])
+    view.lastLocation = { ...view.lastLocation }
+    await restore(0)
+    assert.deepEqual(moves, [0, 0])
+    await restore(0.5)
+    assert.deepEqual(moves, [0, 0, 0.5])
+    view.lastLocation.fractionInSection = 0
+    await restore(0.5)
+    assert.deepEqual(moves, [0, 0, 0.5, 0.5])
+})
 
 function readAloudFixture() {
     const result = fixture()

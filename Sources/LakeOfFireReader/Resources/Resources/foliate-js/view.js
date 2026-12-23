@@ -462,12 +462,14 @@ export class View extends HTMLElement {
             toc: book.toc ?? [], ids, splitHref, getFragment })
         this.#pageProgress = new TOCProgress({
             toc: book.pageList ?? [], ids, splitHref, getFragment })
-        if (this.lastLocation && Number.isInteger(this.lastLocation.index)) {
-            this.lastLocation = {
-                ...this.lastLocation,
-                tocItem: this.#tocProgress?.getProgress(this.lastLocation.index, this.lastLocation.range),
-                pageItem: this.#pageProgress?.getProgress(this.lastLocation.index, this.lastLocation.range),
-            }
+        const location = this.lastLocation
+        if (Number.isInteger(location?.index)) {
+            // The restore receipt is keyed by the relocation object. Loading
+            // chapter labels does not move the reader to another location.
+            Object.assign(location, {
+                tocItem: this.#tocProgress.getProgress(location.index, location.range),
+                pageItem: this.#pageProgress.getProgress(location.index, location.range),
+            })
         }
     }
     async goToTextStart() {

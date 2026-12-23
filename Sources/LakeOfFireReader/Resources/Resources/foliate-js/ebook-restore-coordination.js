@@ -14,18 +14,23 @@ export const makeSyntheticRestoreLocator = ({ sectionIndex, localSectionIndex, r
 export const parseSyntheticRestoreLocator = value => {
     if (typeof value !== 'string' || !value.startsWith(RESTORE_LOCATOR_PREFIX)) return null
     const parts = value.slice(RESTORE_LOCATOR_PREFIX.length).split(':')
-    if (parts.length !== 3) return null
-    const [sectionIndexRaw, localSectionIndexRaw, rendererTotalRaw] = parts.map(Number)
-    if (![sectionIndexRaw, localSectionIndexRaw, rendererTotalRaw].every(Number.isFinite)) return null
-    const sectionIndex = Math.max(0, Math.round(sectionIndexRaw))
-    const rendererTotal = Math.max(1, Math.round(rendererTotalRaw))
-    const localSectionIndex = Math.max(0, Math.min(rendererTotal - 1, Math.round(localSectionIndexRaw)))
+    // The writer normalizes coordinates before saving. Never coerce a
+    // damaged field (including an empty string) into a different page.
+    if (parts.length !== 3 || !parts.every(part => /^\d+$/.test(part))) return null
+    const [sectionIndex, localSectionIndex, rendererTotal] = parts.map(Number)
+    if (![sectionIndex, localSectionIndex, rendererTotal].every(Number.isSafeInteger)
+        || localSectionIndex >= rendererTotal) return null
     return {
         sectionIndex,
         localSectionIndex,
         rendererTotal,
         fractionInSection: rendererTotal > 1 ? localSectionIndex / (rendererTotal - 1) : 0,
     }
+}
+
+const usableRestoreCFI = value => {
+    const cfi = typeof value === 'string' ? value.trim() : ''
+    return cfi.startsWith(RESTORE_LOCATOR_PREFIX) && !parseSyntheticRestoreLocator(cfi) ? '' : cfi
 }
 
 export const parseSpineOnlyEpubCFI = (value) => {
@@ -54,10 +59,10 @@ export const coerceRestoreFraction = (...values) => {
 export const resolveRestoreLocator = (saved = {}) => {
     const fraction = coerceRestoreFraction(saved?.fractionalCompletion)
     const hasFraction = fraction != null && fraction >= 0
-    const synthetic = parseSyntheticRestoreLocator(saved?.cfi)
-    const spineSectionIndex = synthetic ? null : parseSpineOnlyEpubCFI(saved?.cfi)
-    const cfi = !synthetic && !Number.isInteger(spineSectionIndex) && typeof saved?.cfi === 'string'
-        ? saved.cfi.trim() : ''
+    const savedCFI = usableRestoreCFI(saved?.cfi)
+    const synthetic = parseSyntheticRestoreLocator(savedCFI)
+    const spineSectionIndex = synthetic ? null : parseSpineOnlyEpubCFI(savedCFI)
+    const cfi = !synthetic && !Number.isInteger(spineSectionIndex) ? savedCFI : ''
     const kind = synthetic ? 'synthetic' : (Number.isInteger(spineSectionIndex) ? 'spine-cfi'
         : (cfi ? 'cfi' : (hasFraction ? 'fraction' : 'none')))
     return { synthetic, spineSectionIndex, cfi, fraction, kind,
@@ -333,8 +338,9 @@ export class PendingInitialRestoreMailbox {
 }
 
 export const restoreLocatorKind = ({ cfi, fractionalCompletion }) => {
-    if (parseSyntheticRestoreLocator(cfi)) return 'synthetic'
-    if (typeof cfi === 'string' && cfi.length > 0) return 'cfi'
+    const locator = usableRestoreCFI(cfi)
+    if (parseSyntheticRestoreLocator(locator)) return 'synthetic'
+    if (locator) return 'cfi'
     return Number.isFinite(fractionalCompletion)
         && fractionalCompletion >= 0
         && fractionalCompletion <= 1
@@ -346,7 +352,7 @@ export const normalizeInitialRestoreRequest = value => {
     if (!value || typeof value !== 'object') return null
 
     const requestID = typeof value.requestID === 'string' ? value.requestID.trim() : ''
-    const cfi = typeof value.cfi === 'string' ? value.cfi : ''
+    const cfi = usableRestoreCFI(value.cfi)
     const hasFractionalCompletion = value.fractionalCompletion !== null
         && value.fractionalCompletion !== undefined
     if (hasFractionalCompletion

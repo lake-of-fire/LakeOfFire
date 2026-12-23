@@ -58,6 +58,18 @@ test('synthetic restore locators reject malformed values and clamp coordinates',
     assert.equal(parseSyntheticRestoreLocator('epubcfi(/6/14!)'), null)
 })
 
+test('corrupt synthetic locators cannot override a usable saved fraction', () => {
+    for (const fields of [':1:2', '0::2', '0:0:', '0:0:0', '-1:0:2', '1.5:0:2', '0:2:2',
+        '0:0:1e3', '9007199254740992:0:1']) {
+        const cfi = 'mnb-loc-v1:' + fields
+        assert.equal(parseSyntheticRestoreLocator(cfi), null, fields)
+        const saved = { cfi, fractionalCompletion: 0.6 }
+        assert.equal(resolveRestoreLocator(saved).kind, 'fraction')
+        assert.equal(restoreLocatorKind(saved), 'fraction')
+        assert.equal(normalizeInitialRestoreRequest({ requestID: 'repair', ...saved }).cfi, '')
+    }
+})
+
 test('required restore navigation preserves a terminal failure', async () => {
     const failure = new Error('saved locator is invalid')
     const result = await runRequiredRestoreNavigation(async () => {

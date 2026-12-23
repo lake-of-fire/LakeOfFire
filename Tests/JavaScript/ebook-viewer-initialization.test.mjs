@@ -88,3 +88,18 @@ test('pagehide retires both an unsent and an unacknowledged invitation', () => {
         assert.equal(messages.length, Number(alreadyPosted))
     }
 })
+
+test('a failed bridge post leaves the current host eligible for retry', () => {
+    const { window, messages, installHandler, signal } = fixture()
+    signal('A')
+    window.webkit = { messageHandlers: {
+        ebookViewerInitialized: { postMessage() { throw new Error('bridge disconnected') } },
+    } }
+    installEbookViewerInitialization(window)
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
+    installHandler()
+    assert.equal(window.manabiRetryEbookViewerInitializedIfNeeded(), true)
+    assert.equal(window.manabiRetryEbookViewerInitializedIfNeeded(), false)
+    assert.deepEqual(messages, [{ hostID: 'A' }])
+    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
+})
