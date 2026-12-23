@@ -17025,6 +17025,14 @@ window.loadLastPosition = async ({
             reason: 'missing-reader',
         };
     }
+    // An empty native follow-up has no authority to supersede navigation,
+    // replay a receipt after relocation, or re-enable saves after failure.
+    if (fractionalCompletion == null && !(typeof cfi === 'string' && cfi.trim())
+        && (globalThis.__manabiInitialRestoreHandled
+            || globalThis.__manabiInitialRestoreResult?.terminalState === 'failed'
+            || lastPositionRestoreCoordinator.current?.context?.reader === restoreReader)) {
+        return;
+    }
     const restoreOwner = lastPositionRestoreCoordinator.begin({
         reader: restoreReader,
         loadToken: restoreLoadToken,
@@ -17312,28 +17320,6 @@ window.loadLastPosition = async ({
             || hasFractionalCompletion
             || hasPreciseCFI
             || Number.isInteger(spineOnlyRestoreSectionIndex);
-        globalThis.__manabiRestoreDebugLog?.('ebook.loadLastPosition.initialRestoreStaleCheck', {
-            hasInitialRestoreHandled: !!initialRestoreHandled,
-            hasExplicitRestoreTarget,
-            willConsiderStaleNativeCall: !!initialRestoreHandled && !hasExplicitRestoreTarget,
-            restoreLocatorKind,
-            hasReaderContent: !!document.querySelector?.('foliate-view'),
-        });
-        if (
-            initialRestoreHandled
-            && !hasExplicitRestoreTarget
-            && document.querySelector?.('foliate-view')
-            && finalizeInitialRestoreHandledWithoutNativeRestore('loadLastPosition.initialRestoreStaleNativeCall', restoreReader)
-        ) {
-            shouldKeepRestoreSaveGuard = true;
-            globalThis.__manabiRestoreDebugLog?.('ebook.loadLastPosition.return', {
-                path: 'initialRestoreStaleNativeCall',
-                restoreLocatorKind,
-                handledSectionIndex: initialRestoreHandled.sectionIndex ?? null,
-                handledFraction: Number.isFinite(initialRestoreHandled.fractionalCompletion) ? safeRound(initialRestoreHandled.fractionalCompletion, 6) : null,
-            });
-            return;
-        }
         // A fraction-only request has no CFI. Match its original anchor,
         // then verify the current page, whose completion is its trailing edge.
         const requestedCFI = typeof cfi === 'string' ? cfi : '';

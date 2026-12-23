@@ -506,6 +506,7 @@ export class View extends HTMLElement {
         pageNumber,
         pageCount,
         scrolled,
+        maxScrollFraction,
     }) {
         const progress = this.#sectionProgress?.getProgress(
             index, fraction, size, this.renderer.visibleEndIndex) ?? {}
@@ -516,6 +517,7 @@ export class View extends HTMLElement {
             ...progress,
             fractionInSection: fraction,
             pageFraction: size,
+            maxScrollFraction,
             index,
             sectionIndex: index,
             tocItem,

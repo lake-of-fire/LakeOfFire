@@ -504,6 +504,19 @@ test('fraction restores match the renderer page rather than its completion fract
     assert.ok(Math.abs(firstPage.fraction) > 0.003)
 })
 
+test('scrolled restores clamp only to the final reachable viewport of the target section', () => {
+    const location = { sectionIndex: 1, fraction: 0.9, fractionInSection: 0.8, maxScrollFraction: 0.8 }
+    const matches = (anchor, overrides = {}) => fractionRestoreLocationSatisfied({
+        requestedFraction: (1 + anchor) / 2, target: { index: 1, anchor }, location: { ...location, ...overrides },
+    })
+    assert.equal(matches(1), true)
+    assert.equal(matches(0.9), true)
+    assert.equal(matches(0.7), false)
+    assert.equal(matches(1, { fractionInSection: 0.7 }), false)
+    assert.equal(matches(1, { sectionIndex: 0 }), false)
+    assert.equal(matches(1, { fractionInSection: 0, maxScrollFraction: 0 }), true)
+})
+
 test('fraction restore matching rejects absent geometry and retains scrolled tolerance', () => {
     const state = { requestedFraction: 0, target: { index: 0, anchor: 0 },
         location: { sectionIndex: 0, fraction: 0.5 }, paginated: true }

@@ -81,7 +81,14 @@ export const fractionRestoreLocationSatisfied = ({
     const sectionIndex = location?.section?.current ?? location?.sectionIndex
     if (!Number.isFinite(requestedFraction) || !Number.isInteger(target?.index) || sectionIndex !== target.index
         || !Number.isFinite(location?.fraction)) return false
-    if (!paginated) return Math.abs(location.fraction - requestedFraction) <= tolerance
+    if (!paginated) {
+        const { maxScrollFraction, fractionInSection } = location
+        if (Number.isFinite(maxScrollFraction) && Number.isFinite(target.anchor)) {
+            const reachable = Math.min(target.anchor, maxScrollFraction)
+            return Number.isFinite(fractionInSection) && Math.abs(fractionInSection - reachable) <= tolerance
+        }
+        return Math.abs(location.fraction - requestedFraction) <= tolerance
+    }
 
     const pageFraction = location?.pageFraction
     const fractionInSection = location?.fractionInSection

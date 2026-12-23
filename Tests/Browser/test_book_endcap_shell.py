@@ -1066,6 +1066,9 @@ class BookEndcapShellTests(unittest.TestCase):
             throw Error("missing bookmark unexpectedly accepted")
         }""")
         self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        page.evaluate('loadLastPosition({})')
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
         page.evaluate('loadLastPosition({cfi:"",fractionalCompletion:0,stateSettleTimeoutMs:500})')
         self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
@@ -1210,7 +1213,7 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
-    def open_toc_fixture(self, *, long_chapters=False, rtl=False):
+    def open_toc_fixture(self, *, long_chapters=False, rtl=False, layout='paginated'):
         if long_chapters:
             # Give each chapter multiple locations so the confirmed percent changes.
             paragraphs = '<p>読みます。</p>' * 125
@@ -1223,7 +1226,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page.add_init_script(BRIDGE)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
-        page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
+        page.evaluate('layoutMode => loadEBook({url:location.origin+"/fixture.epub",layoutMode})', layout)
         wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
         page.evaluate('reader.openSideBar()')
         return page
@@ -1294,6 +1297,16 @@ class BookEndcapShellTests(unittest.TestCase):
         page.evaluate('loadLastPosition({cfi:"epubcfi(/6/2)", stateSettleTimeoutMs:1500})')
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
         self.assertEqual(page.evaluate('reader.view.lastLocation.fractionInSection'), 0)
+
+    def test_scrolled_restore_accepts_the_last_reachable_viewport(self):
+        page = self.open_toc_fixture(long_chapters=True, layout='scrolled')
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('loadLastPosition({fractionalCompletion:1, stateSettleTimeoutMs:500})')
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('reader.view.lastLocation.sectionIndex'), 1)
+        metrics = page.evaluate('reader.view.renderer.pageMetrics()')
+        self.assertGreater(metrics['start'], 0)
+        self.assertAlmostEqual(metrics['start'] + metrics['size'], metrics['viewSize'], delta=1)
 
     def test_fraction_restore_checks_the_page_within_the_target_chapter(self):
         page = self.open_toc_fixture(long_chapters=True, rtl=True)

@@ -240,6 +240,9 @@ const manabiShouldIncludeLivePaginatorLayoutMetrics = () =>
     globalThis.__manabiPaginatorVerboseLayoutMetrics === true;
 const manabiClamp01 = value =>
     Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+// In scrolled mode the final viewport starts before the section ends.
+const maxScrollFraction = ({ size, viewSize }) =>
+    size > 0 && viewSize > 0 ? Math.max(0, 1 - size / viewSize) : undefined
 const manabiRunPaginatorBoundary = async (stage, payload, operation, { logReaderLoad = false } = {}) => {
     const startedAt = manabiPerfNow();
     MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMark(`${stage}.start`, payload);
@@ -2795,6 +2798,7 @@ export class Paginator extends HTMLElement {
                 this.dispatchEvent(new CustomEvent('relocate', {
                     detail: {
                         reason: 'live-scroll',
+                        maxScrollFraction: maxScrollFraction(metrics),
                         index,
                         fraction
                     }
@@ -5818,6 +5822,7 @@ export class Paginator extends HTMLElement {
         const metrics = knownMetrics || await this.pageMetrics()
         requireCurrent?.()
         if (this.scrolled) {
+            detail.maxScrollFraction = maxScrollFraction(metrics)
             detail.fraction = metrics.viewSize > 0 ? metrics.start / metrics.viewSize : 0
             logProgressInputs(this.#layoutMetricDiagnostics(metrics, {
                 reason,

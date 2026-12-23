@@ -428,6 +428,19 @@ test('fraction-only restore skips an identical request only while its page is st
     assert.deepEqual(moves, [0, 0, 0.5, 0.5])
 })
 
+test('an empty native follow-up leaves a pending restore and later relocation alone', async () => {
+    const { restore, view, context, moves } = restoreFixture()
+    const pending = restore(0.5)
+    await context.loadLastPosition({})
+    await pending
+    assert.equal(context.__manabiInitialRestoreResult.terminalState, 'satisfied')
+    await view.goToFraction(1)
+    const relocated = view.lastLocation
+    await context.loadLastPosition({})
+    assert.equal(view.lastLocation, relocated)
+    assert.deepEqual(moves, [0.5, 1])
+})
+
 test('retrying the current position after a refused restore clears the failure', async () => {
     const { restore, view, context } = restoreFixture()
     await restore(0)
