@@ -26,7 +26,6 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     private var dataByURL = [URL: Data]()
     private var assetByRelativePath = [String: CachedAsset]()
     private var cachedViewerHTML: CachedAsset?
-    private var didStartPrewarm = false
 
     func cachedAsset(forWebPath webPath: String) -> CachedAsset? {
         guard let relativePath = Self.validatedRelativeAssetPath(fromWebPath: webPath) else {
@@ -109,26 +108,6 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         dataByURL[fileURL] = data
         lock.unlock()
         return data
-    }
-
-    func prewarmAllIfNeeded() {
-        lock.lock()
-        guard !didStartPrewarm else {
-            lock.unlock()
-            return
-        }
-        didStartPrewarm = true
-        lock.unlock()
-
-        Task.detached(priority: .userInitiated) {
-            _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
-            for relativePath in EbookViewerAssetCache.prewarmModuleRelativePaths {
-                let webPath = "/load/viewer-assets/\(relativePath)"
-                if let url = URL(string: "ebook://ebook\(webPath)") {
-                    _ = try? EbookViewerAssetCache.shared.asset(forWebURL: url)
-                }
-            }
-        }
     }
 
     static func validatedRelativeAssetPath(from url: URL) -> String? {

@@ -188,6 +188,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
         ReaderDocStateUserScript().userScript,
         ReaderUnhandledTapUserScript().userScript,
     ]
+
+    /// Minimal scripts required before `ebook-viewer.html` boots on cold launch.
+    @MainActor
+    public static var startupEBookShellUserScripts: [WebViewUserScript] {
+        Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
+    }
     
     @MainActor
     public static func readerCoreUserScripts(systemScripts: [WebViewUserScript]) -> [WebViewUserScript] {

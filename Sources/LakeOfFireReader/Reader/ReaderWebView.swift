@@ -678,10 +678,11 @@ public struct ReaderWebView: View {
                 initialRestore: initialRestore
             )
         }
-        readerModeViewModel.ebookNativeBootstrapProvider = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID in
+        readerModeViewModel.ebookNativeBootstrapProvider = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID, initialRestore in
             await ebookURLSchemeHandler?.nativeBootstrapPayload(
                 loaderURL: loaderURL,
-                packageSessionID: packageSessionID
+                packageSessionID: packageSessionID,
+                initialRestore: initialRestore
             )
         }
     }

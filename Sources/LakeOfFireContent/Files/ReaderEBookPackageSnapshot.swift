@@ -120,7 +120,11 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         let outputURL = directory.appendingPathComponent("package.epub", isDirectory: false)
         var usedAPFSClone = false
 #if canImport(Darwin)
-        if allowAPFSClone {
+        var sourceStat = stat()
+        let canClone = allowAPFSClone
+            && fstat(input.fileDescriptor, &sourceStat) == 0
+            && (sourceStat.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE)) == 0
+        if canClone {
             try checkCancellation()
             let dirFD = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
                 guard let path else { return -1 }

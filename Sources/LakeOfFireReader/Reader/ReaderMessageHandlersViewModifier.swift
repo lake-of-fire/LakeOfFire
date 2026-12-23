@@ -1298,7 +1298,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             let nativeBootstrap: [String: any Sendable]?
                             if let packageSessionID = preparedOpen?.packageSessionID,
                                let bootstrapProvider = self.readerModeViewModel.ebookNativeBootstrapProvider {
-                                nativeBootstrap = await bootstrapProvider(loaderURL, packageSessionID)
+                                nativeBootstrap = await bootstrapProvider(loaderURL, packageSessionID, initialRestore)
                             } else {
                                 nativeBootstrap = nil
                             }

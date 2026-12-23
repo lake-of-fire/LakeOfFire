@@ -831,19 +831,26 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         super.init()
     }
 
-    public static func prewarmViewerAssets() {
-        EbookViewerAssetCache.shared.prewarmAllIfNeeded()
+    /// Synchronously maps `ebook-viewer.html` (~75KB) into the in-memory asset cache.
+    public static func prewarmViewerHTMLNow() {
+        _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
     }
 
-    /// Synchronously loads `ebook-viewer.html` and `ebook-viewer.bundle.js` into
-    /// the in-memory asset cache. Safe to call off the main actor.
-    public static func prewarmViewerAssetsNow() {
-        _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
+    /// Synchronously maps `ebook-viewer.bundle.js` into the in-memory asset cache.
+    /// Safe to call off the main actor.
+    public static func prewarmViewerBundleNow() {
         for relativePath in EbookViewerAssetCache.prewarmModuleRelativePaths {
             if let url = URL(string: "ebook://ebook/load/viewer-assets/\(relativePath)") {
                 _ = try? EbookViewerAssetCache.shared.asset(forWebURL: url)
             }
         }
+    }
+
+    /// Synchronously loads `ebook-viewer.html` and `ebook-viewer.bundle.js` into
+    /// the in-memory asset cache. Safe to call off the main actor.
+    public static func prewarmViewerAssetsNow() {
+        prewarmViewerHTMLNow()
+        prewarmViewerBundleNow()
     }
 
     nonisolated private static var hasViewerHTMLDiagnosticsEnabled: Bool {
@@ -1708,14 +1715,13 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    /// Returns an inlined EPUB bootstrap payload (`entries`, `packageDocumentPath`,
-    /// and pre-verified XML texts from `ReaderEBookServingPackage`) for
-    /// `window.loadEBook(...)`, avoiding the initial `/entries` and `/entry`
-    /// custom-scheme round-trips with zero extra ZIP I/O or SHA-256 hashing.
+    /// Supplies `window.loadEBook(...)` with package entries, verified bootstrap
+    /// XML, and bounded reads of the initial section and its stylesheets.
     @MainActor
     func nativeBootstrapPayload(
         loaderURL: URL,
-        packageSessionID: String
+        packageSessionID: String,
+        initialRestore: ReaderContentEbookInitialRestore? = nil
     ) async -> [String: any Sendable]? {
         guard self.readerFileManager != nil else { return nil }
         let capturedRead: EbookCapturedPackageRead
@@ -1741,11 +1747,190 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let entries: [[String: any Sendable]] = lease.package.entries.map {
             ["path": $0.path, "size": $0.size]
         }
+        let preload = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled, (try? capturedRead.validate()) != nil else {
+                return lease.package.preloadedBootstrapTexts
+            }
+            return Self.preloadInitialSectionTexts(
+                in: lease,
+                packageDocumentPath: packageDocumentPath,
+                initialRestore: initialRestore
+            )
+        }
+        let preloadedTexts = await withTaskCancellationHandler {
+            await preload.value
+        } onCancel: {
+            preload.cancel()
+        }
+        guard !Task.isCancelled, (try? capturedRead.validate()) != nil else {
+            return nil
+        }
         return [
             "entries": entries,
             "packageDocumentPath": packageDocumentPath,
-            "preloadedTexts": lease.package.preloadedBootstrapTexts,
+            "preloadedTexts": preloadedTexts,
         ]
+    }
+
+    nonisolated static func extractLinkedStylesheetHrefs(
+        fromSectionHTML html: String,
+        maxCount: Int = 4
+    ) -> [String] {
+        guard maxCount > 0 else { return [] }
+        let scanSlice = String(decoding: html.utf8.prefix(32_768), as: UTF8.self)
+        let headSlice: Substring
+        if let headCloseRange = scanSlice.range(of: "</head>", options: [.caseInsensitive]) {
+            headSlice = scanSlice[..<headCloseRange.lowerBound]
+        } else {
+            headSlice = scanSlice[...]
+        }
+        var hrefs = [String]()
+        hrefs.reserveCapacity(min(maxCount, 4))
+        var cursor = headSlice.startIndex
+        while hrefs.count < maxCount,
+              let tagStart = headSlice.range(of: "<link", options: [.caseInsensitive], range: cursor..<headSlice.endIndex) {
+            let afterName = tagStart.upperBound
+            guard afterName < headSlice.endIndex else { break }
+            let nextChar = headSlice[afterName]
+            guard nextChar.isWhitespace || nextChar == ">" || nextChar == "/" else {
+                cursor = afterName
+                continue
+            }
+            guard let tagEnd = headSlice[afterName...].firstIndex(of: ">") else { break }
+            let attrSlice = headSlice[afterName..<tagEnd]
+            cursor = headSlice.index(after: tagEnd)
+            let attrs = parseSimpleHTMLAttributes(attrSlice)
+            guard let rel = attrs["rel"] else { continue }
+            let relTokens = rel.lowercased().split(whereSeparator: { $0.isWhitespace })
+            guard relTokens.contains("stylesheet"), !relTokens.contains("alternate") else { continue }
+            guard let rawHref = attrs["href"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawHref.isEmpty,
+                  !rawHref.hasPrefix("#"),
+                  !rawHref.hasPrefix("//") else {
+                continue
+            }
+            let lowerHref = rawHref.lowercased()
+            if lowerHref.hasPrefix("http:") || lowerHref.hasPrefix("https:") || lowerHref.hasPrefix("data:") {
+                continue
+            }
+            let cleanedHref = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanedHref.isEmpty {
+                hrefs.append(cleanedHref)
+            }
+        }
+        return hrefs
+    }
+
+    nonisolated private static func parseSimpleHTMLAttributes(_ slice: Substring) -> [String: String] {
+        var result = [String: String]()
+        var i = slice.startIndex
+        let end = slice.endIndex
+        while i < end {
+            while i < end && slice[i].isWhitespace { i = slice.index(after: i) }
+            guard i < end, slice[i] != "/" else { break }
+            let nameStart = i
+            while i < end && !slice[i].isWhitespace && slice[i] != "=" && slice[i] != "/" {
+                i = slice.index(after: i)
+            }
+            let name = slice[nameStart..<i].lowercased()
+            guard !name.isEmpty else { break }
+            while i < end && slice[i].isWhitespace { i = slice.index(after: i) }
+            guard i < end && slice[i] == "=" else {
+                result[name] = ""
+                continue
+            }
+            i = slice.index(after: i)
+            while i < end && slice[i].isWhitespace { i = slice.index(after: i) }
+            guard i < end else { break }
+            let value: String
+            let quote = slice[i]
+            if quote == "\"" || quote == "'" {
+                i = slice.index(after: i)
+                let valStart = i
+                while i < end && slice[i] != quote { i = slice.index(after: i) }
+                value = String(slice[valStart..<i])
+                if i < end { i = slice.index(after: i) }
+            } else {
+                let valStart = i
+                while i < end && !slice[i].isWhitespace { i = slice.index(after: i) }
+                value = String(slice[valStart..<i])
+            }
+            if result[name] == nil {
+                result[name] = value
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func preloadInitialSectionTexts(
+        in lease: ReaderEBookServingLease,
+        packageDocumentPath: String,
+        initialRestore: ReaderContentEbookInitialRestore?
+    ) -> [String: String] {
+        var merged = lease.package.preloadedBootstrapTexts
+        let maxSectionBytes = 262_144
+        let maxStylesheetBytes = 131_072
+        guard let sectionSubpath = EbookOPFSpineResolver.resolveInitialSectionSubpath(
+            readEntry: { subpath in
+                if let preloaded = merged[subpath] {
+                    return Data(preloaded.utf8)
+                }
+                return try lease.readEntry(subpath: subpath)
+            },
+            packageDocumentPath: packageDocumentPath,
+            initialRestore: initialRestore
+        ) else {
+            return merged
+        }
+        var entrySizes = [Data: Int](minimumCapacity: lease.package.entries.count)
+        for entry in lease.package.entries {
+            entrySizes[Data(entry.path.utf8)] = entry.size
+        }
+        func loadUTF8Entry(subpath: String, maxBytes: Int) -> String? {
+            if let existing = merged[subpath] {
+                return existing
+            }
+            guard !Task.isCancelled,
+                  let knownSize = entrySizes[Data(subpath.utf8)],
+                  knownSize >= 0,
+                  knownSize <= maxBytes,
+                  let data = try? lease.readEntry(subpath: subpath),
+                  data.count == knownSize else {
+                return nil
+            }
+            if let metadata = try? lease.metadata(subpath: subpath, data: data),
+               let encodingName = metadata.textEncodingName?.lowercased(),
+               encodingName != "utf-8" && encodingName != "utf8" {
+                return nil
+            }
+            let payload: Data
+            if data.count >= 3
+                && data[data.startIndex] == 0xEF
+                && data[data.index(after: data.startIndex)] == 0xBB
+                && data[data.index(data.startIndex, offsetBy: 2)] == 0xBF {
+                payload = data.dropFirst(3)
+            } else {
+                payload = data
+            }
+            guard let text = String(data: payload, encoding: .utf8) else {
+                return nil
+            }
+            guard merged[subpath] == nil else { return nil }
+            merged[subpath] = text
+            return text
+        }
+        guard let sectionHTML = loadUTF8Entry(subpath: sectionSubpath, maxBytes: maxSectionBytes) else {
+            return merged
+        }
+        let cssHrefs = extractLinkedStylesheetHrefs(fromSectionHTML: sectionHTML, maxCount: 4)
+        for href in cssHrefs {
+            guard !Task.isCancelled else { break }
+            let resolvedCSS = resolveOPFRelativeHref(href, relativeTo: sectionSubpath)
+            guard !resolvedCSS.isEmpty else { continue }
+            _ = loadUTF8Entry(subpath: resolvedCSS, maxBytes: maxStylesheetBytes)
+        }
+        return merged
     }
 
     nonisolated static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {

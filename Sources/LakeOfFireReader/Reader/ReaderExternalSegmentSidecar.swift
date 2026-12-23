@@ -663,7 +663,8 @@ private enum FastHTMLTag: UInt8 {
     case dd = 18
     case rtc = 19
     case script = 20
-    case other = 21
+    case mT = 21
+    case other = 22
 
     @inline(__always)
     var isBlockClosingP: Bool {
@@ -693,7 +694,7 @@ private enum FastHTMLTagFrames {
     static let names: [String] = [
         "m-m", "m-s", "m-c", "p", "rt", "rp", "rb", "ruby",
         "span", "body", "div", "br", "a", "li", "ul", "ol",
-        "menu", "dt", "dd", "rtc", "script",
+        "menu", "dt", "dd", "rtc", "script", "m-t",
     ]
     static let openFrames: [[UInt8]] = names.map { makeFrame($0, closing: false) }
     static let closeFrames: [[UInt8]] = names.map { makeFrame($0, closing: true) }
@@ -1391,6 +1392,7 @@ private func fastInspectProcessedDocumentHTML(
                     if c2 == 0x6D { tag = .mM }
                     else if c2 == 0x73 { tag = .mS }
                     else if c2 == 0x63 { tag = .mC }
+                    else if c2 == 0x74 { tag = .mT }
                     else {
                         tag = .other
                         otherTagName = String(decoding: UnsafeBufferPointer(start: base + nameStart, count: nameLen), as: UTF8.self).lowercased()

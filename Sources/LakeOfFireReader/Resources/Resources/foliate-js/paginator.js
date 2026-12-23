@@ -758,7 +758,7 @@ class View {
         this.onBeforeExpand = onBeforeExpand
         this.onExpand = onExpand
         //        this.#iframe.setAttribute('part', 'filter')
-        this.#element.append(this.#iframe)
+        if (isPreview) this.#element.append(this.#iframe)
         Object.assign(this.#element.style, {
             boxSizing: 'content-box',
             position: 'relative',
@@ -1313,6 +1313,9 @@ class View {
                     this.#coldPreIframeMs = Math.round(manabiPerfNow() - coldPreRoot.tStart);
                 }
                 this.#iframe.src = src
+                if (!this.#iframe.isConnected && this.#iframe.parentNode !== this.#element) {
+                    this.#element.append(this.#iframe)
+                }
             }
         })
     }

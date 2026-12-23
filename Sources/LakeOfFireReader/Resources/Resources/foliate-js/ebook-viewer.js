@@ -6883,6 +6883,7 @@ class Reader {
         $('#side-bar').classList.add('show')
         window.manabiInvalidateEBookSlideSnapshots?.('openSideBar', false)
         this.#postNativeSlideStateReady('openSideBar')
+        this.#flushPendingPostInitialOpenWork()
         void this.#ensureSidebarCoverLoaded()
         this.#syncSidebarChapter(true)
         return true
@@ -7093,8 +7094,21 @@ class Reader {
         return await this.goToLocationNumber(pageNumber, source);
     }
     async buildGoToSheetSnapshot() {
-        const chapters = buildGoToSnapshotChapters(this.view?.book);
-        const linearSectionEntries = buildLinearSectionEntries(this.view?.book);
+        const lifecycleGeneration = this.#lifecycleGeneration;
+        const book = this.view?.book;
+        if (book?.ensureNavigationLoaded) {
+            const isCurrent = () => this.#isLifecycleCurrent(lifecycleGeneration) && this.view?.book === book;
+            try {
+                await book.ensureNavigationLoaded();
+            } catch (error) {
+                if (!isCurrent()) return null;
+                throw error;
+            }
+            if (!isCurrent()) return null;
+            this.view?.refreshNavigationProgress?.();
+        }
+        const chapters = buildGoToSnapshotChapters(book);
+        const linearSectionEntries = buildLinearSectionEntries(book);
         const linearSectionStartPercentByHref = buildLinearSectionStartPercentByHref(this.view?.book);
         const currentLocationDescriptor = this.navHUD?.getCurrentLocationDescriptor?.() ?? null;
         const currentFraction = getAuthoritativeReaderFraction({
@@ -13159,6 +13173,7 @@ class Reader {
             this.navHUD?.setPageTargets(book.pageList ?? [])
             if (this.view?.lastLocation) {
                 this.navHUD?.refreshSpreadProgress?.(this.view.lastLocation)
+                this.navHUD?._postNativeOverlayState?.('navigation-loaded')
             }
             this.#syncSidebarChapter(true)
         }
