@@ -3856,4 +3856,63 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(pkg.preloadedBootstrapTexts["OPS/book.opf"], opfXML)
         XCTAssertFalse(pkg.preloadedBootstrapTexts["OPS/book.opf"]?.hasPrefix("\u{FEFF}") ?? true)
     }
+
+    func testViewerAssetResolutionRejectsTraversalAndForeignOriginsWhileAcceptingValidAssets() throws {
+        let rejectedURLStrings = [
+            "ebook://ebook/load/viewer-assets/..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/..%2F..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/..%2F..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/%2e%2e/Info.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/../Info.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/./paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js//paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/a%5Cb.js",
+            "ebook://ebook/load/viewer-assets/Info.plist",
+            "ebook://ebook/load/viewer-assets/foo.js",
+            "ebook://evil/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "https://ebook/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "ebook://ebook:8080/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+        ]
+        for urlString in rejectedURLStrings {
+            let url = try XCTUnwrap(URL(string: urlString), "Expected test URL to parse: \(urlString)")
+            XCTAssertNil(
+                EbookURLSchemeHandler.bundleURLFromWebURL(url),
+                "Expected bundleURLFromWebURL to reject \(urlString)"
+            )
+            XCTAssertNil(
+                EbookViewerAssetCache.validatedRelativeAssetPath(from: url),
+                "Expected validatedRelativeAssetPath to reject \(urlString)"
+            )
+        }
+
+        let validURLStrings = [
+            "ebook://ebook/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/book-endcap.css",
+            "ebook://ebook/load/viewer-assets/foliate-js/ui/menu.js",
+        ]
+        let cache = EbookViewerAssetCache()
+        for urlString in validURLStrings {
+            let url = try XCTUnwrap(URL(string: urlString))
+            let resolved = try XCTUnwrap(
+                EbookURLSchemeHandler.bundleURLFromWebURL(url),
+                "Expected bundleURLFromWebURL to accept \(urlString)"
+            )
+            XCTAssertTrue(
+                resolved.path.contains("/foliate-js/"),
+                "Expected resolved asset inside foliate-js: \(resolved.path)"
+            )
+            let loaded = try XCTUnwrap(cache.asset(forWebURL: url))
+            XCTAssertFalse(loaded.data.isEmpty)
+            XCTAssertEqual(cache.cachedAsset(forWebURL: url)?.data, loaded.data)
+        }
+
+        // Foreign origins and traversal URLs must not hit already-cached entries.
+        let evilBundleURL = try XCTUnwrap(
+            URL(string: "ebook://evil/load/viewer-assets/foliate-js/ebook-viewer.bundle.js")
+        )
+        XCTAssertNil(cache.cachedAsset(forWebURL: evilBundleURL))
+        XCTAssertNil(try cache.asset(forWebURL: evilBundleURL))
+        XCTAssertNil(cache.cachedAsset(forWebPath: "/load/viewer-assets/foliate-js/../Info.plist"))
+    }
 }

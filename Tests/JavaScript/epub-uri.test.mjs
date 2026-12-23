@@ -16,7 +16,8 @@ const fragment = 'sentence %20#?'
 const encodedFragment = encodeURIComponent(fragment)
 
 const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, manifestRefs = null,
-    textFragment = 'sentence-1', navigationRefs = null, deferNavigationParsing = false } = {}) => {
+    textFragment = 'sentence-1', navigationRefs = null, deferNavigationParsing = false,
+    landmarks = null } = {}) => {
     const path = name => directory ? `${directory}/${name}` : name
     const docs = new Map()
     const reads = [], sizes = [], processed = [], blobs = []
@@ -42,7 +43,19 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
         el('a', ns.xhtml, { href: navigationRefs?.[i] ?? `${encodeURIComponent(name)}#${encodedFragment}` }, [], name),
     ])))])
     nav.getAttributeNS = () => 'toc'
-    docs.set('nav', xml(el('html', ns.xhtml, {}, [nav])))
+    const navElements = [nav]
+    if (landmarks) {
+        const landmarksNav = el('nav', ns.xhtml, {}, [el('ol', ns.xhtml, {}, landmarks.map(item => {
+            const anchor = el('a', ns.xhtml, { href: item.href }, [], item.label ?? item.href)
+            anchor.getAttributeNS = (namespace, name) =>
+                namespace === 'http://www.idpf.org/2007/ops' && name === 'type' ? item.type : null
+            return el('li', ns.xhtml, {}, [anchor])
+        }))])
+        landmarksNav.getAttributeNS = (namespace, name) =>
+            namespace === 'http://www.idpf.org/2007/ops' && name === 'type' ? 'landmarks' : null
+        navElements.push(landmarksNav)
+    }
+    docs.set('nav', xml(el('html', ns.xhtml, {}, navElements)))
     docs.set('ncx', xml(el('ncx', ns.ncx, {}, [el('navMap', ns.ncx, {}, names.map((name, i) => el('navPoint', ns.ncx, {}, [
         el('navLabel', ns.ncx, {}, [], name), el('content', ns.ncx, { src: navigationRefs?.[i] ?? `${encodeURIComponent(name)}#${encodedFragment}` }),
     ])))])))
@@ -478,5 +491,49 @@ test('SVG XLink navigation uses the book resolver and honors a modern href once'
         assert.deepEqual(links, ['OPS/chapter.xhtml#next', 'OPS/chapter.xhtml#modern'])
         assert.deepEqual(f.opened, [['https://example.org/book', '_blank']])
         assert.equal(f.renderer.calls.length, 0)
+    } finally { f.close() }
+})
+
+test('deferred navigation loads EPUB 3 bodymatter landmark on goToTextStart fallback', async () => {
+    const f = await makeLinkViewFixture([], [], {
+        names: ['cover.xhtml', 'chapter1.xhtml'],
+        deferNavigationParsing: true,
+        ncx: false,
+        landmarks: [{ type: 'bodymatter', href: 'chapter1.xhtml', label: 'Chapter 1' }],
+    })
+    try {
+        const { view, renderer, book, reads } = f
+        assert.equal(book.landmarks, undefined)
+        assert.equal(reads.includes('OPS/nav.xhtml'), false)
+
+        await view.init({ lastLocation: 'missing-chapter.xhtml', showTextStart: true })
+
+        assert.equal(reads.includes('OPS/nav.xhtml'), true)
+        assert.equal(book.landmarks?.some(m => m.type?.includes('bodymatter')), true)
+        assert.equal(renderer.calls.at(-1)?.index, 1)
+    } finally { f.close() }
+})
+
+test('View.goToTextStart returns null when closed while ensureNavigationLoaded is pending', async () => {
+    const f = await makeLinkViewFixture([], [], {
+        names: ['cover.xhtml', 'chapter1.xhtml'],
+        deferNavigationParsing: true,
+        ncx: false,
+        landmarks: [{ type: 'bodymatter', href: 'chapter1.xhtml', label: 'Chapter 1' }],
+    })
+    try {
+        const { view, renderer, book } = f
+        let releaseNav
+        const originalEnsure = book.ensureNavigationLoaded.bind(book)
+        book.ensureNavigationLoaded = async () => {
+            await new Promise(resolve => { releaseNav = resolve })
+            await originalEnsure()
+        }
+        const pending = view.goToTextStart()
+        while (!releaseNav) await new Promise(resolve => setImmediate(resolve))
+        view.close()
+        releaseNav()
+        assert.equal(await pending, null)
+        assert.equal(renderer.calls.length, 0)
     } finally { f.close() }
 })

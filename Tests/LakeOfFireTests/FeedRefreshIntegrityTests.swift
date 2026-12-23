@@ -197,6 +197,186 @@ final class FeedRefreshIntegrityTests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptedRefreshRecoveryRefreshesStaleMetadataAndPreservesCustomFields() async throws {
+        try await withFeed { config, realm, feed, _ in
+            let entryURL = try XCTUnwrap(URL(string: "https://example.com/news/article-1"))
+            let imageA = try XCTUnwrap(URL(string: "https://example.com/news/a.png"))
+            let imageB = try XCTUnwrap(URL(string: "https://example.com/news/b.png"))
+
+            let cached = FeedEntry()
+            cached.feedID = feed.id
+            cached.url = entryURL
+            cached.title = "Title A"
+            cached.author = "Author A"
+            cached.imageUrl = imageA
+            cached.html = "Body A"
+            cached.updateCompoundKey()
+
+            let bookmark = Bookmark()
+            bookmark.url = entryURL
+            bookmark.title = "Title A"
+            bookmark.author = "Author A"
+            bookmark.imageUrl = imageA
+            bookmark.html = "Body A"
+            bookmark.explicitlyModifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+            bookmark.updateCompoundKey()
+
+            let history = HistoryRecord()
+            history.url = entryURL
+            history.title = "Custom History Title"
+            history.author = "Author A"
+            history.imageUrl = imageA
+            history.html = "Body A"
+            history.lastVisitedAt = Date()
+            history.updateCompoundKey()
+
+            try realm.write {
+                feed.lastRefreshedEntriesAt = Date()
+                realm.add(cached)
+                realm.add(bookmark)
+                realm.add(history)
+            }
+
+            let rssB = """
+            <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">
+            <channel><title>Feed</title>
+            <item>
+              <title>Title B</title>
+              <link>\(entryURL.absoluteString)</link>
+              <author>Author B</author>
+              <media:content type="image/png" url="\(imageB.absoluteString)"/>
+              <description>Body B</description>
+            </item>
+            </channel></rss>
+            """
+            RefreshIntegrityURLProtocol.response = (Data(rssB.utf8), ["Content-Type": "application/rss+xml"])
+
+            var missingStore = config
+            missingStore.fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MissingMirror-\(UUID().uuidString).realm")
+            missingStore.readOnly = true
+            ReaderContentLoader.bookmarkRealmConfiguration = missingStore
+
+            do {
+                try await feed.freeze().fetch(realmConfiguration: config)
+                XCTFail("Expected missing mirror Realm to fail first refresh")
+            } catch {}
+
+            await realm.asyncRefresh()
+            XCTAssertNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(cached.title, "Title B")
+            XCTAssertEqual(bookmark.title, "Title A")
+            XCTAssertEqual(history.author, "Author A")
+
+            // Restore mirror store and replay unchanged response B in the same process.
+            ReaderContentLoader.bookmarkRealmConfiguration = config
+            try await feed.freeze().fetch(realmConfiguration: config)
+            await realm.asyncRefresh()
+
+            XCTAssertNotNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(bookmark.title, "Title B")
+            XCTAssertEqual(bookmark.author, "Author B")
+            XCTAssertEqual(bookmark.imageUrl, imageB)
+            XCTAssertEqual(bookmark.html, "Body B")
+            XCTAssertEqual(history.title, "Custom History Title")
+            XCTAssertEqual(history.author, "Author B")
+            XCTAssertEqual(history.imageUrl, imageB)
+            XCTAssertEqual(history.html, "Body B")
+        }
+    }
+
+    @MainActor
+    func testPostCrashUnsettledRefreshRefreshesUnmodifiedMirrorsAndPreservesExplicitEdits() async throws {
+        try await withFeed { config, realm, feed, _ in
+            let entryURL = try XCTUnwrap(URL(string: "https://example.com/news/article-post-crash"))
+            let imageA = try XCTUnwrap(URL(string: "https://example.com/news/crash-a.png"))
+            let imageB = try XCTUnwrap(URL(string: "https://example.com/news/crash-b.png"))
+            let customImage = try XCTUnwrap(URL(string: "https://example.com/news/custom.png"))
+
+            let cached = FeedEntry()
+            cached.feedID = feed.id
+            cached.url = entryURL
+            cached.title = "Title A"
+            cached.author = "Author A"
+            cached.imageUrl = imageA
+            cached.html = "Body A"
+            cached.updateCompoundKey()
+
+            let unmodifiedBookmark = Bookmark()
+            unmodifiedBookmark.url = entryURL
+            unmodifiedBookmark.title = "Title A"
+            unmodifiedBookmark.author = "Author A"
+            unmodifiedBookmark.imageUrl = imageA
+            unmodifiedBookmark.html = "Body A"
+            unmodifiedBookmark.explicitlyModifiedAt = nil
+            unmodifiedBookmark.updateCompoundKey()
+
+            let editedHistory = HistoryRecord()
+            editedHistory.url = entryURL
+            editedHistory.title = "User Edited Title"
+            editedHistory.author = "User Edited Author"
+            editedHistory.imageUrl = customImage
+            editedHistory.html = "Body A"
+            editedHistory.explicitlyModifiedAt = Date()
+            editedHistory.lastVisitedAt = Date()
+            editedHistory.updateCompoundKey()
+
+            try realm.write {
+                feed.lastRefreshedEntriesAt = Date()
+                realm.add(cached)
+                realm.add(unmodifiedBookmark)
+                realm.add(editedHistory)
+            }
+
+            let rssB = """
+            <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">
+            <channel><title>Feed</title>
+            <item>
+              <title>Title B</title>
+              <link>\(entryURL.absoluteString)</link>
+              <author>Author B</author>
+              <media:content type="image/png" url="\(imageB.absoluteString)"/>
+              <description>Body B</description>
+            </item>
+            </channel></rss>
+            """
+            RefreshIntegrityURLProtocol.response = (Data(rssB.utf8), ["Content-Type": "application/rss+xml"])
+
+            var missingStore = config
+            missingStore.fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MissingCrashMirror-\(UUID().uuidString).realm")
+            missingStore.readOnly = true
+            ReaderContentLoader.bookmarkRealmConfiguration = missingStore
+
+            do {
+                try await feed.freeze().fetch(realmConfiguration: config)
+                XCTFail("Expected missing mirror Realm to fail first refresh")
+            } catch {}
+
+            // Simulate process restart wiping all in-memory pending baselines.
+            ReaderContentLoader.bookmarkRealmConfiguration = config
+            await ReaderContentLoader.resetTransientCachesForTesting()
+
+            await realm.asyncRefresh()
+            XCTAssertNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(cached.title, "Title B")
+
+            try await feed.freeze().fetch(realmConfiguration: config)
+            await realm.asyncRefresh()
+
+            XCTAssertNotNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(unmodifiedBookmark.title, "Title B")
+            XCTAssertEqual(unmodifiedBookmark.author, "Author B")
+            XCTAssertEqual(unmodifiedBookmark.imageUrl, imageB)
+            XCTAssertEqual(unmodifiedBookmark.html, "Body B")
+            XCTAssertEqual(editedHistory.title, "User Edited Title")
+            XCTAssertEqual(editedHistory.author, "User Edited Author")
+            XCTAssertEqual(editedHistory.imageUrl, customImage)
+            XCTAssertEqual(editedHistory.html, "Body B")
+        }
+    }
+
+    @MainActor
     private func withFeed(
         _ run: @MainActor (Realm.Configuration, Realm, Feed, FeedEntry) async throws -> Void
     ) async throws {

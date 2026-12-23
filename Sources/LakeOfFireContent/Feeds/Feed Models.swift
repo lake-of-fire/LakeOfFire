@@ -1737,6 +1737,102 @@ final class FeedRefreshRegistry: @unchecked Sendable {
     }
 }
 
+/// Preserves pre-commit `FeedEntry` metadata baselines across failed mirror sync
+/// attempts so replaying an unchanged feed entry still refreshes stale
+/// `Bookmark`/`HistoryRecord` mirrors without overwriting user edits.
+final class FeedPendingMirrorBaselineStore: @unchecked Sendable {
+    static let shared = FeedPendingMirrorBaselineStore()
+
+    private struct Key: Hashable {
+        let storageIdentity: String
+        let feedID: UUID
+        let compoundKey: String
+    }
+
+    private struct PendingEntry {
+        let baseline: FeedMirrorMetadata
+        let allowsUnmodifiedMirrorRecovery: Bool
+        var latestLeaseGeneration: UUID
+    }
+
+    private let lock = NSLock()
+    private var entries = [Key: PendingEntry]()
+
+    func resolveAndTrack(
+        payloads: [FeedEntryPayload],
+        storageIdentity: String,
+        feedID: UUID,
+        hadUnsettledRefresh: Bool,
+        lease: FeedRefreshLease
+    ) -> [FeedEntryPayload] {
+        lock.lock()
+        defer { lock.unlock() }
+        return payloads.map { payload in
+            var tracked = payload
+            let key = Key(
+                storageIdentity: storageIdentity,
+                feedID: feedID,
+                compoundKey: payload.sourceKey
+            )
+            if var existing = entries[key] {
+                existing.latestLeaseGeneration = lease.generation
+                entries[key] = existing
+                tracked.previous = existing.baseline
+                tracked.allowsUnmodifiedMirrorRecovery = existing.allowsUnmodifiedMirrorRecovery
+            } else {
+                let allowsRecovery = hadUnsettledRefresh && payload.hadExistingEntry
+                entries[key] = PendingEntry(
+                    baseline: payload.previous,
+                    allowsUnmodifiedMirrorRecovery: allowsRecovery,
+                    latestLeaseGeneration: lease.generation
+                )
+                tracked.allowsUnmodifiedMirrorRecovery = allowsRecovery
+            }
+            return tracked
+        }
+    }
+
+    func clear(
+        storageIdentity: String,
+        feedID: UUID,
+        compoundKey: String,
+        lease: FeedRefreshLease
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = Key(
+            storageIdentity: storageIdentity,
+            feedID: feedID,
+            compoundKey: compoundKey
+        )
+        guard entries[key]?.latestLeaseGeneration == lease.generation,
+              FeedRefreshRegistry.shared.isCurrent(lease) else {
+            return
+        }
+        entries.removeValue(forKey: key)
+    }
+
+    func clearAll(
+        storageIdentity: String,
+        feedID: UUID,
+        lease: FeedRefreshLease
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FeedRefreshRegistry.shared.isCurrent(lease) else { return }
+        entries = entries.filter { key, _ in
+            !(key.storageIdentity == storageIdentity
+                && key.feedID == feedID)
+        }
+    }
+
+    func reset() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
 /// Realm-free value snapshot of one parsed RSS item. FeedKit models stay on
 /// the parser callback executor; these immutable values cross into Realm.
 private struct RSSFeedEntrySnapshot: Sendable {
@@ -1884,7 +1980,9 @@ public extension Feed {
             )
             let batchSize = 128
             var didCommitAnyBatch = false
+            var hadUnsettledRefresh = false
             var mirroredEntries = [FeedEntryPayload]()
+            let storageIdentity = storage.feedAdmission.scopeIdentity
             await realm.asyncRefresh()
             try requireOwnedFeed(
                 in: realm, feedID: feedID, storage: storage,
@@ -1918,15 +2016,27 @@ public extension Feed {
                     $0.makeEntry(feedID: feedID, iconURL: iconUrl, contentKind: entryContentKind)
                 }
                 let batch = FeedEntryRefreshBatch(entries: entries, feedID: feedID, deleteOrphans: false, in: initial)
-                let payloads = try await realm.asyncWritePreservingOwnership {
+                let (payloads, batchHadUnsettledRefresh) = try await realm.asyncWritePreservingOwnership {
                     let feed = try requireOwnedFeed(
                         in: realm, feedID: feedID, storage: storage,
                         expectedRSSURL: expectedRSSURL, refreshLease: refreshLease
                     )
+                    let batchHadUnsettledRefresh = !didCommitAnyBatch ? (feed.lastRefreshedEntriesAt == nil) : hadUnsettledRefresh
                     if !didCommitAnyBatch { feed.retireFetchMetadata() }
-                    return try batch.persist(in: realm, containsFullContent: containsFullContent)
+                    let payloads = try batch.persist(in: realm, containsFullContent: containsFullContent)
+                    return (payloads, batchHadUnsettledRefresh)
                 }
-                mirroredEntries.append(contentsOf: payloads)
+                if !didCommitAnyBatch {
+                    hadUnsettledRefresh = batchHadUnsettledRefresh
+                }
+                let trackedPayloads = FeedPendingMirrorBaselineStore.shared.resolveAndTrack(
+                    payloads: payloads,
+                    storageIdentity: storageIdentity,
+                    feedID: feedID,
+                    hadUnsettledRefresh: hadUnsettledRefresh,
+                    lease: refreshLease
+                )
+                mirroredEntries.append(contentsOf: trackedPayloads)
                 if deleteOrphans {
                     batch.removeRetainedKeys(from: &orphanCandidates)
                 }
@@ -1976,7 +2086,18 @@ public extension Feed {
                     expectedRSSURL: expectedRSSURL,
                     refreshLease: refreshLease
                 )
+                FeedPendingMirrorBaselineStore.shared.clear(
+                    storageIdentity: storageIdentity,
+                    feedID: feedID,
+                    compoundKey: payload.sourceKey,
+                    lease: refreshLease
+                )
             }
+            FeedPendingMirrorBaselineStore.shared.clearAll(
+                storageIdentity: storageIdentity,
+                feedID: feedID,
+                lease: refreshLease
+            )
         }()
     }
     
@@ -2160,18 +2281,28 @@ public extension Feed {
                 expectedRSSURL: expectedRSSURL,
                 refreshLease: refreshLease
             )
-            let payloads = try await realm.asyncWritePreservingOwnership {
+            let storageIdentity = storage.feedAdmission.scopeIdentity
+            let (payloads, hadUnsettledRefresh) = try await realm.asyncWritePreservingOwnership {
                 let feed = try requireOwnedFeed(
                     in: realm, feedID: feedID, storage: storage,
                     expectedRSSURL: expectedRSSURL, refreshLease: refreshLease
                 )
+                let hadUnsettledRefresh = feed.lastRefreshedEntriesAt == nil
                 feed.retireFetchMetadata()
                 try collectionBatch.persist(collectionObjects, deleteOrphans: canPrune && feed.deleteOrphans, in: realm)
-                return try batch.persist(
+                let payloads = try batch.persist(
                     in: realm, containsFullContent: containsFullContent, allowsPruning: feed.deleteOrphans
                 )
+                return (payloads, hadUnsettledRefresh)
             }
-            for payload in payloads {
+            let trackedPayloads = FeedPendingMirrorBaselineStore.shared.resolveAndTrack(
+                payloads: payloads,
+                storageIdentity: storageIdentity,
+                feedID: feedID,
+                hadUnsettledRefresh: hadUnsettledRefresh,
+                lease: refreshLease
+            )
+            for payload in trackedPayloads {
                 try await syncRelatedReaderContent(
                     with: payload,
                     sourceRealm: realm,
@@ -2179,7 +2310,18 @@ public extension Feed {
                     expectedRSSURL: expectedRSSURL,
                     refreshLease: refreshLease
                 )
+                FeedPendingMirrorBaselineStore.shared.clear(
+                    storageIdentity: storageIdentity,
+                    feedID: feedID,
+                    compoundKey: payload.sourceKey,
+                    lease: refreshLease
+                )
             }
+            FeedPendingMirrorBaselineStore.shared.clearAll(
+                storageIdentity: storageIdentity,
+                feedID: feedID,
+                lease: refreshLease
+            )
             return feedEntries.count == atomItems.count
         }()
     }
@@ -2606,8 +2748,10 @@ struct FeedEntryRefreshBatch {
                 throw CancellationError()
             }
             return FeedEntryPayload(
-                entry: stored, containsFullContent: containsFullContent,
-                previous: mirrorMetadata[entry.compoundKey] ?? FeedMirrorMetadata(entry: nil)
+                entry: stored,
+                containsFullContent: containsFullContent,
+                previous: mirrorMetadata[entry.compoundKey] ?? FeedMirrorMetadata(entry: nil),
+                hadExistingEntry: mirrorMetadata[entry.compoundKey] != nil
             )
         }
     }
@@ -2702,6 +2846,8 @@ struct FeedMirrorMetadata: Sendable {
 struct FeedEntryPayload: Sendable {
     let sourceKey: String
     var previous: FeedMirrorMetadata
+    let hadExistingEntry: Bool
+    var allowsUnmodifiedMirrorRecovery: Bool
     private let sourceRow: UInt64?
     private let sourceModifiedAt: Date
     let url: URL
@@ -2734,8 +2880,16 @@ struct FeedEntryPayload: Sendable {
             && entry.url.absoluteString.utf8.elementsEqual(url.absoluteString.utf8)
     }
 
-    init(entry: FeedEntry, containsFullContent: Bool, previous: FeedMirrorMetadata = FeedMirrorMetadata(entry: nil)) {
+    init(
+        entry: FeedEntry,
+        containsFullContent: Bool,
+        previous: FeedMirrorMetadata = FeedMirrorMetadata(entry: nil),
+        hadExistingEntry: Bool = false,
+        allowsUnmodifiedMirrorRecovery: Bool = false
+    ) {
         self.previous = previous
+        self.hadExistingEntry = hadExistingEntry
+        self.allowsUnmodifiedMirrorRecovery = allowsUnmodifiedMirrorRecovery
         sourceKey = entry.compoundKey
         sourceRow = entry.realm == nil ? nil : feedRefreshRowKey(entry)
         sourceModifiedAt = entry.modifiedAt
@@ -2958,7 +3112,11 @@ fileprivate func syncRelatedReaderContent(
                   HistoryRecord.canonicalHistoryURL(for: object.url) == HistoryRecord.canonicalHistoryURL(for: payload.url),
                   !payload.url.canUseHTMLForReaderContentKey || object.content == payload.content
             else { return }
-            if applyPayload(payload, to: object, previous: payload.previous) {
+            let previous: FeedMirrorMetadata? =
+                payload.allowsUnmodifiedMirrorRecovery && object.explicitlyModifiedAt == nil
+                ? nil
+                : payload.previous
+            if applyPayload(payload, to: object, previous: previous) {
                 try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
             }
         }
