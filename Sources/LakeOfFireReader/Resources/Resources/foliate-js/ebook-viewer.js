@@ -3753,7 +3753,6 @@ const shouldInvalidateVisibleSegmentGeometryForReason = (sourceReason = 'unspeci
     return reason === 'page-turn-start'
         || reason === 'page-turn-swipe-intent'
         || reason === 'document-load'
-        || reason === 'external-sidecar-ready'
         || reason === 'font-family-change'
         || reason === 'font-family-change-child'
         || reason === 'font-size-change'
@@ -7703,6 +7702,11 @@ class Reader {
             this.#invalidateVisiblePageSegmentSnapshot();
         });
     }
+    #clearDocumentSegmentCache(doc) {
+        doc.__manabiVisibleSegmentCollectionCache = null;
+        doc.manabiVisiblePageLookupIndex = null;
+        if (doc.defaultView) doc.defaultView.__manabiVisiblePageLookupIndex = null;
+    }
     #invalidateVisiblePageSegmentSnapshot(sourceReason = 'unspecified') {
         const shouldResetVisibleGeometry = shouldInvalidateVisibleSegmentGeometryForReason(sourceReason);
         if (shouldResetVisibleGeometry) {
@@ -7738,13 +7742,7 @@ class Reader {
         for (const content of contents) {
             const doc = content?.doc ?? content?.document ?? null;
             if (!isDocumentLike(doc)) { continue; }
-            if (shouldResetVisibleGeometry) {
-                doc.__manabiVisibleSegmentCollectionCache = null;
-                doc.manabiVisiblePageLookupIndex = null;
-                if (doc.defaultView) {
-                    doc.defaultView.__manabiVisiblePageLookupIndex = null;
-                }
-            }
+            if (shouldResetVisibleGeometry) this.#clearDocumentSegmentCache(doc);
             if (shouldResetNativeLookupTargets) {
                 doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
@@ -13522,7 +13520,7 @@ class Reader {
             // makes the position authoritative immediately. Keeping the restore gate closed
             // here permanently defers initial lookup targets and tracking highlights because
             // there is no later native loadLastPosition call required to release it.
-            if (!hasInitialRestoreTarget && navigationResult?.ok === true) {
+            if (!hasInitialRestoreTarget && !initialLocator.invalid && navigationResult?.ok === true) {
                 this.completeLastPositionLoad('initial-display-no-restore-target');
                 if (!isCurrentInitialDisplay()) return false;
             }
@@ -13604,7 +13602,7 @@ class Reader {
             const terminalRestoreResult = publishInitialRestoreResult(
                 initialRestoreWillBeMarkedHandled
                     ? 'satisfied'
-                    : (initialRestoreRequested ? 'failed' : 'noTarget'),
+                    : (initialRestoreRequested || initialLocator.invalid ? 'failed' : 'noTarget'),
                 {
                     location,
                     navigationOk: navigationResult?.ok === true,
@@ -13646,7 +13644,7 @@ class Reader {
             return true;
         } catch (error) {
             if (!isCurrentInitialDisplay()) return false;
-            publishInitialRestoreResult(hasInitialRestoreTarget ? 'failed' : 'noTarget', {
+            publishInitialRestoreResult(hasInitialRestoreTarget || initialLocator.invalid ? 'failed' : 'noTarget', {
                 error: error?.message || String(error),
                 navigationOk: false,
                 startedAt,
@@ -15022,8 +15020,17 @@ class Reader {
         }
         this.#listenInDocumentScope(scope, doc, 'manabi-external-segment-sidecar-ready', () => {
             if (!this.#isDocumentScopeCurrent(scope, { requireCommitted: true, requirePrimary: true })) return;
-            this.#invalidateVisiblePageSegmentSnapshot('external-sidecar-ready');
+            // Metadata enriched this page. Preserve the generation held by
+            // Read Aloud and pending Mark Read commands waiting on the same data.
+            this.#clearDocumentSegmentCache(doc);
+            this.visiblePageSegmentSnapshot = null;
+            this.lastPageTrackingStateSignature = null;
+            this.lastPageTrackingStateSnapshot = null;
+            this.pageTrackingStatesGeneration = -1;
             this.#scheduleNativeLookupHitTargetRefreshSettle('external-sidecar-ready', doc);
+            if (this.hasCompletedLastPositionLoadAttempt) {
+                this.#schedulePageTrackingSync('external-sidecar-ready', doc, 2);
+            }
         });
         this.#listenInDocumentScope(scope, doc, 'keydown', this.#handleKeydown.bind(this))
         if (
@@ -17070,7 +17077,8 @@ window.loadLastPosition = async ({
             incomingFractionValue: fractionalCompletion ?? null,
             incomingCFILength: typeof cfi === 'string' ? cfi.length : 0,
         });
-        fractionalCompletion = coerceRestoreFraction(fractionalCompletion);
+        const locator = resolveBookRestoreLocator(restoreReader.view, { cfi, fractionalCompletion });
+        fractionalCompletion = locator.fraction;
         globalThis.__manabiRequestedRestoreFraction = Number.isFinite(fractionalCompletion)
             ? Math.max(0, Math.min(1, fractionalCompletion))
             : null;
@@ -17119,7 +17127,7 @@ window.loadLastPosition = async ({
             await waitForFrames(2);
         };
         const hasFractionalCompletion = Number.isFinite(fractionalCompletion) && fractionalCompletion >= 0;
-        const locator = resolveBookRestoreLocator(restoreReader.view, { cfi, fractionalCompletion });
+        if (locator.invalid) throw new Error('Invalid saved EPUB position');
         let restoreUsesFraction = locator.usesFraction;
         const restoreStateHasUsableLocation = (state) => {
             if (!state) return false;
@@ -17362,6 +17370,7 @@ window.loadLastPosition = async ({
         });
         if (
             initialRestoreHandled
+            && restoreReader.hasLoadedLastPosition
             && !restoreReader.bookEndcap?.visible
             && initialRestoreHandled.usedFraction === restoreUsesFraction
             && handledRestoreByLocation.get(initialState?.detail) === initialRestoreHandled
@@ -17589,7 +17598,12 @@ window.loadLastPosition = async ({
         const doneHasUsableLocation = restoreStateHasUsableLocation(doneState);
         const doneFractionSatisfied = restoreStateFractionSatisfied(doneState);
         assertCurrentRestore('publish-done-state');
-        restoreReader.hasLoadedLastPosition = !hasExplicitRestoreTarget || doneHasUsableLocation;
+        // A renderer can accept navigation yet settle on an unrelated page.
+        // Keep that fallback readable without allowing it to replace the bookmark.
+        if (hasExplicitRestoreTarget && (!doneHasUsableLocation || !doneFractionSatisfied)) {
+            throw new Error('Restore did not reach the requested position');
+        }
+        restoreReader.hasLoadedLastPosition = true;
         const doneVisibleSettleResult = restoreReader.settleInitialDisplayFromVisibleContent?.('loadLastPosition.done.visibleContent');
         assertCurrentRestore('publish-done-visible-settle');
         if (
@@ -17603,13 +17617,7 @@ window.loadLastPosition = async ({
         if (restoreReader.hasLoadedLastPosition) {
             restoreReader.refreshNativeMarkReadState?.('load-last-position-done');
         }
-        const restoredExplicitPosition = doneHasUsableLocation && doneFractionSatisfied && (
-            !!syntheticRestoreLocator
-            || Number.isInteger(spineOnlyRestoreSectionIndex)
-            || hasPreciseCFI
-            || hasFractionalCompletion
-        );
-        if (restoredExplicitPosition) {
+        if (hasExplicitRestoreTarget) {
             recordHandledRestore(doneState.detail, {
                 usedFraction: restoreUsesFraction,
                 requestedFraction: fractionalCompletion,
@@ -17624,11 +17632,9 @@ window.loadLastPosition = async ({
                 handledAtMs: Date.now(),
                 source: 'loadLastPosition',
             });
-        }
-        if (hasExplicitRestoreTarget) {
             manabiPublishInitialRestoreResult(manabiCreateInitialRestoreResult({
                 requestID: null,
-                terminalState: restoredExplicitPosition ? 'satisfied' : 'failed',
+                terminalState: 'satisfied',
                 requestedLocator: locator.kind,
                 resolvedLocator: restoreLocatorKind,
                 requestedFraction: Number.isFinite(fractionalCompletion) ? fractionalCompletion : null,
@@ -17637,12 +17643,8 @@ window.loadLastPosition = async ({
                     fraction: typeof doneState.currentFraction === 'number' ? doneState.currentFraction : null,
                     sectionIndex: doneState.sectionIndex ?? null,
                 },
-                handledFractionalCompletion: restoredExplicitPosition
-                    ? (typeof doneState.currentFraction === 'number'
-                        ? doneState.currentFraction
-                        : (Number.isFinite(fractionalCompletion) ? fractionalCompletion : null))
-                    : null,
-                navigationOk: restoredExplicitPosition,
+                handledFractionalCompletion: doneState.currentFraction ?? fractionalCompletion,
+                navigationOk: true,
                 error: null,
                 reason: 'loadLastPosition',
             }));
@@ -17658,7 +17660,7 @@ window.loadLastPosition = async ({
             hasLoadedLastPosition: restoreReader?.hasLoadedLastPosition === true,
             locationUsable: doneHasUsableLocation,
             fractionSatisfied: doneFractionSatisfied,
-            updatedInitialRestoreHandled: restoredExplicitPosition,
+            updatedInitialRestoreHandled: hasExplicitRestoreTarget,
             suppressNextSave: globalThis.__manabiSuppressNextRestoreRelocateSave === true,
             requireUserInputBeforeSave: globalThis.__manabiRequireUserInputBeforePositionSave === true,
         });

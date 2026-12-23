@@ -56,6 +56,11 @@ test('synthetic restore locators reject malformed values and clamp coordinates',
     assert.equal(makeSyntheticRestoreLocator({ sectionIndex: -2, localSectionIndex: 99, rendererTotal: 4 }), 'mnb-loc-v1:0:3:4')
     assert.equal(makeSyntheticRestoreLocator({ sectionIndex: 1, localSectionIndex: 0 }), null)
     assert.equal(parseSyntheticRestoreLocator('epubcfi(/6/14!)'), null)
+    assert.equal(makeSyntheticRestoreLocator({ sectionIndex: 2 ** 53, localSectionIndex: 0, rendererTotal: 1 }), null)
+    assert.equal(resolveRestoreLocator({}).invalid, false)
+    for (const fractionalCompletion of [-1, 2, NaN, 'broken']) {
+        assert.equal(resolveRestoreLocator({ fractionalCompletion }).invalid, true)
+    }
 })
 
 test('corrupt synthetic locators cannot override a usable saved fraction', () => {
@@ -63,6 +68,7 @@ test('corrupt synthetic locators cannot override a usable saved fraction', () =>
         '0:0:1e3', '9007199254740992:0:1']) {
         const cfi = 'mnb-loc-v1:' + fields
         assert.equal(parseSyntheticRestoreLocator(cfi), null, fields)
+        assert.equal(resolveRestoreLocator({ cfi }).invalid, true)
         const saved = { cfi, fractionalCompletion: 0.6 }
         assert.equal(resolveRestoreLocator(saved).kind, 'fraction')
         assert.equal(restoreLocatorKind(saved), 'fraction')

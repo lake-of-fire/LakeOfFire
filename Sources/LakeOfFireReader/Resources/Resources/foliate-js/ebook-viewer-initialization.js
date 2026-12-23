@@ -3,6 +3,7 @@
 export function installEbookViewerInitialization(window) {
     let postedID = null
     let retired = false
+    let retryHostID = null
     window.addEventListener('pagehide', () => { retired = true }, { once: true })
 
     window.manabiMarkEbookViewerInitializedAck = (hostID = postedID) => {
@@ -22,7 +23,15 @@ export function installEbookViewerInitialization(window) {
         } catch {
             // A disconnected WebKit handler can still be present. Keep
             // the invitation retryable without retiring a replacement host.
-            if (postedID === hostID) postedID = null
+            if (postedID !== hostID) return
+            postedID = null
+            // Ordinary startup may send only one invitation. Give the bridge
+            // one more event-loop turn, scoped to this host and document.
+            if (retryHostID === hostID) return
+            retryHostID = hostID
+            window.setTimeout?.(() => {
+                if (window.manabiEbookHostID === hostID) window.manabiEbookViewerHostReady()
+            }, 0)
         }
     }
     window.manabiRetryEbookViewerInitializedIfNeeded = () => {

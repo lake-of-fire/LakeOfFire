@@ -1041,6 +1041,35 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
         self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
 
+    def test_malformed_page_without_fallback_cannot_confirm_a_saved_position(self):
+        page = self.open_spine_fixture('mnb-loc-v1:0:3:3')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
+        page.evaluate('loadLastPosition({cfi:"mnb-loc-v1:0:3:3",fractionalCompletion:0.8})')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.resolvedLocator'), 'fraction')
+        self.assertTrue(page.evaluate("""async () => {
+            try { await loadLastPosition({cfi:"mnb-loc-v1:0:3:3", fractionalCompletion:-1}) }
+            catch { return true }
+            return false
+        }"""))
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+
+    def test_retry_after_failed_bookmark_reports_the_recovered_position(self):
+        page = self.open_spine_fixture(fraction=0)
+        page.evaluate("""async () => {
+            try { await loadLastPosition({cfi:"epubcfi(/6/2)", stateSettleTimeoutMs:500}) }
+            catch { return }
+            throw Error("missing bookmark unexpectedly accepted")
+        }""")
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        page.evaluate('loadLastPosition({cfi:"",fractionalCompletion:0,stateSettleTimeoutMs:500})')
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
+
     def test_percentage_restore_does_not_mask_a_chapter_only_request(self):
         page = self.open_toc_fixture(long_chapters=True)
         page.evaluate('reader.closeSideBar()')

@@ -3221,6 +3221,11 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:0:0:1"), 0)
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:1:9:0"))
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:-1:0:5"))
+        for fields in [":1:2", "0::2", "0:0:", "1:2:2", "1:9:3", "+1:0:2", "0:-0:2",
+                       "0:0:+2", "1.5:0:2", "0:0:1e3", "9007199254740992:0:1", "0:0:9007199254740992"] {
+            XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:\(fields)"), fields)
+        }
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:2:2:3"), 2)
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/4/6/2)"))
         XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/3!/4/2)"))
     }

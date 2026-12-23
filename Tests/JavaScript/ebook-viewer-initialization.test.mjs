@@ -103,3 +103,28 @@ test('a failed bridge post leaves the current host eligible for retry', () => {
     assert.deepEqual(messages, [{ hostID: 'A' }])
     assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
 })
+
+
+test('a disconnected bridge retries once and only for its active host', () => {
+    for (const outcome of ['recovered', 'replaced', 'hidden', 'started', 'disconnected']) {
+        const { window, messages, installHandler, signal } = fixture()
+        const callbacks = []
+        window.setTimeout = callback => callbacks.push(callback)
+        let attempts = 0
+        window.webkit = { messageHandlers: {
+            ebookViewerInitialized: { postMessage() { attempts++; throw new Error('disconnected') } },
+        } }
+        signal('A')
+        installEbookViewerInitialization(window)
+        assert.equal(callbacks.length, 1)
+        if (outcome !== 'disconnected') installHandler()
+        if (outcome === 'replaced') signal('B')
+        if (outcome === 'hidden') window.dispatchEvent(new Event('pagehide'))
+        if (outcome === 'started') window.manabiLoadEBookStarted = true
+        callbacks.shift()()
+        assert.deepEqual(messages, outcome === 'recovered' ? [{ hostID: 'A' }]
+            : outcome === 'replaced' ? [{ hostID: 'B' }] : [], outcome)
+        assert.equal(attempts, outcome === 'disconnected' ? 2 : 1)
+        assert.equal(callbacks.length, 0)
+    }
+})

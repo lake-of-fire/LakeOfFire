@@ -335,6 +335,32 @@ test('late sidecar refresh discards geometry only for the displayed, committed c
     assert.equal(doc.__manabiVisibleSegmentCollectionCache, null)
 })
 
+test('Read Aloud waiting for chapter metadata survives its delivery but not a real page change', async () => {
+    for (const turn of [false, true]) {
+        const { reader, context, doc, installPage, ready } = sidecarFixture()
+        reader.testLoadDocument(doc)
+        reader.testCommitLoadedDocument(doc)
+        installPage('provisional')
+        context.viewportBoundsForReaderDocument = () => ({ visibleBounds: {} })
+        context.positiveClientRectsForNode = () => [{}]
+        context.rectIntersectsBounds = () => true
+        context.collectVisibleSegmentNodesFromRange = () => ({
+            visibleSegments: [{ segmentMetadata: { sentenceID: 'first' }, node: {} }],
+        })
+        let deliver
+        const pending = new Promise(resolve => { deliver = resolve })
+        doc.defaultView.manabi_waitForExternalSegmentSidecar = () => pending
+        // Paginator starts waiting before the user taps Play.
+        pending.then(ready)
+        const request = reader.readAloudPage(doc)
+        if (turn) reader.testInvalidate('renderer.relocate')
+        deliver()
+        const page = await request
+        if (turn) assert.equal(page, null)
+        else assert.deepEqual([...page.sentenceIdentifiers], ['first'])
+    }
+})
+
 test('a lookup waiting on a sidecar rechecks the visible chapter and preview state', async () => {
     for (const outcome of ['detached', 'preview', 'current']) {
         const { reader, Reader, doc, timers } = sidecarFixture()
@@ -352,7 +378,7 @@ test('a lookup waiting on a sidecar rechecks the visible chapter and preview sta
     }
 })
 
-test('fraction-only restore skips an identical request only while its page is still current', async () => {
+function restoreFixture() {
     const moves = []
     const view = {
         renderer: { localName: 'foliate-paginator' },
@@ -366,13 +392,15 @@ test('fraction-only restore skips an identical request only while its page is st
         },
     }
     const context = vm.createContext({
-        ...restoreCoordination, console, manabiLoadEBookToken: 1,
-        reader: { view, completeLastPositionLoad() {}, completeLastPositionLoadAttempt() {} },
+        ...restoreCoordination, console: { error() {} }, manabiLoadEBookToken: 1,
+        reader: { view, completeLastPositionLoad() { this.hasLoadedLastPosition = true },
+            completeLastPositionLoadAttempt() { this.hasCompletedLastPositionLoadAttempt = true } },
         lastPositionRestoreCoordinator: new restoreCoordination.LatestRestoreTransactionCoordinator(),
         requestAnimationFrame: callback => callback(),
         ensureRestorePositionSaveUserInputTracking() {},
         runWithNavigationIntent: (_intent, operation) => operation(),
-        manabiPublishInitialRestoreResult() {}, manabiCreateInitialRestoreResult: value => value,
+        manabiPublishInitialRestoreResult(result) { context.__manabiInitialRestoreResult = result },
+        manabiCreateInitialRestoreResult: value => value,
         finishInitialRestoreRenderReadyGateWithTerminalResult() {},
     })
     context.window = context
@@ -381,6 +409,11 @@ test('fraction-only restore skips an identical request only while its page is st
     vm.runInContext(source.slice(source.indexOf('window.loadLastPosition = async'),
         source.indexOf('window.refreshBookReadingProgress = async')), context)
     const restore = fractionalCompletion => context.loadLastPosition({ cfi: '', fractionalCompletion })
+    return { restore, view, moves, context }
+}
+
+test('fraction-only restore skips an identical request only while its page is still current', async () => {
+    const { restore, view, moves } = restoreFixture()
     await restore(0)
     assert.equal(view.lastLocation.fraction, 0.25)
     await restore(0)
@@ -393,6 +426,32 @@ test('fraction-only restore skips an identical request only while its page is st
     view.lastLocation.fractionInSection = 0
     await restore(0.5)
     assert.deepEqual(moves, [0, 0, 0.5, 0.5])
+})
+
+test('retrying the current position after a refused restore clears the failure', async () => {
+    const { restore, view, context } = restoreFixture()
+    await restore(0)
+    const navigate = view.goToFraction
+    view.goToFraction = async () => false
+    await assert.rejects(restore(1), /not accepted/)
+    assert.equal(context.__manabiInitialRestoreResult.terminalState, 'failed')
+    view.goToFraction = navigate
+    await restore(0)
+    assert.equal(context.__manabiInitialRestoreResult.terminalState, 'satisfied')
+    assert.equal(context.reader.hasLoadedLastPosition, true)
+})
+
+test('a navigation receipt for the wrong page cannot authorize position saving', async () => {
+    const { restore, view, context } = restoreFixture()
+    await restore(0)
+    const original = context.__manabiInitialRestoreHandled
+    view.goToFraction = async () => true
+    context.reader.waitForNextDisplaySettled = async () => ({ reason: 'wrong-page' })
+    await assert.rejects(restore(1), /requested position/)
+    assert.equal(context.reader.hasLoadedLastPosition, false)
+    assert.equal(context.reader.hasCompletedLastPositionLoadAttempt, true)
+    assert.equal(context.__manabiInitialRestoreHandled, original)
+    assert.equal(context.__manabiInitialRestoreResult.terminalState, 'failed')
 })
 
 function readAloudFixture() {

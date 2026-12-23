@@ -59,12 +59,18 @@ enum EbookOPFSpineResolver {
         if trimmed.hasPrefix("mnb-loc-v1:") {
             let payload = trimmed.dropFirst("mnb-loc-v1:".count)
             let parts = payload.split(separator: ":", omittingEmptySubsequences: false)
-            guard parts.count == 3,
-                  let sectionIndex = Int(parts[0]), sectionIndex >= 0,
-                  let localIndex = Int(parts[1]), localIndex >= 0,
-                  let rendererTotal = Int(parts[2]), rendererTotal >= 1 else {
-                return nil
+            // Match parseSyntheticRestoreLocator in the viewer. An invalid hint
+            // must not start processing a different chapter before restoration.
+            func coordinate(_ part: Substring) -> Int? {
+                guard part.utf8.allSatisfy({ (48...57).contains($0) }),
+                      let value = Int(part), value <= 9_007_199_254_740_991 else { return nil }
+                return value
             }
+            guard parts.count == 3,
+                  let sectionIndex = coordinate(parts[0]),
+                  let localIndex = coordinate(parts[1]),
+                  let rendererTotal = coordinate(parts[2]),
+                  localIndex < rendererTotal else { return nil }
             return sectionIndex
         }
         // Standard EPUB CFI spine step: `epubcfi(/6/<2*(index+1)>...)`

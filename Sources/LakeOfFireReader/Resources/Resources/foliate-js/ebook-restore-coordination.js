@@ -8,6 +8,7 @@ export const makeSyntheticRestoreLocator = ({ sectionIndex, localSectionIndex, r
         0,
         Math.min(normalizedRendererTotal - 1, Math.round(localSectionIndex))
     )
+    if (![normalizedSectionIndex, normalizedLocalSectionIndex, normalizedRendererTotal].every(Number.isSafeInteger)) return null
     return `${RESTORE_LOCATOR_PREFIX}${normalizedSectionIndex}:${normalizedLocalSectionIndex}:${normalizedRendererTotal}`
 }
 
@@ -49,8 +50,7 @@ export const coerceRestoreFraction = (...values) => {
             if (typeof value === 'string' && value.trim().length > 0) return Number(value);
             return NaN;
         })
-        .filter((value) => Number.isFinite(value))
-        .map((value) => Math.max(0, Math.min(1, value)));
+        .filter((value) => Number.isFinite(value) && value >= 0 && value <= 1);
     return numbers.find((value) => value > 0) ?? numbers[0] ?? null;
 };
 
@@ -65,7 +65,9 @@ export const resolveRestoreLocator = (saved = {}) => {
     const cfi = !synthetic && !Number.isInteger(spineSectionIndex) ? savedCFI : ''
     const kind = synthetic ? 'synthetic' : (Number.isInteger(spineSectionIndex) ? 'spine-cfi'
         : (cfi ? 'cfi' : (hasFraction ? 'fraction' : 'none')))
-    return { synthetic, spineSectionIndex, cfi, fraction, kind,
+    const invalid = kind === 'none' && (saved?.fractionalCompletion != null
+        || (typeof saved?.cfi === 'string' && saved.cfi.trim().length > 0))
+    return { synthetic, spineSectionIndex, cfi, fraction, kind, invalid,
         usesFraction: hasFraction && !synthetic && !cfi }
 }
 
