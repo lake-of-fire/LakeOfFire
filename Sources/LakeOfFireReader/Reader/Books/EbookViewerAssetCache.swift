@@ -20,24 +20,43 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         "foliate-js/ebook-viewer.bundle.js",
     ]
 
+    private static let viewerAssetsPrefix = "/load/viewer-assets/"
+
     private let lock = NSLock()
     private var dataByURL = [URL: Data]()
-    private var assetByWebPath = [String: CachedAsset]()
+    private var assetByRelativePath = [String: CachedAsset]()
     private var cachedViewerHTML: CachedAsset?
     private var didStartPrewarm = false
 
     func cachedAsset(forWebPath webPath: String) -> CachedAsset? {
+        guard let relativePath = Self.validatedRelativeAssetPath(fromWebPath: webPath) else {
+            return nil
+        }
         lock.lock()
         defer { lock.unlock() }
-        return assetByWebPath[webPath]
+        return assetByRelativePath[relativePath]
+    }
+
+    func cachedAsset(forWebURL url: URL) -> CachedAsset? {
+        guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return assetByRelativePath[relativePath]
     }
 
     func asset(forWebURL url: URL) throws -> CachedAsset? {
-        let webPath = url.path
-        if let hit = cachedAsset(forWebPath: webPath) {
+        guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
+            return nil
+        }
+        lock.lock()
+        if let hit = assetByRelativePath[relativePath] {
+            lock.unlock()
             return hit
         }
-        guard let fileURL = Self.bundleURLFromWebURL(url),
+        lock.unlock()
+        guard let fileURL = Self.bundleURL(forValidatedRelativePath: relativePath),
               let mimeType = Self.mimeType(ofFileAtUrl: fileURL) else {
             return nil
         }
@@ -48,7 +67,7 @@ final class EbookViewerAssetCache: @unchecked Sendable {
             textEncodingName: mimeType.hasPrefix("text/") ? "utf-8" : nil
         )
         lock.lock()
-        assetByWebPath[webPath] = entry
+        assetByRelativePath[relativePath] = entry
         lock.unlock()
         return entry
     }
@@ -112,22 +131,117 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         }
     }
 
-    static func bundleURLFromWebURL(_ url: URL) -> URL? {
-        guard url.path.hasPrefix("/load/viewer-assets/") else { return nil }
-        let assetName = url.deletingPathExtension().lastPathComponent
-        let assetExtension = url.lakePathExtension
-        let assetDirectory = url.deletingLastPathComponent().path.deletingPrefix("/load/viewer-assets/")
+    static func validatedRelativeAssetPath(from url: URL) -> String? {
+        guard url.scheme == "ebook",
+              url.host == "ebook",
+              url.port == nil,
+              url.user == nil,
+              url.password == nil,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        return validatedRelativeAssetPath(fromRawPath: components.percentEncodedPath)
+    }
+
+    static func validatedRelativeAssetPath(fromWebPath webPath: String) -> String? {
+        guard webPath.hasPrefix(viewerAssetsPrefix) else { return nil }
+        let suffix = String(webPath.dropFirst(viewerAssetsPrefix.count))
+        guard !suffix.isEmpty else { return nil }
+        let segments = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        return validateDecodedSegments(segments)
+    }
+
+    private static func validatedRelativeAssetPath(fromRawPath rawPath: String) -> String? {
+        guard rawPath.hasPrefix(viewerAssetsPrefix) else { return nil }
+        let rawSuffix = String(rawPath.dropFirst(viewerAssetsPrefix.count))
+        guard !rawSuffix.isEmpty,
+              ebookURLStringHasValidPercentEncoding(rawSuffix) else {
+            return nil
+        }
+        let rawSegments = rawSuffix.split(separator: "/", omittingEmptySubsequences: false)
+        var decodedSegments = [String]()
+        decodedSegments.reserveCapacity(rawSegments.count)
+        for rawSegment in rawSegments {
+            guard !rawSegment.isEmpty,
+                  !rawSegment.contains("\\"),
+                  let decoded = String(rawSegment).removingPercentEncoding else {
+                return nil
+            }
+            decodedSegments.append(decoded)
+        }
+        return validateDecodedSegments(decodedSegments)
+    }
+
+    private static func validateDecodedSegments(_ segments: [String]) -> String? {
+        guard segments.count >= 2, segments.first == "foliate-js" else {
+            return nil
+        }
+        for segment in segments {
+            guard !segment.isEmpty,
+                  segment != ".",
+                  segment != "..",
+                  !segment.contains("/"),
+                  !segment.contains("\\"),
+                  !segment.contains(".."),
+                  !segment.contains("\0") else {
+                return nil
+            }
+        }
+        return segments.joined(separator: "/")
+    }
+
+    private static func viewerAssetsRootURLs() -> [URL] {
+        guard let resourceURL = Bundle.module.resourceURL else { return [] }
         return [
-            assetDirectory,
-            "Resources/\(assetDirectory)",
-            "Resources/Resources/\(assetDirectory)",
-        ].lazy.compactMap { subdirectory in
-            Bundle.module.url(
-                forResource: assetName,
-                withExtension: assetExtension,
-                subdirectory: subdirectory
-            )
-        }.first
+            "foliate-js",
+            "Resources/foliate-js",
+            "Resources/Resources/foliate-js",
+        ].compactMap { subpath in
+            let rootURL = resourceURL
+                .appendingPathComponent(subpath, isDirectory: true)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                return nil
+            }
+            return rootURL
+        }
+    }
+
+    private static func bundleURL(forValidatedRelativePath relativePath: String) -> URL? {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 2, components.first == "foliate-js" else {
+            return nil
+        }
+        let subSegments = components.dropFirst()
+        for rootURL in viewerAssetsRootURLs() {
+            var candidateURL = rootURL
+            for segment in subSegments {
+                candidateURL.appendPathComponent(String(segment), isDirectory: false)
+            }
+            let resolvedURL = candidateURL.standardizedFileURL.resolvingSymlinksInPath()
+            let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+            guard resolvedURL.path.hasPrefix(rootPrefix),
+                  resolvedURL.path.count > rootPrefix.count else {
+                continue
+            }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else {
+                continue
+            }
+            return resolvedURL
+        }
+        return nil
+    }
+
+    static func bundleURLFromWebURL(_ url: URL) -> URL? {
+        guard let relativePath = validatedRelativeAssetPath(from: url) else {
+            return nil
+        }
+        return bundleURL(forValidatedRelativePath: relativePath)
     }
 
     static func viewerHTMLPath() -> String? {
@@ -142,12 +256,5 @@ final class EbookViewerAssetCache: @unchecked Sendable {
 
     static func mimeType(ofFileAtUrl url: URL) -> String? {
         UTType(filenameExtension: url.lakePathExtension)?.preferredMIMEType ?? "application/octet-stream"
-    }
-}
-
-fileprivate extension String {
-    func deletingPrefix(_ prefix: String) -> String {
-        guard self.hasPrefix(prefix) else { return self }
-        return String(self.dropFirst(prefix.count))
     }
 }

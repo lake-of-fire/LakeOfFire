@@ -945,8 +945,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             )
             return
         }
-        if url.path.hasPrefix("/load/viewer-assets/"),
-           let cachedAsset = EbookViewerAssetCache.shared.cachedAsset(forWebPath: url.path) {
+        if url.scheme == "ebook",
+           url.host == "ebook",
+           let cachedAsset = EbookViewerAssetCache.shared.cachedAsset(forWebURL: url) {
             let response = ebookHTTPResponse(
                 url: url,
                 mimeType: cachedAsset.mimeType,

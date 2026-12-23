@@ -473,10 +473,26 @@ export class View extends HTMLElement {
         }
     }
     async goToTextStart() {
-        return await this.goTo(this.book.landmarks
-                               ?.find(m => (typeof m.type === 'string' || Array.isArray(m.type))
-                                   && (m.type.includes('bodymatter') || m.type.includes('text')))
-                               ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'))
+        const openGeneration = this.#openGeneration
+        const book = this.book
+        if (!book) return null
+        const findTextStartHref = landmarks => landmarks
+            ?.find(m => (typeof m.type === 'string' || Array.isArray(m.type))
+                && (m.type.includes('bodymatter') || m.type.includes('text')))
+            ?.href
+        let href = findTextStartHref(book.landmarks)
+        if (!href && book.ensureNavigationLoaded) {
+            try {
+                await book.ensureNavigationLoaded()
+            } catch (error) {
+                if (openGeneration !== this.#openGeneration || this.book !== book) return null
+                throw error
+            }
+            if (openGeneration !== this.#openGeneration || this.book !== book) return null
+            this.refreshNavigationProgress()
+            href = findTextStartHref(book.landmarks)
+        }
+        return await this.goTo(href ?? book.sections.findIndex(s => s.linear !== 'no'))
     }
     async init({ lastLocation, showTextStart }) {
         const resolved = lastLocation ? this.resolveNavigation(lastLocation) : null

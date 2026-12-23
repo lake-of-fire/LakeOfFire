@@ -290,6 +290,7 @@ public struct ReaderContentLoader {
             loadAllDiscoveryGateForTesting = nil
             contentWriteGateForTesting = nil
         }()
+        FeedPendingMirrorBaselineStore.shared.reset()
     }
 
     @MainActor
