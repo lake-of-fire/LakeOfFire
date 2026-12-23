@@ -31,7 +31,8 @@ export const copyCustomReaderFontStyleToDocument = (
         || doc.body?.dataset?.mnbFoliateWritingDirection
         || null
     const isVerticalDocument = writingDirection === 'vertical'
-        || doc.body?.classList?.contains?.('reader-vertical-writing') === true
+        || (writingDirection !== 'horizontal'
+            && doc.body?.classList?.contains?.('reader-vertical-writing') === true)
     const directionalFamily = isVerticalDocument
         ? (fontFamilies.manabiVerticalFontFamilyName || sourceFontStyle.dataset?.mnbInjectedFontFamily)
         : (fontFamilies.manabiHorizontalFontFamilyName || sourceFontStyle.dataset?.mnbInjectedFontFamily)
