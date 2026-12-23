@@ -2569,4 +2569,26 @@ test('uncollapse clones collapsed text ranges without mutating the caller and ha
     // Empty text node falls back to parentNode
     const empty = makeTextRange('', 0)
     assert.equal(uncollapse(empty.range), empty.parent)
+
+    // Detached empty text node and non-Text nodes do not throw or return null
+    const detachedTextRange = {
+        collapsed: true,
+        endOffset: 0,
+        endContainer: { nodeType: 3, length: 0, parentNode: null },
+    }
+    assert.equal(uncollapse(detachedTextRange), detachedTextRange)
+
+    const commentRange = {
+        collapsed: true,
+        endOffset: 0,
+        endContainer: { nodeType: 8, parentNode: empty.parent },
+    }
+    assert.equal(uncollapse(commentRange), empty.parent)
+
+    const detachedDocumentRange = {
+        collapsed: true,
+        endOffset: 0,
+        endContainer: { nodeType: 9, parentNode: null },
+    }
+    assert.equal(uncollapse(detachedDocumentRange), detachedDocumentRange)
 })

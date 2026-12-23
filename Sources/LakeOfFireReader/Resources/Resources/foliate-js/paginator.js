@@ -363,15 +363,19 @@ export const uncollapse = range => {
         endOffset,
         endContainer
     } = range
+    if (!endContainer) return range
     if (endContainer.nodeType === 1) {
         const node = endContainer.childNodes[endOffset]
         if (node?.nodeType === 1) return node
         return endContainer
     }
+    if (endContainer.nodeType !== 3) {
+        return endContainer.parentNode ?? range
+    }
     const targetRange = typeof range.cloneRange === 'function' ? range.cloneRange() : range
     if (endOffset + 1 <= endContainer.length) targetRange.setEnd(endContainer, endOffset + 1)
     else if (endOffset >= 1) targetRange.setStart(endContainer, endOffset - 1)
-    else return endContainer.parentNode
+    else return endContainer.parentNode ?? range
     return targetRange
 }
 

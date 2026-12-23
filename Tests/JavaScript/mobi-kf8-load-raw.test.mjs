@@ -152,3 +152,30 @@ test('KF8.loadRaw does not skip a record or poison the queue when loadText rejec
     const recovered = await kf8.loadRaw(0, 8)
     assert.equal(new TextDecoder().decode(recovered), '11112222')
 })
+
+test('KF8.loadRaw clamps negative start/end and truncated tail slices instead of wrapping from end', async () => {
+    const chunks = ['AAAA', 'BBBB']
+    const { mobi, kf8 } = await openKF8Fixture(chunks)
+    // Simulate a truncated file whose declared fullRawLength exceeds available text records.
+    mobi.loadText = async index => encoder.encode(chunks[index])
+    const negative = await kf8.loadRaw(-5, 4)
+    assert.equal(new TextDecoder().decode(negative), 'AAAA')
+    const reversed = await kf8.loadRaw(4, 2)
+    assert.equal(reversed.byteLength, 0)
+
+    // Create a second KF8 whose FDST declares length 20 while only 8 bytes of text records exist.
+    const records = [
+        makeRecord0(2),
+        encoder.encode('AAAA'),
+        encoder.encode('BBBB'),
+        makeFDSTRecord(20),
+        makeEmptyINDXRecord(),
+        makeEmptyINDXRecord(),
+    ]
+    const truncatedMobi = new MOBI({ unzlib: async x => x })
+    const truncatedKF8 = await truncatedMobi.open(makePDBFile(records))
+    truncatedMobi.loadText = async index => encoder.encode(chunks[index])
+    // Requests near declared EOF where tail loading stops at index < 0 (rawTailStart = 12 > start = 8).
+    const truncatedTail = await truncatedKF8.loadRaw(8, 12)
+    assert.equal(truncatedTail.byteLength, 0)
+})

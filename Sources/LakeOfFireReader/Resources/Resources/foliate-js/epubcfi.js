@@ -150,7 +150,11 @@ const buildRange = (from, to) => {
             const len = Math.max(localFrom.length, localTo.length)
             for (let i = 0; i < len; i++) {
                 const a = localFrom[i], b = localTo[i]
-                pushToParent &&= a?.index === b?.index && a?.offset == null && b?.offset == null
+                const aHasQualifier = a?.offset != null || a?.temporal != null
+                    || a?.spatial != null || a?.side != null
+                const bHasQualifier = b?.offset != null || b?.temporal != null
+                    || b?.spatial != null || b?.side != null
+                pushToParent &&= a?.index === b?.index && !aHasQualifier && !bHasQualifier
                 if (pushToParent) localParent.push(a)
                     else {
                         if (a) localStart.push(a)
@@ -428,9 +432,13 @@ export const toElement = (doc, parts) => {
 // turn indices into standard CFIs when you don't have an actual package document
 export const fake = {
     fromIndex: index => `/6/${(index + 1) * 2}`,
-    toIndex: parts => parts == null || !parts.length
-        ? undefined
-        : parts[parts.length - 1].index / 2 - 1,
+    toIndex: parts => {
+        if (!Array.isArray(parts) || !parts.length) return undefined
+        const index = parts[parts.length - 1]?.index
+        return typeof index === 'number' && Number.isFinite(index)
+            ? index / 2 - 1
+            : undefined
+    },
 }
 
 // get CFI from Calibre bookmarks
@@ -439,9 +447,8 @@ export const fromCalibrePos = pos => {
     const collapsed = collapse(parse(pos))
     const [parts] = Array.isArray(collapsed) ? collapsed : []
     if (!Array.isArray(parts) || parts.length < 2) return null
-    const item = parts.shift()
-    parts.shift()
-    return toString([[{ index: 6 }, item], parts])
+    const [item, , ...rest] = parts
+    return toString([[{ index: 6 }, item], rest])
 }
 export const fromCalibreHighlight = ({ spine_index, start_cfi, end_cfi }) => {
     const pre = fake.fromIndex(spine_index) + '!'

@@ -73,7 +73,7 @@ const getImageSrc = el => {
     const href = el.getAttributeNS(NS.XLINK, 'href')
     if (!href) return null
     const [, id] = href.split('#')
-    const bin = id ? el.getRootNode().getElementById(id) : null
+    const bin = id ? el.getRootNode?.()?.getElementById?.(id) : null
     return bin
         ? `data:${bin.getAttribute('content-type')};base64,${bin.textContent}`
         : href
@@ -340,11 +340,18 @@ export const makeFB2 = async (blob) => {
         if (!href || typeof href !== 'string') return null
         const [a, b] = href.split('#')
         if (a) {
+            if (!/^\d+$/.test(a)) return null
             const index = Number(a)
-            return Number.isInteger(index)
-                // the link is from the TOC
-                ? { index, anchor: doc => doc.querySelector(`[${dataID}="${b}"]`) }
-                : null
+            if (!Number.isInteger(index) || index < 0 || index >= book.sections.length) {
+                return null
+            }
+            // the link is from the TOC
+            return {
+                index,
+                anchor: b != null && b !== ''
+                    ? doc => doc.querySelector(`[${dataID}="${b}"]`)
+                    : null,
+            }
         }
         // link from within the page
         return idMap.has(b)
