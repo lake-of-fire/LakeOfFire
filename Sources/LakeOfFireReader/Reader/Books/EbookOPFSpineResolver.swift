@@ -4,8 +4,8 @@ import SwiftUtilities
 
 /// Resolves the initial EPUB spine section subpath from an OPF document and
 /// optional saved restore locator (EPUB CFI or synthetic `mnb-loc-v1` locator).
-enum EbookOPFSpineResolver {
-    static func resolveInitialSectionSubpath(
+public enum EbookOPFSpineResolver {
+    public static func resolveInitialSectionSubpath(
         readEntry: (String) throws -> Data,
         packageDocumentPath: String,
         initialRestore: ReaderContentEbookInitialRestore?
@@ -53,7 +53,7 @@ enum EbookOPFSpineResolver {
         return resolved.isEmpty ? nil : resolved
     }
 
-    static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {
+    public static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {
         let trimmed = cfi.trimmingCharacters(in: .whitespacesAndNewlines)
         // Synthetic Manabi restore locator: `mnb-loc-v1:<sectionIndex>:<localSectionIndex>:<rendererTotal>`
         if trimmed.hasPrefix("mnb-loc-v1:") {
@@ -96,7 +96,7 @@ enum EbookOPFSpineResolver {
         return (stepValue / 2) - 1
     }
 
-    static func parseOPFManifestAndSpine(
+    public static func parseOPFManifestAndSpine(
         _ opf: String
     ) -> (manifestHrefByID: [String: String], spineItems: [(idref: String, isLinear: Bool)])? {
         var manifest = [String: String]()
@@ -274,7 +274,7 @@ enum EbookOPFSpineResolver {
         return String(decoding: output, as: UTF8.self)
     }
 
-    static func resolveOPFRelativeHref(
+    public static func resolveOPFRelativeHref(
         _ rawHref: String,
         relativeTo packageDocumentPath: String
     ) -> String {
