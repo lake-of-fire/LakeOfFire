@@ -224,13 +224,19 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     static func viewerHTMLPath() -> String? {
-        [
+        let directories = [
             "foliate-js",
             "Resources/foliate-js",
             "Resources/Resources/foliate-js",
-        ].lazy.compactMap { directory in
-            Bundle.module.path(forResource: "ebook-viewer", ofType: "html", inDirectory: directory)
-        }.first
+        ]
+        for resourceName in ["ebook-viewer.bundle", "ebook-viewer"] {
+            if let found = directories.lazy.compactMap({ directory in
+                Bundle.module.path(forResource: resourceName, ofType: "html", inDirectory: directory)
+            }).first {
+                return found
+            }
+        }
+        return nil
     }
 
     static func mimeType(ofFileAtUrl url: URL) -> String? {

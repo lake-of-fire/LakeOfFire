@@ -5,9 +5,6 @@ import { createVisibleStatusHydrator, statusHydrationRadius } from './ebook-visi
 import { NativeSlidePaintGate } from './ebook-slide-paint.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
-import {
-createTOCView
-} from './ui/tree.js'
 import { installBookReadingRuntime } from './book-reading-runtime.js'
 import { bookScopeKey } from './book-reading-state.js'
 import { PageMarkUndoOffer } from './ebook-page-undo.js'
@@ -13186,6 +13183,8 @@ class Reader {
         }
         const toc = book.toc
         if (toc && !this.#tocView) {
+            const { createTOCView } = await import('./ui/tree.js')
+            if (!this.#isLifecycleCurrent(lifecycleGeneration) || this.#tocView) return
             this.#tocView = createTOCView(toc, async (href) => {
                 if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
                 await this.goToHref(href, 'toc').catch(e => console.error(e))

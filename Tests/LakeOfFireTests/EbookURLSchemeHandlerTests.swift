@@ -4099,4 +4099,15 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         )
         XCTAssertFalse(bootstrap.hasUnclaimedBootstrap)
     }
+
+    func testViewerHTMLAssetPrefersMinifiedBundle() throws {
+        let path = try XCTUnwrap(EbookViewerAssetCache.viewerHTMLPath())
+        XCTAssertTrue(path.hasSuffix("/ebook-viewer.bundle.html"), "Unexpected viewer HTML path: \(path)")
+        let asset = try XCTUnwrap(EbookViewerAssetCache.shared.viewerHTMLAsset())
+        XCTAssertEqual(asset.mimeType, "text/html")
+        XCTAssertEqual(asset.textEncodingName, "utf-8")
+        let html = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+        XCTAssertTrue(html.hasPrefix("<!DOCTYPE html>"))
+        XCTAssertTrue(html.contains("/load/viewer-assets/foliate-js/ebook-viewer.bundle.js"))
+    }
 }

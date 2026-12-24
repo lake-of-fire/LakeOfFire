@@ -111,7 +111,7 @@ public final class ReaderEBookServingPackage: Sendable {
         try snapshot.validateObservation(snapshot.observationToken)
     }
 
-    fileprivate func readEntry(subpath: String) throws -> Data {
+    public func readEntry(subpath: String) throws -> Data {
         try Self.readVerifiedEntry(subpath: subpath, snapshot: snapshot, source: source, resources: resources)
     }
 
