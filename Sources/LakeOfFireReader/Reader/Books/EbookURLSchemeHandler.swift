@@ -1214,9 +1214,6 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     try Task.checkCancellation()
                     var sectionHeadMarkup = publishedSidecar.headDescriptor ?? Data()
                     sectionHeadMarkup.append(ebookProcessedSectionMediaBootstrapMarkup())
-                    let trailingHeadMarkup: Data? = EbookViewerAssetCache.shared.readerStylesheetAsset() != nil
-                        ? Data(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css">"#.utf8)
-                        : nil
                     let responseData = ebookHTMLDataWithInjectedResponseMetadata(
                         decoratedDocumentHTML,
                         baseURL: ebookProcessedSectionBaseURL(
@@ -1229,7 +1226,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         bodyAttributes: responseBodyAttributes,
                         presentation: sectionPresentation,
                         additionalHeadMarkup: sectionHeadMarkup,
-                        trailingHeadMarkup: trailingHeadMarkup,
+                        readerStylesheet: EbookViewerAssetCache.shared.readerStylesheetAsset()?.data,
                         suppressesInitialPaginatorLayout: isDirectSectionLoad
                     )
                     let responseEncodeElapsedMs = Int(Date().timeIntervalSince(responseDecorationStartedAt) * 1000)

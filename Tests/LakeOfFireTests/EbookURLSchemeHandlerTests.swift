@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 import ZIPFoundation
 import SwiftSoup
 @testable import LakeOfFireContent
@@ -4111,15 +4112,71 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(html.contains("/load/viewer-assets/foliate-js/ebook-viewer.bundle.js"))
     }
 
+    private func chapterWithReaderCSS(head: String) -> String {
+        let html = "<html><head>\(head)<style>p{color:black}</style></head><body><p>本文</p></body></html>"
+        let response = ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8), baseURL: "ebook://ebook/chapter.xhtml", writingHint: nil, bodyAttributes: [:],
+            readerStylesheet: Data("p{color:rgb(10, 20, 30)}".utf8)
+        )
+        return String(decoding: response, as: UTF8.self)
+    }
+
+    @MainActor
+    func testInlineOnlyStylePolicyAppliesReaderCSSInWebKit() async throws {
+        final class NavigationWaiter: NSObject, WKNavigationDelegate {
+            let finished = XCTestExpectation(description: "Chapter loaded")
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                finished.fulfill()
+            }
+        }
+
+        let policy = #"<meta http-equiv="Content-Security-Policy" content="style-src 'unsafe-inline'">"#
+        let html = chapterWithReaderCSS(head: policy)
+        XCTAssertTrue(html.contains(policy))
+        let webView = WKWebView(frame: .zero)
+        let waiter = NavigationWaiter()
+        webView.navigationDelegate = waiter
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+        }
+        XCTAssertNotNil(webView.loadHTMLString(html, baseURL: URL(string: "https://fixture.invalid/")))
+        await fulfillment(of: [waiter.finished], timeout: 10)
+        let color = try await webView.evaluateJavaScript("getComputedStyle(document.querySelector('p')).color")
+        XCTAssertEqual(color as? String, "rgb(10, 20, 30)")
+    }
+
+    func testReaderStylesheetRespectsEffectiveStyleDirectiveAndIgnoresFakeMetaTags() {
+        func meta(_ content: String) -> String {
+            #"<META content="\#(content)" HTTP-EQUIV="CONTENT-SECURITY-POLICY"/>"#
+        }
+        let inline = meta("default-src 'unsafe-inline'")
+        for head in [
+            inline, meta("style-src 'self'; style-src-elem 'unsafe-inline' https:"),
+            meta("style-src 'unsafe-inline' ebook://ebook/entry-source/")
+        ] {
+            XCTAssertTrue(chapterWithReaderCSS(head: head).contains(#"<style id="mnb-readability-styles">"#), head)
+        }
+        for head in [
+            "", "<!-- \(inline) -->", "<script>const fake = '\(inline)'</script>",
+            meta("style-src 'self' 'unsafe-inline'"), meta("style-src ebook: 'unsafe-inline'"),
+            meta("default-src 'unsafe-inline'; style-src 'self'"),
+            meta("style-src 'unsafe-inline'; style-src-elem 'none'"),
+            meta("style-src 'unsafe-inline' 'nonce-YWJj'")
+        ] {
+            XCTAssertTrue(chapterWithReaderCSS(head: head).contains(#"<link id="mnb-readability-styles""#), head)
+        }
+    }
+
     func testTrailingHeadMarkupPlacesReaderStylesheetAfterPublisherStylesheets() throws {
-        let link = Data(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css">"#.utf8)
+        let css = Data("p{color:blue}".utf8)
         let input = Data(#"<!DOCTYPE html><html><head><link rel="stylesheet" href="pub.css"><style>p{color:black}</style></head><body><p>本文</p></body></html>"#.utf8)
         let injected = ebookHTMLDataWithInjectedResponseMetadata(
             input,
             baseURL: "ebook://ebook/chapter.xhtml",
             writingHint: nil,
             bodyAttributes: [:],
-            trailingHeadMarkup: link
+            readerStylesheet: css
         )
         let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
         let pubIndex = try XCTUnwrap(html.range(of: #"href="pub.css""#)?.lowerBound)
@@ -4136,7 +4193,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             baseURL: "ebook://ebook/chapter.xhtml",
             writingHint: nil,
             bodyAttributes: [:],
-            trailingHeadMarkup: link
+            readerStylesheet: css
         ), encoding: .utf8))
         XCTAssertTrue(wrapped.contains(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css"></head>"#))
 
@@ -4146,7 +4203,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             baseURL: "ebook://ebook/chapter.xhtml",
             writingHint: nil,
             bodyAttributes: [:],
-            trailingHeadMarkup: link
+            readerStylesheet: css
         ), encoding: .utf8))
         let strayLinkIndex = try XCTUnwrap(strayInjected.range(of: #"id="mnb-readability-styles""#)?.lowerBound)
         let strayBodyIndex = try XCTUnwrap(strayInjected.range(of: "<body")?.lowerBound)
