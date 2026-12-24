@@ -56,8 +56,8 @@ public struct Readability: Sendable {
             .replacingOccurrences(of: "##SCRIPT##", with: scripts)
         
         userScriptSource = """
-        \(domPurifyJS)
         if (window.location.protocol !== 'ebook:') {
+        \(domPurifyJS)
         \(readabilityJS)
         \(readabilityInitializationJS)
         }
@@ -71,7 +71,8 @@ public struct Readability: Sendable {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true,//false,
             in: .page,
-            allowedDomains: Set()
+            allowedDomains: Set(),
+            excludedSchemes: ["ebook"]
         )
     }
 }

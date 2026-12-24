@@ -700,6 +700,7 @@ public typealias EbookProcessedTextCacheReader = @Sendable (URL, String, String)
 public typealias EbookProcessedTextCacheWriter = @Sendable (URL, String, String, EbookProcessedSectionPayload) async -> Void
 public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () async throws -> EbookProcessedSectionPayload) async throws -> EbookProcessedSectionPayload
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
+public typealias EbookSectionContextProvider = @Sendable () async -> (variant: EbookProcessingVariant, presentation: EbookSectionPresentation)
 public typealias EbookResponseTrackingStatusDecorator = @Sendable (URL, String, Data, EbookSectionPresentation?) async -> Data
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
@@ -802,6 +803,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     nonisolated(unsafe) var ebookTextProcessor: EbookTextProcessor?
     nonisolated(unsafe) var ebookProcessingVariantProvider: EbookProcessingVariantProvider?
     nonisolated(unsafe) var ebookSectionPresentationProvider: EbookSectionPresentationProvider?
+    nonisolated(unsafe) var ebookSectionContextProvider: EbookSectionContextProvider?
     nonisolated(unsafe) var ebookResponseTrackingStatusDecorator: EbookResponseTrackingStatusDecorator?
     public var readerFileManager: ReaderFileManager?
     nonisolated(unsafe) var processReadabilityContent: EbookReadabilityContentProcessor?
@@ -831,9 +833,13 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         super.init()
     }
 
-    /// Synchronously maps `ebook-viewer.html` (~75KB) into the in-memory asset cache.
+    /// Synchronously maps `ebook-viewer.html` (~49KB) into the in-memory asset cache.
     public static func prewarmViewerHTMLNow() {
         _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
+    }
+
+    public static func registerSharedReaderStylesheetData(_ data: Data) {
+        EbookViewerAssetCache.shared.registerReaderStylesheetData(data)
     }
 
     /// Synchronously maps `ebook-viewer.bundle.js` into the in-memory asset cache.
@@ -1025,6 +1031,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let ebookTextProcessor = self.ebookTextProcessor
         let ebookProcessingVariantProvider = self.ebookProcessingVariantProvider
         let ebookSectionPresentationProvider = self.ebookSectionPresentationProvider
+        let ebookSectionContextProvider = self.ebookSectionContextProvider
         let ebookResponseTrackingStatusDecorator = self.ebookResponseTrackingStatusDecorator
         let processReadabilityContent = self.processReadabilityContent
         let processHTMLDocument = self.processHTMLDocument
@@ -1064,10 +1071,24 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 let requestStartedAt = Date()
                 do {
                     try Task.checkCancellation()
-                    async let processingVariantTask = ebookProcessingVariantProvider?()
-                    async let cachedSourceTask = capturedRead.source(readerFileManager: readerFileManager)
-                    let processingVariant = await processingVariantTask
-                    let cachedSource = try await cachedSourceTask
+                    let processingVariant: EbookProcessingVariant?
+                    let sectionPresentation: EbookSectionPresentation?
+                    let cachedSource: EbookResolvedPackageSource
+                    if let ebookSectionContextProvider {
+                        async let sectionContextTask = ebookSectionContextProvider()
+                        async let cachedSourceTask = capturedRead.source(readerFileManager: readerFileManager)
+                        let sectionContext = await sectionContextTask
+                        processingVariant = sectionContext.variant
+                        sectionPresentation = sectionContext.presentation
+                        cachedSource = try await cachedSourceTask
+                    } else {
+                        async let processingVariantTask = ebookProcessingVariantProvider?()
+                        async let sectionPresentationTask = ebookSectionPresentationProvider?()
+                        async let cachedSourceTask = capturedRead.source(readerFileManager: readerFileManager)
+                        processingVariant = await processingVariantTask
+                        sectionPresentation = await sectionPresentationTask
+                        cachedSource = try await cachedSourceTask
+                    }
                     try Task.checkCancellation()
                     let processingSource = capturedRead.lease.map { lease in
                         EbookPackageProcessingSource(lease: lease) {
@@ -1143,9 +1164,6 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     }
                     try Task.checkCancellation()
 
-                    let sectionPresentation = await ebookSectionPresentationProvider?()
-                    try Task.checkCancellation()
-
                     let processingElapsedMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
                         - sourceReadyElapsedMs
                         - sourceReadElapsedMs
@@ -1196,6 +1214,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     try Task.checkCancellation()
                     var sectionHeadMarkup = publishedSidecar.headDescriptor ?? Data()
                     sectionHeadMarkup.append(ebookProcessedSectionMediaBootstrapMarkup())
+                    let trailingHeadMarkup: Data? = EbookViewerAssetCache.shared.readerStylesheetAsset() != nil
+                        ? Data(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css">"#.utf8)
+                        : nil
                     let responseData = ebookHTMLDataWithInjectedResponseMetadata(
                         decoratedDocumentHTML,
                         baseURL: ebookProcessedSectionBaseURL(
@@ -1208,6 +1229,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         bodyAttributes: responseBodyAttributes,
                         presentation: sectionPresentation,
                         additionalHeadMarkup: sectionHeadMarkup,
+                        trailingHeadMarkup: trailingHeadMarkup,
                         suppressesInitialPaginatorLayout: isDirectSectionLoad
                     )
                     let responseEncodeElapsedMs = Int(Date().timeIntervalSince(responseDecorationStartedAt) * 1000)

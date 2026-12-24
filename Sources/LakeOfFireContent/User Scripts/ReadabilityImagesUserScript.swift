@@ -23,7 +23,11 @@ public struct ReadabilityImagesUserScript: Sendable {
             fatalError("Couldn't load Readability scripts. \(error)")
         }
         
-        userScriptSource = readabilityImagesJS
+        userScriptSource = """
+        if (window.location.protocol !== 'ebook:') {
+        \(readabilityImagesJS)
+        }
+        """
     }
     
     public var userScript: WebViewUserScript {
@@ -32,7 +36,8 @@ public struct ReadabilityImagesUserScript: Sendable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page,
-            allowedDomains: Set()
+            allowedDomains: Set(),
+            excludedSchemes: ["ebook"]
         )
     }
 }

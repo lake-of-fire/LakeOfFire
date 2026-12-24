@@ -6223,6 +6223,7 @@ class Reader {
     #successfulBookReadPublication = null;
     #markAdvance = new PageMarkAdvance();
     #markReadProducerReadiness = null;
+    #pendingNativeMarkReadStateRefresh = null;
     #markReadDiagnosticGeneration = 0;
     #pageActionFeedback = null;
     #markReadBusyOwners = new Map();
@@ -6541,6 +6542,7 @@ class Reader {
         this.nativeMarkReadRequestCoordinator?.close?.();
         this.#markReadProducerReadiness?.close();
         this.#markReadProducerReadiness = null;
+        this.#pendingNativeMarkReadStateRefresh = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
         this.#pageActionFeedback = null;
@@ -6720,6 +6722,7 @@ class Reader {
         if (!nextVisible) {
             this.#flushPendingNativeLookupHitTargetRefresh('loading-cleared');
             this.#flushPendingBookContentHideNavigationDueToScroll('loading-cleared');
+            this.#flushPendingNativeMarkReadStateRefresh('loading-cleared', { synchronous: true });
         }
         if (previousVisible !== nextVisible || (terminal && !nextVisible) || (nextVisible && reason === 'loadEBook.start')) {
             const loadingSource = nextVisible ? 'loading-started' : 'loading-cleared';
@@ -10003,25 +10006,54 @@ class Reader {
         }
         runOnStableFrame();
     }
+    #canPublishNativeMarkReadStateNow() {
+        return !this.#closed
+            && globalThis.__manabiRestoreInProgress !== true
+            && document.body?.classList?.contains?.('loading') !== true;
+    }
+    #flushPendingNativeMarkReadStateRefresh(flushReason = 'unspecified', { synchronous = false } = {}) {
+        if (!this.#canPublishNativeMarkReadStateNow()) return;
+        const pending = this.#pendingNativeMarkReadStateRefresh;
+        const needsInitialPublish =
+            this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
+            && (!this.bookReadingRuntime || this.bookReadingRuntime.state?.ready === true);
+        if (!pending && !needsInitialPublish) return;
+        this.#pendingNativeMarkReadStateRefresh = null;
+        const effectiveReason = pending ? `${pending.reason}.flush:${flushReason}` : flushReason;
+        const effectiveDoc = pending?.explicitDoc ?? null;
+        if (synchronous) {
+            if (this.nativeMarkReadStateRefreshHandle) {
+                cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                this.nativeMarkReadStateRefreshHandle = null;
+            }
+            void this.#ensureVisiblePageTrackingState(effectiveReason, effectiveDoc).catch((error) => console.error(error));
+            return;
+        }
+        this.#scheduleNativeMarkReadStateRefresh(effectiveReason, effectiveDoc);
+    }
     #scheduleNativeMarkReadStateRefresh(reason = 'unspecified', explicitDoc = null) {
         if (this.#closed) return;
+        if (!this.#canPublishNativeMarkReadStateNow()) {
+            this.#pendingNativeMarkReadStateRefresh = { reason, explicitDoc };
+            if (this.nativeMarkReadStateRefreshHandle) {
+                cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                this.nativeMarkReadStateRefreshHandle = null;
+            }
+            return;
+        }
+        this.#pendingNativeMarkReadStateRefresh = null;
         if (this.nativeMarkReadStateRefreshHandle) {
             cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
             this.nativeMarkReadStateRefreshHandle = null;
         }
         this.nativeMarkReadStateRefreshHandle = requestAnimationFrame(() => {
-            if (this.#closed) {
-                this.nativeMarkReadStateRefreshHandle = null;
+            this.nativeMarkReadStateRefreshHandle = null;
+            if (this.#closed) return;
+            if (!this.#canPublishNativeMarkReadStateNow()) {
+                this.#pendingNativeMarkReadStateRefresh = { reason, explicitDoc };
                 return;
             }
-            this.nativeMarkReadStateRefreshHandle = requestAnimationFrame(() => {
-                this.nativeMarkReadStateRefreshHandle = null;
-                if (this.#closed) return;
-                if (globalThis.__manabiRestoreInProgress === true || document.body?.classList?.contains?.('loading') === true) {
-                    return;
-                }
-                this.#ensureVisiblePageTrackingState(`lazy:${reason}`, explicitDoc).catch((error) => console.error(error));
-            });
+            this.#ensureVisiblePageTrackingState(`lazy:${reason}`, explicitDoc).catch((error) => console.error(error));
         });
     }
     #visibleRangeForDocument(doc) {
@@ -10574,6 +10606,7 @@ class Reader {
         // restore attempt became terminal. Flush at that state transition;
         // otherwise a failed restore leaves the terminal visible page inert.
         this.#flushPendingNativeLookupHitTargetRefresh(`last-position-attempt-completed:${reason}`);
+        this.#flushPendingNativeMarkReadStateRefresh(`last-position-attempt-completed:${reason}`, { synchronous: true });
     }
     completeLastPositionLoad(reason = 'unspecified') {
         this.hasLoadedLastPosition = true;
@@ -12379,6 +12412,7 @@ class Reader {
         this.#confirmedTurnAwaitingChapter = null;
         this.#markReadProducerReadiness?.close();
         this.#markReadProducerReadiness = null;
+        this.#pendingNativeMarkReadStateRefresh = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
         this.#renderPageTrackingButtons('producer-observation-retired');
@@ -15051,7 +15085,7 @@ class Reader {
             this.lastPageTrackingStateSnapshot = null;
             this.pageTrackingStatesGeneration = -1;
             this.#scheduleNativeLookupHitTargetRefreshSettle('external-sidecar-ready', doc);
-            if (this.hasCompletedLastPositionLoadAttempt) {
+            if (!MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS || this.hasCompletedLastPositionLoadAttempt) {
                 this.#schedulePageTrackingSync('external-sidecar-ready', doc, 2);
             }
         });

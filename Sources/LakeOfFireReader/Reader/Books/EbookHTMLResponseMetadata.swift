@@ -82,6 +82,7 @@ private enum EbookHTMLStyleValueLocation {
 private struct EbookHTMLDocumentTagLocations {
     var htmlOpenTagEnd: Int?
     var headOpenTagEnd: Int?
+    var headCloseTagStart: Int?
     var bodyOpenTagStart: Int?
     var bodyOpenTagEnd: Int?
     var bodyOpenTagClosingInsertionIndex: Int?
@@ -210,6 +211,7 @@ func ebookHTMLDataWithInjectedResponseMetadata(
     bodyAttributes: [String: String],
     presentation: EbookSectionPresentation? = nil,
     additionalHeadMarkup: Data? = nil,
+    trailingHeadMarkup: Data? = nil,
     suppressesInitialPaginatorLayout: Bool = false
 ) -> Data {
     let validPresentation = EbookSectionPresentationPolicy.validated(presentation)
@@ -264,16 +266,27 @@ func ebookHTMLDataWithInjectedResponseMetadata(
     )
     let tags = ebookHTMLDocumentTagLocations(in: authoritativeHTMLData)
     var edits = [(range: Range<Int>, data: Data)]()
+    let hasTrailingHeadMarkup = trailingHeadMarkup.map { !$0.isEmpty } ?? false
     if let headTagEnd = tags.headOpenTagEnd {
         edits.append((headTagEnd..<headTagEnd, headPayload))
+        if hasTrailingHeadMarkup, let trailingHeadMarkup {
+            let insertAt = tags.headCloseTagStart ?? tags.bodyOpenTagStart ?? headTagEnd
+            edits.append((insertAt..<insertAt, trailingHeadMarkup))
+        }
     } else if let htmlTagEnd = tags.htmlOpenTagEnd {
         var head = Data("<head>".utf8)
         head.append(headPayload)
+        if hasTrailingHeadMarkup, let trailingHeadMarkup {
+            head.append(trailingHeadMarkup)
+        }
         head.append(Data("</head>".utf8))
         edits.append((htmlTagEnd..<htmlTagEnd, head))
     } else {
         var wrapped = Data("<!doctype html><html><head>".utf8)
         wrapped.append(headPayload)
+        if hasTrailingHeadMarkup, let trailingHeadMarkup {
+            wrapped.append(trailingHeadMarkup)
+        }
         wrapped.append(Data("</head><body".utf8))
         if !escapedBodyStyleDeclarations.isEmpty {
             wrapped.append(Data(" style=\"".utf8))
@@ -410,6 +423,12 @@ private func ebookHTMLDocumentTagLocations(in data: Data) -> EbookHTMLDocumentTa
             }
 
             if bytes[nameStart] == EbookHTMLByte.slash {
+                if locations.headOpenTagEnd != nil,
+                   locations.headCloseTagStart == nil,
+                   locations.bodyOpenTagStart == nil,
+                   ebookHTMLTagNameMatches(ebookHeadTagName, in: bytes, startingAt: nameStart + 1) {
+                    locations.headCloseTagStart = index
+                }
                 guard let closeEnd = ebookHTMLSimpleTagEnd(in: bytes, startingAt: nameStart) else {
                     return locations
                 }

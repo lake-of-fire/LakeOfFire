@@ -3191,7 +3191,7 @@ test('foreground refresh waits for the live page while a neighboring card is cap
     renderer.snapshotPeekActive = false
     f.reader.cleanupPendingPeekTransitionSuppression()
     frames.shift()()
-    frames.shift()()
+    assert.equal(frames.length, 0)
     assert.equal(f.packets.at(-1).available, true)
     assert.equal(f.packets.at(-1).isRead, true)
     assert.equal(f.reader.pageTrackingStates[0].payload.segments[0].sentenceIdentifier, 'read-page')
@@ -3868,4 +3868,48 @@ test('EPUB hit targets retain live writing direction and scope when cached words
     const [cached, explicit] = JSON.parse(JSON.stringify(posted[1])).targets
     assert.deepEqual(cached.lookupPayload, { isVerticalWriting: false })
     assert.deepEqual(explicit.lookupPayload, { isVerticalWriting: true, bookReadingScope: null })
+})
+
+test('deferred mark-read refresh publishes synchronously before loading-cleared overlay state', async () => {
+    const f = fixture()
+    const events = []
+    const bodyClasses = new Set(['loading', 'loading-visual'])
+    f.context.document.body.classList = {
+        contains: name => bodyClasses.has(name),
+        add: name => { bodyClasses.add(name) },
+        remove: name => { bodyClasses.delete(name) },
+        toggle: (name, force) => {
+            const next = force === undefined ? !bodyClasses.has(name) : Boolean(force)
+            if (next) bodyClasses.add(name)
+            else bodyClasses.delete(name)
+            return next
+        },
+    }
+    f.context.webkit.messageHandlers.ebookNativeMarkReadState = {
+        postMessage: payload => events.push({ kind: 'markRead', available: payload.available, isRead: payload.isRead }),
+    }
+    f.context.webkit.messageHandlers.ebookNativeOverlayState = {
+        postMessage: payload => events.push({ kind: 'overlay', isLoading: payload.isLoading, source: payload.source }),
+    }
+    f.installPage('initial-page', false)
+    f.reader.pageTrackingStatesGeneration = -1
+    f.reader.loadingPaintPending = true
+    f.context.__manabiRestoreInProgress = false
+
+    // Applying progress while still loading must defer rather than drop the refresh.
+    f.reader.applyBookReadingProgress({
+        readSegmentIdentifiers: [],
+        sentenceIdentifiersRead: [],
+    }, 'initial-progress', true)
+    assert.equal(events.length, 0)
+
+    // Clearing loading synchronously flushes Mark Read BEFORE posting isLoading: false.
+    f.reader.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true })
+    await Promise.resolve()
+
+    const markReadIndex = events.findIndex(item => item.kind === 'markRead' && item.available === true)
+    const overlayClearIndex = events.findIndex(item => item.kind === 'overlay' && item.isLoading === false)
+    assert.notEqual(markReadIndex, -1, 'expected markRead(available: true) to publish on loading clear')
+    assert.notEqual(overlayClearIndex, -1, 'expected overlay(isLoading: false) to publish on loading clear')
+    assert.ok(markReadIndex < overlayClearIndex, 'markRead must publish before loading overlay clears')
 })

@@ -21,11 +21,30 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     ]
 
     private static let viewerAssetsPrefix = "/load/viewer-assets/"
+    static let readerStylesheetWebPath = "/load/viewer-assets/reader-styles.css"
 
     private let lock = NSLock()
     private var dataByURL = [URL: Data]()
     private var assetByRelativePath = [String: CachedAsset]()
     private var cachedViewerHTML: CachedAsset?
+    private var registeredReaderStylesheet: CachedAsset?
+
+    func registerReaderStylesheetData(_ data: Data) {
+        let entry = CachedAsset(data: data, mimeType: "text/css", textEncodingName: "utf-8")
+        setReaderStylesheetAsset(entry)
+    }
+
+    func setReaderStylesheetAsset(_ asset: CachedAsset?) {
+        lock.lock()
+        registeredReaderStylesheet = asset
+        lock.unlock()
+    }
+
+    func readerStylesheetAsset() -> CachedAsset? {
+        lock.lock()
+        defer { lock.unlock() }
+        return registeredReaderStylesheet
+    }
 
     func cachedAsset(forWebPath webPath: String) -> CachedAsset? {
         guard let relativePath = Self.validatedRelativeAssetPath(fromWebPath: webPath) else {
@@ -37,6 +56,9 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     func cachedAsset(forWebURL url: URL) -> CachedAsset? {
+        if Self.isValidReaderStylesheetWebURL(url) {
+            return readerStylesheetAsset()
+        }
         guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
             return nil
         }
@@ -46,6 +68,9 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     func asset(forWebURL url: URL) throws -> CachedAsset? {
+        if Self.isValidReaderStylesheetWebURL(url) {
+            return readerStylesheetAsset()
+        }
         guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
             return nil
         }
@@ -110,12 +135,24 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         return data
     }
 
+    private static func hasValidViewerAssetOrigin(_ url: URL) -> Bool {
+        url.scheme == "ebook"
+            && url.host == "ebook"
+            && url.port == nil
+            && url.user == nil
+            && url.password == nil
+    }
+
+    static func isValidReaderStylesheetWebURL(_ url: URL) -> Bool {
+        guard hasValidViewerAssetOrigin(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        return components.percentEncodedPath == readerStylesheetWebPath
+    }
+
     static func validatedRelativeAssetPath(from url: URL) -> String? {
-        guard url.scheme == "ebook",
-              url.host == "ebook",
-              url.port == nil,
-              url.user == nil,
-              url.password == nil,
+        guard hasValidViewerAssetOrigin(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }

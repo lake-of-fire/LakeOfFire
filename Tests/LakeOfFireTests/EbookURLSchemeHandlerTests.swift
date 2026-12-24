@@ -4110,4 +4110,80 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(html.hasPrefix("<!DOCTYPE html>"))
         XCTAssertTrue(html.contains("/load/viewer-assets/foliate-js/ebook-viewer.bundle.js"))
     }
+
+    func testTrailingHeadMarkupPlacesReaderStylesheetAfterPublisherStylesheets() throws {
+        let link = Data(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css">"#.utf8)
+        let input = Data(#"<!DOCTYPE html><html><head><link rel="stylesheet" href="pub.css"><style>p{color:black}</style></head><body><p>本文</p></body></html>"#.utf8)
+        let injected = ebookHTMLDataWithInjectedResponseMetadata(
+            input,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            trailingHeadMarkup: link
+        )
+        let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
+        let pubIndex = try XCTUnwrap(html.range(of: #"href="pub.css""#)?.lowerBound)
+        let styleIndex = try XCTUnwrap(html.range(of: "<style>p{color:black}</style>")?.lowerBound)
+        let readerLinkIndex = try XCTUnwrap(html.range(of: #"id="mnb-readability-styles""#)?.lowerBound)
+        let closeHeadIndex = try XCTUnwrap(html.range(of: "</head>")?.lowerBound)
+        XCTAssertLessThan(pubIndex, readerLinkIndex)
+        XCTAssertLessThan(styleIndex, readerLinkIndex)
+        XCTAssertLessThan(readerLinkIndex, closeHeadIndex)
+
+        let noHead = Data("<p>本文</p>".utf8)
+        let wrapped = try XCTUnwrap(String(data: ebookHTMLDataWithInjectedResponseMetadata(
+            noHead,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            trailingHeadMarkup: link
+        ), encoding: .utf8))
+        XCTAssertTrue(wrapped.contains(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css"></head>"#))
+
+        let strayHeadClose = Data(#"<head><link rel="stylesheet" href="pub.css"><body></head><p>本文</p></body>"#.utf8)
+        let strayInjected = try XCTUnwrap(String(data: ebookHTMLDataWithInjectedResponseMetadata(
+            strayHeadClose,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            trailingHeadMarkup: link
+        ), encoding: .utf8))
+        let strayLinkIndex = try XCTUnwrap(strayInjected.range(of: #"id="mnb-readability-styles""#)?.lowerBound)
+        let strayBodyIndex = try XCTUnwrap(strayInjected.range(of: "<body")?.lowerBound)
+        XCTAssertLessThan(strayLinkIndex, strayBodyIndex)
+    }
+
+    func testRegisteredReaderStylesheetAssetServesValidCSS() throws {
+        let previous = EbookViewerAssetCache.shared.readerStylesheetAsset()
+        defer { EbookViewerAssetCache.shared.setReaderStylesheetAsset(previous) }
+        let css = Data("body{color:inherit}".utf8)
+        EbookURLSchemeHandler.registerSharedReaderStylesheetData(css)
+        let asset = try XCTUnwrap(EbookViewerAssetCache.shared.readerStylesheetAsset())
+        XCTAssertEqual(asset.mimeType, "text/css")
+        XCTAssertEqual(asset.textEncodingName, "utf-8")
+        XCTAssertEqual(asset.data, css)
+
+        let validURL = URL(string: "ebook://ebook/load/viewer-assets/reader-styles.css")!
+        XCTAssertEqual(EbookViewerAssetCache.shared.cachedAsset(forWebURL: validURL)?.data, css)
+        XCTAssertEqual(try EbookViewerAssetCache.shared.asset(forWebURL: validURL)?.data, css)
+
+        for invalidString in [
+            "ebook://evil/load/viewer-assets/reader-styles.css",
+            "ebook://ebook:8080/load/viewer-assets/reader-styles.css",
+            "ebook://user@ebook/load/viewer-assets/reader-styles.css",
+        ] {
+            let invalidURL = URL(string: invalidString)!
+            XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: invalidURL), invalidString)
+            XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: invalidURL), invalidString)
+        }
+    }
+
+    func testReadabilityScriptsExcludeEbookScheme() {
+        let ebookURL = URL(string: "ebook://ebook/load/book.epub")!
+        let webURL = URL(string: "https://example.com/article")!
+        XCTAssertFalse(Readability.shared.userScript.applies(to: ebookURL))
+        XCTAssertTrue(Readability.shared.userScript.applies(to: webURL))
+        XCTAssertFalse(ReadabilityImagesUserScript.shared.userScript.applies(to: ebookURL))
+        XCTAssertTrue(ReadabilityImagesUserScript.shared.userScript.applies(to: webURL))
+    }
 }
