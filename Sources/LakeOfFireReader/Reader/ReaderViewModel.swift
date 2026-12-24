@@ -217,7 +217,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
     /// bundles (`manabi-reader-main.bundle.js`, Readability) during cold ebook launch.
     @MainActor
     public func scripts(for domain: URL?) -> [WebViewUserScript] {
-        if domain?.isEBookURL == true, hasEBookSystemScriptsProviderOrLoaded {
+        // Match the script's allowed scheme, not the file extension. A web
+        // URL ending in .epub can serve an HTML page or redirect elsewhere.
+        if domain?.scheme?.lowercased() == "ebook", hasEBookSystemScriptsProviderOrLoaded {
             return Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
                 + ebookSystemScripts + webViewUserScripts
         }

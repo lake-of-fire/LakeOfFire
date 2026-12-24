@@ -2658,15 +2658,17 @@ window.manabiSetCompactNavigationSheetDetentState = (state = {}) => {
 };
 
 const isLookupSidePaginationSuppressed = (nowMs = Date.now()) => {
+    const suppressUntil = globalThis.__manabiSuppressSidePaginationUntilMs;
+    return isSidePaginationLookupPresented()
+        || (Number.isFinite(suppressUntil) && nowMs < suppressUntil);
+};
+
+const isSidePaginationLookupPresented = () => {
     const body = document.body;
-    if (body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+    return body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
         || body?.dataset?.mnbLookupPopoverPresented === 'true'
         || body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
-        || body?.dataset?.mnbEbookLookupPresented === 'true') {
-        return true;
-    }
-    const suppressUntil = globalThis.__manabiSuppressSidePaginationUntilMs;
-    return typeof suppressUntil === 'number' && Number.isFinite(suppressUntil) && nowMs < suppressUntil;
+        || body?.dataset?.mnbEbookLookupPresented === 'true';
 };
 
 const normalizeChromeInsetCSSValue = (value) => {
@@ -12834,18 +12836,31 @@ class Reader {
                 touchSuppressedByLookup = false;
             });
         });
+        // The release may arrive after the lookup disappeared. Remember the
+        // initiating gesture, without letting retries renew an existing cooldown.
+        let dismissalTouch = false;
         const recordLookupDismissalInteraction = () => {
-            if (!isLookupSidePaginationSuppressed()) return;
+            const prior = globalThis.__manabiSuppressSidePaginationUntilMs;
             globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(
-                typeof globalThis.__manabiSuppressSidePaginationUntilMs === 'number'
-                    ? globalThis.__manabiSuppressSidePaginationUntilMs
-                    : 0,
-                Date.now() + 700
+                Number.isFinite(prior) ? prior : 0, Date.now() + 700
             );
         };
-        this.#listen(document, 'touchstart', recordLookupDismissalInteraction, { capture: true, passive: true });
-        this.#listen(document, 'touchend', recordLookupDismissalInteraction, { capture: true, passive: true });
-        this.#listen(document, 'mousedown', recordLookupDismissalInteraction, { capture: true, passive: true });
+        const captureOptions = { capture: true, passive: true };
+        this.#listen(document, 'touchstart', event => {
+            if (event.touches?.length === 1) dismissalTouch = false;
+            if (isSidePaginationLookupPresented()) {
+                dismissalTouch = true;
+                recordLookupDismissalInteraction();
+            }
+        }, captureOptions);
+        this.#listen(document, 'touchend', event => {
+            if (dismissalTouch || isSidePaginationLookupPresented()) recordLookupDismissalInteraction();
+            if (!event.touches?.length) dismissalTouch = false;
+        }, captureOptions);
+        this.#listen(document, 'touchcancel', () => { dismissalTouch = false; }, captureOptions);
+        this.#listen(document, 'mousedown', () => {
+            if (isSidePaginationLookupPresented()) recordLookupDismissalInteraction();
+        }, captureOptions);
 
         // Side-nav opacity wiring
         this.#listen(this.view, 'sideNavChevronOpacity', e => {

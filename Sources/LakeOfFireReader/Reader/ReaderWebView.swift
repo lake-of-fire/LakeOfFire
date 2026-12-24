@@ -751,7 +751,10 @@ public struct ReaderWebView: View {
             darkModeTheme: darkModeTheme,
             isPreparingReaderCanvas: readerModeViewModel.isReaderModeLoading,
             scriptCaller: scriptCaller,
-            userScripts: readerViewModel.scripts(for: effectiveScriptDomain),
+            userScriptsProvider: { [weak readerViewModel] destination in
+                let domain = destination?.absoluteString == "about:blank" ? nil : destination
+                return readerViewModel?.scripts(for: domain ?? effectiveScriptDomain) ?? []
+            },
             state: $readerViewModel.state,
             readerContentPageURLString: readerContent.pageURL.absoluteString,
             ebookURLSchemeHandler: ebookURLSchemeHandler,
@@ -806,7 +809,7 @@ fileprivate struct ReaderWebViewInternal: View {
     let darkModeTheme: DarkModeTheme
     let isPreparingReaderCanvas: Bool
     var scriptCaller: WebViewScriptCaller
-    var userScripts: [WebViewUserScript]
+    let userScriptsProvider: @MainActor @Sendable (URL?) -> [WebViewUserScript]
     @Binding var state: WebViewState
     let readerContentPageURLString: String
     var ebookURLSchemeHandler: EbookURLSchemeHandler
@@ -884,7 +887,7 @@ fileprivate struct ReaderWebViewInternal: View {
                 adjustsScrollViewContentInsetsForSafeArea: false,
                 hidesTopScrollEdgeEffect: hidesTopScrollEdgeEffect,
                 nativeLookupHitTestingEnabled: nativeLookupHitTestingEnabled,
-                userScripts: userScripts,
+                userScriptsProvider: userScriptsProvider,
                 darkModeSetting: usesThemedCanvas ? readerAppearance : .system),
             navigator: navigator,
             state: $state,

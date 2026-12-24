@@ -4113,9 +4113,13 @@ extension ReaderWebViewCallbackContractTests {
             forMainFrameOnly: true,
             allowedDomains: []
         )
+        var webLoads = 0
         let model = ReaderViewModel(
             realmConfiguration: makeReaderCallbackLibraryConfiguration(),
-            systemScriptsProvider: { [webScript] },
+            systemScriptsProvider: {
+                webLoads += 1
+                return [webScript]
+            },
             ebookSystemScriptsProvider: { [ebookScript] }
         )
 
@@ -4124,7 +4128,12 @@ extension ReaderWebViewCallbackContractTests {
         XCTAssertTrue(ebookScripts.contains(ebookMarker))
         XCTAssertFalse(ebookScripts.contains(webMarker))
 
-        for domain in [nil, URL(string: "about:blank"), URL(string: "https://example.com/article")] {
+        let chapter = URL(string: "ebook://ebook/processed-section?section=1")!
+        XCTAssertTrue(model.scripts(for: chapter).contains(ebookScript))
+        XCTAssertEqual(webLoads, 0)
+
+        for domain in [URL(string: "https://example.com/download.epub"), nil,
+                       URL(string: "about:blank"), URL(string: "https://example.com/article")] {
             let sources = model.scripts(for: domain).map(\.source)
             XCTAssertTrue(sources.contains(webMarker), "Expected web script for \(domain?.absoluteString ?? "nil")")
             XCTAssertFalse(sources.contains(ebookMarker), "Did not expect ebook-only script for \(domain?.absoluteString ?? "nil")")

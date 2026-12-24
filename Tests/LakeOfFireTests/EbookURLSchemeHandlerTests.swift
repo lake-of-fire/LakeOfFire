@@ -4083,6 +4083,28 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         )
     }
 
+    func testWritingDirectionIncludesLateHeadStylesheetsAndDefersForUnscannedBodyStyles() {
+        let html = "<html><head>" + String(repeating: " ", count: 35_000)
+            + #"<link rel="stylesheet" href="late.css"></head><body class="chapter">本文</body></html>"#
+        let hrefs = EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html)
+        XCTAssertEqual(hrefs, ["late.css"])
+        let direction = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: html, subpath: "OPS/ch1.xhtml", cssHrefs: hrefs,
+            loadCSS: { $0 == "OPS/late.css" ? ".chapter { writing-mode: vertical-rl }" : nil }
+        )
+        XCTAssertEqual(direction?.writingMode, "vertical-rl")
+
+        for tag in [#"<LINK rel="stylesheet" href="late.css">"#, "<style>body{writing-mode:vertical-rl}</style>"] {
+            let start = #"<html><head></head><body class="chapter">"#
+            for offset in [65_518, 65_534, 65_550] {
+                let section = start + String(repeating: " ", count: offset - start.utf8.count) + tag + "</body></html>"
+                XCTAssertNil(EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                    html: section, subpath: "OPS/ch1.xhtml", cssHrefs: [], loadCSS: { _ in nil }
+                ))
+            }
+        }
+    }
+
     @MainActor
     func testDetectInitialSectionWritingDirectionHandlesCommentsExternalLinksAndTruncation() async throws {
         // Commented-out <html class="hltr"> and <link rel="stylesheet"> must be ignored.

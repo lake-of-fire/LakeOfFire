@@ -230,6 +230,35 @@ test('document capture listener stamps cooldown when hidden side button misses t
     ])
 })
 
+test('retrying a page turn during cooldown does not continuously postpone pagination', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+    await h.document.dispatch('mousedown')
+    delete h.dataset.mnbEbookLookupPresented
+    h.advance(500)
+    await h.document.dispatch('mousedown')
+    await h.leftBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+    h.advance(200)
+    await h.document.dispatch('mousedown')
+    await h.leftBtn.dispatch('click')
+    assert.deepEqual(h.calls.map(call => call.method), ['goLeft'])
+})
+
+test('release of a long dismissal touch still protects against the trailing click', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+    await h.document.dispatch('touchstart')
+    delete h.dataset.mnbEbookLookupPresented
+    h.advance(900)
+    await h.document.dispatch('touchend')
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+    h.advance(700)
+    await h.rightBtn.dispatch('click')
+    assert.deepEqual(h.calls.map(call => call.method), ['goRight'])
+})
+
 test('ebook-viewer.bundle.html hides and disables pointer events on side nav buttons during ebook lookup', () => {
     assert.match(
         bundleHtml,

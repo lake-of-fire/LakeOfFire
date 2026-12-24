@@ -1855,7 +1855,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 cursor = afterName
                 continue
             }
-            guard let tagEnd = commentStrippedHTML[afterName...].firstIndex(of: ">") else { break }
+            guard let tagEnd = commentStrippedHTML[afterName...].firstIndex(of: ">") else { return true }
             let attrSlice = commentStrippedHTML[afterName..<tagEnd]
             cursor = commentStrippedHTML.index(after: tagEnd)
             let attrs = parseSimpleHTMLAttributes(attrSlice)
@@ -1880,12 +1880,15 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         return false
     }
 
+    // The direction probe must see every stylesheet in the prefix it inspects.
+    nonisolated private static let writingDirectionScanLimit = 65_536
+
     nonisolated static func extractLinkedStylesheetHrefs(
         fromSectionHTML html: String,
         maxCount: Int = 4
     ) -> [String] {
         guard maxCount > 0 else { return [] }
-        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(32_768), as: UTF8.self))
+        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(writingDirectionScanLimit), as: UTF8.self))
         let headSlice: Substring
         if let headCloseRange = scanSlice.range(of: "</head>", options: [.caseInsensitive]) {
             headSlice = scanSlice[..<headCloseRange.lowerBound]
@@ -1986,10 +1989,17 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         cssHrefs: [String],
         loadCSS: (String) -> String?
     ) -> (direction: String, writingMode: String)? {
-        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(65_536), as: UTF8.self))
-        if html.utf8.count > 65_536,
-           scanSlice.range(of: "<body", options: [.caseInsensitive]) == nil {
-            return nil
+        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(writingDirectionScanLimit), as: UTF8.self))
+        if html.utf8.count > writingDirectionScanLimit {
+            guard let body = scanSlice.range(of: "<body", options: [.caseInsensitive]),
+                  scanSlice[body.upperBound...].contains(">") else { return nil }
+            // The JS probe also considers styles and links in the body. Include
+            // enough overlap to catch a tag straddling the prefix boundary.
+            let tail = String(decoding: html.utf8.dropFirst(writingDirectionScanLimit - 6), as: UTF8.self)
+            if tail.range(of: "<style", options: [.caseInsensitive]) != nil
+                || tail.range(of: "<link", options: [.caseInsensitive]) != nil {
+                return nil
+            }
         }
         func extractTagAttributes(named tagName: String) -> [String: String] {
             var cursor = scanSlice.startIndex
