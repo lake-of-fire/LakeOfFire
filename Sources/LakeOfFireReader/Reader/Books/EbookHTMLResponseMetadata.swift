@@ -407,11 +407,9 @@ private func ebookReaderStylesheetMarkup(css: Data, inline: Bool) -> Data {
 }
 
 private func ebookEscapeInlineScript(_ js: Data) -> String {
-    String(decoding: js, as: UTF8.self).replacingOccurrences(
-        of: "</script",
-        with: #"<\/script"#,
-        options: [.caseInsensitive]
-    )
+    String(decoding: js, as: UTF8.self)
+        .replacingOccurrences(of: "</script", with: #"<\/script"#, options: [.caseInsensitive])
+        .replacingOccurrences(of: "<!--", with: #"<\!--"#)
 }
 
 private func ebookReaderEbookScriptMarkup(js: Data, inline: Bool) -> Data {
@@ -428,7 +426,7 @@ private func ebookReaderVerticalWritingScriptMarkup(js: Data, inline: Bool) -> D
     }
     let text = ebookEscapeInlineScript(js)
     return Data(
-        (#"<script id="mnb-ebook-vertical-writing-script">(()=>{const run()=>{"#
+        (#"<script id="mnb-ebook-vertical-writing-script">(()=>{const run=()=>{"#
             + "\n"
             + text
             + "\n"

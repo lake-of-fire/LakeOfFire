@@ -191,4 +191,52 @@ final class EbookServingHandlerTests: XCTestCase {
         XCTAssertEqual(task.failures.count, 1)
         XCTAssertTrue(task.responses.isEmpty && task.bytes.isEmpty)
     }
+
+    @MainActor
+    func testProcessedSectionInjectsReaderScriptsOnlyForDirectLoads() async throws {
+        let package = try await package("<html><head><title>Ch</title></head><body><p>本文</p></body></html>")
+        let store = ReaderEBookServingSessionStore(), lease = try store.install(package)
+        let handler = handler(store), webView = WKWebView()
+        handler.ebookTextProcessor = { _, _, text, _, _, _, _, _, _ in
+            EbookProcessedSectionPayload(documentHTML: Data(text.utf8), segmentSidecar: Data())
+        }
+        let priorReader = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: EbookURLSchemeHandler.readerEbookScriptWebPath)
+        let priorVertical = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: EbookURLSchemeHandler.readerVerticalWritingScriptWebPath)
+        EbookURLSchemeHandler.registerSharedViewerAssetData(
+            Data("window.__readerScript = 1;".utf8),
+            forWebPath: EbookURLSchemeHandler.readerEbookScriptWebPath,
+            mimeType: "application/javascript"
+        )
+        EbookURLSchemeHandler.registerSharedViewerAssetData(
+            Data("window.__verticalScript = 2;".utf8),
+            forWebPath: EbookURLSchemeHandler.readerVerticalWritingScriptWebPath,
+            mimeType: "application/javascript"
+        )
+        defer {
+            EbookViewerAssetCache.shared.setExternalViewerAsset(priorReader, forWebPath: EbookURLSchemeHandler.readerEbookScriptWebPath)
+            EbookViewerAssetCache.shared.setExternalViewerAsset(priorVertical, forWebPath: EbookURLSchemeHandler.readerVerticalWritingScriptWebPath)
+        }
+
+        var directComponents = URLComponents(url: request(route: "processed-section", session: lease.id).url!, resolvingAgainstBaseURL: false)!
+        directComponents.queryItems?.append(.init(name: "direct", value: "1"))
+        var directRequest = URLRequest(url: directComponents.url!)
+        directRequest.mainDocumentURL = sourceURL
+        directRequest.setValue(sourceURL.absoluteString, forHTTPHeaderField: "X-Ebook-Source-URL")
+        directRequest.setValue(lease.id, forHTTPHeaderField: "X-Ebook-Package-Session")
+        let directTask = ServingSchemeTask(directRequest)
+        handler.webView(webView, start: directTask)
+        await fulfillment(of: [directTask.completed], timeout: 10)
+        XCTAssertTrue(directTask.failures.isEmpty)
+        let directHTML = try XCTUnwrap(String(data: directTask.bytes, encoding: .utf8))
+        XCTAssertTrue(directHTML.contains(#"id="mnb-ebook-reader-script""#))
+        XCTAssertTrue(directHTML.contains(#"id="mnb-ebook-vertical-writing-script""#))
+
+        let searchTask = ServingSchemeTask(request(route: "processed-section", session: lease.id))
+        handler.webView(webView, start: searchTask)
+        await fulfillment(of: [searchTask.completed], timeout: 10)
+        XCTAssertTrue(searchTask.failures.isEmpty)
+        let searchHTML = try XCTUnwrap(String(data: searchTask.bytes, encoding: .utf8))
+        XCTAssertFalse(searchHTML.contains(#"id="mnb-ebook-reader-script""#))
+        XCTAssertFalse(searchHTML.contains(#"id="mnb-ebook-vertical-writing-script""#))
+    }
 }

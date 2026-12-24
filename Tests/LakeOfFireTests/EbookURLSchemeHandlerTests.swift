@@ -1,4 +1,5 @@
 import XCTest
+import JavaScriptCore
 import WebKit
 import ZIPFoundation
 import SwiftSoup
@@ -4484,8 +4485,8 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertLessThan(readerIdx, verticalIdx)
 
         let cspInput = Data(#"<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'"></head><body><p>本文</p></body></html>"#.utf8)
-        let cspReaderJS = Data("window.__x='</SCRIPT>';".utf8)
-        let cspVerticalJS = Data("window.__verticalScript = 2; // trailing comment".utf8)
+        let cspReaderJS = Data("window.__x='</SCRIPT><!--';".utf8)
+        let cspVerticalJS = Data("window.__verticalScript = 2; window.__marker='<!--</SCRIPT>'; // trailing comment".utf8)
         let cspInjected = ebookHTMLDataWithInjectedResponseMetadata(
             cspInput,
             baseURL: "ebook://ebook/chapter.xhtml",
@@ -4495,10 +4496,30 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             readerVerticalWritingScript: cspVerticalJS
         )
         let cspHTML = try XCTUnwrap(String(data: cspInjected, encoding: .utf8))
-        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-reader-script">window.__x='<\/script>';</script>"#))
-        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-vertical-writing-script">"#))
+        let readerOpen = #"<script id="mnb-ebook-reader-script">"#
+        let verticalOpen = #"<script id="mnb-ebook-vertical-writing-script">"#
+        let scriptClose = "</script>"
+        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-reader-script">window.__x='<\/script><\!--';</script>"#))
+        XCTAssertTrue(cspHTML.contains(verticalOpen))
         XCTAssertTrue(cspHTML.contains("// trailing comment\n};"))
         XCTAssertTrue(cspHTML.contains("DOMContentLoaded"))
+
+        func inlineScriptBody(openingTag: String) throws -> String {
+            let start = try XCTUnwrap(cspHTML.range(of: openingTag)?.upperBound)
+            let end = try XCTUnwrap(cspHTML.range(of: scriptClose, range: start..<cspHTML.endIndex)?.lowerBound)
+            return String(cspHTML[start..<end])
+        }
+
+        let jsContext = try XCTUnwrap(JSContext())
+        jsContext.evaluateScript("var window = this; var document = { readyState: 'complete', addEventListener: function() {} };")
+        jsContext.evaluateScript(try inlineScriptBody(openingTag: readerOpen))
+        XCTAssertNil(jsContext.exception)
+        XCTAssertEqual(jsContext.evaluateScript("window.__x")?.toString(), "</script><!--")
+
+        jsContext.evaluateScript(try inlineScriptBody(openingTag: verticalOpen))
+        XCTAssertNil(jsContext.exception)
+        XCTAssertEqual(jsContext.evaluateScript("window.__verticalScript")?.toInt32(), 2)
+        XCTAssertEqual(jsContext.evaluateScript("window.__marker")?.toString(), "<!--</script>")
     }
 
     func testReadabilityScriptsExcludeEbookScheme() {

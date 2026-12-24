@@ -1256,8 +1256,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         presentation: sectionPresentation,
                         additionalHeadMarkup: sectionHeadMarkup,
                         readerStylesheet: EbookViewerAssetCache.shared.readerStylesheetAsset()?.data,
-                        readerEbookScript: EbookViewerAssetCache.shared.readerEbookScriptAsset()?.data,
-                        readerVerticalWritingScript: EbookViewerAssetCache.shared.readerVerticalWritingScriptAsset()?.data,
+                        readerEbookScript: isDirectSectionLoad ? EbookViewerAssetCache.shared.readerEbookScriptAsset()?.data : nil,
+                        readerVerticalWritingScript: isDirectSectionLoad ? EbookViewerAssetCache.shared.readerVerticalWritingScriptAsset()?.data : nil,
                         suppressesInitialPaginatorLayout: isDirectSectionLoad
                     )
                     let responseEncodeElapsedMs = Int(Date().timeIntervalSince(responseDecorationStartedAt) * 1000)

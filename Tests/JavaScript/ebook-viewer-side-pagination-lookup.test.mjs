@@ -430,6 +430,18 @@ test('taps during post-dismissal cooldown do not extend the suppression deadline
     assert.equal(h.calls[0].method, 'goRight')
 })
 
+test('document touchcancel clears sticky multiTouch state for the next single-finger tap', async () => {
+    const h = createSideButtonHarness()
+    const left = { clientX: 10, clientY: 400 }
+    const right = { clientX: 360, clientY: 400 }
+    await h.document.dispatch('touchstart', { touches: [left, right] })
+    await h.document.dispatch('touchcancel')
+    await h.document.dispatch('touchstart', { touches: [left] })
+    await h.leftBtn.dispatch('touchstart', { touches: [left] })
+    await h.leftBtn.dispatch('touchend', { touches: [], changedTouches: [left] })
+    assert.deepEqual(h.calls.map(call => call.method), ['goLeft'])
+})
+
 test('ebook-viewer.bundle.html hides and disables pointer events on side nav buttons during ebook lookup', () => {
     assert.match(
         bundleHtml,

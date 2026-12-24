@@ -192,7 +192,10 @@ export const bindSideNavPagination = ({
         if (dismissalTouch || isLookupPresented(document?.body)) recordLookupDismissalInteraction()
         if (!event.touches?.length) dismissalTouch = false
     }, captureOptions)
-    listen(document, 'touchcancel', () => { dismissalTouch = false }, captureOptions)
+    listen(document, 'touchcancel', () => {
+        dismissalTouch = false
+        multiTouch = false
+    }, captureOptions)
     let dismissalMouseDown = false
     listen(document, 'mousedown', (event) => {
         if (event.button !== 0) return
