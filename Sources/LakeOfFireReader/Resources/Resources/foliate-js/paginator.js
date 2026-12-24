@@ -5063,6 +5063,14 @@ export class Paginator extends HTMLElement {
     }
     #onTouchStart(e) {
         if (this.#slideController) return
+        const body = document.body
+        if (body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
+            || body?.dataset?.mnbEbookLookupPresented === 'true'
+            || body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+            || body?.dataset?.mnbLookupPopoverPresented === 'true') {
+            this.#touchState = null
+            return
+        }
         const touch = e.changedTouches[0];
         // Determine if touch began in host container or inside the iframe’s document
         const target = touch.target;

@@ -12834,6 +12834,18 @@ class Reader {
                 touchSuppressedByLookup = false;
             });
         });
+        const recordLookupDismissalInteraction = () => {
+            if (!isLookupSidePaginationSuppressed()) return;
+            globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(
+                typeof globalThis.__manabiSuppressSidePaginationUntilMs === 'number'
+                    ? globalThis.__manabiSuppressSidePaginationUntilMs
+                    : 0,
+                Date.now() + 700
+            );
+        };
+        this.#listen(document, 'touchstart', recordLookupDismissalInteraction, { capture: true, passive: true });
+        this.#listen(document, 'touchend', recordLookupDismissalInteraction, { capture: true, passive: true });
+        this.#listen(document, 'mousedown', recordLookupDismissalInteraction, { capture: true, passive: true });
 
         // Side-nav opacity wiring
         this.#listen(this.view, 'sideNavChevronOpacity', e => {

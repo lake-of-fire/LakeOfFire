@@ -38,6 +38,14 @@ const FLICK_MIN_DT_MS = 8
 const FLICK_MAX_PAUSE_MS = 90
 const MAX_TOUCH_CLAIM_DELAY_MS = 650
 
+function isLookupPopoverPresented(env) {
+    const body = env?.document?.body
+    return body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
+        || body?.dataset?.mnbEbookLookupPresented === 'true'
+        || body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+        || body?.dataset?.mnbLookupPopoverPresented === 'true'
+}
+
 export function parseCSSColorLuma(css) {
     if (typeof css !== 'string') return null
     const raw = css.trim().toLowerCase()
@@ -676,6 +684,7 @@ export class LayeredPageTurnController {
             if (this.explicitTurn && (!trustedPrimaryTouch || !this.renderer.hasNativeSlideBridge)) return
             if (event.button !== 0 || this.renderer.scrolled
                 || this.inputControl(event.target) || this.selected()
+                || isLookupPopoverPresented(this.env)
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             // Mouse text drags remain native; margins can turn the page.
             if (event.pointerType === 'mouse' && target.nodeType === 9) return

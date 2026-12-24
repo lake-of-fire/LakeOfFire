@@ -45,6 +45,7 @@ function createSideButtonHarness() {
 
     const leftBtn = makeButton('btn-scroll-left')
     const rightBtn = makeButton('btn-scroll-right')
+    const docListeners = new Map()
     const attrs = new Map()
     const dataset = {}
     const calls = []
@@ -64,6 +65,15 @@ function createSideButtonHarness() {
             body: {
                 dataset,
                 getAttribute: name => attrs.get(name) ?? null,
+            },
+            addEventListener(type, fn) {
+                if (!docListeners.has(type)) docListeners.set(type, [])
+                docListeners.get(type).push(fn)
+            },
+            async dispatch(type, event = {}) {
+                for (const fn of docListeners.get(type) ?? []) {
+                    await fn(event)
+                }
             },
             getElementById: id => id === 'btn-scroll-left' ? leftBtn : (id === 'btn-scroll-right' ? rightBtn : null),
             querySelectorAll: selector => selector === '.side-nav' ? [leftBtn, rightBtn] : [],
@@ -112,6 +122,7 @@ function createSideButtonHarness() {
     return {
         leftBtn,
         rightBtn,
+        document: context.document,
         attrs,
         dataset,
         calls,
@@ -191,6 +202,29 @@ test('a touch started during lookup suppresses touchend and trailing click even 
     h.advance(600)
     await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
     await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+        { method: 'goRight', opts: { ignoreIfNavigationInFlight: true, isSideButton: true } },
+    ])
+})
+
+test('document capture listener stamps cooldown when hidden side button misses touchstart during lookup', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+
+    // Side button was display:none so touchstart/touchend only reached document.
+    await h.document.dispatch('touchstart')
+    await h.document.dispatch('touchend')
+    assert.equal(h.context.__manabiSuppressSidePaginationUntilMs, 10_700)
+
+    // Lookup closes and button reappears; trailing synthetic click within 700ms is suppressed.
+    delete h.dataset.mnbEbookLookupPresented
+    h.advance(450)
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+
+    // After the 700ms cooldown expires, a fresh tap triggers pagination normally.
+    h.advance(300)
+    await h.rightBtn.dispatch('click')
     assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
         { method: 'goRight', opts: { ignoreIfNavigationInFlight: true, isSideButton: true } },
     ])

@@ -3100,3 +3100,28 @@ test('turn forwards isSideButton only in preparation metadata and omits it for n
 
     controller.destroy()
 })
+
+test('pointerdown is ignored while a lookup popover is presented and works once cleared', () => {
+    const { controller, env, pointer } = fixture()
+    const attrs = new Map()
+    const dataset = {}
+    env.document.body = {
+        dataset,
+        getAttribute: name => attrs.get(name) ?? null,
+    }
+
+    dataset.mnbEbookLookupPresented = 'true'
+    pointer('pointerdown', 360, 200, { pointerId: 21, pointerType: 'touch', timeStamp: 10 })
+    assert.equal(controller.pointer, undefined)
+    delete dataset.mnbEbookLookupPresented
+
+    attrs.set('data-mnb-lookup-popover-presented', 'true')
+    pointer('pointerdown', 360, 200, { pointerId: 22, pointerType: 'touch', timeStamp: 20 })
+    assert.equal(controller.pointer, undefined)
+    attrs.delete('data-mnb-lookup-popover-presented')
+
+    pointer('pointerdown', 360, 200, { pointerId: 23, pointerType: 'touch', timeStamp: 30 })
+    assert.equal(controller.pointer?.id, 23)
+
+    controller.destroy()
+})
