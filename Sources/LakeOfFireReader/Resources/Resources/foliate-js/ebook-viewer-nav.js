@@ -4,6 +4,7 @@ import {
 } from './renderer-content.js'
 import { paginatorAnchorForLocalPage } from './paginator-decisions.js'
 import { parseSpineOnlyEpubCFI } from './ebook-restore-coordination.js'
+import { isLookupPresented } from './lookup-interaction-state.js'
 
 // History navigation and button availability must use the same anchor.
 // Keep a precise text CFI across reflow. A spine-only CFI identifies the
@@ -954,10 +955,7 @@ export class NavigationHUD {
         const relocateBackEnabled = this._relocateButtonEnabled('back');
         const relocateForwardEnabled = this._relocateButtonEnabled('forward');
         const isLoading = document.body?.classList?.contains?.('loading') === true;
-        const lookupPresented = document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-            || document.body?.dataset?.mnbLookupPopoverPresented === 'true'
-            || document.body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
-            || document.body?.dataset?.mnbEbookLookupPresented === 'true';
+        const lookupPresented = isLookupPresented(document.body);
         const hasLoadedBookLocation = Boolean(
             this.lastRelocateDetail
             || (Array.isArray(this.navContext?.sections) && this.navContext.sections.length > 0)

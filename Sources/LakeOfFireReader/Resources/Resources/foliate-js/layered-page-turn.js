@@ -22,6 +22,8 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+import { isLookupPaginationSuppressed } from './lookup-interaction-state.js'
+
 export const FLICK_VELOCITY_THRESHOLD = 0.0009
 export const FLICK_MIN_PROGRESS = 0.08
 export const SLIDE_PARALLAX_RATIO = 0.35
@@ -39,11 +41,10 @@ const FLICK_MAX_PAUSE_MS = 90
 const MAX_TOUCH_CLAIM_DELAY_MS = 650
 
 export function isLookupPopoverPresented(env = globalThis) {
-    const body = env?.document?.body
-    return body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
-        || body?.dataset?.mnbEbookLookupPresented === 'true'
-        || body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-        || body?.dataset?.mnbLookupPopoverPresented === 'true'
+    return isLookupPaginationSuppressed({
+        body: env?.document?.body,
+        target: env,
+    })
 }
 
 export function parseCSSColorLuma(css) {
@@ -696,7 +697,7 @@ export class LayeredPageTurnController {
             if (this.explicitTurn && (!trustedPrimaryTouch || !this.renderer.hasNativeSlideBridge)) return
             if (event.button !== 0 || this.renderer.scrolled
                 || this.inputControl(event.target) || this.selected()
-                || isLookupPopoverPresented(this.env)
+                || isLookupPaginationSuppressed({ body: this.env?.document?.body, target: this.env })
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             // Mouse text drags remain native; margins can turn the page.
             if (event.pointerType === 'mouse' && target.nodeType === 9) return

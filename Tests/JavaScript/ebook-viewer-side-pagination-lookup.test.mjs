@@ -2,15 +2,23 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
+
+import {
+    DEFAULT_LOOKUP_PAGINATION_COOLDOWN_MS,
+    extendLookupPaginationSuppression,
+    isLookupPaginationSuppressed,
+    isLookupPresented,
+    resetLookupInteractionState,
+    setLookupPresentationState,
+} from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/lookup-interaction-state.js'
+import { bindSideNavPagination } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/side-nav-pagination.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const foliateDir = path.resolve(
     __dirname,
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js'
 )
-const viewerSource = fs.readFileSync(path.join(foliateDir, 'ebook-viewer.js'), 'utf8')
 const bundleHtml = fs.readFileSync(path.join(foliateDir, 'ebook-viewer.bundle.html'), 'utf8')
 
 function createSideButtonHarness() {
@@ -55,90 +63,68 @@ function createSideButtonHarness() {
         static now() { return fakeNow }
     }
 
-    const context = {
+    const document = {
+        body: {
+            dataset,
+            getAttribute: name => attrs.get(name) ?? null,
+        },
+        addEventListener(type, fn) {
+            if (!docListeners.has(type)) docListeners.set(type, [])
+            docListeners.get(type).push(fn)
+        },
+        async dispatch(type, event = {}) {
+            if (type === 'mousedown' || type === 'mouseup') event = { button: 0, ...event }
+            for (const fn of docListeners.get(type) ?? []) {
+                await fn(event)
+            }
+        },
+        getElementById: id => id === 'btn-scroll-left' ? leftBtn : (id === 'btn-scroll-right' ? rightBtn : null),
+        querySelectorAll: selector => selector === '.side-nav' ? [leftBtn, rightBtn] : [],
+    }
+
+    const env = {
         Date: FakeDate,
-        Number,
-        Math,
-        console,
-        globalThis: null,
-        document: {
-            body: {
-                dataset,
-                getAttribute: name => attrs.get(name) ?? null,
-            },
-            addEventListener(type, fn) {
-                if (!docListeners.has(type)) docListeners.set(type, [])
-                docListeners.get(type).push(fn)
-            },
-            async dispatch(type, event = {}) {
-                if (type === 'mousedown' || type === 'mouseup') event = { button: 0, ...event }
-                for (const fn of docListeners.get(type) ?? []) {
-                    await fn(event)
-                }
-            },
-            getElementById: id => id === 'btn-scroll-left' ? leftBtn : (id === 'btn-scroll-right' ? rightBtn : null),
-            querySelectorAll: selector => selector === '.side-nav' ? [leftBtn, rightBtn] : [],
-        },
-        isCompactNavigationSheetSidePaginationDisabled: () => false,
-    }
-    context.globalThis = context
-
-    const helperStart = viewerSource.indexOf('const isLookupSidePaginationSuppressed =')
-    const helperEnd = viewerSource.indexOf('const normalizeChromeInsetCSSValue =', helperStart)
-    assert.ok(helperStart >= 0 && helperEnd > helperStart, 'isLookupSidePaginationSuppressed block must exist')
-
-    const handlersStart = viewerSource.indexOf('const runSideButtonPageTurn =')
-    const handlersEnd = viewerSource.indexOf('// Side-nav opacity wiring', handlersStart)
-    assert.ok(handlersStart >= 0 && handlersEnd > handlersStart, 'side-nav handlers block must exist')
-
-    const host = {
-        view: {
-            renderer: { pageTurnPreviewActive: false },
-            goLeft: async opts => { calls.push({ method: 'goLeft', opts }); return true },
-            goRight: async opts => { calls.push({ method: 'goRight', opts }); return true },
-        },
-        '#listen': (el, type, fn) => el.addEventListener(type, fn),
-        '#usesSlidePageTurns': () => true,
-        '#fadeSideNavChevronAfterFullOpacity': () => {},
-        '#runPageTurn': async ({ move }) => await move(),
+        document,
     }
 
-    const adaptedHandlers = viewerSource
-        .slice(handlersStart, handlersEnd)
-        .replaceAll('this.#listen', 'host["#listen"]')
-        .replaceAll('this.#usesSlidePageTurns', 'host["#usesSlidePageTurns"]')
-        .replaceAll('this.#fadeSideNavChevronAfterFullOpacity', 'host["#fadeSideNavChevronAfterFullOpacity"]')
-        .replaceAll('this.#runPageTurn', 'host["#runPageTurn"]')
-        .replaceAll('this.view', 'host.view')
-
-    vm.runInNewContext(
-        `${viewerSource.slice(helperStart, helperEnd)}\n${adaptedHandlers}\nthis.isLookupSidePaginationSuppressed = isLookupSidePaginationSuppressed;`,
-        { ...context, host }
-    )
-    const isSuppressed = vm.runInNewContext(
-        `${viewerSource.slice(helperStart, helperEnd)}\nisLookupSidePaginationSuppressed`,
-        context
-    )
+    bindSideNavPagination({
+        document,
+        env,
+        listen: (el, type, fn) => el.addEventListener(type, fn),
+        isCompactNavigationSheetDisabled: () => false,
+        usesSlidePageTurns: () => true,
+        isPageTurnPreviewActive: () => false,
+        fadeSideNavChevronAfterFullOpacity: () => {},
+        runPageTurn: async ({ move }) => await move(),
+        goLeft: async opts => { calls.push({ method: 'goLeft', opts }); return true },
+        goRight: async opts => { calls.push({ method: 'goRight', opts }); return true },
+    })
 
     return {
         leftBtn,
         rightBtn,
-        document: context.document,
+        document,
         attrs,
         dataset,
         calls,
-        context,
-        isSuppressed,
+        env,
+        isSuppressed: () => isLookupPaginationSuppressed({
+            body: document.body,
+            target: env,
+            nowMs: FakeDate.now(),
+        }),
         advance(ms) { fakeNow += ms },
     }
 }
 
-test('isLookupSidePaginationSuppressed honors body attributes, dataset flags, and cooldown window', () => {
+test('isLookupPaginationSuppressed honors body attributes, dataset flags, and cooldown window', () => {
     const h = createSideButtonHarness()
     assert.equal(h.isSuppressed(), false)
+    assert.equal(isLookupPresented(h.document.body), false)
 
     h.dataset.mnbEbookLookupPresented = 'true'
     assert.equal(h.isSuppressed(), true)
+    assert.equal(isLookupPresented(h.document.body), true)
     delete h.dataset.mnbEbookLookupPresented
     assert.equal(h.isSuppressed(), false)
 
@@ -154,12 +140,117 @@ test('isLookupSidePaginationSuppressed honors body attributes, dataset flags, an
     assert.equal(h.isSuppressed(), true)
     h.attrs.delete('data-mnb-lookup-popover-presented')
 
-    h.context.__manabiSuppressSidePaginationUntilMs = 10_350
+    h.env.__manabiSuppressSidePaginationUntilMs = 10_350
     assert.equal(h.isSuppressed(), true)
     h.advance(349)
     assert.equal(h.isSuppressed(), true)
     h.advance(1)
     assert.equal(h.isSuppressed(), false)
+})
+
+test('setLookupPresentationState manages ebook and web flags, cooldown ordering, and isolated callbacks', () => {
+    const events = []
+    const dataset = { mnbLookupPopoverPresented: 'true' }
+    const target = {
+        document: { body: { dataset } },
+        reader: {
+            view: {
+                renderer: {
+                    cancelPageGesturesForLookup() {
+                        events.push({ type: 'cancelGestures' })
+                    },
+                },
+            },
+            navHUD: {
+                _postNativeOverlayState(reason) {
+                    events.push({
+                        type: 'overlay',
+                        reason,
+                        ebookFlag: dataset.mnbEbookLookupPresented,
+                        suppressUntil: target.__manabiSuppressSidePaginationUntilMs,
+                    })
+                    if (reason === 'lookupPopoverDismissed') {
+                        throw new Error('overlay boom')
+                    }
+                },
+                refreshAuxiliaryLayout() {
+                    events.push({ type: 'aux', webFlag: dataset.mnbLookupPopoverPresented })
+                },
+            },
+            notifyNativeSlideStateReady(reason) {
+                events.push({
+                    type: 'slideReady',
+                    reason,
+                    ebookFlag: dataset.mnbEbookLookupPresented,
+                    suppressUntil: target.__manabiSuppressSidePaginationUntilMs,
+                })
+            },
+        },
+    }
+
+    // Dismissing when nothing was presented must NOT stamp a cooldown.
+    const emptyTarget = { document: { body: { dataset: {} } } }
+    assert.equal(setLookupPresentationState({
+        presented: false,
+        isEBook: true,
+        target: emptyTarget,
+        nowMs: 1_500,
+    }), false)
+    assert.equal(emptyTarget.__manabiSuppressSidePaginationUntilMs, undefined)
+    assert.equal(setLookupPresentationState({
+        presented: false,
+        isEBook: false,
+        target: emptyTarget,
+        nowMs: 1_500,
+    }), false)
+    assert.equal(emptyTarget.__manabiSuppressSidePaginationUntilMs, undefined)
+
+    assert.equal(setLookupPresentationState({
+        presented: true,
+        isEBook: true,
+        target,
+        nowMs: 2_000,
+    }), true)
+    assert.equal(dataset.mnbEbookLookupPresented, 'true')
+    assert.equal('mnbLookupPopoverPresented' in dataset, false)
+
+    assert.equal(setLookupPresentationState({
+        presented: false,
+        isEBook: true,
+        target,
+        nowMs: 2_500,
+    }), false)
+    assert.equal('mnbEbookLookupPresented' in dataset, false)
+    assert.equal('mnbLookupPopoverPresented' in dataset, false)
+    assert.equal(target.__manabiSuppressSidePaginationUntilMs, 2_500 + DEFAULT_LOOKUP_PAGINATION_COOLDOWN_MS)
+    assert.deepEqual(events.map(e => `${e.type}:${e.reason ?? ''}`), [
+        'cancelGestures:',
+        'overlay:lookupPopoverPresented',
+        'overlay:lookupPopoverDismissed',
+        'slideReady:lookupPopoverDismissed',
+    ])
+    assert.equal(events[2].suppressUntil, 2_500 + DEFAULT_LOOKUP_PAGINATION_COOLDOWN_MS)
+    assert.equal(events[2].ebookFlag, undefined)
+    assert.equal(events[3].suppressUntil, 2_500 + DEFAULT_LOOKUP_PAGINATION_COOLDOWN_MS)
+
+    // Non-ebook presentation and dismissal.
+    setLookupPresentationState({ presented: true, isEBook: false, target, nowMs: 3_000 })
+    assert.equal(dataset.mnbLookupPopoverPresented, 'true')
+    setLookupPresentationState({ presented: false, isEBook: false, suppressCooldownMs: 900, target, nowMs: 3_100 })
+    assert.equal(dataset.mnbLookupPopoverPresented, 'false')
+    assert.equal(target.__manabiSuppressSidePaginationUntilMs, 4_000)
+
+    // Extending cooldown never shrinks an existing later deadline.
+    assert.equal(extendLookupPaginationSuppression(200, { target, nowMs: 3_200 }), 4_000)
+    assert.equal(extendLookupPaginationSuppression(200, { target, nowMs: 3_900 }), 4_100)
+
+    target.__manabiLastSideButtonTouchSuppressed = { side: 'left', timestamp: 3_900 }
+    target.__manabiLastSideButtonTouchActivation = { side: 'right', timestamp: 3_950 }
+    assert.equal(resetLookupInteractionState(target), true)
+    assert.equal(target.__manabiSuppressSidePaginationUntilMs, 0)
+    assert.equal(target.__manabiLastSideButtonTouchSuppressed, null)
+    assert.equal(target.__manabiLastSideButtonTouchActivation, null)
+    assert.equal(resetLookupInteractionState(null), false)
 })
 
 test('side-button touchstart/touchend/click are suppressed while lookup is open and during cooldown', async () => {
@@ -173,7 +264,7 @@ test('side-button touchstart/touchend/click are suppressed while lookup is open 
 
     // Lookup closes, but cooldown window is active.
     delete h.dataset.mnbEbookLookupPresented
-    h.context.__manabiSuppressSidePaginationUntilMs = 10_350
+    h.env.__manabiSuppressSidePaginationUntilMs = 10_350
     h.advance(100)
     await h.leftBtn.dispatch('touchstart', { touches: [{ clientX: 20, clientY: 400 }] })
     await h.leftBtn.dispatch('touchend', { changedTouches: [{ clientX: 20, clientY: 400 }] })
@@ -188,7 +279,7 @@ test('a touch started during lookup suppresses touchend and trailing click even 
     await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
     // Native dismisses lookup before touchend arrives, with no remaining cooldown.
     delete h.dataset.mnbEbookLookupPresented
-    h.context.__manabiSuppressSidePaginationUntilMs = 0
+    h.env.__manabiSuppressSidePaginationUntilMs = 0
 
     const endEvent = await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
     assert.equal(endEvent.preventDefaultCalled, true)
@@ -203,7 +294,7 @@ test('a touch started during lookup suppresses touchend and trailing click even 
     h.advance(600)
     await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
     await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
-    assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+    assert.deepEqual(h.calls, [
         { method: 'goRight', opts: { ignoreIfNavigationInFlight: true, isSideButton: true } },
     ])
 })
@@ -215,7 +306,7 @@ test('document capture listener stamps cooldown when hidden side button misses t
     // Side button was display:none so touchstart/touchend only reached document.
     await h.document.dispatch('touchstart')
     await h.document.dispatch('touchend')
-    assert.equal(h.context.__manabiSuppressSidePaginationUntilMs, 10_700)
+    assert.equal(h.env.__manabiSuppressSidePaginationUntilMs, 10_700)
 
     // Lookup closes and button reappears; trailing synthetic click within 700ms is suppressed.
     delete h.dataset.mnbEbookLookupPresented
@@ -226,7 +317,7 @@ test('document capture listener stamps cooldown when hidden side button misses t
     // After the 700ms cooldown expires, a fresh tap triggers pagination normally.
     h.advance(300)
     await h.rightBtn.dispatch('click')
-    assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+    assert.deepEqual(h.calls, [
         { method: 'goRight', opts: { ignoreIfNavigationInFlight: true, isSideButton: true } },
     ])
 })
@@ -316,6 +407,27 @@ test('release of a long dismissal touch still protects against the trailing clic
     h.advance(700)
     await h.rightBtn.dispatch('click')
     assert.deepEqual(h.calls.map(call => call.method), ['goRight'])
+})
+
+test('taps during post-dismissal cooldown do not extend the suppression deadline infinitely', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+    await h.document.dispatch('touchstart')
+    assert.equal(h.env.__manabiSuppressSidePaginationUntilMs, 10_700)
+
+    // Lookup closes; rapid tap at t=500ms is suppressed and must NOT push deadline past t=700ms.
+    delete h.dataset.mnbEbookLookupPresented
+    h.advance(500)
+    await h.document.dispatch('touchstart')
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.env.__manabiSuppressSidePaginationUntilMs, 10_700)
+    assert.equal(h.calls.length, 0)
+
+    // At t=750ms, cooldown has expired and pagination works normally.
+    h.advance(250)
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.calls.length, 1)
+    assert.equal(h.calls[0].method, 'goRight')
 })
 
 test('ebook-viewer.bundle.html hides and disables pointer events on side nav buttons during ebook lookup', () => {

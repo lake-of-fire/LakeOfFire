@@ -84,6 +84,7 @@ private struct EbookHTMLDocumentTagLocations {
     var headOpenTagEnd: Int?
     var headCloseTagStart: Int?
     var needsInlineReaderStylesheet = false
+    var needsInlineReaderScript = false
     var bodyOpenTagStart: Int?
     var bodyOpenTagEnd: Int?
     var bodyOpenTagClosingInsertionIndex: Int?
@@ -214,6 +215,8 @@ func ebookHTMLDataWithInjectedResponseMetadata(
     presentation: EbookSectionPresentation? = nil,
     additionalHeadMarkup: Data? = nil,
     readerStylesheet: Data? = nil,
+    readerEbookScript: Data? = nil,
+    readerVerticalWritingScript: Data? = nil,
     suppressesInitialPaginatorLayout: Bool = false
 ) -> Data {
     let validPresentation = EbookSectionPresentationPolicy.validated(presentation)
@@ -249,9 +252,6 @@ func ebookHTMLDataWithInjectedResponseMetadata(
         // otherwise wasted whole-document layout in the source document's styles.
         headPayload.append(ebookPaginatorLayoutBootstrapMarkup)
     }
-    if let additionalHeadMarkup {
-        headPayload.append(additionalHeadMarkup)
-    }
     let bodyStyleDeclarations = validPresentation.map(
         EbookSectionPresentationPolicy.styleDeclarations(from:)
     ) ?? ""
@@ -266,7 +266,21 @@ func ebookHTMLDataWithInjectedResponseMetadata(
         named: Set(encodedBodyAttributes.keys.map { Array($0.lowercased().utf8) }),
         from: htmlData
     )
-    let tags = ebookHTMLDocumentTagLocations(in: authoritativeHTMLData, checkStylePolicy: readerStylesheet != nil)
+    let hasReaderScripts = readerEbookScript != nil || readerVerticalWritingScript != nil
+    let tags = ebookHTMLDocumentTagLocations(
+        in: authoritativeHTMLData,
+        checkStylePolicy: readerStylesheet != nil,
+        checkScriptPolicy: hasReaderScripts
+    )
+    if let additionalHeadMarkup {
+        headPayload.append(additionalHeadMarkup)
+    }
+    if let readerEbookScript {
+        headPayload.append(ebookReaderEbookScriptMarkup(js: readerEbookScript, inline: tags.needsInlineReaderScript))
+    }
+    if let readerVerticalWritingScript {
+        headPayload.append(ebookReaderVerticalWritingScriptMarkup(js: readerVerticalWritingScript, inline: tags.needsInlineReaderScript))
+    }
     let trailingHeadMarkup = readerStylesheet.map {
         ebookReaderStylesheetMarkup(css: $0, inline: tags.needsInlineReaderStylesheet)
     }
@@ -392,9 +406,40 @@ private func ebookReaderStylesheetMarkup(css: Data, inline: Bool) -> Data {
     return Data(#"<style id="mnb-readability-styles">\#(text)</style>"#.utf8)
 }
 
-// Prefer the cached same-origin link. Some publishers allow inline styles but
-// block ebook: resources. Keep their policy intact and let WebKit enforce it.
-private func ebookMetaNeedsInlineReaderStylesheet(_ tag: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+private func ebookEscapeInlineScript(_ js: Data) -> String {
+    String(decoding: js, as: UTF8.self).replacingOccurrences(
+        of: "</script",
+        with: #"<\/script"#,
+        options: [.caseInsensitive]
+    )
+}
+
+private func ebookReaderEbookScriptMarkup(js: Data, inline: Bool) -> Data {
+    guard inline else {
+        return Data(#"<script id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(EbookViewerAssetCache.sessionAssetToken)"></script>"#.utf8)
+    }
+    let text = ebookEscapeInlineScript(js)
+    return Data(#"<script id="mnb-ebook-reader-script">\#(text)</script>"#.utf8)
+}
+
+private func ebookReaderVerticalWritingScriptMarkup(js: Data, inline: Bool) -> Data {
+    guard inline else {
+        return Data(#"<script defer id="mnb-ebook-vertical-writing-script" src="ebook://ebook/load/viewer-assets/reader-vertical-writing.bundle.js?v=\#(EbookViewerAssetCache.sessionAssetToken)"></script>"#.utf8)
+    }
+    let text = ebookEscapeInlineScript(js)
+    return Data(
+        (#"<script id="mnb-ebook-vertical-writing-script">(()=>{const run()=>{"#
+            + "\n"
+            + text
+            + "\n"
+            + #"};if(document.readyState!=='loading'){run()}else{document.addEventListener('DOMContentLoaded',run,{once:true})}})()</script>"#).utf8
+    )
+}
+
+private func ebookMetaNeedsInlineReaderResource(
+    _ tag: Slice<UnsafeBufferPointer<UInt8>>,
+    directiveNames: [Substring]
+) -> Bool {
     let html = String(decoding: tag, as: UTF8.self)
     guard html.range(of: "content-security-policy", options: .caseInsensitive) != nil,
           let meta = try? SwiftSoup.parse(html).select("meta[http-equiv]").first(),
@@ -402,7 +447,7 @@ private func ebookMetaNeedsInlineReaderStylesheet(_ tag: Slice<UnsafeBufferPoint
           let policy = try? meta.attr("content").lowercased() else { return false }
 
     let directives = policy.split(separator: ";").map { $0.split(whereSeparator: \.isWhitespace) }
-    for name: Substring in ["style-src-elem", "style-src", "default-src"] {
+    for name in directiveNames {
         guard let directive = directives.first(where: { $0.first == name }) else { continue }
         let sources = directive.dropFirst()
         // A host or path under ebook:// can exclude the viewer asset.
@@ -415,9 +460,20 @@ private func ebookMetaNeedsInlineReaderStylesheet(_ tag: Slice<UnsafeBufferPoint
     return false
 }
 
+// Prefer the cached same-origin link. Some publishers allow inline styles but
+// block ebook: resources. Keep their policy intact and let WebKit enforce it.
+private func ebookMetaNeedsInlineReaderStylesheet(_ tag: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+    ebookMetaNeedsInlineReaderResource(tag, directiveNames: ["style-src-elem", "style-src", "default-src"])
+}
+
+private func ebookMetaNeedsInlineReaderScript(_ tag: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+    ebookMetaNeedsInlineReaderResource(tag, directiveNames: ["script-src-elem", "script-src", "default-src"])
+}
+
 private func ebookHTMLDocumentTagLocations(
     in data: Data,
-    checkStylePolicy: Bool = false
+    checkStylePolicy: Bool = false,
+    checkScriptPolicy: Bool = false
 ) -> EbookHTMLDocumentTagLocations {
     data.withUnsafeBytes { rawBuffer in
         let bytes = rawBuffer.bindMemory(to: UInt8.self)
@@ -516,10 +572,17 @@ private func ebookHTMLDocumentTagLocations(
                 continue
             }
 
-            if checkStylePolicy, locations.headOpenTagEnd != nil, locations.headCloseTagStart == nil,
-               !locations.needsInlineReaderStylesheet,
+            if (checkStylePolicy || checkScriptPolicy),
+               locations.headOpenTagEnd != nil, locations.headCloseTagStart == nil,
+               (!locations.needsInlineReaderStylesheet || !locations.needsInlineReaderScript),
                ebookHTMLTagNameMatches(ebookMetaTagName, in: bytes, startingAt: nameStart) {
-                locations.needsInlineReaderStylesheet = ebookMetaNeedsInlineReaderStylesheet(bytes[index..<tagEnd])
+                let tagSlice = bytes[index..<tagEnd]
+                if checkStylePolicy, !locations.needsInlineReaderStylesheet {
+                    locations.needsInlineReaderStylesheet = ebookMetaNeedsInlineReaderStylesheet(tagSlice)
+                }
+                if checkScriptPolicy, !locations.needsInlineReaderScript {
+                    locations.needsInlineReaderScript = ebookMetaNeedsInlineReaderScript(tagSlice)
+                }
             }
 
             let matchingTag: EbookHTMLDocumentTag?

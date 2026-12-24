@@ -69,6 +69,12 @@ import {
 } from './reader-producer-evidence.js'
 import { resetReaderTransientState } from './reader-transient-state.js'
 import {
+    extendLookupPaginationSuppression,
+    isLookupPresented,
+    setLookupPresentationState,
+} from './lookup-interaction-state.js'
+import { bindSideNavPagination } from './side-nav-pagination.js'
+import {
     activeRendererContentsForLookup,
     getCurrentRendererDocument,
     getPrimaryRendererContent,
@@ -2657,19 +2663,15 @@ window.manabiSetCompactNavigationSheetDetentState = (state = {}) => {
     };
 };
 
-const isLookupSidePaginationSuppressed = (nowMs = Date.now()) => {
-    const suppressUntil = globalThis.__manabiSuppressSidePaginationUntilMs;
-    return isSidePaginationLookupPresented()
-        || (Number.isFinite(suppressUntil) && nowMs < suppressUntil);
-};
+window.manabiSuppressLookupPagination = (durationMs) =>
+    extendLookupPaginationSuppression(durationMs, { target: globalThis });
 
-const isSidePaginationLookupPresented = () => {
-    const body = document.body;
-    return body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-        || body?.dataset?.mnbLookupPopoverPresented === 'true'
-        || body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
-        || body?.dataset?.mnbEbookLookupPresented === 'true';
-};
+window.manabiSetLookupPresentationState = (options = {}) =>
+    setLookupPresentationState({
+        ...options,
+        document,
+        target: globalThis,
+    });
 
 const normalizeChromeInsetCSSValue = (value) => {
     if (typeof value === 'number' && Number.isFinite(value)) {
@@ -10268,8 +10270,7 @@ class Reader {
             && !this.bookEndcap?.visible && !this.#pageTurnInFlight && !this.#markAdvance.pending
             && !renderer.scrolled && !renderer.navigationInFlight && !renderer.pageTurnPreviewActive
             && !renderer.snapshotPeekActive && !renderer.pendingSlideInput
-            && document.body?.dataset?.mnbEbookLookupPresented !== 'true'
-            && document.body?.dataset?.mnbLookupPopoverPresented !== 'true';
+            && !isLookupPresented(document.body);
         if (!canFollow()) return true;
         const { visibleBounds } = viewportBoundsForReaderDocument(doc);
         // Sentence wrappers use display:contents. Measure their painted text.
@@ -11021,10 +11022,7 @@ class Reader {
         ) {
             return { ok: false, reason: 'loading' };
         }
-        if (
-            document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-            || document.body?.dataset?.mnbEbookLookupPresented === 'true'
-        ) {
+        if (isLookupPresented(document.body)) {
             return { ok: false, reason: 'lookupPresented' };
         }
         if ($('#side-bar')?.classList?.contains?.('show') === true) {
@@ -11037,10 +11035,7 @@ class Reader {
         if (!isDocumentLike(doc) || !doc.body) {
             return { ok: false, reason: 'noDocument' };
         }
-        if (
-            doc.body.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-            || doc.body.dataset?.mnbEbookLookupPresented === 'true'
-        ) {
+        if (isLookupPresented(doc.body)) {
             return { ok: false, reason: 'lookupPresented' };
         }
         if (
@@ -12703,182 +12698,18 @@ class Reader {
                                             this.#listen(btn, 'click', this.#onNavButtonClick.bind(this))
                                             );
         // Side-nav scroll handlers
-        const runSideButtonPageTurn = async (side, method, button, eventType) => {
-            const compactDisabled = isCompactNavigationSheetSidePaginationDisabled();
-            if (button?.disabled || compactDisabled || isLookupSidePaginationSuppressed()) {
-                return;
-            }
-            if (!this.#usesSlidePageTurns() && (side === 'left' || side === 'right')) {
-                this.#fadeSideNavChevronAfterFullOpacity(side);
-            }
-            await this.#runPageTurn({
-                stage: 'pageTurn.sideButton',
-                markInputSource: `pageTurn.sideButton.${eventType ?? 'unknown'}`,
-                ignoreIfRendererNavigationInFlight: true,
-                details: {
-                    side,
-                    method,
-                    eventType,
-                },
-                move: async () => method === 'goLeft'
-                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true, isSideButton: true })
-                    : await this.view.goRight({ ignoreIfNavigationInFlight: true, isSideButton: true }),
-            });
-        };
-        const leftSideBtn = document.getElementById('btn-scroll-left');
-        this.#listen(leftSideBtn, 'click', async () => {
-            const now = Date.now();
-            if (isLookupSidePaginationSuppressed(now)
-                || (globalThis.__manabiLastSideButtonTouchSuppressed?.side === 'left'
-                    && now - globalThis.__manabiLastSideButtonTouchSuppressed.timestamp < 700)
-                || (globalThis.__manabiLastSideButtonTouchActivation?.side === 'left'
-                    && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700)) {
-                return;
-            }
-            await runSideButtonPageTurn('left', 'goLeft', leftSideBtn, 'click');
+        bindSideNavPagination({
+            document,
+            env: globalThis,
+            listen: (...args) => this.#listen(...args),
+            isCompactNavigationSheetDisabled: isCompactNavigationSheetSidePaginationDisabled,
+            usesSlidePageTurns: () => this.#usesSlidePageTurns(),
+            isPageTurnPreviewActive: () => Boolean(this.view?.renderer?.pageTurnPreviewActive),
+            fadeSideNavChevronAfterFullOpacity: (side) => this.#fadeSideNavChevronAfterFullOpacity(side),
+            runPageTurn: (options) => this.#runPageTurn(options),
+            goLeft: (options) => this.view.goLeft(options),
+            goRight: (options) => this.view.goRight(options),
         });
-        const rightSideBtn = document.getElementById('btn-scroll-right');
-        this.#listen(rightSideBtn, 'click', async () => {
-            const now = Date.now();
-            if (isLookupSidePaginationSuppressed(now)
-                || (globalThis.__manabiLastSideButtonTouchSuppressed?.side === 'right'
-                    && now - globalThis.__manabiLastSideButtonTouchSuppressed.timestamp < 700)
-                || (globalThis.__manabiLastSideButtonTouchActivation?.side === 'right'
-                    && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700)) {
-                return;
-            }
-            await runSideButtonPageTurn('right', 'goRight', rightSideBtn, 'click');
-        });
-
-        // Immediate tap feedback for side-nav chevrons on iOS/touch.
-        // In Slide mode, drags starting on the edge strip hand off to
-        // LayeredPageTurnController instead of triggering a side-button tap turn.
-        let multiTouch = false;
-        document.querySelectorAll('.side-nav').forEach(nav => {
-            let touchOrigin = null;
-            let touchDragged = false;
-            let touchSuppressedByLookup = false;
-            const side = nav.id === 'btn-scroll-left' ? 'left' : (nav.id === 'btn-scroll-right' ? 'right' : null);
-            this.#listen(nav, 'touchstart', (event) => {
-                if (isLookupSidePaginationSuppressed()) {
-                    touchSuppressedByLookup = true;
-                    touchOrigin = null;
-                    touchDragged = false;
-                    if (side) {
-                        globalThis.__manabiLastSideButtonTouchSuppressed = {
-                            side,
-                            timestamp: Date.now(),
-                        };
-                    }
-                    return;
-                }
-                touchSuppressedByLookup = false;
-                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) {
-                    touchOrigin = null;
-                    touchDragged = false;
-                    return;
-                }
-                const touch = event.touches?.length === 1 ? event.touches[0] : null;
-                touchOrigin = touch ? { x: touch.clientX, y: touch.clientY } : null;
-                touchDragged = event.touches?.length > 1;
-                if (!this.#usesSlidePageTurns()) {
-                    nav.classList.add('pressed');
-                }
-            }, {
-                passive: true
-            });
-            this.#listen(nav, 'touchmove', (event) => {
-                if (!touchOrigin || touchDragged) return;
-                const touch = event.touches?.[0];
-                if (!touch || event.touches.length !== 1
-                    || Math.hypot(touch.clientX - touchOrigin.x, touch.clientY - touchOrigin.y) >= 4) {
-                    touchDragged = true;
-                    nav.classList.remove('pressed');
-                }
-            }, {
-                passive: true
-            });
-            this.#listen(nav, 'touchend', (event) => {
-                nav.classList.remove('pressed');
-                const endTouch = event.changedTouches?.[0];
-                const movedOnEnd = !!(touchOrigin && endTouch
-                    && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 4);
-                const hadSingleTouch = touchOrigin !== null && !multiTouch && !event.touches?.length;
-                const wasDragged = touchDragged || movedOnEnd;
-                const suppressedByLookup = touchSuppressedByLookup || isLookupSidePaginationSuppressed();
-                touchOrigin = null;
-                touchDragged = false;
-                touchSuppressedByLookup = false;
-                if (suppressedByLookup) {
-                    event.preventDefault?.();
-                    if (side) {
-                        globalThis.__manabiLastSideButtonTouchSuppressed = {
-                            side,
-                            timestamp: Date.now(),
-                        };
-                    }
-                    return;
-                }
-                // A disabled start or a second finger invalidates the entire tap,
-                // even if the button becomes enabled before the last release.
-                if (!hadSingleTouch) {
-                    event.preventDefault?.();
-                    return;
-                }
-                if (wasDragged || this.view?.renderer?.pageTurnPreviewActive) return;
-                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
-                const method = side === 'left' ? 'goLeft' : (side === 'right' ? 'goRight' : null);
-                if (side && method) {
-                    event.preventDefault?.();
-                    globalThis.__manabiLastSideButtonTouchActivation = {
-                        side,
-                        timestamp: Date.now(),
-                    };
-                    runSideButtonPageTurn(side, method, nav, 'touchend').catch((error) => console.error(error));
-                }
-            });
-            this.#listen(nav, 'touchcancel', () => {
-                nav.classList.remove('pressed');
-                touchOrigin = null;
-                touchDragged = false;
-                touchSuppressedByLookup = false;
-            });
-        });
-        // The release may arrive after the lookup disappeared. Remember the
-        // initiating gesture, without letting retries renew an existing cooldown.
-        let dismissalTouch = false;
-        const recordLookupDismissalInteraction = () => {
-            const prior = globalThis.__manabiSuppressSidePaginationUntilMs;
-            globalThis.__manabiSuppressSidePaginationUntilMs = Math.max(
-                Number.isFinite(prior) ? prior : 0, Date.now() + 700
-            );
-        };
-        const captureOptions = { capture: true, passive: true };
-        this.#listen(document, 'touchstart', event => {
-            // A second finger may start on a different button or elsewhere in the document.
-            multiTouch = event.touches?.length > 1;
-            if (event.touches?.length === 1) dismissalTouch = false;
-            if (isSidePaginationLookupPresented()) {
-                dismissalTouch = true;
-                recordLookupDismissalInteraction();
-            }
-        }, captureOptions);
-        this.#listen(document, 'touchend', event => {
-            if (dismissalTouch || isSidePaginationLookupPresented()) recordLookupDismissalInteraction();
-            if (!event.touches?.length) dismissalTouch = false;
-        }, captureOptions);
-        this.#listen(document, 'touchcancel', () => { dismissalTouch = false; }, captureOptions);
-        let dismissalMouseDown = false;
-        this.#listen(document, 'mousedown', event => {
-            if (event.button !== 0) return;
-            dismissalMouseDown = isSidePaginationLookupPresented();
-            if (dismissalMouseDown) recordLookupDismissalInteraction();
-        }, captureOptions);
-        this.#listen(document, 'mouseup', event => {
-            if (event.button !== 0) return;
-            if (dismissalMouseDown) recordLookupDismissalInteraction();
-            dismissalMouseDown = false;
-        }, captureOptions);
 
         // Side-nav opacity wiring
         this.#listen(this.view, 'sideNavChevronOpacity', e => {

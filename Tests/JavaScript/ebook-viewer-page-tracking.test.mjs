@@ -17,6 +17,7 @@ import { applyBookReadingProjection } from '../../Sources/LakeOfFireReader/Resou
 import { PageMarkAdvance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-mark-advance.js'
 import { createNativeMarkReadRequestCoordinator, refreshCommittedVisibleMarkReadState, PageActionReceipt, captureVisibleMarkReadNavigation } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
 import { refreshNativeMarkReadBookStateForRecovery } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/native-mark-read-request.js'
+import { isLookupPresented } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/lookup-interaction-state.js'
 
 // Evaluate the complete shipping Reader class. Only the module/startup adapter
 // and DOM/native collaborators are replaced; no command or render method is
@@ -199,6 +200,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         shouldRequestConfirmedPageTurnProgress: () => false,
         lastPositionRestoreCoordinator: { current: null },
         resetReaderTransientState() {},
+        isLookupPresented,
         markRestorePositionSaveUserInput: reason => userInputMarks.push(reason),
         PAGE_TURN_MOVEMENT_DISPOSITION: { notOwned: 'not-owned' },
         requestAnimationFrame: () => 1,

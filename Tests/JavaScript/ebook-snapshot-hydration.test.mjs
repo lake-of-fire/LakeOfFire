@@ -7,6 +7,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { NavigationHUD } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer-nav.js'
 import { visibleMarkReadSegmentIsRead, visibleMarkReadSidecarSelection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-mark-read-selection.js'
+import { isLookupPresented } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/lookup-interaction-state.js'
 
 const source = readFileSync(
     new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url),
@@ -66,7 +67,7 @@ function loadReaderForHarvest() {
     }
     const posted = []
     const context = vm.createContext({
-        NativeSlidePaintGate, statusHydrationRadius, PageMarkAdvance,
+        NativeSlidePaintGate, statusHydrationRadius, PageMarkAdvance, isLookupPresented,
         Map,
         Set,
         Number,

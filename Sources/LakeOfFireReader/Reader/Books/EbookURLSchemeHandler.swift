@@ -11,7 +11,7 @@ import SwiftUtilities
 import LakeKit
 
 func ebookProcessedSectionMediaBootstrapMarkup() -> Data {
-    Data(#"<script type="module" src="ebook://ebook/load/viewer-assets/foliate-js/ebook-package-media.js"></script>"#.utf8)
+    Data(#"<script type="module" src="ebook://ebook/load/viewer-assets/foliate-js/ebook-package-media.js?v=\#(EbookViewerAssetCache.sessionAssetToken)"></script>"#.utf8)
 }
 
 func ebookViewerAssetCacheHeaderFields() -> [String: String] {
@@ -20,6 +20,15 @@ func ebookViewerAssetCacheHeaderFields() -> [String: String] {
         "Pragma": "no-cache",
         "Expires": "0",
     ]
+}
+
+func ebookViewerAssetCacheHeaderFields(for url: URL) -> [String: String] {
+    if EbookViewerAssetCache.hasCurrentSessionAssetToken(url) {
+        return [
+            "Cache-Control": "private, max-age=31536000, immutable",
+        ]
+    }
+    return ebookViewerAssetCacheHeaderFields()
 }
 
 fileprivate func ebookRequestBodyData(_ request: URLRequest) -> Data? {
@@ -838,8 +847,28 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
     }
 
+    public static let readerEbookScriptWebPath = EbookViewerAssetCache.readerEbookScriptWebPath
+    public static let readerVerticalWritingScriptWebPath = EbookViewerAssetCache.readerVerticalWritingScriptWebPath
+    public static var viewerAssetSessionToken: String { EbookViewerAssetCache.sessionAssetToken }
+    public static let vendorTippyWebPath = EbookViewerAssetCache.vendorTippyWebPath
+    public static let vendorDOMPurifyWebPath = EbookViewerAssetCache.vendorDOMPurifyWebPath
+
     public static func registerSharedReaderStylesheetData(_ data: Data) {
         EbookViewerAssetCache.shared.registerReaderStylesheetData(data)
+    }
+
+    public static func registerSharedViewerAssetData(
+        _ data: Data,
+        forWebPath webPath: String,
+        mimeType: String,
+        textEncodingName: String? = "utf-8"
+    ) {
+        EbookViewerAssetCache.shared.registerExternalViewerAsset(
+            webPath: webPath,
+            data: data,
+            mimeType: mimeType,
+            textEncodingName: textEncodingName
+        )
     }
 
     /// Synchronously maps `ebook-viewer.bundle.js` into the in-memory asset cache.
@@ -966,9 +995,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 mimeType: cachedAsset.mimeType,
                 byteCount: cachedAsset.data.count,
                 textEncodingName: cachedAsset.textEncodingName,
-                // Bundle asset URLs are not revisioned across app
-                // updates, so browser persistence must be disabled.
-                additionalHeaderFields: ebookViewerAssetCacheHeaderFields()
+                // Revisioned URLs (`?v=<sessionAssetToken>`) are safe for
+                // process-scoped WebKit MemoryCache reuse; unrevisioned URLs stay no-store.
+                additionalHeaderFields: ebookViewerAssetCacheHeaderFields(for: url)
             )
             finishActiveTask(
                 urlSchemeTask,
@@ -1227,6 +1256,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         presentation: sectionPresentation,
                         additionalHeadMarkup: sectionHeadMarkup,
                         readerStylesheet: EbookViewerAssetCache.shared.readerStylesheetAsset()?.data,
+                        readerEbookScript: EbookViewerAssetCache.shared.readerEbookScriptAsset()?.data,
+                        readerVerticalWritingScript: EbookViewerAssetCache.shared.readerVerticalWritingScriptAsset()?.data,
                         suppressesInitialPaginatorLayout: isDirectSectionLoad
                     )
                     let responseEncodeElapsedMs = Int(Date().timeIntervalSince(responseDecorationStartedAt) * 1000)
@@ -1404,9 +1435,9 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                             mimeType: cachedAsset.mimeType,
                             byteCount: cachedAsset.data.count,
                             textEncodingName: cachedAsset.textEncodingName,
-                            // Bundle asset URLs are not revisioned across app
-                            // updates, so browser persistence must be disabled.
-                            additionalHeaderFields: ebookViewerAssetCacheHeaderFields()
+                            // Revisioned URLs (`?v=<sessionAssetToken>`) are safe for
+                            // process-scoped WebKit MemoryCache reuse; unrevisioned URLs stay no-store.
+                            additionalHeaderFields: ebookViewerAssetCacheHeaderFields(for: url)
                         )
                         await { @MainActor in
                             self.finishActiveTask(

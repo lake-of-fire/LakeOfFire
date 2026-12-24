@@ -4406,6 +4406,101 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         }
     }
 
+    func testRegisteredVendorViewerAssetServesJSAndRejectsTraversal() throws {
+        let path = EbookURLSchemeHandler.vendorTippyWebPath
+        let previous = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: path)
+        defer { EbookViewerAssetCache.shared.setExternalViewerAsset(previous, forWebPath: path) }
+        let js = Data("window.__vendorTippyTest = 1;".utf8)
+        EbookURLSchemeHandler.registerSharedViewerAssetData(
+            js,
+            forWebPath: path,
+            mimeType: "application/javascript"
+        )
+        let validURL = URL(string: "ebook://ebook\(path)")!
+        let served = try XCTUnwrap(EbookViewerAssetCache.shared.asset(forWebURL: validURL))
+        XCTAssertEqual(served.mimeType, "application/javascript")
+        XCTAssertEqual(served.textEncodingName, "utf-8")
+        XCTAssertEqual(served.data, js)
+
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
+        let revisionedURL = URL(string: "ebook://ebook\(path)?v=\(token)")!
+        let servedRevisioned = try XCTUnwrap(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertEqual(servedRevisioned.data, js)
+        XCTAssertEqual(
+            ebookViewerAssetCacheHeaderFields(for: revisionedURL)["Cache-Control"],
+            "private, max-age=31536000, immutable"
+        )
+        for uncachedURL in [
+            validURL,
+            URL(string: "ebook://ebook\(path)?v=wrong-token")!,
+            URL(string: "ebook://evil\(path)?v=\(token)")!,
+        ] {
+            XCTAssertEqual(
+                ebookViewerAssetCacheHeaderFields(for: uncachedURL)["Cache-Control"],
+                "no-store, no-cache, must-revalidate",
+                uncachedURL.absoluteString
+            )
+        }
+
+        // Path traversal and wrong-origin URLs are rejected.
+        for bad in [
+            "/load/viewer-assets/../secret.js",
+            "/load/viewer-assets/vendor-tippy.bundle.js?v=1",
+        ] {
+            EbookURLSchemeHandler.registerSharedViewerAssetData(
+                js,
+                forWebPath: bad,
+                mimeType: "application/javascript"
+            )
+            XCTAssertNil(EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: bad), bad)
+        }
+        let evilURL = URL(string: "ebook://evil\(path)")!
+        XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: evilURL))
+        XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: evilURL))
+    }
+
+    func testInjectedReaderScriptsUseRevisionedHeadTagsAndRespectScriptCSP() throws {
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
+        let readerJS = Data("window.__readerScript = 1;".utf8)
+        let verticalJS = Data("window.__verticalScript = 2;".utf8)
+        let mediaBootstrap = ebookProcessedSectionMediaBootstrapMarkup()
+        let input = Data(#"<!DOCTYPE html><html><head><title>Ch</title></head><body><p>本文</p></body></html>"#.utf8)
+        let injected = ebookHTMLDataWithInjectedResponseMetadata(
+            input,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            additionalHeadMarkup: mediaBootstrap,
+            readerEbookScript: readerJS,
+            readerVerticalWritingScript: verticalJS
+        )
+        let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
+        let readerTag = #"<script id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(token)"></script>"#
+        let verticalTag = #"<script defer id="mnb-ebook-vertical-writing-script" src="ebook://ebook/load/viewer-assets/reader-vertical-writing.bundle.js?v=\#(token)"></script>"#
+        let readerIdx = try XCTUnwrap(html.range(of: readerTag)?.lowerBound)
+        let verticalIdx = try XCTUnwrap(html.range(of: verticalTag)?.lowerBound)
+        let mediaIdx = try XCTUnwrap(html.range(of: "ebook-package-media.js?v=\(token)")?.lowerBound)
+        XCTAssertLessThan(mediaIdx, readerIdx)
+        XCTAssertLessThan(readerIdx, verticalIdx)
+
+        let cspInput = Data(#"<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'"></head><body><p>本文</p></body></html>"#.utf8)
+        let cspReaderJS = Data("window.__x='</SCRIPT>';".utf8)
+        let cspVerticalJS = Data("window.__verticalScript = 2; // trailing comment".utf8)
+        let cspInjected = ebookHTMLDataWithInjectedResponseMetadata(
+            cspInput,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            readerEbookScript: cspReaderJS,
+            readerVerticalWritingScript: cspVerticalJS
+        )
+        let cspHTML = try XCTUnwrap(String(data: cspInjected, encoding: .utf8))
+        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-reader-script">window.__x='<\/script>';</script>"#))
+        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-vertical-writing-script">"#))
+        XCTAssertTrue(cspHTML.contains("// trailing comment\n};"))
+        XCTAssertTrue(cspHTML.contains("DOMContentLoaded"))
+    }
+
     func testReadabilityScriptsExcludeEbookScheme() {
         let ebookURL = URL(string: "ebook://ebook/load/book.epub")!
         let webURL = URL(string: "https://example.com/article")!

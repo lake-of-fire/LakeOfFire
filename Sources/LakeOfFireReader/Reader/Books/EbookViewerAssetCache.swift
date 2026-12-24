@@ -21,29 +21,88 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     ]
 
     private static let viewerAssetsPrefix = "/load/viewer-assets/"
+    static let sessionAssetToken: String = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
     static let readerStylesheetWebPath = "/load/viewer-assets/reader-styles.css"
+    static let readerEbookScriptWebPath = "/load/viewer-assets/reader-ebook.bundle.js"
+    static let readerVerticalWritingScriptWebPath = "/load/viewer-assets/reader-vertical-writing.bundle.js"
+    static let vendorTippyWebPath = "/load/viewer-assets/vendor-tippy.bundle.js"
+    static let vendorDOMPurifyWebPath = "/load/viewer-assets/vendor-dompurify.bundle.js"
 
     private let lock = NSLock()
     private var dataByURL = [URL: Data]()
     private var assetByRelativePath = [String: CachedAsset]()
     private var cachedViewerHTML: CachedAsset?
-    private var registeredReaderStylesheet: CachedAsset?
+    private var registeredExternalAssets = [String: CachedAsset]()
 
-    func registerReaderStylesheetData(_ data: Data) {
-        let entry = CachedAsset(data: data, mimeType: "text/css", textEncodingName: "utf-8")
-        setReaderStylesheetAsset(entry)
-    }
-
-    func setReaderStylesheetAsset(_ asset: CachedAsset?) {
+    func registerExternalViewerAsset(
+        webPath: String,
+        data: Data,
+        mimeType: String,
+        textEncodingName: String? = "utf-8"
+    ) {
+        guard Self.isValidExternalAssetWebPath(webPath) else { return }
+        let entry = CachedAsset(data: data, mimeType: mimeType, textEncodingName: textEncodingName)
         lock.lock()
-        registeredReaderStylesheet = asset
+        registeredExternalAssets[webPath] = entry
         lock.unlock()
     }
 
-    func readerStylesheetAsset() -> CachedAsset? {
+    func setExternalViewerAsset(_ asset: CachedAsset?, forWebPath webPath: String) {
+        guard Self.isValidExternalAssetWebPath(webPath) else { return }
+        lock.lock()
+        registeredExternalAssets[webPath] = asset
+        lock.unlock()
+    }
+
+    func externalViewerAsset(forWebPath webPath: String) -> CachedAsset? {
+        guard Self.isValidExternalAssetWebPath(webPath) else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return registeredReaderStylesheet
+        return registeredExternalAssets[webPath]
+    }
+
+    func externalViewerAsset(forWebURL url: URL) -> CachedAsset? {
+        guard Self.hasValidViewerAssetOrigin(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              Self.isValidExternalAssetWebPath(components.percentEncodedPath) else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return registeredExternalAssets[components.percentEncodedPath]
+    }
+
+    func registerReaderStylesheetData(_ data: Data) {
+        registerExternalViewerAsset(
+            webPath: Self.readerStylesheetWebPath,
+            data: data,
+            mimeType: "text/css",
+            textEncodingName: "utf-8"
+        )
+    }
+
+    func setReaderStylesheetAsset(_ asset: CachedAsset?) {
+        setExternalViewerAsset(asset, forWebPath: Self.readerStylesheetWebPath)
+    }
+
+    func readerStylesheetAsset() -> CachedAsset? {
+        externalViewerAsset(forWebPath: Self.readerStylesheetWebPath)
+    }
+
+    func readerEbookScriptAsset() -> CachedAsset? {
+        externalViewerAsset(forWebPath: Self.readerEbookScriptWebPath)
+    }
+
+    func readerVerticalWritingScriptAsset() -> CachedAsset? {
+        externalViewerAsset(forWebPath: Self.readerVerticalWritingScriptWebPath)
+    }
+
+    static func hasCurrentSessionAssetToken(_ url: URL) -> Bool {
+        guard hasValidViewerAssetOrigin(url),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return false
+        }
+        return items.contains(where: { $0.name == "v" && $0.value == sessionAssetToken })
     }
 
     func cachedAsset(forWebPath webPath: String) -> CachedAsset? {
@@ -56,8 +115,8 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     func cachedAsset(forWebURL url: URL) -> CachedAsset? {
-        if Self.isValidReaderStylesheetWebURL(url) {
-            return readerStylesheetAsset()
+        if let registered = externalViewerAsset(forWebURL: url) {
+            return registered
         }
         guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
             return nil
@@ -68,8 +127,8 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     func asset(forWebURL url: URL) throws -> CachedAsset? {
-        if Self.isValidReaderStylesheetWebURL(url) {
-            return readerStylesheetAsset()
+        if let registered = externalViewerAsset(forWebURL: url) {
+            return registered
         }
         guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {
             return nil
@@ -141,6 +200,32 @@ final class EbookViewerAssetCache: @unchecked Sendable {
             && url.port == nil
             && url.user == nil
             && url.password == nil
+    }
+
+    static func isValidExternalAssetWebPath(_ webPath: String) -> Bool {
+        guard webPath.hasPrefix(viewerAssetsPrefix),
+              !webPath.contains("?"),
+              !webPath.contains("#") else {
+            return false
+        }
+        let suffix = String(webPath.dropFirst(viewerAssetsPrefix.count))
+        guard !suffix.isEmpty,
+              ebookURLStringHasValidPercentEncoding(suffix) else {
+            return false
+        }
+        let segments = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        for segment in segments {
+            guard !segment.isEmpty,
+                  segment != ".",
+                  segment != "..",
+                  !segment.contains("/"),
+                  !segment.contains("\\"),
+                  !segment.contains(".."),
+                  !segment.contains("\0") else {
+                return false
+            }
+        }
+        return true
     }
 
     static func isValidReaderStylesheetWebURL(_ url: URL) -> Bool {
