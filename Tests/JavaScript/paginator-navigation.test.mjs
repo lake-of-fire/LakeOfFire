@@ -409,6 +409,38 @@ test('instant chapter wheel respects nested scrolling and retires its document l
     }
 })
 
+test('instant wheel input cannot carry partial travel across a lookup', () => {
+    const previousBody = document.body
+    document.body = new FakeNode()
+    const paginator = new Paginator()
+    paginator.open({ dir: 'ltr', sections: [] })
+    const turns = []
+    paginator.next = async () => { turns.push('forward'); return true }
+    const wheel = deltaX => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
+        paginator.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+    try {
+        assert.equal(wheel(-8), true)
+        document.body.dataset.mnbLookupPopoverPresented = 'true'
+        assert.equal(wheel(-25), false)
+        delete document.body.dataset.mnbLookupPopoverPresented
+        assert.equal(wheel(-6), true)
+        assert.deepEqual(turns, [])
+        // Native lookup can open and close between two wheel events.
+        paginator.cancelPageGesturesForLookup()
+        assert.equal(wheel(-8), true)
+        assert.deepEqual(turns, [])
+        assert.equal(wheel(-6), true)
+        assert.deepEqual(turns, ['forward'])
+    } finally {
+        document.body = previousBody
+        paginator.destroy()
+    }
+})
+
 test('wheel gestures accumulate, reset on reversal and clear partial feedback on inactivity', async () => {
     const originalSetTimeout = globalThis.setTimeout
     const originalClearTimeout = globalThis.clearTimeout

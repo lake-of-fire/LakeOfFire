@@ -71,6 +71,7 @@ function createSideButtonHarness() {
                 docListeners.get(type).push(fn)
             },
             async dispatch(type, event = {}) {
+                if (type === 'mousedown' || type === 'mouseup') event = { button: 0, ...event }
                 for (const fn of docListeners.get(type) ?? []) {
                     await fn(event)
                 }
@@ -241,6 +242,64 @@ test('retrying a page turn during cooldown does not continuously postpone pagina
     assert.equal(h.calls.length, 0)
     h.advance(200)
     await h.document.dispatch('mousedown')
+    await h.leftBtn.dispatch('click')
+    assert.deepEqual(h.calls.map(call => call.method), ['goLeft'])
+})
+
+test('a second finger outside the original side button cancels the entire tap', async () => {
+    for (const releaseFirst of [true, false]) {
+        const h = createSideButtonHarness()
+        const left = { clientX: 10, clientY: 400 }
+        const right = { clientX: 360, clientY: 400 }
+        await h.document.dispatch('touchstart', { touches: [left] })
+        await h.leftBtn.dispatch('touchstart', { touches: [left] })
+        await h.document.dispatch('touchstart', { touches: [left, right] })
+        await h.rightBtn.dispatch('touchstart', { touches: [left, right] })
+        const fingers = [[h.leftBtn, left], [h.rightBtn, right]]
+        if (!releaseFirst) fingers.reverse()
+        for (const [i, [button, point]] of fingers.entries()) {
+            const event = { touches: i ? [] : [fingers[1][1]], changedTouches: [point] }
+            await h.document.dispatch('touchend', event)
+            await button.dispatch('touchend', event)
+        }
+        assert.equal(h.calls.length, 0)
+        await h.document.dispatch('touchstart', { touches: [left] })
+        await h.leftBtn.dispatch('touchstart', { touches: [left] })
+        await h.leftBtn.dispatch('touchend', { touches: [], changedTouches: [left] })
+        assert.equal(h.calls.length, 1)
+    }
+})
+
+test('only an eligible single touch can activate a side button on release', async () => {
+    const h = createSideButtonHarness()
+    const point = { clientX: 360, clientY: 400 }
+    h.rightBtn.disabled = true
+    await h.rightBtn.dispatch('touchstart', { touches: [point] })
+    h.rightBtn.disabled = false
+    await h.rightBtn.dispatch('touchend', { changedTouches: [point] })
+    assert.equal(h.calls.length, 0, 'the button was disabled when contact began')
+
+    await h.rightBtn.dispatch('touchstart', { touches: [point] })
+    await h.rightBtn.dispatch('touchstart', { touches: [point, point] })
+    await h.rightBtn.dispatch('touchend', { touches: [point], changedTouches: [point] })
+    await h.rightBtn.dispatch('touchend', { touches: [], changedTouches: [point] })
+    assert.equal(h.calls.length, 0, 'lifting the last finger of a pinch is not a tap')
+
+    await h.leftBtn.dispatch('touchstart', { touches: [point] })
+    await h.leftBtn.dispatch('touchend', { changedTouches: [point] })
+    assert.deepEqual(h.calls.map(call => call.method), ['goLeft'])
+})
+
+test('holding the mouse to dismiss a lookup suppresses the ensuing click', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+    await h.document.dispatch('mousedown', { button: 0 })
+    delete h.dataset.mnbEbookLookupPresented
+    h.advance(950)
+    await h.document.dispatch('mouseup', { button: 0 })
+    await h.leftBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+    h.advance(700)
     await h.leftBtn.dispatch('click')
     assert.deepEqual(h.calls.map(call => call.method), ['goLeft'])
 })

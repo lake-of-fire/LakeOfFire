@@ -25,7 +25,7 @@ import {
     shouldSuppressPostPageTurnDuplicate as manabiShouldSuppressPostPageTurnDuplicate,
     writeCachedExpandedSize as manabiWriteCachedExpandedSize,
 } from './paginator-decisions.js'
-import { edgeRubberBandOffset, horizontalWheelPageDelta, isNearBlackPaperLuma, LayeredPageTurnController, nestedScrollOwnsInput, pageTurnDirectionForSpine, paperLiftStrength, parseCSSColorLuma, slideGeometry, wheelPageDistance } from './layered-page-turn.js'
+import { edgeRubberBandOffset, horizontalWheelPageDelta, isLookupPopoverPresented, isNearBlackPaperLuma, LayeredPageTurnController, nestedScrollOwnsInput, pageTurnDirectionForSpine, paperLiftStrength, parseCSSColorLuma, slideGeometry, wheelPageDistance } from './layered-page-turn.js'
 import {
     applySlidePreviewDirection,
     canBufferPageTurnPreviewMutation,
@@ -5063,11 +5063,7 @@ export class Paginator extends HTMLElement {
     }
     #onTouchStart(e) {
         if (this.#slideController) return
-        const body = document.body
-        if (body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
-            || body?.dataset?.mnbEbookLookupPresented === 'true'
-            || body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
-            || body?.dataset?.mnbLookupPopoverPresented === 'true') {
+        if (isLookupPopoverPresented()) {
             this.#touchState = null
             return
         }
@@ -5121,6 +5117,10 @@ export class Paginator extends HTMLElement {
         if (this.#slideController) return
         // If touchStart was ignored or missing, do nothing
         if (!this.#touchState) return;
+        if (isLookupPopoverPresented()) {
+            this.#touchState = null
+            return
+        }
         if (this.#isAdjustingSelectionHandle) return;
         e.preventDefault();
         const touch = e.changedTouches[0];
@@ -5217,6 +5217,11 @@ export class Paginator extends HTMLElement {
                 }) :
                 f => f
     }
+    cancelPageGesturesForLookup() {
+        this.#touchState = null
+        if (this.#wheelGestureTimer !== null) this.#clearWheelGesture(true)
+        this.#slideController?.cancelGestureForLookup()
+    }
     #clearWheelGesture(hideChevron = false) {
         clearTimeout(this.#wheelGestureTimer)
         this.#wheelGestureTimer = null
@@ -5242,6 +5247,10 @@ export class Paginator extends HTMLElement {
     }
     async #onWheel(e) {
         if (this.#slideController || this.#snapshotPeekActive) return
+        if (isLookupPopoverPresented()) {
+            if (this.#wheelGestureTimer !== null) this.#clearWheelGesture(true)
+            return
+        }
         const lifecycleGeneration = this.#lifecycleGeneration
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
         const hostWindow = this.ownerDocument?.defaultView ?? globalThis.window

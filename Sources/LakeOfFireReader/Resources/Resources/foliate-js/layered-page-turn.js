@@ -38,7 +38,7 @@ const FLICK_MIN_DT_MS = 8
 const FLICK_MAX_PAUSE_MS = 90
 const MAX_TOUCH_CLAIM_DELAY_MS = 650
 
-function isLookupPopoverPresented(env) {
+export function isLookupPopoverPresented(env = globalThis) {
     const body = env?.document?.body
     return body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
         || body?.dataset?.mnbEbookLookupPresented === 'true'
@@ -520,8 +520,20 @@ export class LayeredPageTurnController {
         const deltaProgress = (latest.signed - earliest.signed) * this.direction
         return deltaProgress / dt
     }
+    cancelGestureForLookup() {
+        // Explicit lookup boundary commands retain the selection until relocation.
+        this.#discardQueuedFlick()
+        if (this.pointer && !this.pointer.claimed) this.releasePointer(true)
+        if (!this.explicitTurn && !this.committing && (this.active || this.pointer?.claimed)) {
+            this.cancel()
+        }
+    }
     claimDrag(pointer, point, timeStamp) {
         if (pointer.suppressedByNativeChain) return false
+        if (isLookupPopoverPresented(this.env)) {
+            this.cancelGestureForLookup()
+            return false
+        }
         if (pointer.claimed) return true
         const dx = point.x - pointer.x
         const dy = point.y - pointer.y
@@ -743,6 +755,10 @@ export class LayeredPageTurnController {
             this.#endNativeOnlyPointer(event)
             const pointer = this.pointer
             if (!pointer || pointer.id !== event.pointerId) return
+            if (pointer.claimed && isLookupPopoverPresented(this.env)) {
+                this.cancelGestureForLookup()
+                return
+            }
             this.releasePointer()
             if (pointer.claimed) {
                 // A final coalesced movement need not arrive as pointermove.
@@ -845,8 +861,13 @@ export class LayeredPageTurnController {
         target.addEventListener('touchend', clearTouch, { signal, passive: true })
         target.addEventListener('touchcancel', clearTouch, { signal, passive: true })
         target.addEventListener('wheel', event => {
+            if (isLookupPopoverPresented(this.env)) {
+                this.cancelGestureForLookup()
+                return
+            }
             if (event.ctrlKey || event.metaKey || event.defaultPrevented || this.inputControl(event.target)
-                || this.selected() || (this.pointer && !this.pointer.suppressedByNativeChain)
+                || this.selected()
+                || (this.pointer && !this.pointer.suppressedByNativeChain)
                 || this.explicitTurn || this.committing || this.#blocksSwipe || this.renderer.scrolled
                 || (this.env.visualViewport?.scale ?? 1) > 1) return
             if (this.pointer?.suppressedByNativeChain) this.releasePointer()
@@ -873,12 +894,13 @@ export class LayeredPageTurnController {
                 return
             }
             this.move(signed)
-            this.env.clearTimeout(this.wheelTimer)
             if (this.progress >= 1 && this.prepared?.rubberBand !== true) {
                 // Commit immediately at full travel instead of waiting out trailing trackpad inertia.
                 this.settle(true, 0)
             } else {
-                this.wheelTimer = this.env.setTimeout(() => this.settle(this.progress >= 0.5), 180)
+                this.wheelTimer = this.env.setTimeout(() => {
+                    this.settle(this.progress >= 0.5 && !isLookupPopoverPresented(this.env))
+                }, 180)
             }
         }, { signal, passive: false })
     }
@@ -979,7 +1001,7 @@ export class LayeredPageTurnController {
         this.queuedDeferredFlickStartEpochMs = null
     }
     #maybeQueueDeferredFlick(pointer, event) {
-        if (!pointer?.deferredCommit || pointer.suppressedByNativeChain) return
+        if (!pointer?.deferredCommit || pointer.suppressedByNativeChain || isLookupPopoverPresented(this.env)) return
         if (!(this.committing || this.settlingCommit || this.#blocksSwipe)) return
         const endPoint = this.point(event, pointer)
         const dx = endPoint.x - pointer.x
@@ -1035,7 +1057,7 @@ export class LayeredPageTurnController {
         if (queuedDirection === 1 || queuedDirection === -1) {
             const touchStartEpochMs = this.queuedDeferredFlickStartEpochMs
             this.#discardQueuedFlick()
-            if (!this.pointer && !this.explicitTurn) {
+            if (!this.pointer && !this.explicitTurn && !isLookupPopoverPresented(this.env)) {
                 const options = queuedIsTouch ? { __deferredTouchFlick: true, touchStartEpochMs } : {}
                 void this.turn(queuedDirection, options).catch(() => {})
             }
@@ -1163,6 +1185,10 @@ export class LayeredPageTurnController {
             this.resolveFinish = resolve
             const step = async now => {
                 if (generation !== this.generation || animation !== this.animation) return
+                if (shouldCommit && !this.explicitTurn && isLookupPopoverPresented(this.env)) {
+                    this.cancelGestureForLookup()
+                    return
+                }
                 let finished = false
                 let commitStarted = false
                 try {

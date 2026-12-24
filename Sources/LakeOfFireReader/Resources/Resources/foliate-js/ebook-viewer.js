@@ -12753,6 +12753,7 @@ class Reader {
         // Immediate tap feedback for side-nav chevrons on iOS/touch.
         // In Slide mode, drags starting on the edge strip hand off to
         // LayeredPageTurnController instead of triggering a side-button tap turn.
+        let multiTouch = false;
         document.querySelectorAll('.side-nav').forEach(nav => {
             let touchOrigin = null;
             let touchDragged = false;
@@ -12802,6 +12803,7 @@ class Reader {
                 const endTouch = event.changedTouches?.[0];
                 const movedOnEnd = !!(touchOrigin && endTouch
                     && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 4);
+                const hadSingleTouch = touchOrigin !== null && !multiTouch && !event.touches?.length;
                 const wasDragged = touchDragged || movedOnEnd;
                 const suppressedByLookup = touchSuppressedByLookup || isLookupSidePaginationSuppressed();
                 touchOrigin = null;
@@ -12815,6 +12817,12 @@ class Reader {
                             timestamp: Date.now(),
                         };
                     }
+                    return;
+                }
+                // A disabled start or a second finger invalidates the entire tap,
+                // even if the button becomes enabled before the last release.
+                if (!hadSingleTouch) {
+                    event.preventDefault?.();
                     return;
                 }
                 if (wasDragged || this.view?.renderer?.pageTurnPreviewActive) return;
@@ -12847,6 +12855,8 @@ class Reader {
         };
         const captureOptions = { capture: true, passive: true };
         this.#listen(document, 'touchstart', event => {
+            // A second finger may start on a different button or elsewhere in the document.
+            multiTouch = event.touches?.length > 1;
             if (event.touches?.length === 1) dismissalTouch = false;
             if (isSidePaginationLookupPresented()) {
                 dismissalTouch = true;
@@ -12858,8 +12868,16 @@ class Reader {
             if (!event.touches?.length) dismissalTouch = false;
         }, captureOptions);
         this.#listen(document, 'touchcancel', () => { dismissalTouch = false; }, captureOptions);
-        this.#listen(document, 'mousedown', () => {
-            if (isSidePaginationLookupPresented()) recordLookupDismissalInteraction();
+        let dismissalMouseDown = false;
+        this.#listen(document, 'mousedown', event => {
+            if (event.button !== 0) return;
+            dismissalMouseDown = isSidePaginationLookupPresented();
+            if (dismissalMouseDown) recordLookupDismissalInteraction();
+        }, captureOptions);
+        this.#listen(document, 'mouseup', event => {
+            if (event.button !== 0) return;
+            if (dismissalMouseDown) recordLookupDismissalInteraction();
+            dismissalMouseDown = false;
         }, captureOptions);
 
         // Side-nav opacity wiring

@@ -287,6 +287,116 @@ test('wheel distance preserves Instant signs and normalizes delta units', () => 
     assert.equal(wheelPageDistance(0, 10, 0, 800), 10)
 })
 
+test('a lookup opening between lift-off and the animation frame prevents a gesture commit', async () => {
+    const f = fixture()
+    try {
+        f.pointer('pointerdown', 720)
+        f.pointer('pointermove', 100)
+        await f.flush()
+        f.pointer('pointerup', 100)
+        f.env.document.body = { dataset: { mnbEbookLookupPresented: 'true' } }
+        await f.frame()
+        assert.equal(f.turns[0].commits.length, 0)
+        assert.equal(f.turns[0].cancelled, true)
+        assert.equal(f.controller.active, false)
+    } finally {
+        f.controller.destroy()
+    }
+})
+
+test('lookup cancels a claimed slide on movement or release without blocking explicit turns', async () => {
+    for (const moveAgain of [true, false]) {
+        const f = fixture({ reduced: true })
+        const dataset = {}
+        f.env.document.body = { dataset }
+        try {
+            f.pointer('pointerdown', 720)
+            f.pointer('pointermove', 100)
+            await f.flush()
+            dataset.mnbLookupPopoverPresented = 'true'
+            if (moveAgain) {
+                f.pointer('pointermove', 90)
+                delete dataset.mnbLookupPopoverPresented
+            }
+            f.pointer('pointerup', 90)
+            await f.flush()
+            await f.frame()
+            assert.equal(f.turns[0].commits.length, 0)
+            assert.equal(f.turns[0].cancelled, true)
+            assert.equal(f.captures.size, 0)
+            dataset.mnbLookupPopoverPresented = 'true'
+            const turn = f.controller.turn(1, { allowBookEndcap: false })
+            await f.flush()
+            await f.frame()
+            await turn
+            assert.equal(f.turns[1].commits.length, 1)
+        } finally {
+            f.controller.destroy()
+        }
+    }
+})
+
+test('a wheel event during lookup discards the pending turn even if lookup closes immediately', async () => {
+    const f = fixture()
+    const dataset = {}
+    f.env.document.body = { dataset }
+    const timers = new Map()
+    f.env.setTimeout = fn => { timers.set(1, fn); return 1 }
+    f.env.clearTimeout = id => timers.delete(id)
+    try {
+        f.wheel(0, 500)
+        await f.flush()
+        dataset.mnbEbookLookupPresented = 'true'
+        assert.equal(f.wheel(0, 1).defaultPrevented, false)
+        delete dataset.mnbEbookLookupPresented
+        for (const fn of timers.values()) fn()
+        await f.frame()
+        assert.equal(f.turns[0].commits.length, 0)
+        assert.equal(f.turns[0].cancelled, true)
+    } finally {
+        f.controller.destroy()
+    }
+})
+
+test('a lookup opened after contact blocks a new drag and a pending wheel commit', async () => {
+    const f = fixture()
+    const dataset = {}
+    f.env.document.body = { dataset }
+    let settleWheel
+    f.env.setTimeout = fn => { settleWheel = fn; return 1 }
+    try {
+        f.pointer('pointerdown', 720)
+        dataset.mnbEbookLookupPresented = 'true'
+        f.pointer('pointermove', 100)
+        f.pointer('pointerup', 100)
+        assert.equal(f.turns.length, 0)
+        delete dataset.mnbEbookLookupPresented
+        f.wheel(0, 500)
+        await f.flush()
+        dataset.mnbEbookLookupPresented = 'true'
+        settleWheel()
+        await f.frame()
+        assert.equal(f.turns[0].commits.length, 0)
+        assert.equal(f.turns[0].cancelled, true)
+    } finally {
+        f.controller.destroy()
+    }
+})
+
+test('wheel input leaves the page alone while lookup is presented', () => {
+    const f = fixture()
+    f.env.document.body = { dataset: { mnbEbookLookupPresented: 'true' } }
+    try {
+        assert.equal(f.wheel(0, 450).defaultPrevented, false)
+        assert.equal(f.turns.length, 0)
+        delete f.env.document.body.dataset.mnbEbookLookupPresented
+        assert.equal(f.wheel(0, 450).defaultPrevented, true)
+        assert.equal(f.turns.length, 1)
+    } finally {
+        f.controller.destroy()
+    }
+})
+
 test('horizontal wheel direction matches Instant for either book direction', () => {
     for (const reading of ['ltr', 'rtl']) {
         for (const [delta, direction] of [[400, -1], [-400, 1]]) {
