@@ -9,50 +9,7 @@ import RealmSwift
 import LakeOfFireCore
 @testable import LakeOfFireReader
 
-
 final class ReaderDocumentMutationAdmissionTests: XCTestCase {
-    func testArticleReadinessRequiresCurrentMainFrameProvenance() {
-        let target = URL(string: "https://example.com/article#section")!
-        let article = URL(string: "https://example.com/article")!
-        let other = URL(string: "https://example.com/stale")!
-
-        XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: nil,
-            selectedContentURL: article, isMainFrame: true
-        ))
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: article,
-            selectedContentURL: article, isMainFrame: false
-        ))
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: target, frameRequestURL: nil, frameMainDocumentURL: article,
-            selectedContentURL: article, isMainFrame: true
-        ))
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: other,
-            selectedContentURL: article, isMainFrame: true
-        ))
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: target, frameRequestURL: article, frameMainDocumentURL: article,
-            selectedContentURL: other, isMainFrame: true
-        ))
-    }
-
-    func testSnippetReadinessAcceptsCanonicalAndLegacyAddressesOfTheSameSnippet() {
-        let selected = URL(string: "internal://local/snippet?key=owned")!
-        let legacy = URL(string: "about:snippet?key=owned")!
-        let otherSnippet = URL(string: "internal://local/snippet?key=other")!
-
-        XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: selected, frameRequestURL: legacy, frameMainDocumentURL: legacy,
-            selectedContentURL: selected, isMainFrame: true
-        ))
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsReaderModeReadiness(
-            claimedURL: selected, frameRequestURL: legacy, frameMainDocumentURL: legacy,
-            selectedContentURL: otherSnippet, isMainFrame: true
-        ))
-    }
-
     private let current = URL(string: "https://example.com/article#visible")!
 
     func testTopLevelAdmissionRequiresPayloadWebKitAndCurrentDocumentToAgree() {
@@ -87,90 +44,34 @@ final class ReaderDocumentMutationAdmissionTests: XCTestCase {
         ))
     }
 
-    func testMainFrameRequestSuppliesMissingTopLevelProvenance() {
-        for requiresMainFrame in [false, true] {
-            XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-                claimedURL: URL(string: "https://example.com/article#reported"),
-                frameMainDocumentURL: nil,
-                frameRequestURL: URL(string: "https://example.com/article#loaded"),
-                currentPageURL: current,
-                requiresMainFrame: requiresMainFrame,
-                isMainFrame: true
-            ))
-        }
-    }
-
-    func testMainFrameRequestMustAgreeWithClaimedAndCurrentDocument() {
-        let other = URL(string: "https://example.com/previous")!
-        let cases: [(claimed: URL?, request: URL?, current: URL)] = [
-            (other, current, current),
-            (current, other, current),
-            (current, current, other),
-            (nil, current, current),
-            (current, nil, current)
-        ]
-        for (index, input) in cases.enumerated() {
-            XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-                claimedURL: input.claimed,
-                frameMainDocumentURL: nil,
-                frameRequestURL: input.request,
-                currentPageURL: input.current,
-                requiresMainFrame: false,
-                isMainFrame: true
-            ), "Mismatched or absent provenance at case \(index) must be rejected")
-        }
-    }
-
-    func testMainDocumentURLRemainsAuthoritativeWhenRequestMatchesCurrentDocument() {
-        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-            claimedURL: current,
-            frameMainDocumentURL: URL(string: "https://example.com/previous"),
-            frameRequestURL: current,
-            currentPageURL: current,
-            requiresMainFrame: false,
-            isMainFrame: true
-        ))
-    }
-
-    func testSubframeRequestCannotSupplyMissingTopLevelProvenance() {
-        for requiresMainFrame in [false, true] {
-            XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-                claimedURL: current,
-                frameMainDocumentURL: nil,
-                frameRequestURL: current,
-                currentPageURL: current,
-                requiresMainFrame: requiresMainFrame,
-                isMainFrame: false
-            ))
-        }
-    }
-
-    func testSubframeWithNativeTopLevelProvenanceRemainsAdmissible() {
+    func testMainFrameRequestFallbackRequiresNativeProvenanceAndAgreement() {
+        let request = URL(string: "https://example.com/article#native")!
         XCTAssertTrue(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-            claimedURL: current,
-            frameMainDocumentURL: URL(string: "https://example.com/article#loaded"),
-            frameRequestURL: URL(string: "https://example.com/embedded-frame"),
-            currentPageURL: current,
-            requiresMainFrame: false,
-            isMainFrame: false
+            claimedURL: current, frameMainDocumentURL: nil, frameRequestURL: request,
+            currentPageURL: current, requiresMainFrame: true, isMainFrame: true
         ))
         XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-            claimedURL: current,
-            frameMainDocumentURL: current,
-            frameRequestURL: URL(string: "https://example.com/embedded-frame"),
-            currentPageURL: current,
-            requiresMainFrame: true,
-            isMainFrame: false
-        ))
-    }
-
-    func testExistingCallersWithoutRequestProvenanceRemainFailClosed() {
+            claimedURL: current, frameMainDocumentURL: nil, frameRequestURL: nil,
+            currentPageURL: current, requiresMainFrame: false, isMainFrame: true
+        ), "A payload URL cannot replace absent native provenance")
         XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
-            claimedURL: current,
-            frameMainDocumentURL: nil,
-            currentPageURL: current,
-            requiresMainFrame: false,
-            isMainFrame: true
+            claimedURL: current, frameMainDocumentURL: nil, frameRequestURL: request,
+            currentPageURL: current, requiresMainFrame: false, isMainFrame: false
+        ), "Even a same-URL child request cannot supply top-level provenance")
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
+            claimedURL: current, frameMainDocumentURL: URL(string: "https://example.com/previous"),
+            frameRequestURL: request, currentPageURL: current,
+            requiresMainFrame: true, isMainFrame: true
+        ), "A supplied main-document identity cannot be bypassed by the fallback")
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
+            claimedURL: current, frameMainDocumentURL: nil,
+            frameRequestURL: URL(string: "https://example.com/previous"),
+            currentPageURL: current, requiresMainFrame: true, isMainFrame: true
+        ))
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
+            claimedURL: URL(string: "https://victim.example/article"),
+            frameMainDocumentURL: nil, frameRequestURL: request,
+            currentPageURL: current, requiresMainFrame: true, isMainFrame: true
         ))
     }
 
@@ -236,6 +137,32 @@ private final class ReadabilityReceiptScriptProbe {
     var cancelAfterDispatch = false
 }
 
+@MainActor
+private final class TrackingCacheScriptProbe {
+    var evaluatedScripts: [String] = []
+}
+
+@MainActor
+private final class TrustedCacheFrameProbe: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
+    let onFrame: (WKFrameInfo) -> Void
+    init(onFrame: @escaping (WKFrameInfo) -> Void) { self.onFrame = onFrame }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        onFrame(message.frameInfo)
+    }
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let url = urlSchemeTask.request.url!
+        let isChild = url.lastPathComponent == "child.html"
+        let child = isChild ? "" : "<iframe src='ebook://ebook/load/local/Books/child.html'></iframe>"
+        let html = "<html><body>\(child)<script>window.webkit.messageHandlers.trackingCacheFrame.postMessage('ready')</script></body></html>"
+        urlSchemeTask.didReceive(URLResponse(
+            url: url, mimeType: "text/html", expectedContentLength: html.utf8.count, textEncodingName: "utf-8"
+        ))
+        urlSchemeTask.didReceive(Data(html.utf8))
+        urlSchemeTask.didFinish()
+    }
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+}
+
 extension ReaderDocumentMutationAdmissionTests {
     @MainActor
     private func capturedFrame(for url: URL, captureSubframe: Bool = false) async throws -> (WKWebView, WKFrameInfo) {
@@ -270,90 +197,6 @@ extension ReaderDocumentMutationAdmissionTests {
             requiresMainFrame: true, isMainFrame: frame.isMainFrame
         ), !captureSubframe, "Only the actual main frame may establish required top-level authority")
         return (webView, frame)
-    }
-
-    @MainActor
-    func testDelayedForwardVisibilityCannotOvertakeAReversalOrReplaceTheBinding() async throws {
-        let url = URL(string: "receipt-fixture://example.invalid/rapid-swipes")!
-        let (webView, frame) = try await capturedFrame(for: url)
-        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
-        let (handlers, _, probe) = try receiptFixture(url: url)
-        let caller = handlers.scriptCaller
-        let retired = try XCTUnwrap(caller.currentJavaScriptBindingToken)
-        installReceiptBinding(on: caller, probe: probe)
-        let current = try XCTUnwrap(caller.currentJavaScriptBindingToken)
-        let receive = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["ebookNavigationVisibility"])
-        var changes = [Bool]()
-        handlers.navigationVisibilityWillChangeHandler = { changes.append($0.shouldHide) }
-        func send(_ hidden: Bool, _ sequence: UInt64, _ binding: WebViewScriptCaller.JavaScriptBindingToken) async {
-            await receive(WebViewMessage(
-                frameInfo: frame, uuid: UUID(), name: "ebookNavigationVisibility",
-                body: ["source": "relocate.page-turn", "direction": hidden ? "forward" : "backward",
-                       "hideNavigationDueToScroll": hidden, "navigationPaintID": "turn-\(sequence)"],
-                receiptSequence: sequence, javaScriptBindingToken: binding
-            ))
-        }
-        handlers.readerViewModel.setEbookNavigationPaint(id: "turn-1", target: true, painted: false, receiptSequence: 1)
-        await send(true, 6, retired)
-        XCTAssertEqual(handlers.readerViewModel.ebookPaintedNavigationHidden(for: true), false)
-        await send(false, 4, current)
-        XCTAssertNil(handlers.readerViewModel.ebookPaintedNavigationHidden(for: true))
-        await send(true, 3, current)
-        await send(true, 5, current)
-        XCTAssertEqual(changes, [false, true])
-    }
-
-    @MainActor
-    func testNavigationPaintWaitsForChapterCommitAndIgnoresLateFrames() throws {
-        let url = URL(string: "ebook://fixture/current.epub")!
-        let (handlers, _, _) = try receiptFixture(url: url)
-        let model = handlers.readerViewModel
-        model.setEbookNavigationPaint(id: "first", target: true, painted: false, receiptSequence: 1)
-        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
-        XCTAssertTrue(model.acceptEbookOverlayReceipt(5))
-        XCTAssertFalse(model.acceptEbookOverlayReceipt(3))
-        model.setEbookNavigationPaint(id: "first", target: true, painted: true, receiptSequence: 4)
-        model.setEbookNavigationPaint(id: "first", target: true, painted: false, receiptSequence: 2)
-        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), true)
-        model.setEbookNavigationPaint(id: "back", target: false, painted: true, receiptSequence: 8)
-        model.setEbookNavigationPaint(id: "first", target: true, painted: true, receiptSequence: 7)
-        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: false), true)
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
-        XCTAssertFalse(model.ebookNativeOverlayNavigationHidden)
-        // The final visibility callback runs before its own earlier paint
-        // message. Neither earlier turn can furnish this hold.
-        model.observeEbookPaintOwner("third", receiptSequence: 12)
-        model.setEbookNavigationPaint(id: "back", target: false, painted: false, receiptSequence: 9)
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
-        model.setEbookNavigationPaint(id: "third", target: true, painted: false, receiptSequence: 11)
-        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
-        model.setEbookNavigationPaint(id: "third", target: true, painted: true, receiptSequence: 13)
-        model.observeEbookPaintOwner("fourth", receiptSequence: 16)
-        model.setEbookNavigationPaint(id: "third", target: true, painted: true, receiptSequence: 14)
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
-        model.setEbookNavigationPaint(id: "fourth", target: true, painted: false, receiptSequence: 15)
-        XCTAssertEqual(model.ebookPaintedNavigationHidden(for: true), false)
-        model.clearEbookNativeOverlayState(source: "replacement")
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: true))
-        XCTAssertNil(model.ebookPaintedNavigationHidden(for: false))
-    }
-
-    @MainActor
-    func testLoadingOnlyAndLabelReceiptsCannotReopenAnOlderCover() throws {
-        let (handlers, _, _) = try receiptFixture(url: URL(string: "ebook://fixture/current.epub")!)
-        let model = handlers.readerViewModel
-        model.setEbookViewerIsLoading(false, receiptSequence: 4)
-        XCTAssertTrue(model.acceptEbookOverlayReceipt(3))
-        model.setEbookViewerIsLoading(true, receiptSequence: 3)
-        XCTAssertFalse(model.ebookViewerIsLoading)
-        XCTAssertTrue(model.ebookViewerHasClearedLoading)
-        XCTAssertTrue(model.acceptEbookOverlayReceipt(6))
-        model.setEbookViewerIsLoading(true, receiptSequence: 6)
-        model.setEbookViewerIsLoading(false, receiptSequence: 5)
-        XCTAssertTrue(model.ebookViewerIsLoading)
-        model.setEbookViewerIsLoading(false, receiptSequence: 7)
-        XCTAssertFalse(model.ebookViewerIsLoading)
     }
 
     @MainActor
@@ -404,6 +247,250 @@ extension ReaderDocumentMutationAdmissionTests {
                 return .init(nil)
             }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil }
         )
+    }
+
+    @MainActor
+    func testRealSubframeRequestCannotSupplyMissingTopLevelProvenance() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/subframe-parent")!
+        let (webView, frame) = try await capturedFrame(for: url, captureSubframe: true)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        XCTAssertFalse(frame.isMainFrame)
+        let childURL = try XCTUnwrap(frame.request.url)
+        XCTAssertFalse(ReaderDocumentMutationAdmission.acceptsTopLevelDocument(
+            claimedURL: childURL, frameMainDocumentURL: nil, frameRequestURL: frame.request.url,
+            currentPageURL: childURL, requiresMainFrame: false, isMainFrame: frame.isMainFrame
+        ), "A real child request cannot stand in for missing top-level provenance")
+    }
+
+    @MainActor
+    func testRealMainFrameReadabilityRejectsForgedDocumentAndStaleBinding() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/admission-control")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        for scenario in ["forged", "staleBinding", "live"] {
+            let claimedURL = scenario == "forged"
+                ? URL(string: "receipt-fixture://victim.invalid/forged")! : url
+            let (handlers, row, probe) = try receiptFixture(url: claimedURL)
+            row.isReaderModeByDefault = false
+            let mode = handlers.readerModeViewModel
+            let originalHTML = "<html><body>Current receipt content</body></html>"
+            let outputHTML = "<html><body><div id='reader-content'>Admitted native document</div></body></html>"
+            mode.readabilityContent = originalHTML
+            mode.readerPublicationDateLoader = { _ in nil }
+            let message = WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "readabilityParsed",
+                body: ["pageURL": claimedURL.absoluteString, "windowURL": claimedURL.absoluteString,
+                       "title": "", "byline": "", "content": "Admitted native document",
+                       "inputHTML": outputHTML, "outputHTML": outputHTML],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+            if scenario == "staleBinding" {
+                installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            }
+            // Bound the live case after its actual admitted JS effect, before
+            // unrelated durable content discovery, as in the receipt-await test.
+            probe.cancelAfterDispatch = true
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityParsed"])
+            let task = Task { await handler(message) }
+            await task.value
+            XCTAssertEqual(probe.calls, scenario == "live" ? 1 : 0, scenario)
+            XCTAssertEqual(mode.readabilityContent, scenario == "live" ? outputHTML : originalHTML, scenario)
+            mode.readerPublicationDateLoader = nil
+        }
+    }
+
+    @MainActor
+    func testParsedReadabilityKeepsOriginalReceiptAcrossPublicationDateAwait() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/readability-receipt")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        for change in ["binding", "selection", "owners", "cancelled", "live"] {
+            let (handlers, row, probe) = try receiptFixture(url: url)
+            let mode = handlers.readerModeViewModel
+            let originalHTML = "<html><body>Current cached article</body></html>"
+            mode.readabilityContent = originalHTML
+            let gate = ReadabilityReceiptGate()
+            let entered = expectation(description: "Actual parsed handler awaits publication date: \(change)")
+            mode.readerPublicationDateLoader = { _ in
+                entered.fulfill()
+                await gate.wait()
+                return nil
+            }
+            let output = "<html><body><div id='reader-content'>Old receipt article</div></body></html>"
+            let message = WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "readabilityParsed",
+                body: ["pageURL": url.absoluteString, "windowURL": url.absoluteString,
+                       "title": "Old receipt", "byline": "", "content": "Old receipt article",
+                       "inputHTML": output, "outputHTML": output],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+            if change == "live" {
+                row.isReaderModeByDefault = false
+                // End after the admitted publication/JS effect, before unrelated durable discovery.
+                probe.cancelAfterDispatch = true
+            }
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityParsed"])
+            let task = Task { await handler(message) }
+            await fulfillment(of: [entered], timeout: 2)
+            if change == "binding" {
+                installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            } else if change == "selection" {
+                let other = HistoryRecord()
+                other.url = URL(string: "https://example.invalid/other-selection")!
+                other.updateCompoundKey()
+                try await handlers.readerContent.load(url: other.url, resolveContent: { _ in other })
+                try await handlers.readerContent.load(url: url, resolveContent: { _ in row })
+            } else if change == "owners" {
+                let successorContent = ReaderContent()
+                successorContent.content = row
+                successorContent.pageURL = url
+                let successorMode = ReaderModeViewModel()
+                successorMode.readabilityContent = "Successor cached article"
+                successorMode.beginReaderModeLoad(for: url)
+                handlers.update(
+                    forceReaderModeWhenAvailable: false,
+                    scriptCaller: handlers.scriptCaller,
+                    readerViewModel: handlers.readerViewModel,
+                    readerModeViewModel: successorMode,
+                    readerContent: successorContent,
+                    navigator: handlers.navigator,
+                    hideNavigationDueToScroll: .constant(false),
+                    showOriginalWillBeginHandler: nil,
+                    navigationVisibilityWillChangeHandler: nil,
+                    ebookOpeningPreparer: nil, colorScheme: .light
+                )
+            } else if change == "cancelled" {
+                task.cancel()
+            }
+            await gate.release()
+            await task.value
+            XCTAssertEqual(mode.readabilityContent, change == "live" ? output : originalHTML, change)
+            XCTAssertEqual(probe.calls, change == "live" ? 1 : 0, change)
+            XCTAssertNil(mode.pendingReaderModeURL, change)
+            XCTAssertEqual(handlers.navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil", change)
+            if change == "owners" {
+                XCTAssertEqual(handlers.readerModeViewModel.readabilityContent, "Successor cached article")
+                XCTAssertEqual(handlers.readerModeViewModel.pendingReaderModeURL, url)
+                XCTAssertTrue(handlers.readerModeViewModel.isReaderModeLoading)
+            }
+            mode.readerPublicationDateLoader = nil
+        }
+    }
+
+
+
+    @MainActor
+    func testQueuedAvailabilityWriteRetainsOriginalHandlerOwners() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/queued-readability-owners")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeed
+        }
+        for replaceOwners in [false, true] {
+            var configuredRealm = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+            configuredRealm.objectTypes = [Bookmark.self, ContentFile.self, HistoryRecord.self, FeedEntry.self]
+            configureLakeOfFireMutationTrackingForTesting(&configuredRealm)
+            let configuration = configuredRealm
+            ReaderContentLoader.bookmarkRealmConfiguration = configuration
+            ReaderContentLoader.historyRealmConfiguration = configuration
+            ReaderContentLoader.feedEntryRealmConfiguration = configuration
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+            let row = HistoryRecord()
+            row.url = url
+            row.title = "Availability source"
+            row.isReaderModeByDefault = false
+            row.isReaderModeAvailable = false
+            row.isReaderModeOfferHidden = false
+            row.rssContainsFullContent = true
+            row.updateCompoundKey()
+            try realm.write {
+                realm.add(row)
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let journalID = row.objectSchema.className + "." + row.compoundKey
+            let seededGeneration = try XCTUnwrap(realm.object(
+                ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID
+            )).generation
+            let seededModifiedAt = row.modifiedAt
+            let seededExplicitlyModifiedAt = row.explicitlyModifiedAt
+            let (handlers, _, _) = try receiptFixture(url: url)
+            let originalContent = handlers.readerContent
+            originalContent.content = nil
+            try await originalContent.load(url: url, resolveContent: { _ in row })
+            XCTAssertTrue(originalContent.content === row)
+            let originalSelection = originalContent.makeSelectionCommitFence(
+                requiring: originalContent.currentSelectionID
+            )
+            let message = WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "readabilityParsed",
+                body: ["pageURL": url.absoluteString, "windowURL": url.absoluteString,
+                       "title": "", "byline": "", "content": "", "inputHTML": "", "outputHTML": ""],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+            let gate = ReadabilityReceiptGate()
+            let entered = expectation(description: "Availability discovery queued: \(replaceOwners)")
+            await { @RealmBackgroundActor in
+                ReaderContentLoader.loadAllDiscoveryGateForTesting = {
+                    entered.fulfill()
+                    await gate.wait()
+                }
+            }()
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityParsed"])
+            let task = Task { await handler(message) }
+            addTeardownBlock {
+                await gate.release()
+                await task.value
+                await ReaderContentLoader.resetTransientCachesForTesting()
+                _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+            }
+            await fulfillment(of: [entered], timeout: 2)
+            let contentOwner: ReaderContent
+            let modeOwner: ReaderModeViewModel
+            if replaceOwners {
+                contentOwner = ReaderContent()
+                contentOwner.content = row
+                contentOwner.pageURL = url
+                modeOwner = ReaderModeViewModel()
+            } else {
+                contentOwner = handlers.readerContent
+                modeOwner = handlers.readerModeViewModel
+            }
+            // Exercise the retained StateObject's actual dependency update boundary.
+            handlers.update(
+                forceReaderModeWhenAvailable: false,
+                scriptCaller: handlers.scriptCaller,
+                readerViewModel: handlers.readerViewModel,
+                readerModeViewModel: modeOwner, readerContent: contentOwner,
+                navigator: handlers.navigator, hideNavigationDueToScroll: .constant(false),
+                showOriginalWillBeginHandler: nil, navigationVisibilityWillChangeHandler: nil,
+                ebookOpeningPreparer: nil, colorScheme: .light
+            )
+            XCTAssertTrue(originalSelection(), "Identity replacement must not retire ReaderContent's own selection")
+            await gate.release()
+            await task.value
+            await realm.asyncRefresh()
+            XCTAssertEqual(row.isReaderModeAvailable, !replaceOwners)
+            XCTAssertEqual(row.isReaderModeOfferHidden, !replaceOwners)
+            let settledGeneration = try XCTUnwrap(realm.object(
+                ofType: BigSyncPendingMutation.self, forPrimaryKey: journalID
+            )).generation
+            if replaceOwners {
+                XCTAssertEqual(settledGeneration, seededGeneration)
+                XCTAssertEqual(row.modifiedAt, seededModifiedAt)
+                XCTAssertEqual(row.explicitlyModifiedAt, seededExplicitlyModifiedAt)
+            } else {
+                XCTAssertNotEqual(settledGeneration, seededGeneration)
+            }
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
     }
 
 
@@ -766,4 +853,292 @@ extension ReaderDocumentMutationAdmissionTests {
         XCTAssertEqual(journal.generation, hiddenOfferGeneration)
     }
 
+    @MainActor
+    func testSuspendedFramePingCannotRegisterIntoSameURLReplacementBinding() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/frame-ping-receipt")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        var configuredRealm = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+        configuredRealm.objectTypes = [Bookmark.self, ContentFile.self, HistoryRecord.self, FeedEntry.self]
+        configureLakeOfFireMutationTrackingForTesting(&configuredRealm)
+        let configuration = configuredRealm
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        defer {
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeed
+        }
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        await ReaderContentLoader.resetTransientCachesForTesting()
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+        let row = HistoryRecord()
+        row.url = url
+        row.title = "Frame ping source"
+        row.updateCompoundKey()
+        try realm.write {
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        handlers.readerContent.content = nil
+        try await handlers.readerContent.load(url: url, resolveContent: { _ in row })
+        XCTAssertTrue(handlers.readerContent.content === row)
+        let originalSelection = handlers.readerContent.makeSelectionCommitFence(
+            requiring: handlers.readerContent.currentSelectionID
+        )
+        // Keep the selection alive while forcing the handler's actual resolver path.
+        handlers.readerContent.content = nil
+        let staleUUID = "stale-frame-ping"
+        let successorUUID = "current-frame-ping"
+        let message = WebViewMessage(
+            frameInfo: frame, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": staleUUID, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        )
+        let gate = ReadabilityReceiptGate()
+        let entered = expectation(description: "Frame ping content lookup discovery queued")
+        await { @RealmBackgroundActor in
+            ReaderContentLoader.loadAllDiscoveryGateForTesting = {
+                entered.fulfill()
+                await gate.wait()
+            }
+        }()
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityFramePing"])
+        let task = Task { await handler(message) }
+        addTeardownBlock {
+            await gate.release()
+            await task.value
+            await ReaderContentLoader.resetTransientCachesForTesting()
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+        XCTAssertTrue(handlers.scriptCaller.addMultiTargetFrame(frame, uuid: successorUUID))
+        XCTAssertTrue(originalSelection())
+        await gate.release()
+        await task.value
+        XCTAssertNil(handlers.scriptCaller.frame(forUUID: staleUUID))
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: successorUUID) === frame)
+        XCTAssertEqual(probe.calls, 0)
+        await ReaderContentLoader.resetTransientCachesForTesting()
+        let admittedUUID = "admitted-current-frame-ping"
+        let admittedMessage = WebViewMessage(
+            frameInfo: frame, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": admittedUUID, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        )
+        probe.cancelAfterDispatch = true
+        await handler(admittedMessage)
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: admittedUUID) === frame)
+        _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+    }
+
+    @MainActor
+    func testUnavailableReadabilityCannotClearModeAfterSameURLBindingReplacement() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/unavailable-receipt")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        handlers.readerModeViewModel.isReaderMode = true
+        let gate = ReadabilityReceiptGate()
+        let entered = expectation(description: "Unavailable handler reaches original document JS")
+        handlers.scriptCaller.installBinding(
+            ownedBy: UUID(),
+            asyncCaller: { _, _, _, _ in
+                entered.fulfill()
+                await gate.wait()
+                return .init(nil)
+            }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil }
+        )
+        let message = WebViewMessage(
+            frameInfo: frame, uuid: UUID(), name: "readabilityModeUnavailable",
+            body: ["pageURL": url.absoluteString, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        )
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityModeUnavailable"])
+        let task = Task { await handler(message) }
+        await fulfillment(of: [entered], timeout: 2)
+        installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+        await gate.release()
+        await task.value
+        XCTAssertTrue(handlers.readerModeViewModel.isReaderMode)
+        XCTAssertEqual(probe.calls, 0)
+    }
+
+    @MainActor
+    func testAutomaticReadabilityUsesOriginalReceiptBindingAfterDelay() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/automatic-receipt")!
+        let (webView, frame) = try await capturedFrame(for: url)
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        for change in ["live", "binding", "contentOwner"] {
+            let (handlers, _, probe) = try receiptFixture(url: url)
+            let message = WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "readabilityNeedsUpdate",
+                body: ["reason": "initial", "windowURL": url.absoluteString],
+                javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+            )
+            let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityNeedsUpdate"])
+            await handler(message)
+            let delayed = try XCTUnwrap(handlers.automaticReadabilityTask)
+            if change == "binding" {
+                installReceiptBinding(on: handlers.scriptCaller, probe: probe)
+            } else if change == "contentOwner" {
+                let successor = ReaderContent()
+                successor.pageURL = url
+                handlers.update(
+                    forceReaderModeWhenAvailable: false,
+                    scriptCaller: handlers.scriptCaller,
+                    readerViewModel: handlers.readerViewModel,
+                    readerModeViewModel: handlers.readerModeViewModel,
+                    readerContent: successor, navigator: handlers.navigator,
+                    hideNavigationDueToScroll: .constant(false),
+                    showOriginalWillBeginHandler: nil,
+                    navigationVisibilityWillChangeHandler: nil,
+                    ebookOpeningPreparer: nil, colorScheme: .light
+                )
+            }
+            await delayed.value
+            XCTAssertEqual(probe.calls, change == "live" ? 1 : 0, change)
+        }
+    }
+
+    @MainActor
+    func testRepeatedReadabilityFramePingUpdatesFrameWithoutDuplicateSettingsRefresh() async throws {
+        let url = URL(string: "receipt-fixture://example.invalid/repeat-frame-ping")!
+        let (webViewA, frameA) = try await capturedFrame(for: url)
+        defer { webViewA.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        let (webViewB, frameB) = try await capturedFrame(for: url)
+        defer { webViewB.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+        XCTAssertTrue(frameA !== frameB)
+
+        let (handlers, _, probe) = try receiptFixture(url: url)
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["readabilityFramePing"])
+        let uuid = "repeat-ping-frame"
+
+        await handler(WebViewMessage(
+            frameInfo: frameA, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": uuid, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        ))
+        // Allow the MainActor Task inside refreshSettingsInWebView to execute.
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: uuid) === frameA)
+        let callsAfterFirstPing = probe.calls
+        XCTAssertGreaterThan(callsAfterFirstPing, 0)
+
+        await handler(WebViewMessage(
+            frameInfo: frameB, uuid: UUID(), name: "readabilityFramePing",
+            body: ["uuid": uuid, "windowURL": url.absoluteString],
+            javaScriptBindingToken: handlers.scriptCaller.currentJavaScriptBindingToken
+        ))
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(handlers.scriptCaller.frame(forUUID: uuid) === frameB)
+        XCTAssertEqual(probe.calls, callsAfterFirstPing)
+    }
+
+    @MainActor
+    func testTrackingSizeCacheRejectsUntrustedOriginSubframeStaleBindingAndNonFiniteDoubles() async throws {
+        let untrustedURL = URL(string: "receipt-fixture://example.invalid/untrusted-cache")!
+        let (untrustedWebView, untrustedFrame) = try await capturedFrame(for: untrustedURL)
+        defer { untrustedWebView.configuration.userContentController.removeScriptMessageHandler(forName: "receiptFrame") }
+
+        let trustedURL = URL(string: "ebook://ebook/load/local/Books/cache-test.epub")!
+        let capturedTrustedMain = expectation(description: "Capture trusted ebook main frame")
+        var trustedMainFrame: WKFrameInfo?
+        let capturedTrustedChild = expectation(description: "Capture trusted ebook child frame")
+        var trustedChildFrame: WKFrameInfo?
+
+        let frameProbe = TrustedCacheFrameProbe { frame in
+            if frame.isMainFrame, trustedMainFrame == nil {
+                trustedMainFrame = frame
+                capturedTrustedMain.fulfill()
+            } else if !frame.isMainFrame, trustedChildFrame == nil {
+                trustedChildFrame = frame
+                capturedTrustedChild.fulfill()
+            }
+        }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(frameProbe, name: "trackingCacheFrame")
+        config.setURLSchemeHandler(frameProbe, forURLScheme: "ebook")
+        let trustedWebView = WKWebView(frame: .zero, configuration: config)
+        defer { trustedWebView.configuration.userContentController.removeScriptMessageHandler(forName: "trackingCacheFrame") }
+        trustedWebView.load(URLRequest(url: trustedURL))
+        await fulfillment(of: [capturedTrustedMain, capturedTrustedChild], timeout: 5)
+        let mainFrame = try XCTUnwrap(trustedMainFrame)
+        let childFrame = try XCTUnwrap(trustedChildFrame)
+
+        let (handlers, _, _) = try receiptFixture(url: trustedURL)
+        let scriptProbe = TrackingCacheScriptProbe()
+        handlers.scriptCaller.installBinding(
+            ownedBy: UUID(),
+            asyncCaller: { js, _, _, _ in
+                scriptProbe.evaluatedScripts.append(js)
+                return .init(nil)
+            },
+            unsafeCaller: nil,
+            snapshotCapture: nil,
+            coordinateOriginInWindow: { nil }
+        )
+        let validBinding = handlers.scriptCaller.currentJavaScriptBindingToken
+        let handler = try XCTUnwrap(handlers.webViewMessageHandlers.handlers["trackingSizeCache"])
+        let cacheKey = "book:test-\(UUID().uuidString)|href:ch1.xhtml"
+
+        // Untrusted scheme, subframe, and missing binding must be ignored.
+        for (frame, binding) in [
+            (untrustedFrame, validBinding),
+            (childFrame, validBinding),
+            (mainFrame, nil),
+        ] {
+            await handler(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "trackingSizeCache",
+                body: [
+                    "command": "set",
+                    "key": cacheKey,
+                    "entries": [["id": "bad", "inlineSize": 100.0, "blockSize": 20.0]],
+                ],
+                javaScriptBindingToken: binding
+            ))
+            await handler(WebViewMessage(
+                frameInfo: frame, uuid: UUID(), name: "trackingSizeCache",
+                body: ["command": "get", "key": cacheKey, "requestId": "req-rejected"],
+                javaScriptBindingToken: binding
+            ))
+        }
+        XCTAssertTrue(scriptProbe.evaluatedScripts.isEmpty)
+
+        // Trusted main-frame set must filter out non-finite Doubles while keeping valid entries.
+        await handler(WebViewMessage(
+            frameInfo: mainFrame, uuid: UUID(), name: "trackingSizeCache",
+            body: [
+                "command": "set",
+                "key": cacheKey,
+                "entries": [
+                    ["id": "nan-inline", "inlineSize": Double.nan, "blockSize": 10.0],
+                    ["id": "inf-block", "inlineSize": 10.0, "blockSize": Double.infinity],
+                    ["id": "neg-inf-start", "inlineSize": 10.0, "blockSize": 20.0, "blockStart": -Double.infinity],
+                    ["id": "valid-entry", "inlineSize": 320.0, "blockSize": 48.0, "blockStart": 12.0],
+                ],
+            ],
+            javaScriptBindingToken: validBinding
+        ))
+        await handler(WebViewMessage(
+            frameInfo: mainFrame, uuid: UUID(), name: "trackingSizeCache",
+            body: ["command": "get", "key": cacheKey, "requestId": "req-valid"],
+            javaScriptBindingToken: validBinding
+        ))
+
+        XCTAssertEqual(scriptProbe.evaluatedScripts.count, 1)
+        let reply = try XCTUnwrap(scriptProbe.evaluatedScripts.first)
+        XCTAssertTrue(reply.contains("valid-entry"), reply)
+        XCTAssertFalse(reply.contains("nan-inline"), reply)
+        XCTAssertFalse(reply.contains("inf-block"), reply)
+        XCTAssertFalse(reply.contains("neg-inf-start"), reply)
+    }
 }

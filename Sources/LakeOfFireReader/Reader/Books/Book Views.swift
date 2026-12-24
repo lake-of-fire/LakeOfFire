@@ -223,7 +223,7 @@ struct BookListRow: View {
 
     @MainActor private var currentDownload: Downloadable? {
         guard let descriptor else { return nil }
-        return ReaderFileManager.currentDownload(descriptor)
+        return downloadController.downloadable(for: descriptor.id) ?? descriptor
     }
 
     @MainActor
@@ -274,7 +274,7 @@ struct BookListRow: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 Button("Cancel", role: .cancel) {
-                    selectionOwner.cancelOpenSelection(for: publication)
+                    selectionOwner.cancelOpenSelection(for: publication.id)
                     Task { await downloadController.cancelInProgressDownload(download) }
                 }
                 .buttonStyle(.borderless)
@@ -307,7 +307,7 @@ struct BookListRow: View {
     @MainActor
     private func select(_ action: BookLibraryRowAction) {
         guard currentDownload?.isActive != true else { return }
-        selectionOwner.startOpenSelection(for: publication) { selection in
+        selectionOwner.startOpenSelection(publicationID: publication.id) { selection in
             errorMessage = nil
             let isCurrent = { @MainActor in selectionOwner.isCurrentOpenSelection(selection) }
             do {
@@ -382,10 +382,10 @@ struct BookListRow: View {
 
         // When a transfer fails, a verified copy on the other drive can still open.
         guard download.isFailed, let replacement = try? await resolveDownload() else { return }
-        let candidate = ReaderFileManager.currentDownload(replacement)
+        let candidate = downloadController.downloadable(for: replacement.id) ?? replacement
         guard await Self.isVerifiedDownloadReplacement(candidate, for: download),
               !Task.isCancelled, currentDownload === download, download.isFailed, !download.isActive,
-              ReaderFileManager.currentDownload(replacement) === candidate,
+              (downloadController.downloadable(for: replacement.id) ?? replacement) === candidate,
               !candidate.isActive, !candidate.isFailed else { return }
         descriptor = replacement
         verifiedDownload = candidate
@@ -394,9 +394,7 @@ struct BookListRow: View {
 
     @MainActor
     static func isVerifiedDownloadReplacement(_ candidate: Downloadable, for failed: Downloadable) async -> Bool {
-        guard candidate.id != failed.id, !candidate.isActive,
-              candidate.url.absoluteString == failed.url.absoluteString,
-              candidate.executionConfigurationSignature == failed.executionConfigurationSignature else { return false }
+        guard candidate.id != failed.id, !candidate.isActive else { return false }
         return await ReaderFileManager.isDownloadReadyForImport(candidate)
     }
 
@@ -552,26 +550,23 @@ fileprivate struct BookListRowContent<Trailing: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 12)
+        }
+
+        HStack(spacing: 12) {
+            if let onTopTap {
+                Button(action: onTopTap) {
+                    content.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("BookLibrary.Row.\(title)")
+            } else {
+                content
+            }
             trailing()
         }
         .padding(.vertical, 14)
         .padding(.horizontal, 14)
-        .contentShape(Rectangle())
-
-        if let onTopTap {
-            Button(action: onTopTap) {
-                content
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("BookLibrary.Row.\(title)")
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        } else {
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var summaryView: some View {

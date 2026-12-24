@@ -1,14 +1,14 @@
 import SwiftUIWebView
 import WebKit
 
-let releaseReaderFontFirstPaintJavaScript = #"""
+let releaseManagedReaderFontFirstPaintJavaScript = #"""
 root => {
-    if (root === document.documentElement && root.dataset.mnbFontFirstPaint === 'pending') {
-        root.dataset.mnbFontFirstPaint = 'revealed'
-        delete root.dataset.mnbFontPending
-        root.dataset.mnbFontReady = '1'
-    }
-    root.dispatchEvent(new Event('manabi-reader-font-first-paint-settled'))
+    if (root !== document.documentElement || root?.dataset.mnbFontFirstPaint !== 'pending') return;
+    root.dataset.mnbFontFirstPaint = 'revealed';
+    delete root.dataset.mnbFontPending;
+    root.dataset.mnbFontReady = '1';
+    root.dataset.mnbReaderRenderReady = '1';
+    if (document.body) document.body.dataset.mnbReaderRenderReady = '1';
 }
 """#
 
@@ -19,13 +19,13 @@ struct ReaderDocStateUserScript {
     let userScript: WebViewUserScript
 
     init() {
+        let traceVisibleLayout = ReaderArticleRenderTrace.isEnabled
         let contents = """
 (function () {
     try {
-        const fontRoot = document.documentElement
+        const fontRoot = document.documentElement;
         if (fontRoot?.dataset.mnbFontFirstPaint === 'pending') {
-            const deadline = setTimeout(() => (\(releaseReaderFontFirstPaintJavaScript))(fontRoot), 1500)
-            fontRoot.addEventListener('manabi-reader-font-first-paint-settled', () => clearTimeout(deadline), { once: true })
+            setTimeout(() => (\(releaseManagedReaderFontFirstPaintJavaScript))(fontRoot), 1500);
         }
         const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.readerDocState;
         if (!handler || typeof handler.postMessage !== "function") { return; }
@@ -36,10 +36,16 @@ struct ReaderDocStateUserScript {
         const isEbookDocument = window.location.href.startsWith("ebook://");
         window.__swiftUIWebViewNavigationScrollSemantics = function() {
             const body = document.body;
+            const isNonEBookReaderMode = !isEbookDocument
+                && Boolean(body?.classList?.contains("readability-mode"))
+                && body?.dataset?.isEbook !== "true";
             const content = document.getElementById("reader-content") || body || document.documentElement;
             const writingMode = content
                 ? String(getComputedStyle(content)?.writingMode || "").toLowerCase()
                 : "";
+            if (isNonEBookReaderMode && !writingMode.startsWith("vertical")) {
+                return { axis: "vertical", horizontalForwardSign: 1 };
+            }
             const resolved = typeof window.manabiResolveReaderWritingDirection === "function"
                 ? window.manabiResolveReaderWritingDirection()
                 : null;
@@ -69,8 +75,6 @@ struct ReaderDocStateUserScript {
             const hasReaderContent = !!readerContent || !!foliateView;
             const hasRenderReadyMarker = html?.dataset?.mnbReaderRenderReady === '1'
                 || body?.dataset?.mnbReaderRenderReady === '1';
-            const fontPending = html?.dataset.mnbFontPending === '1'
-                || html?.dataset.mnbFontFirstPaint === 'pending'
             return {
                 href: window.location.href,
                 elapsedMs: rounded(bootstrapNow() - bootstrapStartedAt),
@@ -78,8 +82,10 @@ struct ReaderDocStateUserScript {
                 hasBody: !!body,
                 hasReaderContent,
                 hasRenderReadyMarker,
-                fontPending,
-                hasReaderRenderReady: hasRenderReadyMarker && hasReaderContent && !fontPending,
+                fontPending: (html?.dataset?.mnbFontPending ?? null) === '1',
+                hasReaderRenderReady: hasRenderReadyMarker
+                    && hasReaderContent
+                    && (html?.dataset?.mnbFontPending ?? null) !== '1',
                 readerRenderGeneration:
                     html?.dataset?.mnbReaderRenderGeneration
                     ?? body?.dataset?.mnbReaderRenderGeneration
@@ -95,10 +101,38 @@ struct ReaderDocStateUserScript {
             if (rafHandle.value) { cancelAnimationFrame(rafHandle.value); }
             if (timeoutHandle.value) { clearTimeout(timeoutHandle.value); }
         }
+        let traceVisibleLayout = \(traceVisibleLayout);
+        let isWebArticle = location.protocol === "https:" || location.protocol === "http:";
+        let visibleLayoutProbeStarted = false;
+        function beginVisibleLayoutProbe(generation) {
+            if (!traceVisibleLayout || !isWebArticle || !generation || visibleLayoutProbeStarted) return;
+            visibleLayoutProbeStarted = true;
+            const deadline = bootstrapNow() + 12000;
+            function sample() {
+                const content = document.getElementById("reader-content");
+                if (content) {
+                    const bounds = content.getBoundingClientRect();
+                    const visible = content.checkVisibility?.({ opacityProperty: true, visibilityProperty: true })
+                        ?? (getComputedStyle(content).visibility === "visible"
+                            && getComputedStyle(document.body).opacity !== "0");
+                    if (visible && bounds.width > 0 && bounds.height > 0) {
+                        handler.postMessage(currentState("profile.visible-layout"));
+                        return;
+                    }
+                }
+                if (bootstrapNow() < deadline) {
+                    setTimeout(() => requestAnimationFrame(sample), 50);
+                } else {
+                    handler.postMessage(currentState("profile.visible-layout-timeout"));
+                }
+            }
+            requestAnimationFrame(sample);
+        }
         function postState(reason) {
             const state = currentState(reason);
             handler.postMessage(state);
             if (state.hasReaderRenderReady) {
+                beginVisibleLayoutProbe(state.readerRenderGeneration);
                 stopPolling();
                 return true;
             }
@@ -141,8 +175,7 @@ struct ReaderDocStateUserScript {
                 attributeFilter: [
                     "data-mnb-reader-render-ready",
                     "data-mnb-reader-render-generation",
-                    "data-mnb-font-pending",
-                    "data-mnb-font-first-paint"
+                    "data-mnb-font-pending"
                 ]
             });
         }

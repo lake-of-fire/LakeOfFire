@@ -12,16 +12,17 @@ export class PageMarkAdvance {
         if (timer != null) clearTimer(timer)
     }
 
-    start({ schedule, clearTimer, isCurrent, publication, coverage, input, sample, render, move }) {
+    start({ schedule, clearTimer, isCurrent, publication, coverage, input, sample, render, waitForPaint, move }) {
         this.cancel()
         // Clearing the previous timer can itself admit a newer command.
         if (this.#pending) return
-        const turn = { isCurrent, publication, coverage, input, sample, render, move, clearTimer,
-            phase: 'animating', timer: null }
+        const turn = { isCurrent, publication, coverage, input, sample, render, waitForPaint, move, clearTimer,
+            phase: waitForPaint ? 'ready' : 'animating', timer: null }
         this.#pending = turn
         try {
-            // The animation is a minimum duration. Only an actual publication
-            // can resume a Mark that is still waiting for its chapter data.
+            // The native control hands off after painting the settled page.
+            // Only the standalone animation needs a fixed delay.
+            if (waitForPaint) return this.reconsider()
             turn.timer = schedule(() => {
                 if (turn !== this.#pending || turn.phase !== 'animating') return
                 turn.timer = null
@@ -71,6 +72,7 @@ export class PageMarkAdvance {
     async #prepare(turn) {
         // Only one preparation can be in flight. Resume on the exact input
         // promise or sample, then recheck both publication and slide ownership.
+        let paintedSignature
         while (turn === this.#pending) {
             const publication = this.#eligiblePublication(turn)
             if (!publication) {
@@ -79,13 +81,22 @@ export class PageMarkAdvance {
             }
             const input = turn.input()
             if (input) {
+                paintedSignature = undefined
                 if (!await input) return this.cancel(turn)
                 continue
             }
+            let signature
             if (turn.sample) {
                 if (!await turn.sample()) return this.cancel(turn)
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
-                turn.render()
+                signature = turn.render()
+                if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
+            }
+            // Revalidate and resample every replacement publication, but an
+            // identical control and marker already had their outgoing paint.
+            if (turn.waitForPaint && (signature == null || signature !== paintedSignature)) {
+                await turn.waitForPaint()
+                paintedSignature = signature
                 if (this.#eligiblePublication(turn) !== publication || turn.input()) continue
             }
             // Consume before navigation, which can synchronously start another

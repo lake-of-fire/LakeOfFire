@@ -1,7 +1,8 @@
 import CoreText
-import WebKit
 import XCTest
-@testable import LakeOfFire
+import WebKit
+import LakeOfFireFiles
+import LakeOfFireReader
 
 final class SystemManagedReaderFontTests: XCTestCase {
     func testRuntimeDeliveryIsAnExplicitPartOfFontAssetIdentity() {
@@ -14,16 +15,6 @@ final class SystemManagedReaderFontTests: XCTestCase {
         XCTAssertFalse(local.enablesRuntimeResourceDelivery)
         XCTAssertTrue(delivered.enablesRuntimeResourceDelivery)
         XCTAssertEqual(Set([local, delivered]).count, 2)
-    }
-
-    func testRuntimePreviewCanSupplyAnExplicitFaceAlias() {
-        let alias = "Manabi Reader YuKyokasho"
-        let asset = SharedReaderFontAsset(
-            systemFontNames: [alias: "YuKyo-Medium"],
-            horizontalFamilyName: alias, verticalFamilyName: alias,
-            enablesRuntimeResourceDelivery: true
-        )
-        XCTAssertEqual(asset.cssFontFaceFamilyName(for: alias), alias)
     }
 
     func testRuntimeDeliveryServesExactRegisteredFontBytesOnEveryReaderScheme() throws {
@@ -69,61 +60,32 @@ final class SystemManagedReaderFontTests: XCTestCase {
             systemFontNames: ["YuKyokasho": "Helvetica", "YuKyokasho Yoko": missing],
             horizontalFamilyName: "YuKyokasho", verticalFamilyName: "YuKyokasho Yoko",
             enablesRuntimeResourceDelivery: true)
-        let url = URL(string: "internal://local/manabi-fonts.css?family=YuKyokasho&revision=7")!
+        let url = URL(string: "internal://local/manabi-fonts.css?family=YuKyokasho")!
         let stylesheet = try XCTUnwrap(sharedReaderFontResponse(for: url, asset: asset))
         XCTAssertEqual(stylesheet.response.statusCode, 200)
         let routes = try fontRoutes(in: String(decoding: stylesheet.data, as: UTF8.self))
-        XCTAssertEqual(routes.count, 1, "An unavailable vertical face must not block horizontal delivery")
         let available = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
-        XCTAssertNil(routes.first { $0.fragment == missing })
+        let unavailable = try XCTUnwrap(routes.first { $0.fragment == missing })
         let availableResponse = try XCTUnwrap(sharedReaderFontResponse(for: available, asset: asset))
         XCTAssertEqual(availableResponse.response.statusCode, 200)
         XCTAssertFalse(availableResponse.data.isEmpty)
-
-        let verticalStylesheetURL = URL(
-            string: "internal://local/manabi-fonts.css?family=YuKyokasho%20Yoko&revision=7"
-        )!
-        let verticalStylesheet = try XCTUnwrap(
-            sharedReaderFontResponse(for: verticalStylesheetURL, asset: asset)
-        )
-        XCTAssertEqual(verticalStylesheet.response.statusCode, 200)
-        let verticalCSS = String(decoding: verticalStylesheet.data, as: UTF8.self)
-        let verticalRoutes = try fontRoutes(in: verticalCSS)
-        XCTAssertEqual(verticalRoutes.map(\.fragment), ["Helvetica"])
-        XCTAssertTrue(verticalCSS.contains("'YuKyokasho Yoko'"), "Keep the native vertical fallback")
-        let encodedMissing = Data(missing.utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        let unavailable = URL(
-            string: "internal://local/manabi-fonts/system-\(encodedMissing)?revision=7#\(missing)"
-        )!
         let unavailableResponse = try XCTUnwrap(sharedReaderFontResponse(for: unavailable, asset: asset))
         XCTAssertEqual(unavailableResponse.response.statusCode, 404)
+        XCTAssertEqual(unavailableResponse.response.value(forHTTPHeaderField: "Cache-Control"), "no-store")
         XCTAssertTrue(unavailableResponse.data.isEmpty, "CoreText fallback is not the requested font")
-
-        let embedded = sharedReaderFontDocumentResources(asset: asset, sourceURL: url)
-        XCTAssertEqual(embedded.count, 1)
-        let face = try XCTUnwrap(embedded.first)
-        XCTAssertEqual(Data(base64Encoded: face.base64), availableResponse.data)
-        XCTAssertEqual(face.sourceURLs, [available.absoluteString])
     }
 
     @MainActor
-    func testRoutedStylesheetPreservesNativeFallbackAndKeepsWorkingDirectionFirst() async throws {
-        let horizontal = "Menlo"
-        let vertical = "Reader Vertical Test"
+    func testInternalFontFaceCSSRendersBothAliasesAcrossPreviewReloads() async throws {
+        let horizontalName = "Helvetica"
+        let verticalName = "Menlo-Regular"
+        let horizontalFamily = "Reader Horizontal Test"
+        let verticalFamily = "Reader Vertical Test"
         let asset = SharedReaderFontAsset(
-            systemFontNames: [horizontal: "ManabiMissingFont-\(UUID().uuidString)", vertical: "Helvetica"],
-            horizontalFamilyName: horizontal, verticalFamilyName: vertical,
+            systemFontNames: [horizontalFamily: horizontalName, verticalFamily: verticalName],
+            horizontalFamilyName: horizontalFamily, verticalFamilyName: verticalFamily,
             enablesRuntimeResourceDelivery: true
         )
-        let origin = try XCTUnwrap(URL(string: "internal://local/"))
-        let stylesheet = try XCTUnwrap(sharedReaderFontStylesheetURL(for: origin, familyName: horizontal))
-        let response = try XCTUnwrap(sharedReaderFontResponse(for: stylesheet, asset: asset))
-        let routes = try fontRoutes(in: String(decoding: response.data, as: UTF8.self))
-        XCTAssertEqual(routes.map(\.fragment), ["Helvetica"])
-        let verticalURL = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
         let handler = InternalURLSchemeHandler()
         handler.sharedReaderFontAsset = asset
         let configuration = WKWebViewConfiguration()
@@ -131,80 +93,142 @@ final class SystemManagedReaderFontTests: XCTestCase {
         configuration.setURLSchemeHandler(handler, forURLScheme: "internal")
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 200), configuration: configuration)
         defer { webView.stopLoading() }
+        let origin = try XCTUnwrap(URL(string: "internal://local"))
 
+        for revision in ["1", "2"] {
+            var source = URLComponents(url: origin, resolvingAgainstBaseURL: false)
+            source?.path = "/manabi-fonts.css"
+            source?.queryItems = [URLQueryItem(name: "revision", value: revision)]
+            let sourceURL = try XCTUnwrap(source?.url)
+            let css = try XCTUnwrap(sharedReaderFontFaceCSS(for: sourceURL, asset: asset))
+            let routes = try fontRoutes(in: css)
+            let horizontalRoute = try XCTUnwrap(routes.first { $0.fragment == horizontalName })
+            let verticalRoute = try XCTUnwrap(routes.first { $0.fragment == verticalName })
+            for route in [horizontalRoute, verticalRoute] {
+                XCTAssertEqual(URLComponents(url: route, resolvingAgainstBaseURL: false)?.queryItems,
+                               [URLQueryItem(name: "revision", value: revision)])
+            }
+
+            let navigation = SystemManagedFontPreviewNavigation()
+            webView.navigationDelegate = navigation
+            webView.loadHTMLString("""
+                <!doctype html>
+                <meta charset="utf-8">
+                <style>\(css)</style>
+                <canvas width="560" height="90"></canvas>
+                """, baseURL: origin)
+            await fulfillment(of: [navigation.completed], timeout: 5)
+            if let error = navigation.error { throw error }
+
+            let result = try await webView.callAsyncJavaScript("""
+                const sample = "iii WWW agile fox 123";
+                const canvas = document.querySelector("canvas");
+                const context = canvas.getContext("2d");
+                const font = family => '400 42px "' + family + '", serif';
+                const raster = family => {
+                    context.clearRect(0, 0, canvas.width, canvas.height);
+                    context.font = font(family);
+                    context.fillText(sample, 8, 56);
+                    return canvas.toDataURL();
+                };
+                const check = async (alias, url, reference) => {
+                    const faces = await document.fonts.load(font(alias), sample);
+                    const aliasPixels = raster(alias);
+                    // The reference has only the routed URL, so local() cannot hide
+                    // a transport failure or an unreadable font file.
+                    const face = await new FontFace(reference, 'url(' + JSON.stringify(url) + ')').load();
+                    document.fonts.add(face);
+                    return {
+                        loaded: faces.length === 1 && faces[0].status === "loaded",
+                        usesRoutedGlyphs: aliasPixels === raster(reference),
+                        differsFromFallback: aliasPixels !== raster("Missing Reader Test Face"),
+                        pixels: aliasPixels
+                    };
+                };
+                const horizontal = await check(horizontalFamily, horizontalURL, "Horizontal URL Reference");
+                const vertical = await check(verticalFamily, verticalURL, "Vertical URL Reference");
+                return {
+                    horizontalLoaded: horizontal.loaded,
+                    horizontalUsesRoutedGlyphs: horizontal.usesRoutedGlyphs,
+                    horizontalDiffersFromFallback: horizontal.differsFromFallback,
+                    verticalLoaded: vertical.loaded,
+                    verticalUsesRoutedGlyphs: vertical.usesRoutedGlyphs,
+                    verticalDiffersFromFallback: vertical.differsFromFallback,
+                    aliasesPaintDifferentGlyphs: horizontal.pixels !== vertical.pixels
+                };
+                """, arguments: [
+                    "horizontalFamily": asset.cssFontFaceFamilyName(for: horizontalFamily),
+                    "verticalFamily": asset.cssFontFaceFamilyName(for: verticalFamily),
+                    "horizontalURL": horizontalRoute.absoluteString,
+                    "verticalURL": verticalRoute.absoluteString,
+                ], in: nil, contentWorld: .page)
+            let checks = try XCTUnwrap(result as? [String: Bool])
+            for key in [
+                "horizontalLoaded", "horizontalUsesRoutedGlyphs", "horizontalDiffersFromFallback",
+                "verticalLoaded", "verticalUsesRoutedGlyphs", "verticalDiffersFromFallback",
+                "aliasesPaintDifferentGlyphs",
+            ] {
+                XCTAssertEqual(checks[key], true, "\(key) at revision \(revision)")
+            }
+        }
+    }
+
+    @MainActor
+    func testFailedRuntimeFaceDoesNotHideInstalledFamily() async throws {
+        let installedFamily = "Menlo"
+        let missingPostScriptName = "ManabiMissingFont-\(UUID().uuidString)"
+        let asset = SharedReaderFontAsset(
+            systemFontNames: [installedFamily: missingPostScriptName],
+            horizontalFamilyName: installedFamily, verticalFamilyName: installedFamily,
+            enablesRuntimeResourceDelivery: true
+        )
+        let handler = InternalURLSchemeHandler()
+        handler.sharedReaderFontAsset = asset
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.setURLSchemeHandler(handler, forURLScheme: "internal")
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 200), configuration: configuration)
+        defer { webView.stopLoading() }
+        let origin = try XCTUnwrap(URL(string: "internal://local/"))
+        let css = try XCTUnwrap(sharedReaderFontFaceCSS(for: origin, asset: asset))
         let navigation = SystemManagedFontPreviewNavigation()
         webView.navigationDelegate = navigation
-        webView.loadHTMLString("""
-            <!doctype html>
-            <html>
-              <head><link rel="stylesheet" href="\(stylesheet.absoluteString)"></head>
-              <body>
-                <span id="sample">iii WWW agile fox 123</span>
-                <canvas width="560" height="90"></canvas>
-              </body>
-            </html>
-            """, baseURL: origin)
+        webView.loadHTMLString("<canvas width=\"560\" height=\"90\"></canvas>", baseURL: origin)
         await fulfillment(of: [navigation.completed], timeout: 5)
         if let error = navigation.error { throw error }
 
-        let result = try await webView.callAsyncJavaScript(#"""
-            const text = document.getElementById('sample')
-            const canvas = document.querySelector('canvas')
-            const context = canvas.getContext('2d')
-            const raster = families => {
-                context.clearRect(0, 0, canvas.width, canvas.height)
-                context.font = '400 42px ' + families
-                context.fillText(text.textContent, 8, 56)
-                return canvas.toDataURL()
-            }
-            const names = familyList => familyList.split(',').map(family => family.trim().replace(/^['"]|['"]$/g, ''))
-            const select = alias => '400 42px ' + JSON.stringify(alias)
-            const horizontalStack = getComputedStyle(text).fontFamily
-            const nativePixels = raster(JSON.stringify(nativeFamily) + ', system-ui')
-            const genericPixels = raster('system-ui')
-            await document.fonts.load(select(horizontalAlias), text.textContent)
-            const horizontalRouteOmitted = !Array.from(document.fonts).some(face =>
-                names(face.family)[0] === horizontalAlias)
-            const horizontalPixels = raster(horizontalStack)
+        let result = try await webView.callAsyncJavaScript("""
+            const sample = "iii WWW agile fox 123";
+            const canvas = document.querySelector("canvas");
+            const context = canvas.getContext("2d");
+            const raster = cssFamilies => {
+                context.clearRect(0, 0, canvas.width, canvas.height);
+                context.font = "400 42px " + cssFamilies;
+                context.fillText(sample, 8, 56);
+                return canvas.toDataURL();
+            };
+            const nativeStack = JSON.stringify(installedFamily) + ", serif";
+            const nativePixels = raster(nativeStack);
+            const genericPixels = raster("serif");
 
-            document.body.classList.add('reader-vertical-writing')
-            const verticalStack = getComputedStyle(text).fontFamily
-            const verticalFaces = await document.fonts.load(select(verticalAlias), text.textContent)
-            const verticalPixels = raster(verticalStack)
-            const verticalReference = await new FontFace('Vertical URL Reference', 'url(' + JSON.stringify(verticalURL) + ')').load()
-            document.fonts.add(verticalReference)
-            const referencePixels = raster('"Vertical URL Reference", system-ui')
-            document.body.classList.remove('reader-vertical-writing')
-
-            // The live settings writer may explicitly select a different
-            // fallback even while the previous route sheet is still present.
-            document.documentElement.style.setProperty('--mnb-content-font', 'system-ui')
-            document.body.style.setProperty('--mnb-content-font', 'system-ui')
-            const otherStack = getComputedStyle(text).fontFamily
-
+            const style = document.createElement("style");
+            style.textContent = css;
+            document.head.append(style);
+            try { await document.fonts.load("400 42px " + JSON.stringify(alias), sample); } catch (_) {}
+            const routeFailed = Array.from(document.fonts).some(face => face.family === alias && face.status === "error");
             return {
                 nativeDiffersFromGeneric: nativePixels !== genericPixels,
-                horizontalRouteOmitted,
-                horizontalAliasIsFirst: names(horizontalStack)[0] === horizontalAlias,
-                horizontalNativeIsSecond: names(horizontalStack)[1] === nativeFamily,
-                failedRouteUsesNativeFace: horizontalPixels === nativePixels,
-                verticalAliasIsFirst: names(verticalStack)[0] === verticalAlias,
-                verticalRouteLoaded: verticalFaces.some(face => face.status === 'loaded'),
-                verticalUsesRoutedGlyphs: verticalPixels === referencePixels && verticalPixels !== genericPixels,
-                explicitSettingsFallbackWins: names(otherStack)[0] === 'system-ui',
-            }
-            """#, arguments: [
-                "nativeFamily": horizontal,
-                "horizontalAlias": asset.cssFontFaceFamilyName(for: horizontal),
-                "verticalAlias": asset.cssFontFaceFamilyName(for: vertical),
-                "verticalURL": verticalURL.absoluteString,
+                routeFailed,
+                newStackUsesNativeFace: raster(familyList + ", serif") === nativePixels,
+            };
+            """, arguments: [
+                "installedFamily": installedFamily,
+                "css": css,
+                "alias": asset.cssFontFaceFamilyName(for: installedFamily),
+                "familyList": asset.cssFontFamilyList(for: installedFamily),
             ], in: nil, contentWorld: .page)
         let checks = try XCTUnwrap(result as? [String: Bool])
-        for key in [
-            "nativeDiffersFromGeneric", "horizontalRouteOmitted", "horizontalAliasIsFirst", "horizontalNativeIsSecond",
-            "failedRouteUsesNativeFace", "verticalAliasIsFirst", "verticalRouteLoaded", "verticalUsesRoutedGlyphs",
-            "explicitSettingsFallbackWins",
-        ] {
+        for key in ["nativeDiffersFromGeneric", "routeFailed", "newStackUsesNativeFace"] {
             XCTAssertEqual(checks[key], true, key)
         }
     }

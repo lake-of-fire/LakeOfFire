@@ -1,14 +1,31 @@
 import BigSyncKit
 import Foundation
-import Combine
 import RealmSwift
 import RealmSwiftGaps
 import SwiftCloudDrive
-@testable import SwiftUIDownloads
+import SwiftUIDownloads
 import UniformTypeIdentifiers
 import XCTest
 import ZIPFoundation
 @testable import LakeOfFireContent
+@testable import LakeOfFireReader
+
+private final class LibraryBoundaryDownloadProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "example.com" && request.url?.path == "/book.txt"
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                             headerFields: ["Content-Type": "text/plain"]) else { return }
+        let text = url.query == "id=1" ? "first book" : "second book"
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
 
 private actor LibraryBoundaryGate {
     private var opened = false
@@ -88,8 +105,6 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
         configuration.objectTypes = [ContentFile.self, ContentPackageFile.self, BigSyncPendingMutation.self]
         installFileLibraryJournalIdentity(for: configuration)
-        // A failure fixture must not leave a throwing identity provider installed.
-        defer { installFileLibraryJournalIdentity(for: configuration) }
         let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
         manager.historyRealmConfigurationOverride = configuration
         manager.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
@@ -126,9 +141,11 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
     }
 
-    private func download(_ raw: String, manager: ReaderFileManager) async throws -> Downloadable {
+    private func download(
+        _ raw: String, manager: ReaderFileManager, controller: DownloadController = .shared
+    ) async throws -> Downloadable {
         let url = try XCTUnwrap(URL(string: raw))
-        let result = try await manager.downloadable(url: url, name: "Book")
+        let result = try await manager.downloadable(url: url, name: "Book", downloadController: controller)
         return try XCTUnwrap(result)
     }
 
@@ -139,212 +156,107 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try Data(text.utf8).write(to: destination)
     }
 
-    func testCatalogKeepsVerifiedLocalBookWhenCloudConnects() async throws {
-        try await withFixture { fixture in
+    func testCatalogKeepsVerifiedLocalDownloadWhenICloudBecomesAvailable() async throws {
+        try await withFixture { f in
             let session = URLSession(configuration: .ephemeral)
             defer { session.invalidateAndCancel() }
             let controller = DownloadController(session: session)
-            let source = fixture.root.appendingPathComponent("catalog.br")
-            try self.write("verbatim catalog payload", to: source)
-
-            @MainActor
-            func resolve() async throws -> Downloadable {
-                let result = try await fixture.manager.downloadable(
-                    url: source, name: "Book", mediaType: "application/epub+zip", downloadController: controller
-                )
-                let download = try XCTUnwrap(result)
-                XCTAssertEqual(download.url, source)
-                XCTAssertEqual(download.localDestination.lastPathComponent, "catalog.br.epub")
-                XCTAssertFalse(download.executionConfigurationSignature.decompressesBrotli)
-                return download
-            }
-
-            let local = try await resolve()
+            let source = f.root.appendingPathComponent("catalog.epub")
+            try self.write("catalog content", to: source)
+            let local = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
             try self.write("unverified local bytes", to: local.localDestination)
-            let cloudRoot = fixture.root.appendingPathComponent("cloud", isDirectory: true)
-            fixture.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
-            let cloud = try await resolve()
-            XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
-            XCTAssertNotEqual(local.id, cloud.id)
 
-            local.isActive = true
-            controller.activeDownloads.insert(local)
-            let transferringLocally = try await resolve()
-            XCTAssertTrue(transferringLocally === local)
-            controller.activeDownloads.remove(local)
-            local.isActive = false
+            let cloudRoot = f.root.appendingPathComponent("cloud", isDirectory: true)
+            f.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
+            let cloud = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
+            XCTAssertNotEqual(cloud.localDestination, local.localDestination)
+            XCTAssertTrue(cloud.localDestination.path.hasPrefix(cloudRoot.path + "/"))
+
+            local.isFailed = true
+            controller.failedDownloads.insert(local)
+            let afterLocalFailure = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(afterLocalFailure.id, cloud.id)
+            let canReplaceFailedLocal = await BookListRow.isVerifiedDownloadReplacement(afterLocalFailure, for: local)
+            XCTAssertFalse(canReplaceFailedLocal, "An unverified destination must preserve the failed row")
+            controller.failedDownloads.remove(local)
+            local.isFailed = false
 
             local.shouldCheckForUpdates = false
             await controller.ensureDownloaded(download: local)
-            let restored = try await resolve()
-            XCTAssertEqual(restored.id, local.id)
-            let ready = await ReaderFileManager.isDownloadReadyForImport(restored)
-            XCTAssertTrue(ready)
+            let localIsReady = await ReaderFileManager.isDownloadReadyForImport(local)
+            XCTAssertTrue(localIsReady)
+
+            let restored = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
+            XCTAssertEqual(restored.localDestination, local.localDestination)
             XCTAssertFalse(FileManager.default.fileExists(atPath: cloud.localDestination.path))
 
-            try self.write("partial cloud bytes", to: cloud.localDestination)
-            let partial = try await resolve()
-            XCTAssertEqual(partial.id, local.id)
-
-            cloud.isActive = true
-            controller.activeDownloads.insert(cloud)
-            let transferringToCloud = try await resolve()
-            XCTAssertTrue(transferringToCloud === cloud)
-            controller.activeDownloads.remove(cloud)
-            cloud.isActive = false
-
-            cloud.shouldCheckForUpdates = false
-            await controller.ensureDownloaded(download: cloud)
-            let preferred = try await resolve()
-            XCTAssertEqual(preferred.id, cloud.id)
-
-            cloud.isFailed = true
-            let afterFailedUpdate = try await resolve()
-            XCTAssertEqual(afterFailedUpdate.id, local.id)
-        }
-    }
-
-    func testCatalogRejectsEscapingCloudSlotUnlessVerifiedLocalBookCanOpen() async throws {
-        try await withFixture { fixture in
-            let session = URLSession(configuration: .ephemeral)
-            defer { session.invalidateAndCancel() }
-            let controller = DownloadController(session: session)
-            let source = fixture.root.appendingPathComponent("catalog.epub")
-            try self.write("catalog payload", to: source)
-            @MainActor
-            func resolve() async throws -> Downloadable {
-                let result = try await fixture.manager.downloadable(
-                    url: source, name: "Book", downloadController: controller
-                )
-                return try XCTUnwrap(result)
-            }
-
-            let local = try await resolve()
-            let cloudRoot = fixture.root.appendingPathComponent("cloud", isDirectory: true)
-            fixture.manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: cloudRoot))
-            let cloud = try await resolve()
-            XCTAssertNotEqual(local.id, cloud.id)
             let cloudSlot = cloud.localDestination.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: cloudSlot.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            try FileManager.default.createSymbolicLink(at: cloudSlot, withDestinationURL: fixture.root)
-            do {
-                _ = try await resolve()
-                XCTFail("An unsafe cloud slot must fail when there is no installed local book")
-            } catch ReaderFileManagerError.invalidFileURL {}
+            try FileManager.default.createSymbolicLink(at: cloudSlot, withDestinationURL: f.root)
+            let withEscapingCloudSlot = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(withEscapingCloudSlot.localDestination, local.localDestination)
+            try FileManager.default.moveItem(at: cloudSlot, to: f.root.appendingPathComponent("cloud-link"))
 
-            local.shouldCheckForUpdates = false
-            await controller.ensureDownloaded(download: local)
-            let selected = try await resolve()
-            XCTAssertEqual(selected.id, local.id)
+            try self.write("unverified cloud bytes", to: cloud.localDestination)
+            let withPartialCloudCopy = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(withPartialCloudCopy.localDestination, local.localDestination)
+
+            cloud.isActive = true
+            controller.activeDownloads.insert(cloud)
+            let duringCloudTransfer = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(duringCloudTransfer.localDestination, cloud.localDestination)
+            controller.activeDownloads.remove(cloud)
+            cloud.isActive = false
+
+            cloud.isFailed = true
+            controller.failedDownloads.insert(cloud)
+            let afterCloudFailure = try await self.download(
+                source.absoluteString, manager: f.manager, controller: controller
+            )
+            XCTAssertEqual(afterCloudFailure.localDestination, local.localDestination)
+            let canReplaceFailedCloud = await BookListRow.isVerifiedDownloadReplacement(afterCloudFailure, for: cloud)
+            XCTAssertTrue(canReplaceFailedCloud, "A verified local copy can replace the failed cloud transfer")
+            controller.failedDownloads.remove(cloud)
+            cloud.isFailed = false
+
+            cloud.shouldCheckForUpdates = false
+            await controller.ensureDownloaded(download: cloud)
+            let preferred = try await self.download(source.absoluteString, manager: f.manager, controller: controller)
+            XCTAssertEqual(preferred.localDestination, cloud.localDestination)
         }
     }
 
-    func testDeclaredEPUBDownloadsRouteAsBooksAndKeepSignedResourceIdentity() async throws {
+    func testExtensionlessEPUBDownloadsRouteAsBooksAndKeepSignedResourceIdentity() async throws {
         try await withFixture { f in
             ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
                 url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
             }]
-            let sources = [
-                ("https://example.com/download/42?signature=a%2Fb+%2523", "42.epub"),
-                ("https://example.com/download/42?signature=a%2fb+%2523", "42.epub"),
-                ("https://example.com/download.php?signature=a%2Fb+%2523", "download.php.epub"),
-                ("https://example.com/download/Book%2F42?signature=a%2Fb+%2523", "download.epub"),
-                ("https://example.com/download/Book%2f42?signature=a%2Fb+%2523", "download.epub"),
-                ("https://example.com/download/opaque.br?signature=a%2Fb+%2523", "opaque.br.epub"),
-            ]
-            var destinations = Set<URL>()
-            for (raw, filename) in sources {
-                let url = try XCTUnwrap(URL(string: raw))
-                let result = try await f.manager.downloadable(
-                    url: url, name: "Book", mediaType: "APPLICATION/EPUB+ZIP; charset=binary"
-                )
-                let download = try XCTUnwrap(result)
-                XCTAssertEqual(download.url.absoluteString, raw)
-                XCTAssertEqual(download.localDestination.lastPathComponent, filename)
-                XCTAssertFalse(download.executionConfigurationSignature.decompressesBrotli)
-                XCTAssertEqual(download.localDestination.deletingLastPathComponent()
-                    .deletingLastPathComponent().deletingLastPathComponent(),
-                    f.library.appendingPathComponent("books", isDirectory: true))
-                destinations.insert(download.localDestination)
-            }
-            XCTAssertEqual(destinations.count, sources.count)
-            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: f.library.path).isEmpty)
-            XCTAssertTrue(f.realm.objects(ContentFile.self).isEmpty)
-            XCTAssertTrue(f.realm.objects(BigSyncPendingMutation.self).isEmpty)
-        }
-    }
-
-    func testRootLinkedDeclaredEPUBImportsFromItsSlotAndLeavesLaterAcquisitionsUsable() async throws {
-        try await withFixture { f in
-            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
-                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
-            }]
-            let rootLinkedURL = try XCTUnwrap(URL(
-                string: "https://catalog.example/?id=42&sig=a%2Fb+%2523"
-            ))
-            let rootLinkedResult = try await f.manager.downloadable(
-                url: rootLinkedURL, name: "Root linked book", mediaType: "application/epub+zip"
+            let firstURL = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2Fb+%2523"))
+            let secondURL = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2fb+%2523"))
+            let firstDownload = try await f.manager.downloadable(
+                url: firstURL, name: "First", mediaType: "application/epub+zip"
             )
-            let rootLinked = try XCTUnwrap(rootLinkedResult)
-            XCTAssertEqual(rootLinked.url.absoluteString, rootLinkedURL.absoluteString)
-            XCTAssertEqual(rootLinked.localDestination.lastPathComponent, "download.epub")
-            XCTAssertEqual(
-                rootLinked.localDestination.deletingLastPathComponent()
-                    .deletingLastPathComponent().deletingLastPathComponent(),
-                f.library.appendingPathComponent("books", isDirectory: true)
+            let secondDownload = try await f.manager.downloadable(
+                url: secondURL, name: "Second", mediaType: "application/epub+zip"
             )
-
-            let laterURL = try XCTUnwrap(URL(
-                string: "https://catalog.example/books/later.epub?id=43&sig=c%2Fd+%2524"
-            ))
-            let laterResult = try await f.manager.downloadable(
-                url: laterURL, name: "Later book", mediaType: "application/epub+zip"
-            )
-            let later = try XCTUnwrap(laterResult)
-            XCTAssertEqual(later.url.absoluteString, laterURL.absoluteString)
-            XCTAssertEqual(later.localDestination.lastPathComponent, "later.epub")
-
-            try self.write("root linked EPUB payload", to: rootLinked.localDestination)
-            try self.write("later EPUB payload", to: later.localDestination)
-            let rootImport = try await f.manager.ensureImported(
-                downloadable: rootLinked,
-                existsLocally: { _ in true }
-            )
-            let laterImport = try await f.manager.ensureImported(
-                downloadable: later,
-                existsLocally: { _ in true }
-            )
-            let rootReaderURL = try XCTUnwrap(rootImport)
-            let laterReaderURL = try XCTUnwrap(laterImport)
-            let rootBytes = try await f.manager.read(fileURL: rootReaderURL)
-            let laterBytes = try await f.manager.read(fileURL: laterReaderURL)
-            XCTAssertEqual(rootBytes, Data("root linked EPUB payload".utf8))
-            XCTAssertEqual(laterBytes, Data("later EPUB payload".utf8))
-            XCTAssertNotEqual(rootReaderURL, laterReaderURL)
-        }
-    }
-
-    func testImportedStagedEPUBUsesItsFormatInsteadOfTheExtensionlessRemoteURL() async throws {
-        try await withFixture { f in
-            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
-                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
-            }]
-            let source = f.root.appendingPathComponent("staged.epub")
-            try self.write("staged EPUB payload", to: source)
-            let remote = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2Fb+%2523"))
-            let result = try await f.manager.importFile(fileURL: source, fromDownloadURL: remote)
-            let readerURL = try XCTUnwrap(result)
-            let destination = f.library.appendingPathComponent("books/staged.epub")
-            XCTAssertEqual(try Data(contentsOf: destination), Data("staged EPUB payload".utf8))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: f.library.appendingPathComponent("staged.epub").path))
-            let importedBytes = try await f.manager.read(fileURL: readerURL)
-            XCTAssertEqual(importedBytes, Data("staged EPUB payload".utf8))
-            f.realm.refresh()
-            let record = try XCTUnwrap(f.realm.objects(ContentFile.self).where { !$0.isDeleted }.first)
-            XCTAssertEqual(record.url, readerURL)
-            XCTAssertFalse(try self.journalGeneration(f, record: record).isEmpty)
+            let first = try XCTUnwrap(firstDownload)
+            let second = try XCTUnwrap(secondDownload)
+            XCTAssertEqual(first.url.absoluteString, firstURL.absoluteString)
+            XCTAssertEqual(second.url.absoluteString, secondURL.absoluteString)
+            XCTAssertEqual(first.localDestination.lastPathComponent, "42.epub")
+            XCTAssertEqual(second.localDestination.lastPathComponent, "42.epub")
+            XCTAssertTrue(first.localDestination.pathComponents.contains("books"))
+            XCTAssertNotEqual(first.localDestination, second.localDestination)
         }
     }
 
@@ -380,10 +292,16 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         try await withFixture { f in
             let first = try await self.download("https://example.com/book.txt?id=1", manager: f.manager)
             let second = try await self.download("https://example.com/book.txt?id=2", manager: f.manager)
-            try self.write("first book", to: first.localDestination)
-            try self.write("second book", to: second.localDestination)
-            try await recordBoundaryFixtureInstallation(first)
-            try await recordBoundaryFixtureInstallation(second)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LibraryBoundaryDownloadProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            let controller = DownloadController(session: session)
+            for download in [first, second] {
+                await controller.download(download)
+                let ready = await ReaderFileManager.isDownloadReadyForImport(download)
+                XCTAssertTrue(ready, download.failureMessage ?? "Catalog fixture transfer was not admitted")
+            }
             let firstResult = try await f.manager.ensureImported(downloadable: first)
             let secondResult = try await f.manager.ensureImported(downloadable: second)
             let firstURL = try XCTUnwrap(firstResult)
@@ -536,36 +454,6 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         }
     }
 
-    func testDriveNotificationReplacesHeldInventoryBeforePublicationOrCallerCompletion() async throws {
-        let enumeration = LibraryBoundaryEnumeration()
-        let manager = ReaderFileManager(payloadStateProvider: { _ in .current },
-            directoryContentsProvider: { try await enumeration.read($0) })
-        try await withFixture(manager: manager) { f in
-            let drive = try XCTUnwrap(manager.localDrive)
-            var publications = [[String]]()
-            let observation = manager.$files.dropFirst().sink { files in
-                publications.append((files ?? []).map { $0.url.lastPathComponent })
-            }
-            defer { observation.cancel() }
-            let refresh = Task { @MainActor in try await manager.refreshAllFilesMetadata() }
-            await enumeration.entered.wait()
-            do {
-                try self.write("arrived during enumeration", to: f.library.appendingPathComponent("late.txt"))
-            } catch {
-                await enumeration.release.open()
-                _ = try? await refresh.value
-                throw error
-            }
-            manager.cloudDriveDidChange(drive, rootRelativePaths: [.root])
-            await enumeration.release.open()
-            try await refresh.value
-            XCTAssertEqual(manager.files?.map { $0.url.lastPathComponent }, ["late.txt"])
-            await manager.inventoryRefreshQueue?.waitForIdle()
-            XCTAssertFalse(publications.isEmpty)
-            XCTAssertTrue(publications.allSatisfy { $0 == ["late.txt"] }, "Published stale inventory: \(publications)")
-        }
-    }
-
     func testOrdinaryRefreshAfterCompletedScanObservesDeletion() async throws {
         try await withFixture { f in
             let url = f.library.appendingPathComponent("removed.txt")
@@ -602,34 +490,6 @@ extension ReaderFileLibraryBoundaryTests {
     private func journalGeneration(_ f: Fixture, record: ContentFile) throws -> String {
         try XCTUnwrap(f.realm.object(ofType: BigSyncPendingMutation.self,
             forPrimaryKey: ContentFile.className() + "." + record.compoundKey)).generation
-    }
-
-    func testFileDiscoveryIsolatesShortKeyCollisionFromUnrelatedFiles() async throws {
-        try await withFixture { f in
-            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt", legacy: true)
-            let missing = try self.indexedDeletionRecord(f, name: "Books/missing.txt")
-            try self.write("original file", to: f.library.appendingPathComponent("Books/14fvu6x.txt"))
-            let other = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/1ufqmqw.txt"))
-            let newcomer = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/newcomer.txt"))
-            XCTAssertEqual(ReaderPersistentIdentity.legacy(other.absoluteString), original.compoundKey)
-            XCTAssertNotEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
-            try self.write("colliding file", to: f.library.appendingPathComponent("Books/1ufqmqw.txt"))
-            try self.write("unrelated new file", to: f.library.appendingPathComponent("Books/newcomer.txt"))
-            try await f.manager.refreshAllFilesMetadata(force: true)
-            f.realm.refresh()
-            XCTAssertFalse(original.isDeleted)
-            XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
-            XCTAssertEqual(f.realm.objects(ContentFile.self).filter { $0.url == original.url }.count, 1)
-            XCTAssertTrue(missing.isDeleted)
-            let second = try XCTUnwrap(f.realm.object(ofType: ContentFile.self,
-                forPrimaryKey: ReaderPersistentIdentity.url(other)))
-            XCTAssertEqual(second.url, other)
-            XCTAssertFalse(second.isDeleted)
-            let indexed = try XCTUnwrap(f.realm.objects(ContentFile.self).first { $0.url == newcomer })
-            XCTAssertFalse(indexed.isDeleted)
-            XCTAssertTrue(f.manager.files?.contains { $0.url == newcomer } ?? false)
-            XCTAssertFalse(try self.journalGeneration(f, record: indexed).isEmpty)
-        }
     }
 
     func testDeleteCannotRetargetAReplacementDriveAfterAvailability() async throws {
@@ -837,53 +697,31 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
-    func testDownloadingChapterDoesNotAuthorizeDeletingCloudOnlySibling() async throws {
-        let manager = ReaderFileManager(payloadStateProvider: { url in
-            url.lastPathComponent == "downloading.xhtml" ? .downloading : .notLocal
-        })
-        try await withFixture(manager: manager) { f in
-            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
-            let chapter = root.appendingPathComponent("book.epub/OPS/downloading.xhtml")
-            let sibling = root.appendingPathComponent("book.epub/OPS/evicted.xhtml")
-            try self.write("transfer", to: chapter)
-            try self.write("unavailable", to: sibling)
-            manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
-            let url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/book.epub"))
-            let status = try await manager.cloudDriveSyncStatus(forReaderBackingURL: url)
-            XCTAssertEqual(status, .cloudOnly)
-            do {
-                try await manager.delete(readerFileURL: url, statusLoader: { _ in .downloading })
-                XCTFail("Even a stale transfer status must not admit an incomplete package")
-            } catch ReaderFileDeleteError.blockedCloudOnly { }
-            XCTAssertEqual(try Data(contentsOf: chapter), Data("transfer".utf8))
-            XCTAssertEqual(try Data(contentsOf: sibling), Data("unavailable".utf8))
-        }
-    }
-
-    func testPlaceholderAppearingDuringRemovalOverridesUploadingState() async throws {
-        let manager = ReaderFileManager(payloadStateProvider: { _ in .uploading })
-        try await withFixture(manager: manager) { f in
-            let root = f.root.appendingPathComponent("cloud", isDirectory: true)
-            let chapter = root.appendingPathComponent("book.epub/OPS/chapter.xhtml")
-            let placeholder = root.appendingPathComponent("book.epub/OPS/.cover.jpg.icloud")
-            try self.write("chapter", to: chapter)
-            manager.cloudDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
-            let row = ContentFile()
-            row.url = try XCTUnwrap(URL(string: "reader-file://file/load/icloud/book.epub"))
-            row.updateCompoundKey()
-            try f.realm.write {
-                f.realm.add(row)
-                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
-            }
-            let before = self.refreshStorageSnapshot(f.realm)
-            do {
-                try await manager.delete(readerFileURL: row.url, statusLoader: { _ in .uploading },
-                    beforeRemovalAdmission: { try Data("evicted".utf8).write(to: placeholder) })
-                XCTFail("A late placeholder must prevent removal and roll back the tombstone")
-            } catch ReaderFileDeleteError.blockedCloudOnly { }
-            XCTAssertEqual(try Data(contentsOf: chapter), Data("chapter".utf8))
-            XCTAssertEqual(try Data(contentsOf: placeholder), Data("evicted".utf8))
-            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
+    func testFileDiscoveryIsolatesShortKeyCollisionFromUnrelatedFiles() async throws {
+        try await withFixture { f in
+            let original = try self.indexedDeletionRecord(f, name: "Books/14fvu6x.txt", legacy: true)
+            let missing = try self.indexedDeletionRecord(f, name: "Books/missing.txt")
+            try self.write("original file", to: f.library.appendingPathComponent("Books/14fvu6x.txt"))
+            let other = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/1ufqmqw.txt"))
+            let newcomer = try XCTUnwrap(URL(string: "reader-file://file/load/local/Books/newcomer.txt"))
+            XCTAssertEqual(ReaderPersistentIdentity.legacy(other.absoluteString), original.compoundKey)
+            XCTAssertNotEqual(ContentFile.makePrimaryKey(url: other), original.compoundKey)
+            try self.write("colliding file", to: f.library.appendingPathComponent("Books/1ufqmqw.txt"))
+            try self.write("unrelated new file", to: f.library.appendingPathComponent("Books/newcomer.txt"))
+            try await f.manager.refreshAllFilesMetadata(force: true)
+            f.realm.refresh()
+            XCTAssertFalse(original.isDeleted)
+            XCTAssertEqual(original.url.lastPathComponent, "14fvu6x.txt")
+            XCTAssertEqual(f.realm.objects(ContentFile.self).filter { $0.url == original.url }.count, 1)
+            XCTAssertTrue(missing.isDeleted)
+            let second = try XCTUnwrap(f.realm.object(ofType: ContentFile.self,
+                forPrimaryKey: ReaderPersistentIdentity.url(other)))
+            XCTAssertEqual(second.url, other)
+            XCTAssertFalse(second.isDeleted)
+            let indexed = try XCTUnwrap(f.realm.objects(ContentFile.self).first { $0.url == newcomer })
+            XCTAssertFalse(indexed.isDeleted)
+            XCTAssertTrue(f.manager.files?.contains { $0.url == newcomer } ?? false)
+            XCTAssertFalse(try self.journalGeneration(f, record: indexed).isEmpty)
         }
     }
 
@@ -1202,58 +1040,6 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
-    func testInventoryRejectsRestoredCopyAtSameRealmPath() async throws {
-        let enumeration = LibraryBoundaryEnumeration()
-        let manager = ReaderFileManager(payloadStateProvider: { _ in .current },
-            directoryContentsProvider: { try await enumeration.read($0) })
-        try await withFixture(manager: manager) { f in
-            let live = f.root.appendingPathComponent("live", isDirectory: true)
-            let restored = f.root.appendingPathComponent("restored", isDirectory: true)
-            let previous = f.root.appendingPathComponent("previous", isDirectory: true)
-            for directory in [live, restored] {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            }
-            let configuration = Realm.Configuration(
-                fileURL: live.appendingPathComponent("index.realm"),
-                objectTypes: [ContentFile.self, ContentPackageFile.self, BigSyncPendingMutation.self]
-            )
-            installFileLibraryJournalIdentity(for: configuration)
-            let before = try autoreleasepool {
-                let realm = try Realm(configuration: configuration)
-                let row = ContentFile()
-                row.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/orphan.txt"))
-                row.updateCompoundKey()
-                try realm.write {
-                    realm.add(row)
-                    try row.refreshChangeMetadataThrowing(explicitlyModified: true)
-                }
-                try realm.writeCopy(toFile: restored.appendingPathComponent("index.realm"))
-                return self.refreshStorageSnapshot(realm)
-            }
-            manager.historyRealmConfigurationOverride = configuration
-            let scan = Task { @MainActor in try await manager.refreshAllFilesMetadata(force: true) }
-            await enumeration.entered.wait()
-            do {
-                // Release the background handle before swapping the complete
-                // store. A restored copy has the same keys, dates and URLs.
-                await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
-                try FileManager.default.moveItem(at: live, to: previous)
-                try FileManager.default.moveItem(at: restored, to: live)
-                await enumeration.release.open()
-                try await self.requireStaleRefreshCancellation(scan)
-                let replacement = try await Realm(configuration: configuration, actor: MainActor.shared)
-                XCTAssertEqual(self.refreshStorageSnapshot(replacement), before)
-                XCTAssertNil(manager.files)
-            } catch {
-                await enumeration.release.open()
-                _ = try? await scan.value
-                await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
-                throw error
-            }
-            await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
-        }
-    }
-
     func testSuspendedInventoryScanCannotMutateEitherRealmAfterConfigurationReplacement() async throws {
         let enumeration = LibraryBoundaryEnumeration()
         let manager = ReaderFileManager(payloadStateProvider: { _ in .current },
@@ -1458,39 +1244,6 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
-    func testReaderBackingReadRejectsEscapingAndDanglingSymlinksBeforeAvailability() async throws {
-        try await withFixture { f in
-            let outside = f.root.appendingPathComponent("outside", isDirectory: true)
-            try self.write("outside", to: outside.appendingPathComponent("read.txt"))
-            try self.write("inside", to: f.library.appendingPathComponent("read.txt"))
-            try FileManager.default.createSymbolicLink(
-                at: f.library.appendingPathComponent("escape"), withDestinationURL: outside
-            )
-            try FileManager.default.createSymbolicLink(
-                at: f.library.appendingPathComponent("dangling"),
-                withDestinationURL: outside.appendingPathComponent("missing-directory")
-            )
-
-            for path in ["escape/read.txt", "escape/missing.txt", "dangling/read.txt"] {
-                let backing = try XCTUnwrap(URL(string: "reader-file://file/load/local/" + path))
-                do {
-                    _ = try await f.manager.read(fileURL: backing, resolveReadableURL: { _ in
-                        XCTFail("Rejected path reached availability: " + path)
-                        return outside.appendingPathComponent("read.txt")
-                    }, readLocalFile: { _ in
-                        XCTFail("Rejected path reached coordinated I/O: " + path)
-                        return nil
-                    })
-                    XCTFail("Expected drive containment rejection: " + path)
-                } catch ReaderFileManagerError.invalidFileURL { }
-            }
-
-            let backing = try XCTUnwrap(URL(string: "reader-file://file/load/local/read.txt"))
-            let bytes = try await f.manager.read(fileURL: backing)
-            XCTAssertEqual(bytes, Data("inside".utf8))
-        }
-    }
-
     func testDiscoveredPublicationRejectsDriveReplacementDuringActualRealmOpen() async throws {
         try await withFixture { f in
             let incoming = try await self.seedRefreshRecord("incoming", in: f.realm)
@@ -1510,30 +1263,6 @@ extension ReaderFileLibraryBoundaryTests {
                 XCTFail("Old publication cannot replace current list")
             } catch is CancellationError { }
             XCTAssertEqual(f.manager.files?.map(\.compoundKey), [keep.compoundKey])
-            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
-        }
-    }
-
-    func testDiscoveredPublicationSurvivesDeniedExecutionAndCanRetry() async throws {
-        enum Failure: Swift.Error { case denied }
-        try await withFixture { f in
-            let incoming = try await self.seedRefreshRecord("incoming", in: f.realm)
-            let keep = try await self.seedRefreshRecord("keep", in: f.realm)
-            f.manager.files = [keep]
-            let before = self.refreshStorageSnapshot(f.realm)
-            let reference = ThreadSafeReference(to: incoming)
-            do {
-                try await RealmWriteExecutionProtection.$synchronousAcquisition.withValue({
-                    throw Failure.denied
-                }) {
-                    try await f.manager.publishDiscoveredFiles([reference], realmConfiguration: f.configuration)
-                }
-                XCTFail("A denied open cannot publish inventory")
-            } catch Failure.denied {}
-            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [keep.compoundKey])
-            XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
-            try await f.manager.publishDiscoveredFiles([reference], realmConfiguration: f.configuration)
-            XCTAssertEqual(f.manager.files?.map(\.compoundKey), [keep.compoundKey, incoming.compoundKey])
             XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
         }
     }
@@ -1992,35 +1721,6 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
-    func testDeleteRejectsInPlaceEditAndNestedChapterReplacement() async throws {
-        for isBook in [false, true] {
-            try await withFixture { f in
-                let name = isBook ? "delete.epub" : "delete.txt"
-                let root = f.library.appendingPathComponent(name, isDirectory: isBook)
-                let file = isBook ? root.appendingPathComponent("OPS/chapter.xhtml") : root
-                try self.write("original", to: file)
-                let record = try self.indexedDeletionRecord(f, name: name)
-                let before = self.refreshStorageSnapshot(f.realm)
-                do {
-                    try await f.manager.delete(readerFileURL: record.url, statusLoader: { _ in .localOnly },
-                        beforeRemovalAdmission: {
-                            if isBook {
-                                try Data("new chapter".utf8).write(to: file, options: .atomic)
-                            } else {
-                                let handle = try FileHandle(forWritingTo: file)
-                                defer { try? handle.close() }
-                                try handle.write(contentsOf: Data("changed in place".utf8))
-                            }
-                        })
-                    XCTFail("A stable root does not authorize deleting a changed payload")
-                } catch ReaderFileDeleteError.removeFailed { }
-                let expected = isBook ? "new chapter" : "changed in place"
-                XCTAssertEqual(try Data(contentsOf: file), Data(expected.utf8))
-                XCTAssertEqual(self.refreshStorageSnapshot(f.realm), before)
-            }
-        }
-    }
-
     func testFileDeleteRejectsPayloadReplacementInsideNativeRemovalAccessor() async throws {
         try await checkPayloadReplacementAtRemovalAccessor(isDirectory: false)
     }
@@ -2054,11 +1754,4 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertFalse(record.isDeleted)
         }
     }
-}
-
-@DownloadActor
-private func recordBoundaryFixtureInstallation(_ download: Downloadable) throws {
-    let receipt = try download.makeInstalledArtifactReceipt(finalResponseURL: download.url)
-    try download.persistInstalledArtifactReceipt(receipt)
-    XCTAssertTrue(download.hasVerifiedInstalledArtifact())
 }

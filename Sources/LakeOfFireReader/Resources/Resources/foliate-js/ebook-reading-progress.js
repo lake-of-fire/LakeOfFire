@@ -6,7 +6,4 @@ const clampedFiniteFraction = value => {
 export const ebookProgressFractionForRelocate = ({
     relocateFraction,
     authoritativeFraction,
-    progressUnavailable,
-}) => progressUnavailable === true
-    ? null
-    : clampedFiniteFraction(relocateFraction) ?? clampedFiniteFraction(authoritativeFraction)
+}) => clampedFiniteFraction(relocateFraction) ?? clampedFiniteFraction(authoritativeFraction)

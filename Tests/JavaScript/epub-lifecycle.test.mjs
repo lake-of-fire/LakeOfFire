@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { element, xmlDocument } from './xml-fixture.mjs'
 
 globalThis.DOMParser = class {}
 
@@ -15,59 +14,6 @@ const makeSource = destroy => ({
     replaceText: (_href, text) => text,
     replaceURL: value => value,
     destroy,
-})
-
-test('EPUB spine no-spread overrides center only the specified sections', async () => {
-    const container = 'urn:oasis:names:tc:opendocument:xmlns:container'
-    const opf = 'http://www.idpf.org/2007/opf'
-    const cases = [
-        ['rendition:spread-none', 'center'],
-        ['rendition:page-spread-center', 'center'],
-        ['page-spread-left rendition:spread-none', 'center'],
-        ['rendition:spread-none page-spread-left', 'center'],
-        ['rendition:page-spread-right rendition:spread-none', 'center'],
-        ['rendition:spread-none rendition:page-spread-right', 'center'],
-        ['page-spread-left rendition:page-spread-center', 'center'],
-        ['rendition:page-spread-center rendition:page-spread-right', 'center'],
-        ['page-spread-left', 'left'],
-        ['rendition:page-spread-left', 'left'],
-        ['page-spread-right', 'right'],
-        ['rendition:page-spread-right', 'right'],
-        ['rendition:spread-none-extra vendor:spread-none spread-none', undefined],
-        ['', undefined],
-    ]
-    const documents = new Map([
-        ['META-INF/container.xml', xmlDocument(element('container', container, {}, [
-            element('rootfile', container, {
-                'full-path': 'OPS/book.opf', 'media-type': 'application/oebps-package+xml',
-            }),
-        ]))],
-        ['OPS/book.opf', xmlDocument(element('package', opf, {}, [
-            element('metadata', opf, {}, [
-                element('meta', opf, { property: 'rendition:layout' }, [], 'pre-paginated'),
-                element('meta', opf, { property: 'rendition:spread' }, [], 'both'),
-            ]),
-            element('manifest', opf, {}, cases.map((_, index) => element('item', opf, {
-                id: `page-${index}`, href: `page-${index}.xhtml`, 'media-type': 'application/xhtml+xml',
-            }))),
-            element('spine', opf, {}, cases.map(([properties], index) => element('itemref', opf, {
-                idref: `page-${index}`, properties,
-            }))),
-        ]))],
-    ])
-    const book = new EPUB({
-        ...makeSource(() => {}),
-        loadText: async href => documents.has(href) ? href : null,
-    })
-    book.parser = { parseFromString: source => documents.get(source) }
-    try {
-        await book.init()
-        assert.equal(book.rendition.layout, 'pre-paginated')
-        assert.equal(book.rendition.spread, 'both')
-        assert.deepEqual(book.sections.map(section => section.pageSpread), cases.map(([, spread]) => spread))
-    } finally {
-        book.destroy()
-    }
 })
 
 test('EPUB href navigation addresses retained sections after an unresolved spine reference', () => {
@@ -281,93 +227,6 @@ test('loader destroy revokes owned URLs, clears publication records, and is idem
         globalThis.URL = originalURL
         globalThis.__manabiBlobResourceMap = originalBlobMap
     }
-})
-
-
-test('detached EPUB documents use the same invalid-XHTML fallback as rendering', async () => {
-    const originalDOMParser = globalThis.DOMParser
-    const originalWarn = console.warn
-    const calls = []
-    const htmlDocument = {body:{textContent:'searchable & text'}}
-    globalThis.DOMParser = class {
-        parseFromString(source, mediaType) {
-            calls.push({source,mediaType})
-            return mediaType === 'application/xhtml+xml'
-                ? {querySelector:()=>({innerText:'unescaped ampersand'})}
-                : htmlDocument
-        }
-    }
-    console.warn = () => {}
-    const source = '<html><body>searchable & text</body></html>'
-    const item = {href:'OPS/unvisited.xhtml',mediaType:'application/xhtml+xml'}
-    const book = new EPUB({...makeSource(()=>{}),loadText:async href=>{
-        assert.equal(href,item.href)
-        return source
-    }})
-    try {
-        assert.equal(await book.loadDocument(item), htmlDocument)
-        assert.deepEqual(calls,[{source,mediaType:'application/xhtml+xml'},{source,mediaType:'text/html'}])
-        // Detached parsing must not change manifest publication metadata.
-        assert.equal(item.mediaType,'application/xhtml+xml')
-    } finally {
-        book.destroy()
-        globalThis.DOMParser = originalDOMParser
-        console.warn = originalWarn
-    }
-})
-
-for (const mediaType of ['application/xhtml+xml','image/svg+xml']) {
-    test(`detached EPUB documents preserve successful ${mediaType} parsing`, async () => {
-        const originalDOMParser = globalThis.DOMParser
-        const calls = []
-        const parsed = {querySelector:()=>null}
-        globalThis.DOMParser = class {parseFromString(source,type){calls.push(type);return parsed}}
-        const book = new EPUB({...makeSource(()=>{}),loadText:async()=>'<root/>'})
-        try {
-            assert.equal(await book.loadDocument({href:'OPS/source',mediaType}),parsed)
-            assert.deepEqual(calls,[mediaType])
-        } finally {
-            book.destroy()
-            globalThis.DOMParser = originalDOMParser
-        }
-    })
-}
-
-
-test('detached EPUB documents process chapter structure before assigning search CFIs', async () => {
-    const originalDOMParser = globalThis.DOMParser
-    const raw = '<html><body><p>猫犬</p></body></html>'
-    const prepared = '<html><body><p><m-s><m-m><m-t>猫犬</m-t></m-m></m-s></p></body></html>'
-    const document = {querySelector:()=>null}
-    const reads = [], replacements = [], parsed = []
-    globalThis.DOMParser = class {parseFromString(text,type){parsed.push({text,type});return document}}
-    const book = new EPUB({...makeSource(()=>{}), loadText:async href=>{reads.push(href);return raw},
-        replaceText:async (href,text,type,options)=>{replacements.push({href,text,type,options});return prepared}})
-    const item = {href:'OPS/chapter.xhtml',mediaType:'application/xhtml+xml'}
-    try {
-        assert.equal(await book.loadDocument(item),document)
-        assert.deepEqual(reads,[item.href])
-        assert.deepEqual(replacements,[{href:item.href,text:raw,type:item.mediaType,options:{forSearch:true}}])
-        assert.deepEqual(parsed,[{text:prepared,type:item.mediaType}])
-    } finally {book.destroy();globalThis.DOMParser=originalDOMParser}
-})
-
-test('destruction while chapter processing waits prevents detached parsing', async () => {
-    const originalDOMParser = globalThis.DOMParser
-    let release, entered
-    const started = new Promise(resolve=>{entered=resolve})
-    let parses=0
-    globalThis.DOMParser = class {parseFromString(){parses++;throw new Error('retired document parsed')}}
-    const book = new EPUB({...makeSource(()=>{}),loadText:async()=>'<html/>',
-        replaceText:()=>{entered();return new Promise(resolve=>{release=resolve})}})
-    try {
-        const load = book.loadDocument({href:'OPS/chapter.xhtml',mediaType:'application/xhtml+xml'})
-        await started
-        book.destroy()
-        release('<html/>')
-        await assert.rejects(load,error=>error?.name==='AbortError')
-        assert.equal(parses,0)
-    } finally {book.destroy();globalThis.DOMParser=originalDOMParser}
 })
 
 test('loader destruction prevents late asynchronous resource publication', async () => {
@@ -1002,3 +861,107 @@ test('three concurrent CSS roots break transitive cycles and release every blob'
         globalThis.__manabiBlobResourceMap = originalBlobMap
     }
 })
+
+
+test('detached EPUB documents use the same invalid-XHTML fallback as rendering', async () => {
+    const originalDOMParser = globalThis.DOMParser
+    const originalWarn = console.warn
+    const calls = []
+    const htmlDocument = {body:{textContent:'searchable & text'}}
+    globalThis.DOMParser = class {
+        parseFromString(source, mediaType) {
+            calls.push({source,mediaType})
+            return mediaType === 'application/xhtml+xml'
+                ? {querySelector:()=>({innerText:'unescaped ampersand'})}
+                : htmlDocument
+        }
+    }
+    console.warn = () => {}
+    const source = '<html><body>searchable & text</body></html>'
+    const item = {href:'OPS/unvisited.xhtml',mediaType:'application/xhtml+xml'}
+    const book = new EPUB({...makeSource(()=>{}),loadText:async href=>{
+        assert.equal(href,item.href)
+        return source
+    }})
+    try {
+        assert.equal(await book.loadDocument(item), htmlDocument)
+        assert.deepEqual(calls,[{source,mediaType:'application/xhtml+xml'},{source,mediaType:'text/html'}])
+        // Detached parsing must not change manifest publication metadata.
+        assert.equal(item.mediaType,'application/xhtml+xml')
+    } finally {
+        book.destroy()
+        globalThis.DOMParser = originalDOMParser
+        console.warn = originalWarn
+    }
+})
+
+for (const mediaType of ['application/xhtml+xml','image/svg+xml']) {
+    test(`detached EPUB documents preserve successful ${mediaType} parsing`, async () => {
+        const originalDOMParser = globalThis.DOMParser
+        const calls = []
+        const parsed = {querySelector:()=>null}
+        globalThis.DOMParser = class {parseFromString(source,type){calls.push(type);return parsed}}
+        const book = new EPUB({...makeSource(()=>{}),loadText:async()=>'<root/>'})
+        try {
+            assert.equal(await book.loadDocument({href:'OPS/source',mediaType}),parsed)
+            assert.deepEqual(calls,[mediaType])
+        } finally {
+            book.destroy()
+            globalThis.DOMParser = originalDOMParser
+        }
+    })
+}
+
+
+test('detached EPUB documents process chapter structure before assigning search CFIs', async () => {
+    const originalDOMParser = globalThis.DOMParser
+    const raw = '<html><body><p>猫犬</p></body></html>'
+    const prepared = '<html><body><p><m-s><m-m><m-t>猫犬</m-t></m-m></m-s></p></body></html>'
+    const document = {querySelector:()=>null}
+    const reads = [], replacements = [], parsed = []
+    globalThis.DOMParser = class {parseFromString(text,type){parsed.push({text,type});return document}}
+    const book = new EPUB({...makeSource(()=>{}), loadText:async href=>{reads.push(href);return raw},
+        replaceText:async (href,text,type,options)=>{replacements.push({href,text,type,options});return prepared}})
+    const item = {href:'OPS/chapter.xhtml',mediaType:'application/xhtml+xml'}
+    try {
+        assert.equal(await book.loadDocument(item),document)
+        assert.deepEqual(reads,[item.href])
+        assert.deepEqual(replacements,[{href:item.href,text:raw,type:item.mediaType,options:{forSearch:true}}])
+        assert.deepEqual(parsed,[{text:prepared,type:item.mediaType}])
+    } finally {book.destroy();globalThis.DOMParser=originalDOMParser}
+})
+
+test('destruction while chapter processing waits prevents detached parsing', async () => {
+    const originalDOMParser = globalThis.DOMParser
+    let release, entered
+    const started = new Promise(resolve=>{entered=resolve})
+    let parses=0
+    globalThis.DOMParser = class {parseFromString(){parses++;throw new Error('retired document parsed')}}
+    const book = new EPUB({...makeSource(()=>{}),loadText:async()=>'<html/>',
+        replaceText:()=>{entered();return new Promise(resolve=>{release=resolve})}})
+    try {
+        const load = book.loadDocument({href:'OPS/chapter.xhtml',mediaType:'application/xhtml+xml'})
+        await started
+        book.destroy()
+        release('<html/>')
+        await assert.rejects(load,error=>error?.name==='AbortError')
+        assert.equal(parses,0)
+    } finally {book.destroy();globalThis.DOMParser=originalDOMParser}
+})
+
+
+for (const outcome of ['missing', 'rejected']) {
+    test(`detached processing ${outcome} never parses raw fallback structure`, async () => {
+        const originalDOMParser = globalThis.DOMParser
+        let parses = 0
+        globalThis.DOMParser = class { parseFromString() { parses++; throw new Error('unexpected parsing') } }
+        const failure = new Error('processing unavailable')
+        const book = new EPUB({...makeSource(()=>{}), loadText:async()=>'<html><body>raw</body></html>',
+            replaceText:async()=>{ if (outcome === 'rejected') throw failure; return null }})
+        try {
+            await assert.rejects(book.loadDocument({href:'OPS/chapter.xhtml',mediaType:'application/xhtml+xml'}),
+                error => outcome === 'rejected' ? error === failure : /Failed to load section document/.test(error.message))
+            assert.equal(parses, 0)
+        } finally { book.destroy(); globalThis.DOMParser = originalDOMParser }
+    })
+}

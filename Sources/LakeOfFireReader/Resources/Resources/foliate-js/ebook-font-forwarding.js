@@ -13,6 +13,9 @@ export const copyCustomReaderFontStyleToDocument = (
 
     let changed = false
     let targetFontStyle = doc.getElementById('mnb-custom-fonts-inline')
+    const hadExistingLink = Boolean(
+        targetFontStyle && targetFontStyle.tagName?.toLowerCase() === 'link' && targetFontStyle.href
+    )
     const sourceTag = sourceFontStyle.tagName?.toLowerCase()
     const desiredTag = sourceTag === 'link' ? 'link' : 'style'
     if (targetFontStyle && targetFontStyle.tagName?.toLowerCase() !== desiredTag) {
@@ -31,11 +34,13 @@ export const copyCustomReaderFontStyleToDocument = (
         || doc.body?.dataset?.mnbFoliateWritingDirection
         || null
     const isVerticalDocument = writingDirection === 'vertical'
-        || doc.body?.classList?.contains?.('reader-vertical-writing') === true
+        || (writingDirection !== 'horizontal'
+            && doc.body?.classList?.contains?.('reader-vertical-writing') === true)
     const directionalFamily = isVerticalDocument
         ? (fontFamilies.manabiVerticalFontFamilyName || sourceFontStyle.dataset?.mnbInjectedFontFamily)
         : (fontFamilies.manabiHorizontalFontFamilyName || sourceFontStyle.dataset?.mnbInjectedFontFamily)
 
+    let replacedHref = false
     if (desiredTag === 'link') {
         const nextRel = sourceFontStyle.rel || 'stylesheet'
         if (targetFontStyle.rel !== nextRel) {
@@ -43,6 +48,7 @@ export const copyCustomReaderFontStyleToDocument = (
             changed = true
         }
         if (targetFontStyle.href !== sourceFontStyle.href) {
+            replacedHref = hadExistingLink
             targetFontStyle.href = sourceFontStyle.href
             changed = true
         }
@@ -126,9 +132,14 @@ export const copyCustomReaderFontStyleToDocument = (
             refreshGeometry()
             refreshAfterFontsReady()
         }
-        if (desiredTag === 'link') fontStyle.addEventListener?.('load', state.onLoad, { once: true })
-        refreshGeometry()
-        refreshAfterFontsReady()
+        const isInitialDocumentLoad = reason === 'document-load'
+        if (desiredTag === 'link' && (!isInitialDocumentLoad || replacedHref || !fontStyle.sheet)) {
+            fontStyle.addEventListener?.('load', state.onLoad, { once: true })
+        }
+        if (!isInitialDocumentLoad || replacedHref) {
+            refreshGeometry()
+            refreshAfterFontsReady()
+        }
     }
     return changed
 }

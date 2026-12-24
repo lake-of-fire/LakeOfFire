@@ -84,9 +84,136 @@ function fixture(t) {
         for (const doc of [a, b]) doc.defaultView.manabi_invalidateBookReadingScope = () => { doc.defaultView.manabi_bookReadingScope = null }
         try { runtime.close() } catch (_) {}
     })
-    return { runtime, reader, view, host, renderer, document, a, b, requests, commands, projections,
+    return { runtime, reader, view, host, renderer, document, handlers: window.webkit.messageHandlers,
+        a, b, requests, commands, projections,
         invalidations, visibility, timers, hooks, publish, response }
 }
+
+for (const outcome of ['timeout', 'pending publication']) {
+    test(`native Finish Book recovers the original command after ${outcome}`, async t => {
+        const f = fixture(t)
+        const { endcap, bridge } = f.runtime
+        const checks = []
+        f.handlers.ebookFinishBookRequest = { postMessage: request => checks.push(request) }
+        endcap.enter()
+        assert.equal(f.publish(), true)
+        assert.equal(await endcap.activate(), true)
+        assert.equal(checks.length, 1)
+        assert.equal(f.commands.length, 0)
+        const { contextID, locationRevision } = checks[0].context
+        assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), true)
+        const finishing = f.runtime.finishFromEndcap(checks[0].context)
+        const command = f.commands[0]
+        assert.equal(command.action, 'finishBook')
+        assert.equal(command.kind, 'command')
+        assert.equal(endcap.busy, true)
+        const reply = { requestID: command.requestID, accountPresentation: '1:1', ok: true, committed: true }
+        if (outcome === 'timeout') {
+            assert.equal(f.timers.size, 1)
+            Array.from(f.timers.values())[0]()
+        } else {
+            assert.equal(bridge.acknowledge(command.deliveryID, { ...reply, pending: true }), true)
+        }
+        assert.equal(await finishing, false)
+        f.runtime.setEndcapBusy(false, null, contextID, locationRevision)
+        assert.equal(endcap.button.textContent, 'Check Status')
+        assert.equal(endcap.button.disabled, false)
+        const checking = endcap.activate()
+        assert.deepEqual(f.commands.map(message => message.kind), ['command', 'status'])
+        assert.equal(checks.length, 1)
+        assert.equal(f.commands[1].requestID, command.requestID)
+        assert.equal(bridge.acknowledge(f.commands[1].deliveryID, reply), true)
+        assert.equal(await checking, true)
+        assert.equal(bridge.recoveryInfo, null)
+        assert.equal(endcap.busy, false)
+    })
+}
+
+test('an unresolved toolbar action takes precedence over native Finish Book preflight', async t => {
+    const f = fixture(t)
+    const { bridge, endcap, state } = f.runtime
+    const checks = []
+    f.handlers.ebookFinishBookRequest = { postMessage: request => checks.push(request) }
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const { contextID, locationRevision } = state.captureContext()
+    const toolbar = bridge.perform('finishBook')
+    const [command] = f.commands
+    const receipt = { requestID: command.requestID, accountPresentation: '1:1' }
+    assert.equal(bridge.acknowledge(command.deliveryID, { ...receipt, pending: true }), true)
+    await toolbar
+
+    // Neither an earlier confirmation returning from native nor a new tap
+    // may start marking chapters until this command is resolved.
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), false)
+    assert.equal(await endcap.activate(), false)
+    assert.equal(checks.length, 0)
+    assert.equal(endcap.button.textContent, 'Check Status')
+    const checking = endcap.activate()
+    assert.deepEqual(f.commands.map(message => message.kind), ['command', 'status'])
+    assert.equal(f.commands[1].requestID, command.requestID)
+    assert.equal(bridge.acknowledge(f.commands[1].deliveryID, { ...receipt, ok: false }), true)
+    assert.equal(await checking, false)
+    assert.equal(bridge.recoveryInfo, null)
+    assert.equal(await endcap.activate(), true)
+    assert.equal(checks.length, 1)
+})
+
+test('confirmed Finish Book cannot borrow a later revision during busy rendering', async t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const context = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, context.contextID, context.locationRevision), true)
+    const paint = endcap.element.setAttribute
+    endcap.element.setAttribute = function (...args) {
+        this.setAttribute = paint
+        f.runtime.updateLocation(true)
+        return paint.apply(this, args)
+    }
+    assert.equal(await f.runtime.finishFromEndcap(context), false)
+    assert.equal(state.context.contextID, context.contextID)
+    assert.equal(state.locationRevision, context.locationRevision + 1)
+    assert.equal(f.commands.length, 0)
+    assert.equal(endcap.busy, false)
+})
+
+test('an old Finish Book confirmation cannot consume a later endcap visit', async t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const previous = state.captureContext()
+    endcap.leave()
+    endcap.enter()
+    assert.equal(f.publish(2), true)
+    const current = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, previous.contextID, previous.locationRevision), false)
+    assert.equal(f.runtime.setEndcapBusy(true, null, current.contextID, current.locationRevision), true)
+    assert.equal(f.runtime.setEndcapBusy(false, 'late error', previous.contextID, previous.locationRevision), false)
+    assert.equal(await f.runtime.finishFromEndcap(previous), false)
+    assert.equal(endcap.busy, true)
+    assert.equal(f.commands.length, 0)
+    assert.equal(endcap.error.hidden, true)
+})
+
+test('publishing a new endcap context retires the previous native busy state', t => {
+    const f = fixture(t)
+    const { endcap, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const { contextID, locationRevision } = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), true)
+    state.refresh()
+    assert.equal(f.publish(2), true)
+    assert.equal(state.locationRevision, locationRevision)
+    assert.equal(endcap.busy, false)
+    assert.equal(endcap.button.disabled, false)
+    assert.equal(f.runtime.setEndcapBusy(true, null, contextID, locationRevision), false)
+    assert.equal(f.runtime.setEndcapBusy(false, 'stale', contextID, locationRevision), false)
+    assert.equal(endcap.error.hidden, true)
+})
 
 for (const phase of ['invalidate', 'publication', 'close']) {
     test(`one broken hidden frame cannot block ${phase} of the displayed end page`, t => {
@@ -154,15 +281,13 @@ test('replacement document still relocates after outgoing frame cleanup fails', 
 test('account handoff retires old activation before bridge cleanup publishes fresh state', async t => {
     const f = fixture(t)
     f.runtime.endcap.enter()
-    // Restart still owns a pending bridge command. Finish now asks the native host for confirmation.
-    assert.equal(f.publish(1, '1:1', true), true)
+    assert.equal(f.publish(1), true)
     const first = f.runtime.endcap.activate()
     assert.equal(f.commands.length, 1)
-    assert.equal(f.commands[0].action, 'startBookOver')
     f.hooks.timerClear = () => {
         delete f.hooks.timerClear
         f.runtime.state.refresh()
-        assert.equal(f.publish(1, '2:1', false), true)
+        assert.equal(f.publish(1, '2:1', true), true)
     }
     f.runtime.accountDidChange('2:1')
     await first
@@ -170,7 +295,7 @@ test('account handoff retires old activation before bridge cleanup publishes fre
     assert.equal(f.runtime.state.accountPresentation, '2:1')
     assert.equal(f.runtime.state.ready, true)
     assert.equal(f.runtime.endcap.button.disabled, false)
-    assert.equal(f.runtime.endcap.button.textContent, 'Finish Book')
+    assert.equal(f.runtime.endcap.button.textContent, 'Start Book Over')
     assert.equal(f.runtime.endcap.error.hidden, true)
     assert.equal(f.runtime.bridge.recoveryInfo, null)
     assert.equal(f.commands.length, 1, 'Account handoff cannot replay the original mutation')
@@ -493,4 +618,34 @@ test('legacy coverage-only projection does not manufacture owned support arrays'
             assert.equal(Object.hasOwn(value, key), false)
         }
     }
+})
+
+test('finishFromEndcap clears finishCheck on handoff so late setEndcapBusy(false) and duplicates are ignored', async t => {
+    const f = fixture(t)
+    const { endcap, bridge, state } = f.runtime
+    endcap.enter()
+    assert.equal(f.publish(), true)
+    const context = state.captureContext()
+    assert.equal(f.runtime.setEndcapBusy(true, null, context.contextID, context.locationRevision), true)
+
+    const finishing = f.runtime.finishFromEndcap(context)
+    assert.equal(f.commands.length, 1)
+    assert.equal(endcap.busy, true)
+
+    // Handing off to performConfirmedFinish cleared finishCheck: a late
+    // setEndcapBusy(false, ...) or duplicate finishFromEndcap must be rejected.
+    assert.equal(f.runtime.setEndcapBusy(false, 'stale error', context.contextID, context.locationRevision), false)
+    assert.equal(endcap.error.hidden, true)
+    assert.equal(f.runtime.finishFromEndcap(context), false)
+    assert.equal(f.commands.length, 1)
+
+    const [command] = f.commands
+    assert.equal(bridge.acknowledge(command.deliveryID, {
+        requestID: command.requestID,
+        accountPresentation: '1:1',
+        ok: true,
+        committed: true,
+    }), true)
+    assert.equal(await finishing, true)
+    assert.equal(endcap.busy, false)
 })

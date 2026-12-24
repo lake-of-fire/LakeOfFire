@@ -84,6 +84,7 @@ const parser = tokens => {
         if (type === '/') parts.push({ index: val })
             else {
                 const last = parts[parts.length - 1]
+                if (!last) continue
                 if (type === ':') last.offset = val
                     else if (type === '~') last.temporal = val
                         else if (type === '@') last.spatial = (last.spatial ?? []).concat(val)
@@ -149,7 +150,11 @@ const buildRange = (from, to) => {
             const len = Math.max(localFrom.length, localTo.length)
             for (let i = 0; i < len; i++) {
                 const a = localFrom[i], b = localTo[i]
-                pushToParent &&= a?.index === b?.index && !a?.offset && !b?.offset
+                const aHasQualifier = a?.offset != null || a?.temporal != null
+                    || a?.spatial != null || a?.side != null
+                const bHasQualifier = b?.offset != null || b?.temporal != null
+                    || b?.spatial != null || b?.side != null
+                pushToParent &&= a?.index === b?.index && !aHasQualifier && !bHasQualifier
                 if (pushToParent) localParent.push(a)
                     else {
                         if (a) localStart.push(a)
@@ -202,10 +207,11 @@ const isLayoutMarker = node => node.localName?.toLowerCase() === 'reader-sentine
 // so multiple text nodes need to be combined, and nonexistent ones counted;
 // see "Step Reference to Child Element or Character Data (/)" in EPUB CFI spec
 const indexChildNodes = (node, childNodes = node?.childNodes) => {
-    if (!childNodes) return ['before', null, 'after']
+    if (!childNodes) return ['before', 'after']
     const nodes = Array.from(childNodes)
     // "content other than element and character data is ignored"
-    .filter(node => isTextNode(node) || (isElementNode(node) && !isLayoutMarker(node)))
+    .filter(node =>
+            (isTextNode(node) || (isElementNode(node) && !isLayoutMarker(node))))
     .reduce((arr, node) => {
         let last = arr[arr.length - 1]
         if (!last) arr.push(node)
@@ -240,7 +246,7 @@ const partsToNode = (node, parts) => {
         const children = node ? indexChildNodes(node) : []
         let child = children[index]
         if (id && child?.id !== id) {
-            // Prefer the resolved section when another section reuses this ID.
+            // Prefer a match under the resolved parent when a publisher reused an ID.
             const asserted = children.find(candidate => candidate?.id === id) ?? doc.getElementById(id)
             if (asserted && !isLayoutMarker(asserted)) child = asserted
         }
@@ -325,8 +331,10 @@ export const fromRange = range => {
 const isTextPoint = point => point?.node && isTextNode(point.node)
     && Number.isInteger(point.offset) && point.offset >= 0 && point.offset <= point.node.length
 
-const isLegacyChapterPath = parts => parts[1]?.index === 2 && parts[1]?.id === 'reader-content'
+const isLegacyChapterPath = parts => Array.isArray(parts)
+    && parts[1]?.index === 2 && parts[1]?.id === 'reader-content'
 const isTextPath = parts => {
+    if (!Array.isArray(parts) || parts.length === 0) return false
     const last = parts[parts.length - 1]
     return Number.isInteger(last?.offset) && last.index % 2 === 1
 }
@@ -381,9 +389,8 @@ const readerLocationPoints = (root, paths) => {
 
 export const toRange = (doc, parts) => {
     const root = doc.documentElement
-    const parsed = typeof parts === 'string' ? parse(parts) : parts
-    const paths = [collapse(parsed)?.[0], collapse(parsed, true)?.[0]]
-    if (!paths.every(path => Array.isArray(path) && path.length)) return null
+    const paths = [collapse(parts)?.[0], collapse(parts, true)?.[0]]
+    if (!paths[0] || !paths[1]) return null
     const [start, end] = readerLocationPoints(root, paths) ?? paths.map(path => partsToNode(root, path))
     if (!start?.node || !end?.node) return null
     const clampOffset = (node, offset) => {
@@ -425,18 +432,23 @@ export const toElement = (doc, parts) => {
 // turn indices into standard CFIs when you don't have an actual package document
 export const fake = {
     fromIndex: index => `/6/${(index + 1) * 2}`,
-    toIndex: parts => parts == null
-        ? undefined
-        : parts[parts.length - 1].index / 2 - 1,
+    toIndex: parts => {
+        if (!Array.isArray(parts) || !parts.length) return undefined
+        const index = parts[parts.length - 1]?.index
+        return typeof index === 'number' && Number.isFinite(index)
+            ? index / 2 - 1
+            : undefined
+    },
 }
 
 // get CFI from Calibre bookmarks
 // see https://github.com/johnfactotum/foliate/issues/849
 export const fromCalibrePos = pos => {
-    const [parts] = parse(pos)
-    const item = parts.shift()
-    parts.shift()
-    return toString([[{ index: 6 }, item], parts])
+    const collapsed = collapse(parse(pos))
+    const [parts] = Array.isArray(collapsed) ? collapsed : []
+    if (!Array.isArray(parts) || parts.length < 2) return null
+    const [item, , ...rest] = parts
+    return toString([[{ index: 6 }, item], rest])
 }
 export const fromCalibreHighlight = ({ spine_index, start_cfi, end_cfi }) => {
     const pre = fake.fromIndex(spine_index) + '!'

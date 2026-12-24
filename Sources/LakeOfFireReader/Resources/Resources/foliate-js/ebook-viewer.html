@@ -5,15 +5,7 @@
         <meta name="color-scheme" content="light dark" />
         <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0, initial-scale=1.0">
             <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob:; font-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' blob: 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' blob: data: *; frame-src ebook: blob: data:; object-src ebook: blob: data:; form-action 'none';" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-viewer.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/view.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ui/tree.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-viewer-nav.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/overlayer.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/epubcfi.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/progress.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/epub.js" />
-            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/paginator.js" />
+            <link rel="modulepreload" href="/load/viewer-assets/foliate-js/ebook-viewer.bundle.js" />
             <style>
                 :root {
                     --mnb-ui-font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
@@ -27,7 +19,7 @@
                     --mnb-floating-visible-icon-top-adjustment: 18px;
                     --mnb-floating-percent-label-height: 12px;
                     --mnb-floating-percent-label-gap: 3px;
-                    --mnb-floating-mark-read-hidden-height-reduction: 7px;
+                    --mnb-floating-mark-read-hidden-height-reduction: 3.5px;
                     --mnb-floating-mark-read-hidden-height: calc(
                         var(--mnb-floating-control-size)
                         - var(--mnb-floating-mark-read-hidden-height-reduction)
@@ -73,6 +65,8 @@
                     --secondary-color: #7a7a7a;
                     --tertiary-color: #c3c3c3;
                     --theme-background-color: white;
+                    --theme-text-color: black;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
                     --theme-tracking-unread-color: #a5a5a5;
                     --theme-tracking-unread-active-color: #d6d6d6;
                     --theme-tracking-read-color: #308d60;
@@ -118,7 +112,7 @@
                     --nav-left-aux-inset: 0px;
                     --nav-right-aux-inset: 0px;
                     --nav-side-cluster-gap: 8px;
-                    --mnb-ebook-top-gutter-height: 28px;
+                    --mnb-ebook-top-gutter-height: 34px;
                     --mnb-native-top-label-height: 12px;
                     --mnb-read-marker-top-gap: 2px;
                     --mnb-read-marker-top-offset: calc(
@@ -136,18 +130,29 @@
                         --secondary-color: #7f7f7f;
                         --tertiary-color: #1e1e1e;
                         --theme-background-color: #313234;
+                        --theme-text-color: #d9d9d9;
+                        --theme-button-face-color: rgba(120, 120, 128, 0.32);
                         --theme-tracking-unread-color: gray;
                         --theme-tracking-unread-active-color: lightgray;
                         --nav-accent-color: #d0d0d0;
                     }
                 }
+                body[data-mnb-light-theme="white"][data-mnb-color-scheme="light"] {
+                    --theme-background-color: white;
+                    --theme-text-color: black;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
+                }
                 body[data-mnb-light-theme="beige"][data-mnb-color-scheme="light"] {
                     --theme-background-color: #f7f0d8;
+                    --theme-text-color: #5a4c36;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.16);
                 }
                 body[data-mnb-dark-theme="gray"][data-mnb-color-scheme="dark"] {
                     --secondary-color: #7f7f7f;
                     --tertiary-color: #1e1e1e;
                     --theme-background-color: #313234;
+                    --theme-text-color: #d9d9d9;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.32);
                     --theme-tracking-unread-color: gray;
                     --theme-tracking-unread-active-color: lightgray;
                     --nav-accent-color: #d0d0d0;
@@ -156,6 +161,8 @@
                     --secondary-color: #7f7f7f;
                     --tertiary-color: #1e1e1e;
                     --theme-background-color: black;
+                    --theme-text-color: #d9d9d9;
+                    --theme-button-face-color: rgba(120, 120, 128, 0.32);
                     --theme-tracking-unread-color: gray;
                     --theme-tracking-unread-active-color: lightgray;
                     --nav-accent-color: #d0d0d0;
@@ -315,6 +322,14 @@
                 }
                 #nav-bar.nav-hidden-due-to-scroll {
                     --mnb-floating-mark-read-current-height: var(--mnb-floating-mark-read-hidden-height);
+                }
+                html.mnb-snapshot-peek-no-transition #nav-bar,
+                html.mnb-snapshot-peek-no-transition #nav-bar *,
+                html.mnb-snapshot-peek-no-transition #nav-title-location-label,
+                html.mnb-snapshot-peek-no-transition #nav-title-location-label *,
+                html.mnb-snapshot-peek-no-transition #page-read-marker-top,
+                html.mnb-snapshot-peek-no-transition #page-read-marker-side {
+                    transition: none !important;
                 }
                 #reader-stage {
                     position: absolute;
@@ -1205,11 +1220,79 @@
                     padding: 0;
                     list-style: none;
                 }
-                #toc-view a, #toc-view span {
-                    display: block;
+                #toc-view .toc-item-row {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    margin: 2px 0;
+                }
+                #toc-view .toc-item-row > a {
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    margin: 0;
+                }
+                #toc-view a, #toc-view > ol > li > span, #toc-view [role="group"] > li > span {
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
                     border-radius: 6px;
                     padding: 8px;
                     margin: 2px 0;
+                }
+                #toc-view .toc-item-label {
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    color: inherit;
+                }
+                #toc-view .toc-read-status {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 999px;
+                    flex: 0 0 auto;
+                    display: none;
+                }
+                #toc-view .toc-read-status[data-read-status="inProgress"] {
+                    display: inline-block;
+                    background: var(--active-color, #007aff);
+                    opacity: 0.7;
+                }
+                #toc-view .toc-read-status[data-read-status="read"] {
+                    display: inline-block;
+                    background: rgb(48, 141, 96);
+                }
+                #toc-view .toc-chapter-action-button {
+                    appearance: none;
+                    -webkit-appearance: none;
+                    border: 1px solid var(--secondary-color, rgba(128, 128, 128, 0.35));
+                    border-color: color-mix(in srgb, CanvasText 20%, transparent);
+                    background: transparent;
+                    color: var(--secondary-color, CanvasText);
+                    color: color-mix(in srgb, CanvasText 70%, transparent);
+                    border-radius: 999px;
+                    width: 30px;
+                    height: 30px;
+                    min-width: 30px;
+                    min-height: 30px;
+                    flex: 0 0 auto;
+                    padding: 0;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    font-size: 13px;
+                    line-height: 1;
+                    cursor: pointer;
+                    touch-action: manipulation;
+                }
+                #toc-view .toc-chapter-action-button[hidden] {
+                    display: none;
+                }
+                #toc-view .toc-chapter-action-button:hover {
+                    background: var(--active-bg);
+                    color: CanvasText;
+                }
+                #toc-view .toc-item-row > a[data-read-status="read"] + .toc-chapter-action-button {
+                    border-color: rgba(48, 141, 96, 0.45);
+                    color: rgb(48, 141, 96);
                 }
                 #toc-view a {
                     color: CanvasText;
@@ -1218,7 +1301,7 @@
                 #toc-view a:hover {
                     background: var(--active-bg);
                 }
-                #toc-view span {
+                #toc-view > ol > li > span, #toc-view [role="group"] > li > span {
                     color: var(--secondary-color);
                 }
                 #toc-view svg {
@@ -1240,7 +1323,7 @@
                 #toc-view [aria-expanded="false"] svg {
                     transform: rotate(-90deg);
                 }
-                #toc-view [aria-expanded="false"] + [role="group"] {
+                #toc-view [role="group"][hidden] {
                     display: none;
                 }
                 
@@ -1273,6 +1356,7 @@
                     background-color: #8e8e93;
                     border-radius: 1.25px;
                     animation: none; }
+                body.loading.loading-visual #loading-indicator .ispinner-blade,
                 .ispinner.nav-spinner .ispinner-blade {
                     animation-name: iSpinnerBlade;
                     animation-duration: 1s;
@@ -1488,9 +1572,18 @@
                     pointer-events: none !important;
                     cursor: default !important;
                 }
-                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-left,
-                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right {
+                body[data-slide-pages] .side-nav {
+                    touch-action: pan-y pinch-zoom;
+                }
+                body[data-slide-pages] .side-nav .icon {
                     display: none !important;
+                }
+                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-left,
+                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right,
+                body[data-mnb-ebook-lookup-presented="true"] #btn-scroll-left,
+                body[data-mnb-ebook-lookup-presented="true"] #btn-scroll-right {
+                    display: none !important;
+                    pointer-events: none !important;
                 }
                 #btn-scroll-left {
                     left: 0;
@@ -1582,6 +1675,28 @@
                     height: 100%;
                 }
                 
+                /* Slide only the paper through chrome/safe areas in JS fallback
+                   mode (when the native iOS overlay is absent). On iOS with
+                   native slide (`data-native-slide`), lock html/body overflow
+                   so WKWebView's scrollView never scrolls or jiggles vertically. */
+                html:has(foliate-view[data-native-slide]),
+                body:has(foliate-view[data-native-slide]) {
+                    overflow: hidden;
+                }
+                html:has(foliate-view[data-slide-pages]:not([data-native-slide])),
+                body:has(foliate-view[data-slide-pages]:not([data-native-slide])) {
+                    overflow-x: clip;
+                    overflow-y: visible;
+                }
+                #reader-stage:has(> foliate-view[data-slide-pages]:not([data-native-slide])) {
+                    overflow: visible;
+                }
+                #reader-stage > foliate-view[data-slide-pages]:not([data-native-slide]) {
+                    overflow: visible !important;
+                    --reader-page-bleed-top: calc(var(--mnb-webview-obscured-top-inset, 0px) + var(--mnb-reader-stage-top-inset, 0px) + var(--mnb-ebook-top-gutter-height, 34px));
+                    --reader-page-bleed-bottom: calc(var(--mnb-webview-obscured-bottom-inset, 0px) + var(--mnb-reader-stage-bottom-inset, 0px));
+                }
+
                 /* View Transitions */
                 /*
                  @keyframes fade-in { from { opacity: 0; } }
@@ -1617,7 +1732,7 @@
                  }
                  */
             </style>
-        <link rel="stylesheet" href="./book-endcap.css">
+        <link rel="stylesheet" href="/load/viewer-assets/foliate-js/book-endcap.css">
     </head>
     <body class="ebook-viewer">
         <div id="loading-indicator" aria-hidden="true" hidden></div>
@@ -1687,6 +1802,6 @@
                 <path d="M8 7 L16 27 L8 48" />
             </svg>
         </button>
-        <script src="/load/viewer-assets/foliate-js/ebook-viewer.js" type="module"></script>
+        <script src="/load/viewer-assets/foliate-js/ebook-viewer.bundle.js" type="module"></script>
     </body>
 </html>

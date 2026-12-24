@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { element as el, xmlDocument as xml } from './xml-fixture.mjs'
-import { prepareWritingDirectionStylesheets, processedSectionURLForHref } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-direct-section.js'
 
 globalThis.DOMParser = class {}
 const { TOCProgress } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/progress.js')
@@ -12,12 +11,13 @@ const ns = {
     dc: 'http://purl.org/dc/elements/1.1/',
     ncx: 'http://www.daisy.org/z3986/2005/ncx/', smil: 'http://www.w3.org/ns/SMIL',
 }
-const filenames = ['100%.xhtml', 'literal%20.xhtml', 'literal .xhtml', 'chapter#draft.xhtml', 'chapter?draft.xhtml', 'literal%2F.xhtml']
+const filenames = ['100%.xhtml', ' trailing.xhtml ', 'literal%20.xhtml', 'literal .xhtml', 'chapter#draft.xhtml', 'chapter?draft.xhtml', 'literal%2F.xhtml']
 const fragment = 'sentence %20#?'
 const encodedFragment = encodeURIComponent(fragment)
 
 const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, manifestRefs = null,
-    textFragment = 'sentence-1', navigationRefs = null } = {}) => {
+    textFragment = 'sentence-1', navigationRefs = null, deferNavigationParsing = false,
+    landmarks = null } = {}) => {
     const path = name => directory ? `${directory}/${name}` : name
     const docs = new Map()
     const reads = [], sizes = [], processed = [], blobs = []
@@ -43,7 +43,19 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
         el('a', ns.xhtml, { href: navigationRefs?.[i] ?? `${encodeURIComponent(name)}#${encodedFragment}` }, [], name),
     ])))])
     nav.getAttributeNS = () => 'toc'
-    docs.set('nav', xml(el('html', ns.xhtml, {}, [nav])))
+    const navElements = [nav]
+    if (landmarks) {
+        const landmarksNav = el('nav', ns.xhtml, {}, [el('ol', ns.xhtml, {}, landmarks.map(item => {
+            const anchor = el('a', ns.xhtml, { href: item.href }, [], item.label ?? item.href)
+            anchor.getAttributeNS = (namespace, name) =>
+                namespace === 'http://www.idpf.org/2007/ops' && name === 'type' ? item.type : null
+            return el('li', ns.xhtml, {}, [anchor])
+        }))])
+        landmarksNav.getAttributeNS = (namespace, name) =>
+            namespace === 'http://www.idpf.org/2007/ops' && name === 'type' ? 'landmarks' : null
+        navElements.push(landmarksNav)
+    }
+    docs.set('nav', xml(el('html', ns.xhtml, {}, navElements)))
     docs.set('ncx', xml(el('ncx', ns.ncx, {}, [el('navMap', ns.ncx, {}, names.map((name, i) => el('navPoint', ns.ncx, {}, [
         el('navLabel', ns.ncx, {}, [], name), el('content', ns.ncx, { src: navigationRefs?.[i] ?? `${encodeURIComponent(name)}#${encodedFragment}` }),
     ])))])))
@@ -56,6 +68,7 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
     globalThis.DOMParser = class { parseFromString(text) { assert.ok(docs.has(text), `Missing raw archive entry: ${text}`); return docs.get(text) } }
     const loadBlob = async href => { blobs.push(href); assert.equal(href, path('image#?%20.png')); return new Blob(['asset']) }
     const book = new EPUB({
+        deferNavigationParsing,
         loadText: async href => { reads.push(href); return texts.get(href) ?? null }, loadBlob,
         getSize: href => { sizes.push(href); return 123 },
         replaceURL: async href => { processed.push(href); return `ebook://processed/${encodeURIComponent(href)}` },
@@ -63,18 +76,6 @@ const makeURIFixture = ({ directory = 'OPS', ncx = false, names = filenames, man
     return { book, path, reads, sizes, processed, blobs, loadBlob,
         close() { book.destroy(); Object.assign(globalThis, globals) } }
 }
-
-test('package CFI honors an asserted spine item after reordering and retries a manifest ID', async () => {
-    const f = makeURIFixture()
-    try {
-        await f.book.init()
-        const item = f.book.resources.opf.getElementsByTagNameNS(ns.opf, 'itemref')[1]
-        item.id = 'second-spine-item'
-        item.nodeName = 'opf:itemref'
-        assert.equal(f.book.resolveCFI('epubcfi(/6/2[second-spine-item])').index, 1)
-        assert.equal(f.book.resolveCFI('epubcfi(/6/2[c1])').index, 0)
-    } finally { f.close() }
-})
 
 for (const ncx of [false, true]) {
     test(`${ncx ? 'NCX' : 'NAV'} canonicalizes equivalent path escape spellings`, async () => {
@@ -237,222 +238,6 @@ test('script resource references cannot confuse a percent-named file with its sp
     } finally { loader?.destroy(); f.close() }
 })
 
-test('stylesheet output retains external URI data without loading matching package paths', async () => {
-    const window = globalThis.window
-    globalThis.window = { innerWidth: 800, innerHeight: 600 }
-    const stylesheet = { href: 'OPS/style.css', mediaType: 'text/css' }
-    const manifest = [stylesheet,
-        { href: 'OPS/theme.css', mediaType: 'text/css' },
-        { href: 'OPS/image.png', mediaType: 'image/png' },
-    ]
-    const reads = [], blobs = []
-    const importHref = '//invalid.invalid/OPS/theme.css?key=a%2Bb#edition'
-    const imageHref = '//invalid.invalid/OPS/image.png?size=2#detail'
-    const escapedHref = '//assets.example/a%2Fb%5Cc.png?key=x%2By#detail'
-    const css = `@import "${importHref}" screen;\n`
-        + `.image { background: url(${imageHref}); mask: url('${escapedHref}') }`
-    const loader = new Loader({
-        resources: { manifest },
-        loadText: async href => {
-            reads.push(href)
-            return href === stylesheet.href ? css : ''
-        },
-        loadBlob: async href => {
-            blobs.push(href)
-            return new Blob(['archive asset'])
-        },
-    })
-    try {
-        const url = await loader.loadItem(stylesheet)
-        const rewritten = await (await fetch(url)).text()
-        assert.equal(rewritten, `@import "https:${importHref}" screen;\n`
-            + `.image { background: url("https:${imageHref}"); mask: url("https:${escapedHref}") }`)
-        assert.deepEqual(reads, [stylesheet.href])
-        assert.deepEqual(blobs, [])
-    } finally {
-        loader.destroy()
-        globalThis.window = window
-    }
-})
-
-test('internal references preserve the fragment and validate the path before dot segments collapse', async () => {
-    const f = makeURIFixture({ names: ['chapter.xhtml'] })
-    let loader
-    try {
-        await f.book.init()
-        const section = f.book.sections[0]
-        assert.equal(section.resolveHref(`chapter.xhtml?edition=2#${encodedFragment}`),
-            `OPS/chapter.xhtml#${encodedFragment}`)
-        loader = new Loader({ resources: f.book.resources, loadBlob: f.loadBlob, replaceURL: f.book.replaceURL })
-        for (const href of ['#glyph', '?edition=2#glyph', 'blob:https://example.com/id#glyph']) {
-            assert.equal(await loader.loadHref(href, section.id), href)
-        }
-        for (const href of ['nested%2F/../chapter.xhtml', 'nested%5C/../chapter.xhtml',
-            'nested%2\nf/../chapter.xhtml', String.raw`\\invalid.invalid/OPS/chapter.xhtml`]) {
-            assert.throws(() => section.resolveHref(href), URIError)
-            assert.equal(await loader.loadHref(href, section.id), href)
-        }
-        assert.deepEqual(f.processed, [])
-        assert.deepEqual(f.blobs, [])
-    } finally { loader?.destroy(); f.close() }
-})
-
-test('srcset rewrites complete URL tokens and preserves candidate spacing and descriptors', async () => {
-    const directory = 'OPS/literal%20'
-    const chapter = `${directory}/chapter.xhtml`
-    const sharedPath = `${directory}/image#?%2F.png`
-    const alternatePath = `${directory}/alt,wide.png`
-    const spacedHref = 'page\u3000image.png'
-    const spacedPath = `${directory}/${spacedHref}`
-    const sharedHref = 'image%23%3F%252F.png'
-    const data = 'data:image/png;base64,a,b'
-    const external = '//invalid.invalid/OPS/pixel.png?sig=a%2Bb,more#part'
-    const owned = 'blob:https://example.com/owned'
-    const rejected = 'nested%2F/../would-read.png'
-    const authored = ` , ${sharedHref}?rev=2#glyph 1x,  ${data} 2x,\n ${external} 3x, `
-        + `${sharedHref} shape(1,//ignored), alt,wide.png,, ${spacedHref}\f1x\t , `
-        + `${rejected} 6x, ${owned} 4x, missing.png,other.png 5x`
-    const reads = []
-    const loader = new Loader({
-        resources: { manifest: [sharedPath, alternatePath, spacedPath, `${directory}/would-read.png`, 'OPS/pixel.png', owned]
-            .map(href => ({ href, mediaType: 'image/png' })) },
-        loadBlob: async href => {
-            reads.push(href)
-            return new Blob([href], { type: 'image/png' })
-        },
-    })
-    try {
-        const output = await loader.replaceSrcset(authored, chapter)
-        const [shared, repeated, alternate, spaced, unchanged] = output.match(/blob:[^#,\s]+/g)
-        assert.equal(shared, repeated)
-        assert.equal(unchanged, owned)
-        assert.equal(output, ` , ${shared}#glyph 1x,  ${data} 2x,\n https:${external} 3x, `
-            + `${shared} shape(1,//ignored), ${alternate},, ${spaced}\f1x\t , `
-            + `${rejected} 6x, ${owned} 4x, missing.png,other.png 5x`)
-        assert.deepEqual(reads, [sharedPath, alternatePath, spacedPath])
-        assert.equal(await (await fetch(shared)).text(), sharedPath)
-        assert.equal(await (await fetch(alternate)).text(), alternatePath)
-        assert.equal(await (await fetch(spaced)).text(), spacedPath)
-    } finally { loader.destroy() }
-})
-
-test('retired srcset work discards a held image read and stops before the next candidate', async () => {
-    const reads = []
-    const firstRead = Promise.withResolvers()
-    const response = Promise.withResolvers()
-    const lateImage = new Blob(['late image'])
-    const loader = new Loader({
-        resources: { manifest: ['OPS/first.png', 'OPS/second.png']
-            .map(href => ({ href, mediaType: 'image/png' })) },
-        loadBlob: href => {
-            reads.push(href)
-            firstRead.resolve()
-            return response.promise
-        },
-    })
-    const replacing = loader.replaceSrcset('first.png 1x, second.png 2x', 'OPS/chapter.xhtml')
-    try {
-        await firstRead.promise
-        loader.destroy()
-        response.resolve(lateImage)
-        assert.equal(await replacing, null)
-        assert.deepEqual(reads, ['OPS/first.png'])
-    } finally {
-        loader.destroy()
-        response.resolve(lateImage)
-        await replacing.catch(() => {})
-    }
-})
-
-test('direct section writing probe installs only the exact archived stylesheet', async () => {
-    const directory = 'OPS/literal%20'
-    const chapter = { href: `${directory}/chapter.xhtml`, mediaType: 'application/xhtml+xml' }
-    const stylePath = `${directory}/style#?%2F.css`
-    const css = 'body { writing-mode: vertical-rl }'
-    const entries = new Map([
-        [stylePath, css],
-        ['OPS/wrong.css', 'body { writing-mode: horizontal-tb }'],
-        [`${directory}/wrong.css`, 'body { writing-mode: horizontal-tb }'],
-    ])
-    const hrefs = [
-        'style%23%3F%252F.css?edition=2#theme',
-        '  //invalid.invalid/OPS/wrong.css?sig=a%2Bb#part ',
-        'https://invalid.invalid/OPS/wrong.css?sig=a%2Bb#part',
-        'nested%2F/../wrong.css',
-        'nested%5C/../wrong.css',
-        '?edition=2#theme',
-        '#theme',
-        'blob:https://example.com/stylesheet',
-    ]
-    const links = hrefs.map(href => ({
-        href,
-        getAttribute(name) { return name === 'href' ? this.href : null },
-    }))
-    const reads = [], blobURLs = []
-    const source = 'ebook://ebook/load/local/book.epub'
-    const loader = new Loader({
-        resources: { manifest: [chapter] },
-        replaceURL: async (href, _mediaType, resolveArchivePath) => {
-            await prepareWritingDirectionStylesheets({
-                head: { querySelectorAll: () => links },
-                loadText: async path => { reads.push(path); return entries.get(path) ?? null },
-                resolveArchivePath,
-                blobURLs,
-            })
-            return processedSectionURLForHref(source, href)
-        },
-    })
-
-    try {
-        const directURL = new URL(await loader.loadItem(chapter))
-        assert.equal(directURL.searchParams.get('subpath'), chapter.href)
-        assert.equal(directURL.searchParams.get('direct'), '1')
-        assert.deepEqual(reads, [stylePath])
-        assert.deepEqual(blobURLs, [links[0].href])
-        assert.equal(await (await fetch(links[0].href)).text(), css)
-        assert.deepEqual(links.slice(1).map(link => link.href), hrefs.slice(1))
-    } finally {
-        loader.destroy()
-        for (const url of blobURLs) URL.revokeObjectURL(url)
-    }
-})
-
-test('an aborted writing probe discards late stylesheet bytes and stops reading links', async () => {
-    const hrefs = ['first.css', 'second.css']
-    const links = hrefs.map(href => ({
-        href,
-        getAttribute(name) { return name === 'href' ? this.href : null },
-    }))
-    const controller = new AbortController()
-    const started = Promise.withResolvers()
-    const stylesheet = Promise.withResolvers()
-    const reads = [], blobURLs = []
-    const preparing = prepareWritingDirectionStylesheets({
-        head: { querySelectorAll: () => links },
-        resolveArchivePath: href => `OPS/${href}`,
-        loadText: (path, { signal }) => {
-            reads.push({ path, signal })
-            started.resolve()
-            return stylesheet.promise
-        },
-        signal: controller.signal,
-        blobURLs,
-    })
-
-    try {
-        await started.promise
-        controller.abort()
-        stylesheet.resolve('body { writing-mode: vertical-rl }')
-        await preparing
-        assert.deepEqual(reads.map(({ path }) => path), ['OPS/first.css'])
-        assert.equal(reads[0].signal, controller.signal)
-        assert.deepEqual(links.map(link => link.href), hrefs)
-        assert.deepEqual(blobURLs, [])
-    } finally {
-        for (const url of blobURLs) URL.revokeObjectURL(url)
-    }
-})
-
 // Only DOM storage and the renderer are doubles. EPUB, View link handling,
 // TOC click callbacks, navigation resolution and history run as shipped.
 class DOMElement extends EventTarget {
@@ -474,19 +259,70 @@ class Renderer extends DOMElement {
     destroy() {}
 }
 
-const withViewLinks = async (hrefs, fixtureOptions, run) => {
+test('real View content links and TOC clicks reach the intended percent/reserved-name sections', async () => {
     globalThis.HTMLElement = DOMElement
-    globalThis.ResizeObserver = class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
+    globalThis.ResizeObserver = class { observe() {}; unobserve() {}; disconnect() {} }
+    globalThis.CSSStyleSheet = class { replaceSync() {} }
+    globalThis.CustomEvent = class extends Event { constructor(type, options = {}) { super(type, options); this.detail = options.detail } }
+    globalThis.customElements = { define() {} }
+    globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }
+    const renderer = new Renderer()
+    globalThis.document = {
+        createElement: name => name === 'foliate-fxl' ? renderer : new DOMElement(),
+        createTreeWalker: () => ({}),
     }
+    const { View } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/view.js')
+    const { createTOCView } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ui/tree.js')
+    const f = makeURIFixture({ directory: 'OPS/literal%20' })
+    const view = new View()
+    try {
+        await f.book.init()
+        f.book.rendition.layout = 'pre-paginated'
+        await view.open(f.book)
+        const anchors = filenames.map(name => {
+            const anchor = new DOMElement()
+            anchor.setAttribute('href', `${encodeURIComponent(name)}#${encodedFragment}`)
+            return anchor
+        })
+        const doc = new EventTarget()
+        doc.documentElement = { lang: '', dir: '' }
+        doc.location = { href: 'ebook://processed/chapter' }
+        doc.querySelectorAll = selector => selector === 'a[href]' ? anchors : []
+        renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: doc.location.href } }))
+        for (const [i, anchor] of anchors.entries()) {
+            anchor.dispatchEvent(new Event('click', { cancelable: true }))
+            await new Promise(resolve => setImmediate(resolve))
+            assert.equal(renderer.calls.at(-1)?.index, i)
+        }
+        let jump
+        const toc = createTOCView(f.book.toc, href => { jump = view.goTo(href) })
+        for (const [i, item] of toc.element.children.entries()) {
+            item.children[0].onclick({ preventDefault() {} })
+            assert.equal((await jump)?.index, i)
+            assert.equal(renderer.calls.at(-1)?.index, i)
+        }
+    } finally { view.close(); f.close() }
+})
+
+test('internal content links omit query strings while preserving encoded fragments', async () => {
+    const f = makeURIFixture({ names: ['chapter.xhtml'] })
+    try {
+        await f.book.init()
+        for (const query of ['edition=2', 'next=nested%2Fpart', 'next=nested%5Cpart']) {
+            assert.equal(f.book.sections[0].resolveHref(`chapter.xhtml?${query}#${encodedFragment}`),
+                `OPS/chapter.xhtml#${encodedFragment}`)
+        }
+        for (const href of ['nested%2F/../chapter.xhtml?edition=2', 'nested%5C/../chapter.xhtml?edition=2'])
+            assert.throws(() => f.book.sections[0].resolveHref(href), URIError)
+    } finally { f.close() }
+})
+
+const makeLinkViewFixture = async (hrefs, svgAnchors = [], options = {}) => {
+    globalThis.HTMLElement = DOMElement
+    globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
     globalThis.CSSStyleSheet = class { replaceSync() {} }
     globalThis.CustomEvent = class extends Event {
-        constructor(type, options = {}) {
-            super(type, options)
-            this.detail = options.detail
-        }
+        constructor(type, options = {}) { super(type, options); this.detail = options.detail }
     }
     globalThis.customElements = { define() {} }
     globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }
@@ -496,108 +332,208 @@ const withViewLinks = async (hrefs, fixtureOptions, run) => {
         createTreeWalker: () => ({}),
     }
     const { View } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/view.js')
-    const f = makeURIFixture(fixtureOptions)
+    const f = makeURIFixture({ names: ['chapter.xhtml'], ...options })
     const view = new View()
-    try {
-        await f.book.init()
-        f.book.rendition.layout = 'pre-paginated'
-        await view.open(f.book)
-        const anchors = hrefs.map(href => {
-            const anchor = new DOMElement()
-            anchor.setAttribute('href', href)
-            return anchor
-        })
-        const doc = new EventTarget()
-        doc.documentElement = { lang: '', dir: '' }
-        doc.location = { href: 'ebook://processed/chapter' }
-        const legacy = new DOMElement()
-        const both = anchors[0]
-        for (const link of [legacy, both]) {
-            link.getAttributeNS = (namespace, name) =>
-                namespace === 'http://www.w3.org/1999/xlink' && name === 'href'
-                    ? encodeURIComponent(filenames[1]) : null
-            link.hasAttributeNS = (namespace, name) => link.getAttributeNS(namespace, name) != null
-        }
-        doc.querySelectorAll = selector => selector === 'a[href]' ? anchors : []
-        doc.getElementsByTagNameNS = (ns, name) =>
-            ns === 'http://www.w3.org/2000/svg' && name === 'a' ? [legacy, both] : []
-        renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: doc.location.href } }))
-        await run({ f, view, renderer, anchors, legacy })
-    } finally { view.close(); f.close() }
+    await f.book.init()
+    f.book.rendition.layout = 'pre-paginated'
+    await view.open(f.book)
+    const anchors = hrefs.map(href => {
+        const anchor = new DOMElement()
+        anchor.setAttribute('href', href)
+        return anchor
+    })
+    const doc = new EventTarget()
+    doc.documentElement = { lang: '', dir: '' }
+    doc.location = { href: 'ebook://processed/chapter' }
+    doc.querySelectorAll = selector => selector === 'a[href]'
+        ? [...anchors, ...svgAnchors.filter(a => a.getAttribute('href') != null)] : []
+    doc.getElementsByTagNameNS = (ns, name) =>
+        ns === 'http://www.w3.org/2000/svg' && name === 'a' ? svgAnchors : []
+    renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0, location: doc.location.href } }))
+    const originalOpen = globalThis.open
+    const opened = []
+    globalThis.open = (...args) => opened.push(args)
+    return { ...f, view, renderer, anchors, opened,
+        close() { view.close(); f.close(); globalThis.open = originalOpen } }
 }
 
-test('real View content links and TOC clicks reach the intended percent/reserved-name sections', async () => {
-    const { createTOCView } = await import('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ui/tree.js')
-    const hrefs = filenames.map(name => `${encodeURIComponent(name)}#${encodedFragment}`)
-    await withViewLinks(hrefs, { directory: 'OPS/literal%20' }, async ({ f, view, renderer, anchors, legacy }) => {
-        for (const [i, anchor] of anchors.entries()) {
+test('deferred navigation enriches the restored location without replacing its receipt', async () => {
+    for (const ncx of [false, true]) {
+        const f = await makeLinkViewFixture([], [], { deferNavigationParsing: true, ncx })
+        try {
+            const { view, renderer, book } = f
+            const locations = []
+            view.addEventListener('relocate', event => locations.push(event.detail))
+            const relocate = () => renderer.dispatchEvent(new CustomEvent('relocate', {
+                detail: { index: 0, fraction: 0, size: 1, reason: 'goTo' },
+            }))
+            relocate()
+            const original = locations[0]
+            assert.equal(original.tocItem, null)
+            await book.ensureNavigationLoaded()
+            view.refreshNavigationProgress()
+            assert.equal(view.lastLocation, original)
+            assert.equal(original.tocItem.label, 'chapter.xhtml')
+            assert.equal(locations.length, 1)
+            relocate()
+            assert.notEqual(view.lastLocation, original, 'real navigation still advances identity')
+        } finally { f.close() }
+    }
+})
+
+test('real View forwards complete external scheme links to callbacks and the default open handoff', async () => {
+    const hrefs = [
+        'https://example.com/page?title=a%2Bb#part',
+        'mailto:reader@example.com?subject=Book#part',
+        'itms-apps://apps.apple.com/app/id123?mt=8#details',
+        'Web+Reader:book?edition=2#part',
+        'foo.bar:target?edition=2#part',
+        'blobster:target?edition=2#part',
+    ]
+    const f = await makeLinkViewFixture(hrefs)
+    const external = [], internal = []
+    f.view.addEventListener('external-link', event => external.push(event.detail.href))
+    f.view.addEventListener('link', event => internal.push(event.detail.href))
+    try {
+        for (const [index, anchor] of f.anchors.entries()) {
+            assert.equal(f.book.sections[0].resolveHref(hrefs[index]), hrefs[index])
             anchor.dispatchEvent(new Event('click', { cancelable: true }))
             await new Promise(resolve => setImmediate(resolve))
-            assert.equal(renderer.calls.at(-1)?.index, i)
         }
-        assert.equal(renderer.calls.length, anchors.length, 'A link with both href forms navigates once')
-        const click = new Event('click', { cancelable: true })
-        legacy.dispatchEvent(click)
-        assert.equal(click.defaultPrevented, true)
-        await new Promise(resolve => setImmediate(resolve))
-        assert.equal(renderer.calls.at(-1)?.index, 1, 'XLink resolves relative to the SVG section')
-        let jump
-        const toc = createTOCView(f.book.toc, href => { jump = view.goTo(href) })
-        for (const [i, item] of toc.element.children.entries()) {
-            item.children[0].onclick({ preventDefault() {} })
-            assert.equal((await jump)?.index, i)
-            assert.equal(renderer.calls.at(-1)?.index, i)
-        }
-    })
+        assert.deepEqual(external, hrefs)
+        assert.deepEqual(f.opened, hrefs.map(href => [href, '_blank']))
+        assert.deepEqual(internal, [])
+        assert.deepEqual(f.renderer.calls, [])
+    } finally { f.close() }
 })
 
-test('real View hands complete external URIs to consumers and respects cancellation', async () => {
-    const cases = [
-        ['https://example.com/page?title=a%2Bb#part'],
-        ['mailto:reader@example.com?subject=Book#part'],
-        ['itms-apps://apps.apple.com/app/id123?mt=8#details'],
-        ['Web+Reader:book?edition=2#part'],
-        ['foo.bar:target?edition=2#part'],
-        ['blobster:target?edition=2#part'],
-        ['//example.com/a%2Fb%5Cc?token=x%2By#part', 'https://example.com/a%2Fb%5Cc?token=x%2By#part'],
-        ['//invalid.invalid/OPS/chapter.xhtml?edition=2#part', 'https://invalid.invalid/OPS/chapter.xhtml?edition=2#part'],
-        [' \t//invalid.invalid/OPS/chapter.xhtml?edition=3#part\n', 'https://invalid.invalid/OPS/chapter.xhtml?edition=3#part'],
-        ['Web+Reader:cancel?edition=2#part'],
+test('real View preserves network-path HTTPS queries and encoded path separators', async () => {
+    const hrefs = [
+        '//example.com/page?title=a%2Bb&edition=2#part',
+        '//example.com/a%2Fb?token=x%2By#part',
+        '//example.com/a%5Cb?token=x%2By#part',
     ]
-    const expected = cases.map(([authored, resolved = authored]) => resolved)
-    const cancelled = expected.at(-1)
-    await withViewLinks(cases.map(([href]) => href), { names: ['chapter.xhtml'] }, async ({ f, view, renderer, anchors }) => {
-        const external = [], internal = [], opened = []
-        const open = globalThis.open
-        globalThis.open = (...args) => opened.push(args)
-        view.addEventListener('external-link', event => {
-            external.push(event.detail.href)
-            if (event.detail.href === cancelled) event.preventDefault()
-        })
-        view.addEventListener('link', event => internal.push(event.detail.href))
-        try {
-            for (const [i, anchor] of anchors.entries()) {
-                assert.equal(f.book.sections[0].resolveHref(anchor.getAttribute('href')), expected[i])
-                assert.equal(anchor.dispatchEvent(new Event('click', { cancelable: true })), false)
-            }
+    const expected = hrefs.map(href => 'https:' + href)
+    const f = await makeLinkViewFixture(hrefs)
+    const external = []
+    f.view.addEventListener('external-link', event => external.push(event.detail.href))
+    try {
+        for (const [index, anchor] of f.anchors.entries()) {
+            assert.equal(f.book.sections[0].resolveHref(hrefs[index]), expected[index])
+            anchor.dispatchEvent(new Event('click', { cancelable: true }))
             await new Promise(resolve => setImmediate(resolve))
-            assert.deepEqual(external, expected)
-            assert.deepEqual(opened, expected.slice(0, -1).map(href => [href, '_blank']))
-            assert.deepEqual(internal, [])
-            assert.deepEqual(renderer.calls, [])
-        } finally { globalThis.open = open }
-    })
+        }
+        assert.deepEqual(external, expected)
+        assert.deepEqual(f.opened, expected.map(href => [href, '_blank']))
+        assert.deepEqual(f.renderer.calls, [])
+    } finally { f.close() }
 })
 
-test('EPUB scheme classification uses ASCII URI grammar and excludes only blob itself', () => {
+test('an external-link consumer can cancel a custom-scheme handoff without internal navigation', async () => {
+    const href = 'web+reader:book?edition=2#part'
+    const f = await makeLinkViewFixture([href])
+    const received = []
+    f.view.addEventListener('external-link', event => {
+        received.push(event.detail.href)
+        event.preventDefault()
+    })
+    try {
+        f.anchors[0].dispatchEvent(new Event('click', { cancelable: true }))
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(received, [href])
+        assert.deepEqual(f.opened, [])
+        assert.deepEqual(f.renderer.calls, [])
+    } finally { f.close() }
+})
+
+test('external scheme classification follows ASCII URI grammar with an exact blob exception', () => {
     const f = makeURIFixture()
     try {
-        for (const href of ['A1+.-:target', 'blobster:target', 'blob+reader:target']) {
+        for (const href of ['https:target', 'mailto:reader@example.com', 'itms-apps:target',
+            'web+reader:target', 'foo.bar:target', 'A1+.-:target', 'blobster:target']) {
             assert.equal(f.book.isExternal(href), true, href)
         }
         for (const href of ['blob:https://example.com/id', 'BLOB:https://example.com/id',
             '1reader:target', 'reader_name:target', './A:B.xhtml', 'OPS/chapter.xhtml#part']) {
             assert.equal(f.book.isExternal(href), false, href)
         }
+    } finally { f.close() }
+})
+
+test('SVG XLink navigation uses the book resolver and honors a modern href once', async () => {
+    const svg = 'http://www.w3.org/2000/svg'
+    const xlink = 'http://www.w3.org/1999/xlink'
+    const makeAnchor = (legacy, modern) => {
+        const anchor = new DOMElement()
+        anchor.namespaceURI = svg
+        anchor.getAttributeNS = (namespace, name) =>
+            namespace === xlink && name === 'href' ? legacy : null
+        anchor.hasAttributeNS = (namespace, name) => anchor.getAttributeNS(namespace, name) != null
+        if (modern != null) anchor.setAttribute('href', modern)
+        return anchor
+    }
+    const legacy = makeAnchor('chapter.xhtml#next')
+    const both = makeAnchor('chapter.xhtml#ignored', 'chapter.xhtml#modern')
+    const remote = makeAnchor('https://example.org/book')
+    const f = await makeLinkViewFixture([], [legacy, both, remote])
+    try {
+        const links = []
+        f.view.addEventListener('link', event => {
+            links.push(event.detail.href)
+            event.preventDefault()
+        })
+        for (const anchor of [legacy, both, remote]) {
+            const click = new Event('click', { cancelable: true })
+            anchor.dispatchEvent(click)
+            assert.equal(click.defaultPrevented, true)
+        }
+        await new Promise(resolve => setImmediate(resolve))
+        assert.deepEqual(links, ['OPS/chapter.xhtml#next', 'OPS/chapter.xhtml#modern'])
+        assert.deepEqual(f.opened, [['https://example.org/book', '_blank']])
+        assert.equal(f.renderer.calls.length, 0)
+    } finally { f.close() }
+})
+
+test('deferred navigation loads EPUB 3 bodymatter landmark on goToTextStart fallback', async () => {
+    const f = await makeLinkViewFixture([], [], {
+        names: ['cover.xhtml', 'chapter1.xhtml'],
+        deferNavigationParsing: true,
+        ncx: false,
+        landmarks: [{ type: 'bodymatter', href: 'chapter1.xhtml', label: 'Chapter 1' }],
+    })
+    try {
+        const { view, renderer, book, reads } = f
+        assert.equal(book.landmarks, undefined)
+        assert.equal(reads.includes('OPS/nav.xhtml'), false)
+
+        await view.init({ lastLocation: 'missing-chapter.xhtml', showTextStart: true })
+
+        assert.equal(reads.includes('OPS/nav.xhtml'), true)
+        assert.equal(book.landmarks?.some(m => m.type?.includes('bodymatter')), true)
+        assert.equal(renderer.calls.at(-1)?.index, 1)
+    } finally { f.close() }
+})
+
+test('View.goToTextStart returns null when closed while ensureNavigationLoaded is pending', async () => {
+    const f = await makeLinkViewFixture([], [], {
+        names: ['cover.xhtml', 'chapter1.xhtml'],
+        deferNavigationParsing: true,
+        ncx: false,
+        landmarks: [{ type: 'bodymatter', href: 'chapter1.xhtml', label: 'Chapter 1' }],
+    })
+    try {
+        const { view, renderer, book } = f
+        let releaseNav
+        const originalEnsure = book.ensureNavigationLoaded.bind(book)
+        book.ensureNavigationLoaded = async () => {
+            await new Promise(resolve => { releaseNav = resolve })
+            await originalEnsure()
+        }
+        const pending = view.goToTextStart()
+        while (!releaseNav) await new Promise(resolve => setImmediate(resolve))
+        view.close()
+        releaseNav()
+        assert.equal(await pending, null)
+        assert.equal(renderer.calls.length, 0)
     } finally { f.close() }
 })

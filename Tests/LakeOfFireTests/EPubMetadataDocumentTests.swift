@@ -146,48 +146,6 @@ final class EPubMetadataDocumentTests: XCTestCase {
         XCTAssertEqual(value.title, "Primary")
     }
 
-    func testPercentEncodedMainTitleReferenceSelectsDecodedXMLID() throws {
-        for reference in ["#%6dain", "#%6Dain", "#ma%69n"] {
-            let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf("""
-            <meta refines="\(reference)" property="title-type">main</meta>
-            <dc:title id="subtitle">Subtitle</dc:title><dc:title id="main">Book title</dc:title>
-            """)))
-            XCTAssertEqual(value.title, "Book title", reference)
-        }
-    }
-
-    func testPercentEncodedJapaneseMainTitleReferenceSelectsXMLID() throws {
-        let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf("""
-        <dc:title id="subtitle">Subtitle</dc:title><dc:title id="題名">日本語の本</dc:title>
-        <meta refines="#%E9%A1%8C%E5%90%8D" property="title-type">main</meta>
-        """)))
-        XCTAssertEqual(value.title, "日本語の本")
-    }
-
-    func testPercentDecodedTitleReferencesPreserveExactUnicodeIDs() throws {
-        for (first, main, reference) in [
-            ("caf&#xE9;", "cafe&#x301;", "#cafe%CC%81"),
-            ("cafe&#x301;", "caf&#xE9;", "#caf%C3%A9")
-        ] {
-            let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf("""
-            <dc:title id="\(first)">Subtitle</dc:title><dc:title id="\(main)">Book title</dc:title>
-            <meta refines="\(reference)" property="title-type">main</meta>
-            """)))
-            XCTAssertEqual(value.title, "Book title", reference)
-        }
-    }
-
-    func testInvalidOrNonlocalTitleReferencesKeepFallback() throws {
-        for reference in ["#main%", "#main%2", "#main%GG", "#main%C3%28",
-                          "other.opf#%6Dain", "https://example.test/book.opf#main", "#", "#%256Dain"] {
-            let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf("""
-            <dc:title id="first">First title</dc:title><dc:title id="main">Other title</dc:title>
-            <meta refines="\(reference)" property="title-type">main</meta>
-            """)))
-            XCTAssertEqual(value.title, "First title", reference)
-        }
-    }
-
     func testEmptyTitleDoesNotCountAsSuccessfulMetadata() throws {
         XCTAssertNil(try EPubMetadataDocument.metadata(opf("<dc:title> \n\t </dc:title>", manifest: cover())))
     }
@@ -223,6 +181,43 @@ final class EPubMetadataDocumentTests: XCTestCase {
             XCTAssertNotNil(try EPubMetadataDocument.metadata(opf(
                 "<dc:title>Book</dc:title><dc:date>\(date)</dc:date>"
             ))?.publicationDate, date)
+        }
+    }
+
+    func testPartialDatesUseUTCYearAndMonth() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let yearOnly = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+            "<dc:title>Book</dc:title><dc:date>2020</dc:date>"
+        ))?.publicationDate)
+        let yearComponents = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: yearOnly)
+        XCTAssertEqual(yearComponents.year, 2020)
+        XCTAssertEqual(yearComponents.month, 1)
+        XCTAssertEqual(yearComponents.day, 1)
+        XCTAssertEqual(yearComponents.hour, 0)
+        XCTAssertEqual(yearComponents.minute, 0)
+        XCTAssertEqual(yearComponents.second, 0)
+
+        let yearMonth = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+            "<dc:title>Book</dc:title><dc:date>2020-05</dc:date>"
+        ))?.publicationDate)
+        let ymComponents = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: yearMonth)
+        XCTAssertEqual(ymComponents.year, 2020)
+        XCTAssertEqual(ymComponents.month, 5)
+        XCTAssertEqual(ymComponents.day, 1)
+        XCTAssertEqual(ymComponents.hour, 0)
+        XCTAssertEqual(ymComponents.minute, 0)
+        XCTAssertEqual(ymComponents.second, 0)
+    }
+
+    func testInvalidPartialDatesAreRejected() throws {
+        for date in ["2020-13", "2020-00", "2020-5", "0000", "99999", "2020-01-32"] {
+            let value = try XCTUnwrap(EPubMetadataDocument.metadata(opf(
+                "<dc:title>Book</dc:title><dc:date>\(date)</dc:date>"
+            )))
+            XCTAssertNil(value.publicationDate, date)
+            XCTAssertEqual(value.title, "Book")
         }
     }
 

@@ -208,11 +208,6 @@ export class BookReadingStateController {
     get ready() { return this.#context !== null && this.#locationIsCurrent(this.#captureProjection()) }
     get locationRevision() { return this.#revision }
     get location() { return this.#location ? clone(this.#location) : null }
-    // Snapshot just the chapter labels, without cloning whole-book read membership.
-    get chapterReadStatuses() {
-        const statuses = this.#state?.chapterReadStatuses
-        return this.ready && statuses ? { ...statuses } : null
-    }
     get state() { return this.#state ? clone(this.#state) : null }
     get snapshotRevision() { return this.#state?.revision ?? null }
     get snapshotScope() { return this.#state?.scope ? clone(this.#state.scope) : null }
@@ -460,7 +455,11 @@ export class BookReadingStateController {
         // Caller data may run a getter that closes or publishes a successor.
         // Return only the projection that admitted this call, never that successor.
         const expectedID = expected ? expected.contextID : null
-        if (!isCurrent() || (expected && expectedID !== this.#context.contextID)) {
+        // Native menu contexts carry only an ID. A captured endcap visit also
+        // carries a revision, even when a move retains that same context ID.
+        const expectedRevision = expected?.locationRevision
+        if (!isCurrent() || (expected && expectedID !== this.#context.contextID)
+            || (expectedRevision !== undefined && expectedRevision !== this.#revision)) {
             throw new Error('The chapter changed. Reopen Book Actions.')
         }
         const context = clone(this.#context)

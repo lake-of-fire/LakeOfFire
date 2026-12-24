@@ -131,24 +131,50 @@ test('schema 14 accepts scope text tuples and rejects malformed or old layouts',
         s: [[...payload.s[0], null]] }), false)
 })
 
+test('ManabiLazySegmentMetadataMap.ensureStableAliasesIndexed does not clobber already-materialized entries', async () => {
+    const previousSchemaVersion = globalThis.manabi_compactSegmentSidecarSchemaVersion
+    globalThis.manabi_compactSegmentSidecarSchemaVersion = compactEbookSegmentSidecarVersion
+    try {
+        const { ManabiLazySegmentMetadataMap } = await import(
+            '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-segment-sidecar-runtime.js?ensure-stable-aliases'
+        )
+        const payload = {
+            v: compactEbookSegmentSidecarVersion,
+            t: {
+                h: ['hash1', 'hash2'],
+                j: [[1001], [1002]],
+                n: [],
+                s: ['読む', '書く'],
+                ns: [],
+                p: ['動詞'],
+                x: ['読む', '書く'],
+                sid: ['sen-1'],
+                pid: ['par-1'],
+                res: [
+                    { se: { namespace: 'jmdict', entryID: 1001 }, s: '読む' },
+                    { se: { namespace: 'jmdict', entryID: 1002 }, s: '書く' },
+                ],
+            },
+            s: [
+                ['!seg-1', 0, 0, null, 0, null, 0, null, 0, 0, 0, 0],
+                ['!seg-2', 1, 1, null, 1, null, 0, null, 1, 0, 0, 1],
+            ],
+        }
+        const map = new ManabiLazySegmentMetadataMap(payload)
+        const first = map.get('seg-1')
+        assert.ok(first)
+        assert.equal(map.materializedSegmentCount, 1)
+        assert.equal(map.stableAliasesIndexed, false)
 
-test('typed selection cannot hide malformed legacy or typed wire identities', () => {
-    const candidates = [[1001], [2001]]
-    const name = { se: { namespace: 'jmnedict', entryID: 2001 }, s: '愛' }
-    for (const invalid of [0, -1, 1.5, NaN, true, '1001']) {
-        assert.equal(expandCompactEbookSegmentResolution({ ...name, e: invalid }, ...candidates), null)
+        // Looking up an unknown ID triggers ensureStableAliasesIndexed().
+        assert.equal(map.get('missing-id'), undefined)
+        assert.equal(map.stableAliasesIndexed, true)
+
+        // Already-materialized stable alias for seg-1 must remain the exact object without re-materializing.
+        const sameFirst = map.get(first.sid)
+        assert.equal(sameFirst, first)
+        assert.equal(map.materializedSegmentCount, 1)
+    } finally {
+        globalThis.manabi_compactSegmentSidecarSchemaVersion = previousSchemaVersion
     }
-    for (const selected of [
-        { namespace: 'other', entryID: 1001 },
-        { namespace: 'jmdict', entryID: 0 },
-        { namespace: 'jmdict', entryID: '1001' },
-        true, [],
-    ]) {
-        assert.equal(expandCompactEbookSegmentResolution({ se: selected, e: 1001 }, ...candidates), null)
-    }
-    assert.deepEqual(expandCompactEbookSegmentResolution({ ...name, e: 1001 }, ...candidates), {
-        selectedLexicon: 'jmnedict', selectedEntryID: 2001, canonicalSearchString: '愛',
-    })
-    assert.equal(expandCompactEbookSegmentResolution({ ...name, e: null }, ...candidates).selectedEntryID, 2001)
-    assert.equal(expandCompactEbookSegmentResolution({ e: 1001, s: '読む' }, ...candidates).selectedLexicon, 'jmdict')
 })

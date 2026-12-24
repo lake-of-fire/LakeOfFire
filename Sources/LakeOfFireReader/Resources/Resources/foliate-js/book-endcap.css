@@ -4,30 +4,172 @@
     position: absolute;
     inset: 0;
     z-index: 4;
+    --endcap-bleed-top: calc(0px - var(--mnb-reader-stage-top-inset, 0px) - var(--mnb-webview-obscured-top-inset, 0px));
+    --endcap-bleed-bottom: calc(0px - var(--mnb-reader-stage-bottom-inset, 0px) - var(--mnb-webview-obscured-bottom-inset, 0px));
     display: grid;
     place-items: center;
     box-sizing: border-box;
     overflow: auto;
-    padding: 24px max(48px, var(--side-nav-width, 32px));
+    padding: max(32px, env(safe-area-inset-top, 0px)) max(48px, var(--side-nav-width, 32px), env(safe-area-inset-right, 0px)) max(32px, env(safe-area-inset-bottom, 0px)) max(48px, var(--side-nav-width, 32px), env(safe-area-inset-left, 0px));
     background: var(--theme-background-color, Canvas);
     color: var(--theme-text-color, CanvasText);
-    font: 1rem/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-    writing-mode: horizontal-tb;
-    text-align: center;
+    --endcap-ui-font-family: var(--mnb-ui-font-family, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+    font-size: 17px;
+    font: -apple-system-body;
+    font-family: var(--endcap-ui-font-family) !important;
+    line-height: 1.45 !important;
+    letter-spacing: normal !important;
+    word-spacing: normal !important;
+    -webkit-font-smoothing: antialiased;
+    writing-mode: horizontal-tb !important;
+    text-orientation: mixed !important;
+    direction: ltr !important;
+    unicode-bidi: isolate;
+    text-align: center !important;
+    -webkit-user-select: none;
+    user-select: none;
+}
+.manabi-book-endcap * {
+    font-family: var(--endcap-ui-font-family) !important;
+    writing-mode: horizontal-tb !important;
+    text-orientation: mixed !important;
+    direction: ltr !important;
+    text-align: center !important;
 }
 .manabi-book-endcap[hidden] { display: none !important; }
-.manabi-book-endcap-content { max-width: 32rem; }
-.manabi-book-endcap h1 { font-size: 1.5rem; }
+.manabi-book-endcap-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    max-width: 340px;
+    width: 100%;
+}
+.manabi-book-endcap h1 {
+    margin: 0 0 18px;
+    font-size: 22px;
+    font: -apple-system-title2;
+    font-family: var(--endcap-ui-font-family) !important;
+    font-weight: 500 !important;
+    line-height: 1.25 !important;
+    letter-spacing: normal !important;
+    color: var(--theme-text-color, CanvasText);
+}
+.manabi-book-endcap[data-finished="true"] h1 {
+    margin-bottom: 8px;
+}
+.manabi-book-endcap h1:focus { outline: none; }
+.manabi-book-endcap-description {
+    margin: 0 0 22px;
+    font-size: 13px;
+    font: -apple-system-footnote;
+    font-family: var(--endcap-ui-font-family) !important;
+    font-weight: 400 !important;
+    line-height: 1.4 !important;
+    color: var(--theme-text-color, CanvasText);
+    opacity: 0.7;
+    text-wrap: balance;
+}
 .manabi-book-endcap button {
     appearance: none;
-    font: inherit;
-    color: inherit;
-    background: var(--active-bg, ButtonFace);
-    border: 1px solid currentColor;
-    border-radius: 12px;
-    padding: 12px 24px;
-    min-height: 44px;
+    -webkit-appearance: none;
+    box-sizing: border-box;
+    font-size: 17px;
+    font: -apple-system-body;
+    font-family: var(--endcap-ui-font-family) !important;
+    font-weight: 500 !important;
+    line-height: 1.2 !important;
+    color: var(--theme-text-color, CanvasText);
+    background-color: var(--theme-button-face-color, rgba(120, 120, 128, 0.16));
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 13px 28px;
+    min-width: min(176px, 100%);
+    max-width: 100%;
+    min-height: 50px;
+    white-space: normal;
     cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 120ms ease, opacity 120ms ease;
 }
-.manabi-book-endcap button:disabled { opacity: .55; cursor: progress; }
-.manabi-book-endcap-error { max-width: 30rem; }
+.manabi-book-endcap button:active:not(:disabled) {
+    transform: scale(0.97);
+    opacity: 0.82;
+}
+.manabi-book-endcap button:disabled {
+    cursor: default;
+}
+.manabi-book-endcap[aria-busy="true"] button:disabled {
+    opacity: 0.55;
+    cursor: progress;
+}
+.manabi-book-endcap-error {
+    margin: 14px 0 0;
+    max-width: 340px;
+    font-size: 13px;
+    font: -apple-system-footnote;
+    font-family: var(--endcap-ui-font-family) !important;
+    line-height: 1.4 !important;
+    color: var(--mnb-red, #ff4500);
+}
+
+/* The incoming card keeps its settled appearance while native admits its location. */
+.manabi-book-endcap:not([aria-busy="true"]) .manabi-book-endcap-action {
+    background-color: var(--theme-text-color, CanvasText);
+    color: var(--theme-background-color, Canvas);
+    font-weight: 600 !important;
+}
+.manabi-endcap-card {
+    visibility: visible !important;
+    z-index: 6;
+}
+#reader-stage:has(> .manabi-endcap-card) {
+    overflow: visible;
+}
+/* Real sibling backdrop because <foliate-view> is a shadow host where ::before does not render. */
+.manabi-endcap-chapter-backdrop {
+    position: fixed;
+    top: calc(0px - var(--mnb-webview-obscured-top-inset, 0px));
+    right: 0;
+    bottom: calc(0px - var(--mnb-webview-obscured-bottom-inset, 0px));
+    left: 0;
+    pointer-events: none;
+    z-index: 5;
+    background: var(--theme-background-color, Canvas);
+    border-radius: var(--mnb-sheet-corner-radius-tl, 0px) var(--mnb-sheet-corner-radius-tr, 0px)
+        var(--mnb-sheet-corner-radius-br, 0px) var(--mnb-sheet-corner-radius-bl, 0px);
+    box-shadow: 0 0 16px rgb(0 0 0 / 20%);
+}
+#reader-stage:has(> foliate-view[data-native-slide]) .manabi-endcap-chapter-backdrop {
+    box-shadow: 0 0 0 0.5px rgb(128 128 128 / 22%);
+}
+body[data-mnb-dark-theme="black"][data-mnb-color-scheme="dark"] #reader-stage .manabi-endcap-chapter-backdrop {
+    box-shadow: 0 0 0 0.5px rgb(128 128 128 / 26%);
+}
+html[data-mnb-native-endcap-sheet="1"] #reader-stage .manabi-endcap-chapter-backdrop,
+#reader-stage .manabi-endcap-chapter-backdrop[data-resting] {
+    box-shadow: none !important;
+}
+.manabi-book-endcap[data-preview] {
+    display: grid !important;
+    pointer-events: none;
+}
+.manabi-book-endcap[data-endcap-sliding] {
+    overflow: visible;
+}
+.manabi-book-endcap[data-endcap-sliding]::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: -1;
+    inset: var(--endcap-bleed-top) 0 var(--endcap-bleed-bottom);
+    background: var(--theme-background-color, Canvas);
+}
+.manabi-endcap-shade {
+    position: absolute;
+    z-index: 1;
+    inset: var(--endcap-bleed-top) 0 var(--endcap-bleed-bottom);
+    pointer-events: none;
+    background: black;
+}

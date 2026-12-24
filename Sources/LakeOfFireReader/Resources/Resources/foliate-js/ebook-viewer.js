@@ -1,17 +1,16 @@
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { committedNativeEbookSection, makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
+import { installEbookViewerInitialization } from './ebook-viewer-initialization.js'
+import { createVisibleStatusHydrator, statusHydrationRadius } from './ebook-visible-status-hydration.js'
+import { NativeSlidePaintGate } from './ebook-slide-paint.js'
 import './view.js'
 import { normalizeBookWritingDirection } from './paginator-writing-direction.js'
-import {
-createTOCView
-} from './ui/tree.js'
 import { installBookReadingRuntime } from './book-reading-runtime.js'
-import { PageMarkUndoOffer } from './ebook-page-undo.js'
 import { bookScopeKey } from './book-reading-state.js'
+import { PageMarkUndoOffer } from './ebook-page-undo.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
-import { NavigationHUD, historyRendererTarget } from './ebook-viewer-nav.js'
-import { prepareWritingDirectionStylesheets, processedSectionURLForHref } from './ebook-direct-section.js'
-import { probeUnsegmentedDisplay, watchDisplayedImages } from './ebook-display-media.js'
+import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
+import { processedSectionURLForHref } from './ebook-direct-section.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
 import { ebookProgressFractionForRelocate } from './ebook-reading-progress.js'
@@ -26,22 +25,31 @@ import {
 } from './native-mark-read-request.js'
 import { PageMarkAdvance } from './ebook-page-mark-advance.js'
 import {
-    compactEbookSegmentMetadataPayloadIsCurrent,
-    compactEbookSegmentSchemaVersionsAreCompatible,
-    compactEbookSegmentSidecarVersion,
     ebookSegmentIdentity,
     ebookSegmentIdentifierAliases,
-    expandCompactEbookSegmentResolution,
-    expandCompactEbookSegmentIDToken,
     stableEbookSegmentIdentityVersion,
 } from './ebook-segment-identity.js'
+import {
+    stableSegmentID,
+    manabiSegmentSidecarParserVersion,
+    manabiCanParseCompactSegmentSidecar,
+    manabiSidecarTableValue,
+    manabiSidecarTableArray,
+    manabiExpandSegmentIDToken,
+    manabiExpandCompactSegmentMetadata,
+    manabiCompactSegmentMetadataTables,
+    manabiSegmentMetadataAliases,
+    ManabiLazySegmentMetadataMap,
+    ManabiLazySegmentScopeMap,
+    manabiSegmentMetadataSidecarSnapshot,
+    manabiSidecarNumberArray,
+} from './ebook-segment-sidecar-runtime.js'
 import {
     ebookDocumentFrameIdentity,
     nativeLookupFramePublicationTransition,
     shouldPublishForDocumentFrame,
 } from './ebook-document-frame-identity.js'
 import {
-    beginPageTurnPresentation, pageDragCommits, recordPageDrag,
     PAGE_TURN_MOVEMENT_DISPOSITION,
     observedPageTurnMovementDisposition,
     pageTurnMovementDisposition,
@@ -51,7 +59,6 @@ import {
     shouldRequestConfirmedPageTurnProgress,
 } from './confirmed-page-turn-progress.js'
 import { beginNavigationIntent } from './navigation-intent.js'
-import { createReaderProgressScrubController } from './reader-progress-scrub.js'
 import { beginOwnedElementOperation, finishOwnedElementOperation } from './owned-element-operation.js'
 import { createOwnedAsyncCache } from './owned-async-cache.js'
 import {
@@ -62,10 +69,17 @@ import {
 } from './reader-producer-evidence.js'
 import { resetReaderTransientState } from './reader-transient-state.js'
 import {
+    extendLookupPaginationSuppression,
+    isLookupPresented,
+    setLookupPresentationState,
+} from './lookup-interaction-state.js'
+import { bindSideNavPagination } from './side-nav-pagination.js'
+import {
     activeRendererContentsForLookup,
     getCurrentRendererDocument,
     getPrimaryRendererContent,
     getPrimaryRendererContentIndex,
+    hasSingleMediaWithoutText,
 } from './renderer-content.js'
 import {
     advanceCurrentRendererSection,
@@ -75,13 +89,10 @@ import {
 import {
     LatestRestoreTransactionCoordinator,
     PendingInitialRestoreMailbox,
-    announceEbookViewerInitialized,
-    finishRestoreAfterPaint,
     isRestoreTransactionSupersededError,
     makeSyntheticRestoreLocator,
     makeRestoreTransactionSupersededError,
     parseSyntheticRestoreLocator,
-    restoreSyntheticPosition,
     coerceRestoreFraction,
     resolveRestoreLocator,
     fractionRestoreLocationSatisfied,
@@ -107,6 +118,20 @@ const manabiBlankNavigationMoveThreshold = 12;
 const manabiSyntheticTouchMouseDistanceThreshold = 24;
 const lastPositionRestoreCoordinator = new LatestRestoreTransactionCoordinator();
 
+// These messages are posted by the viewer window, including taps forwarded
+// from a content iframe. Keep that physical posting Document's immutable clock;
+// a retired callback must never borrow a replacement WindowProxy's identity.
+const touchPostingDocument = window.document
+const touchPostingDocumentStartedAtMs = readerDocumentStartedAtMs(window)
+const postViewerTouchStart = payload => {
+    if (window.document !== touchPostingDocument) return
+    const documentStartedAtMs = touchPostingDocumentStartedAtMs ?? readerDocumentStartedAtMs(window)
+    window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
+        ...payload,
+        documentStartedAtMs,
+    })
+}
+
 const resetRestoreTransactionGlobals = ({ clearHandled = false } = {}) => {
     globalThis.__manabiRequestedRestoreFraction = null;
     globalThis.__manabiRestoreInProgress = false;
@@ -124,242 +149,6 @@ const manabiEventScreenPoint = event => {
         y: point.screenY ?? point.clientY ?? null,
     };
 };
-
-const manabiSegmentSidecarParserVersion = compactEbookSegmentSidecarVersion;
-const manabiSegmentSidecarNativeVersion = Number.isSafeInteger(
-    globalThis.manabi_compactSegmentSidecarSchemaVersion
-)
-    ? globalThis.manabi_compactSegmentSidecarSchemaVersion
-    : null;
-const manabiSegmentSidecarSchemaIsCompatible = compactEbookSegmentSchemaVersionsAreCompatible(
-    manabiSegmentSidecarNativeVersion
-);
-const manabiCanParseCompactSegmentSidecar = (payload) => (
-    manabiSegmentSidecarSchemaIsCompatible
-    && compactEbookSegmentMetadataPayloadIsCurrent(payload)
-);
-globalThis.manabi_segmentSidecarSchemaDiagnostics = Object.freeze({
-    parserVersion: manabiSegmentSidecarParserVersion,
-    nativeVersion: manabiSegmentSidecarNativeVersion,
-    nativeSchemaIsCompatible: manabiSegmentSidecarSchemaIsCompatible,
-    acceptsPayload: manabiCanParseCompactSegmentSidecar,
-});
-
-const manabiSidecarTableValue = (table, index, fallback = null) => (
-    Number.isInteger(index) && Array.isArray(table) && index >= 0 && index < table.length
-        ? table[index]
-        : fallback
-);
-
-const manabiSidecarTableArray = (tables, shortKey) => (
-    Array.isArray(tables?.[shortKey])
-        ? tables[shortKey]
-        : []
-);
-
-const manabiExpandSegmentIDToken = expandCompactEbookSegmentIDToken;
-
-const manabiExpandCompactSegmentMetadata = (segment, tables) => {
-    const segmentHash = manabiSidecarTableValue(tables.h, segment?.[1], null);
-    const sentenceID = manabiSidecarTableValue(tables.sid, segment?.[9], null);
-    const paragraphID = manabiSidecarTableValue(tables.pid, segment?.[10], null);
-    const jmdictEntryIDs = manabiSidecarTableValue(tables.j, segment?.[2], []);
-    const jmnedictEntryIDs = manabiSidecarTableValue(tables.n, segment?.[3], []);
-    const resolution = expandCompactEbookSegmentResolution(
-        manabiSidecarTableValue(tables.res, segment?.[11], null),
-        jmdictEntryIDs,
-        jmnedictEntryIDs
-    );
-    return {
-        i: manabiExpandSegmentIDToken(segment?.[0]),
-        h: segmentHash,
-        sid: stableSegmentID(sentenceID, segmentHash),
-        sentenceID,
-        paragraphID,
-        pid: paragraphID,
-        j: jmdictEntryIDs,
-        n: jmnedictEntryIDs,
-        s: manabiSidecarTableValue(tables.s, segment?.[4], null),
-        ns: manabiSidecarTableValue(tables.ns, segment?.[5], null),
-        p: manabiSidecarTableValue(tables.p, segment?.[6], null),
-        l: segment?.[7],
-        x: manabiSidecarTableValue(tables.x, segment?.[8], null),
-        scopeText: manabiSidecarTableValue(tables.x, segment?.[12], null),
-        paragraphScopeText: manabiSidecarTableValue(tables.x, segment?.[13], null),
-        selectedLexicon: resolution?.selectedLexicon ?? null,
-        selectedEntryID: resolution?.selectedEntryID ?? null,
-        canonicalSearchString: resolution?.canonicalSearchString ?? null,
-        requiresCommittedDictionarySelection: true,
-    };
-};
-
-const manabiCompactSegmentMetadataTables = (payload) => ({
-    h: manabiSidecarTableArray(payload.t, 'h'),
-    j: manabiSidecarTableArray(payload.t, 'j'),
-    n: manabiSidecarTableArray(payload.t, 'n'),
-    s: manabiSidecarTableArray(payload.t, 's'),
-    ns: manabiSidecarTableArray(payload.t, 'ns'),
-    p: manabiSidecarTableArray(payload.t, 'p'),
-    x: manabiSidecarTableArray(payload.t, 'x'),
-    sid: manabiSidecarTableArray(payload.t, 'sid'),
-    pid: manabiSidecarTableArray(payload.t, 'pid'),
-    res: manabiSidecarTableArray(payload.t, 'res'),
-});
-
-class ManabiLazySegmentMetadataMap extends Map {
-    constructor(payload) {
-        super();
-        this.compactSegments = [];
-        this.tables = null;
-        this.indexedSegmentCount = 0;
-        this.materializedSegmentCount = 0;
-        this.stableAliasesIndexed = false;
-        if (!manabiCanParseCompactSegmentSidecar(payload)) {
-            return;
-        }
-        this.compactSegments = payload.s;
-        this.tables = manabiCompactSegmentMetadataTables(payload);
-        for (let tupleIndex = 0; tupleIndex < payload.s.length; tupleIndex += 1) {
-            const compactSegment = payload.s[tupleIndex];
-            const elementID = manabiExpandSegmentIDToken(compactSegment?.[0]);
-            if (!elementID) continue;
-            const reference = tupleIndex + 1;
-            super.set(elementID, reference);
-            this.indexedSegmentCount += 1;
-        }
-    }
-
-    ensureStableAliasesIndexed() {
-        if (this.stableAliasesIndexed || !this.tables) return;
-        this.stableAliasesIndexed = true;
-        for (let tupleIndex = 0; tupleIndex < this.compactSegments.length; tupleIndex += 1) {
-            const compactSegment = this.compactSegments[tupleIndex];
-            const segmentHash = manabiSidecarTableValue(this.tables.h, compactSegment?.[1], null);
-            const sentenceID = manabiSidecarTableValue(this.tables.sid, compactSegment?.[9], null);
-            const stableID = stableSegmentID(sentenceID, segmentHash);
-            if (stableID) super.set(stableID, tupleIndex + 1);
-        }
-    }
-
-    get(identifier) {
-        let value = super.get(identifier);
-        if (value === undefined) {
-            this.ensureStableAliasesIndexed();
-            value = super.get(identifier);
-        }
-        if (!Number.isInteger(value)) return value;
-        const compactSegment = this.compactSegments[value - 1];
-        if (!compactSegment || !this.tables) return undefined;
-        const metadata = manabiExpandCompactSegmentMetadata(compactSegment, this.tables);
-        for (const alias of manabiSegmentMetadataAliases(metadata)) {
-            super.set(alias, metadata);
-        }
-        this.materializedSegmentCount += 1;
-        return metadata;
-    }
-
-    has(identifier) {
-        return this.get(identifier) !== undefined;
-    }
-}
-
-class ManabiLazySegmentScopeMap extends Map {
-    constructor(compactSegments, scopeTable, scopeTupleIndex) {
-        super();
-        this.compactSegments = compactSegments;
-        this.scopeTable = scopeTable;
-        this.scopeTupleIndex = scopeTupleIndex;
-        this.isIndexed = false;
-    }
-
-    ensureIndexed() {
-        if (this.isIndexed) return;
-        // Sentence and paragraph pickers are user-driven. Build their deterministic sidecar
-        // indexes on first use instead of allocating arrays for the whole section before paint.
-        this.isIndexed = true;
-        for (const compactSegment of this.compactSegments) {
-            const scopeID = manabiSidecarTableValue(
-                this.scopeTable,
-                compactSegment?.[this.scopeTupleIndex],
-                null
-            );
-            const elementID = manabiExpandSegmentIDToken(compactSegment?.[0]);
-            if (typeof scopeID !== 'string' || scopeID.length === 0 || !elementID) continue;
-            const existingSegmentIDs = super.get(scopeID);
-            if (existingSegmentIDs) {
-                existingSegmentIDs.push(elementID);
-            } else {
-                super.set(scopeID, [elementID]);
-            }
-        }
-    }
-
-    get(identifier) {
-        this.ensureIndexed();
-        return super.get(identifier);
-    }
-}
-
-const manabiSegmentMetadataAliases = (segment) => {
-    const aliases = [];
-    const add = (identifier) => {
-        if (typeof identifier !== 'string' || identifier.length === 0) return;
-        if (!aliases.includes(identifier)) aliases.push(identifier);
-    };
-    add(segment?.i);
-    add(segment?.sid);
-    return aliases;
-};
-
-const manabiSegmentMetadataSidecarSnapshot = (doc) => {
-    if (!doc) return { sidecars: [], sidecarTexts: [], sidecarPayloads: [], sidecarSignature: 'none' };
-    const canonicalSidecar = doc.getElementById?.('mnb-segment-metadata') ?? null;
-    // Processed EPUB sections have one canonical Swift-emitted sidecar. Keep this
-    // bootstrap O(1); the general reader script owns dynamic multi-sidecar content.
-    const sidecars = canonicalSidecar ? [canonicalSidecar] : [];
-    const externalEntry = canonicalSidecar ? null : (doc.manabiExternalSegmentSidecar ?? null);
-    const cachedSnapshot = doc.__manabiFoliateSegmentMetadataSidecarSnapshot;
-    if (cachedSnapshot?.sidecars?.length === sidecars.length
-        && sidecars.every((sidecar, index) => cachedSnapshot.sidecars[index] === sidecar)
-        && cachedSnapshot.externalEntry === externalEntry) {
-        return cachedSnapshot;
-    }
-    const sidecarTexts = sidecars.length > 0
-        ? sidecars.map(sidecar => sidecar.textContent || '')
-        : (externalEntry?.payload ? [''] : []);
-    // The Swift-produced sidecar node is immutable for the lifetime of its EPUB document, and
-    // cache reuse above is already guarded by node identity. Use an identity generation instead
-    // of hashing its large JSON text on the first visible load.
-    if (canonicalSidecar) {
-        doc.__manabiFoliateSegmentMetadataSidecarGeneration =
-            (doc.__manabiFoliateSegmentMetadataSidecarGeneration || 0) + 1;
-    }
-    const sidecarSignature = externalEntry?.signature
-        ? `external:${externalEntry.signature}`
-        : (canonicalSidecar
-            ? `canonical:${doc.__manabiFoliateSegmentMetadataSidecarGeneration}`
-            : 'none');
-    const snapshot = {
-        sidecars,
-        sidecarTexts,
-        sidecarPayloads: externalEntry?.payload ? [externalEntry.payload] : [],
-        sidecarSignature,
-        externalEntry,
-    };
-    doc.__manabiFoliateSegmentMetadataSidecarSnapshot = snapshot;
-    return snapshot;
-};
-
-// A document can acquire its external sidecar after the first collection.
-// Geometry-only reveal probes must stay independent of metadata loading.
-const visibleSegmentDocumentKey = (doc, includeSegmentMetadata = true) => JSON.stringify([
-    doc?.location?.href || doc?.URL || '',
-    includeSegmentMetadata ? manabiSegmentMetadataSidecarSnapshot(doc).sidecarSignature : null,
-]);
-
-const manabiSidecarNumberArray = (value) => Array.isArray(value)
-    ? value.filter(item => typeof item === 'number' && Number.isFinite(item))
-    : [];
 
 const manabiMaxExampleSentenceCodePointCount = 7000;
 const manabiHighSurrogateMinimum = 0xD800;
@@ -619,6 +408,7 @@ const markReaderRenderReady = (reason = 'unspecified') => {
         body.dataset.mnbReaderRenderReady = '1';
     }
     globalThis.__manabiPostReaderDocStateEvent?.(`renderReady.${reason}`);
+    globalThis.reader?.notifyNativeSlideStateReady?.(`renderReady.${reason}`);
 };
 
 const finishInitialRestoreRenderReadyGateWithTerminalResult = (reason = 'initialRestore.terminalResult') => {
@@ -1013,6 +803,9 @@ const makeReplaceText = ({
         let neutralHTML;
         try {
             const processedResult = await cache.getOrCreate(cacheKey, run);
+            if (forSearch && nativeSource && processedResult?.isAuthoritativelyProcessed !== true) {
+                throw new Error(`Native EPUB search requires authoritative processed structure: ${href}`);
+            }
             neutralHTML = processedResult?.html ?? null;
         } catch (error) {
             if (!isActive()) return null;
@@ -1035,19 +828,121 @@ const makeReplaceText = ({
     return replaceText;
 };
 
+const resolveEpubRelativePath = (url, relativeTo) => {
+    try {
+        if (String(relativeTo || '').includes(':')) return new URL(url, relativeTo).href;
+        const root = 'https://invalid.invalid/';
+        const obj = new URL(url, root + relativeTo);
+        obj.search = '';
+        return decodeURI(obj.href.replace(root, ''));
+    } catch (_error) {
+        return url;
+    }
+};
+
+const inlineStyleTargetsRootWritingMode = (cssText) => {
+    const stripped = String(cssText ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
+    if (!/(?:-webkit-)?writing-mode\s*:/i.test(stripped)) {
+        return false;
+    }
+    const rootSelectorPattern = /(?:^|[\s>+~])(?:html|body|:root)(?:[.#[:][^,\s>+~]*)*\s*$/i;
+    const rulePattern = /([^{}@;]+)\{([^{}]*)\}/g;
+    let matchedAnyRule = false;
+    let match;
+    while ((match = rulePattern.exec(stripped)) !== null) {
+        matchedAnyRule = true;
+        const selectors = match[1];
+        const declarations = match[2];
+        if (!/(?:^|;)\s*(?:-webkit-)?writing-mode\s*:/i.test(declarations)) {
+            continue;
+        }
+        for (const selector of selectors.split(',')) {
+            const trimmed = selector.trim();
+            if (trimmed && rootSelectorPattern.test(trimmed)) {
+                return true;
+            }
+        }
+    }
+    // Fall back safely only if the stylesheet had unparseable/unbalanced braces around writing-mode.
+    return !matchedAnyRule;
+};
+
+const inlineStylesheetImports = async (
+    cssText,
+    stylesheetHref,
+    loadText,
+    signal = null,
+    visited = new Set(),
+    depth = 0
+) => {
+    if (!cssText || typeof loadText !== 'function' || depth >= 4 || signal?.aborted) {
+        return cssText;
+    }
+    const strippedCSS = String(cssText).replace(/\/\*[\s\S]*?\*\//g, '');
+    const importPattern = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)|"([^"]+)"|'([^']+)')([^;]*);/gi;
+    const matches = Array.from(strippedCSS.matchAll(importPattern));
+    if (matches.length === 0) {
+        return cssText;
+    }
+    let output = '';
+    let lastIndex = 0;
+    for (const match of matches) {
+        if (signal?.aborted) return cssText;
+        output += strippedCSS.slice(lastIndex, match.index);
+        lastIndex = match.index + match[0].length;
+        const rawTarget = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? '').trim();
+        const trailingMedia = (match[6] ?? '').trim();
+        if (!rawTarget || /^(?:https?:|data:|blob:)/i.test(rawTarget)) {
+            output += match[0];
+            continue;
+        }
+        const resolvedImportHref = resolveEpubRelativePath(rawTarget, stylesheetHref);
+        if (visited.has(resolvedImportHref)) {
+            continue;
+        }
+        visited.add(resolvedImportHref);
+        try {
+            const importedCSS = await loadText(resolvedImportHref, { signal });
+            if (signal?.aborted) return cssText;
+            if (!importedCSS) {
+                output += match[0];
+                continue;
+            }
+            const expandedCSS = await inlineStylesheetImports(
+                importedCSS,
+                resolvedImportHref,
+                loadText,
+                signal,
+                visited,
+                depth + 1
+            );
+            output += trailingMedia
+                ? `@media ${trailingMedia} {\n${expandedCSS}\n}`
+                : expandedCSS;
+        } catch (_error) {
+            output += match[0];
+        }
+    }
+    output += strippedCSS.slice(lastIndex);
+    return output;
+};
+
+const rawSectionStylesheetWritingDirectionCache = new Map();
+
 const computeRawSectionWritingDirectionFromText = async (
+    href,
     text,
     loadText,
-    resolveArchivePath,
-    signal = null
+    signal = null,
+    baseHref = null
 ) => {
     if (signal?.aborted || !text || typeof DOMParser !== 'function') return null;
-    const doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
-    if (!doc?.documentElement || doc.querySelector?.('parsererror')) return null;
+    let doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+    if (!doc?.documentElement || doc.querySelector?.('parsererror')) {
+        doc = new DOMParser().parseFromString(text, 'text/html');
+    }
+    if (!doc?.documentElement) return null;
 
-    const cloneDoc = document.implementation.createHTMLDocument();
-    const clonedHead = doc.head?.cloneNode?.(true) ?? cloneDoc.createElement('head');
-    clonedHead.querySelectorAll?.('script')?.forEach?.(el => el.remove());
     const inlineWritingMode = [
         doc.body?.getAttribute?.('style') ?? '',
         doc.documentElement?.getAttribute?.('style') ?? '',
@@ -1055,12 +950,293 @@ const computeRawSectionWritingDirectionFromText = async (
         ?.trim?.().toLowerCase?.()
     ).find(mode => mode === 'vertical-rl' || mode === 'vertical-lr' || mode === 'horizontal-tb') ?? null;
 
+    if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+        return { direction: 'vertical', writingMode: inlineWritingMode };
+    }
+    if (inlineWritingMode === 'horizontal-tb') {
+        return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+    }
+    const explicitDataDir = doc.body?.getAttribute?.('data-mnb-writing-direction')?.trim?.().toLowerCase?.() ?? null;
+    const styleTags = Array.from(doc.querySelectorAll?.('style') || []);
+    const hasInlineStyleWritingMode = styleTags.some(node => {
+        const css = node.textContent ?? '';
+        return inlineStyleTargetsRootWritingMode(css) || /@import\b/i.test(css);
+    });
+    const rootClasses = (doc.documentElement?.getAttribute?.('class') ?? '').split(/\s+/).filter(Boolean);
+    const bodyClasses = (doc.body?.getAttribute?.('class') ?? '').split(/\s+/).filter(Boolean);
+    if (!hasInlineStyleWritingMode) {
+        if (rootClasses.includes('vltr')) {
+            return { direction: 'vertical', writingMode: 'vertical-lr' };
+        }
+        if (
+            explicitDataDir === 'vertical'
+            || rootClasses.includes('vrtl')
+            || bodyClasses.includes('reader-vertical-writing')
+        ) {
+            return { direction: 'vertical', writingMode: 'vertical-rl' };
+        }
+        if (
+            explicitDataDir === 'horizontal'
+            || rootClasses.includes('hltr')
+            || rootClasses.includes('hrtl')
+        ) {
+            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
+        }
+    }
+
+    const isStylesheetLink = link => {
+        const rel = link?.getAttribute?.('rel');
+        if (!rel) return false;
+        return rel.trim().toLowerCase().split(/\s+/).includes('stylesheet');
+    };
+
+    const rawStylesheetLinks = Array.from(doc.querySelectorAll?.('link[href]') ?? []).filter(isStylesheetLink);
+    const resolvedStylesheetKey = styleTags.length === 0 && baseHref
+        ? [
+            baseHref,
+            rootClasses.join(' '),
+            bodyClasses.join(' '),
+            doc.documentElement?.getAttribute?.('dir') ?? '',
+            doc.body?.getAttribute?.('dir') ?? '',
+            rawStylesheetLinks.map(link => resolveEpubRelativePath(link.getAttribute('href') || '', href)).join('|'),
+        ].join('\0')
+        : null;
+    if (resolvedStylesheetKey && rawSectionStylesheetWritingDirectionCache.has(resolvedStylesheetKey)) {
+        return rawSectionStylesheetWritingDirectionCache.get(resolvedStylesheetKey);
+    }
+
+    const cloneDoc = document.implementation.createHTMLDocument();
+    const clonedHead = doc.head?.cloneNode?.(true) ?? cloneDoc.createElement('head');
+    if (doc.body?.querySelectorAll) {
+        for (const bodyStyle of Array.from(doc.body.querySelectorAll('style'))) {
+            clonedHead.appendChild(bodyStyle.cloneNode(true));
+        }
+        for (const bodyLink of Array.from(doc.body.querySelectorAll('link[href]'))) {
+            if (isStylesheetLink(bodyLink)) {
+                clonedHead.appendChild(bodyLink.cloneNode(true));
+            }
+        }
+    }
+    clonedHead.querySelectorAll?.('script')?.forEach?.(el => el.remove());
+
     const blobURLs = [];
     let iframe = null;
     try {
-        await prepareWritingDirectionStylesheets({
-            head: clonedHead, loadText, resolveArchivePath, signal, blobURLs,
-        })
+        if (baseHref && !clonedHead.querySelector?.('base[href]')) {
+            try {
+                const resolvedBase = new URL(href || '', baseHref).href;
+                const baseEl = cloneDoc.createElement('base');
+                baseEl.setAttribute('href', resolvedBase);
+                clonedHead.insertBefore(baseEl, clonedHead.firstChild);
+            } catch (_error) {}
+        }
+        let hasAnyWritingModeDeclaration = false;
+        let canUseStaticCSSWritingMode = true;
+        const collectedCSSTexts = [];
+        const clonedStyleTags = Array.from(clonedHead.querySelectorAll?.('style') ?? []);
+        for (const styleEl of clonedStyleTags) {
+            if (signal?.aborted) return null;
+            const css = styleEl.textContent ?? '';
+            if (!css) continue;
+            if (/@import\b/i.test(css)) {
+                try {
+                    const expandedCSS = await inlineStylesheetImports(
+                        css,
+                        href,
+                        loadText,
+                        signal,
+                        new Set([href])
+                    );
+                    if (signal?.aborted) return null;
+                    styleEl.textContent = expandedCSS;
+                    collectedCSSTexts.push(expandedCSS);
+                    if (/@import\b/i.test(expandedCSS)) {
+                        canUseStaticCSSWritingMode = false;
+                    }
+                    if (/writing-mode|@import\b/i.test(expandedCSS)) {
+                        hasAnyWritingModeDeclaration = true;
+                    }
+                } catch (_error) {
+                    hasAnyWritingModeDeclaration = true;
+                    canUseStaticCSSWritingMode = false;
+                }
+            } else {
+                collectedCSSTexts.push(css);
+                if (/writing-mode/i.test(css)) {
+                    hasAnyWritingModeDeclaration = true;
+                }
+            }
+        }
+        const stylesheetLinks = Array.from(clonedHead.querySelectorAll?.('link[href]') ?? []).filter(isStylesheetLink);
+        const linkResults = await Promise.all(stylesheetLinks.map(async link => {
+            if (signal?.aborted) return { aborted: true };
+            const stylesheetHref = link.getAttribute('href');
+            if (!stylesheetHref) return { skip: true };
+            if (/^(?:https?:|data:|blob:)/i.test(stylesheetHref)) {
+                return { external: true };
+            }
+            const resolvedHref = resolveEpubRelativePath(stylesheetHref, href);
+            try {
+                const css = await loadText?.(resolvedHref, { signal });
+                if (signal?.aborted) return { aborted: true };
+                if (!css) {
+                    return { missing: true, resolvedHref, link };
+                }
+                const expandedCSS = await inlineStylesheetImports(
+                    css,
+                    resolvedHref,
+                    loadText,
+                    signal,
+                    new Set([resolvedHref])
+                );
+                if (signal?.aborted) return { aborted: true };
+                return { expandedCSS, link };
+            } catch (_error) {
+                return { failed: true };
+            }
+        }));
+        if (signal?.aborted || linkResults.some(r => r?.aborted)) return null;
+        for (const item of linkResults) {
+            if (!item || item.skip) continue;
+            if (item.external || item.failed) {
+                hasAnyWritingModeDeclaration = true;
+                canUseStaticCSSWritingMode = false;
+                continue;
+            }
+            if (item.missing) {
+                if (baseHref) {
+                    try {
+                        item.link.setAttribute('href', new URL(item.resolvedHref, baseHref).href);
+                    } catch (_error) {}
+                }
+                hasAnyWritingModeDeclaration = true;
+                canUseStaticCSSWritingMode = false;
+                continue;
+            }
+            const expandedCSS = item.expandedCSS;
+            collectedCSSTexts.push(expandedCSS);
+            if (/@import\b/i.test(expandedCSS)) {
+                canUseStaticCSSWritingMode = false;
+            }
+            if (/writing-mode|@import\b/i.test(expandedCSS)) {
+                hasAnyWritingModeDeclaration = true;
+            }
+        }
+
+        const cacheAndReturnFastResult = result => {
+            if (resolvedStylesheetKey) {
+                if (rawSectionStylesheetWritingDirectionCache.size >= 64) {
+                    rawSectionStylesheetWritingDirectionCache.clear();
+                }
+                rawSectionStylesheetWritingDirectionCache.set(resolvedStylesheetKey, result);
+            }
+            return result;
+        };
+
+        if (!hasAnyWritingModeDeclaration) {
+            const rootClass = String(doc.documentElement?.getAttribute?.('class') ?? '');
+            const bodyClass = String(doc.body?.getAttribute?.('class') ?? '');
+            let fastResult = null;
+            if (rootClass.split(/\s+/).includes('hltr') || bodyClass.length > 0) {
+                fastResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            } else if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+                fastResult = { direction: 'vertical', writingMode: inlineWritingMode };
+            } else if (inlineWritingMode === 'horizontal-tb') {
+                fastResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            }
+            return cacheAndReturnFastResult(fastResult);
+        }
+
+        // Fast static CSS resolution for unambiguous root/body/class writing-mode rules
+        // (e.g. `.class1 { writing-mode: vertical-rl; }` on `<body class="class1">`),
+        // avoiding a hidden blob iframe roundtrip on cold open. Falls back to the iframe
+        // probe on @media/@supports/@layer/!important/complex selectors/conflicting modes.
+        if (canUseStaticCSSWritingMode && collectedCSSTexts.length > 0) {
+            const rootClassSet = new Set(rootClasses);
+            const bodyClassSet = new Set(bodyClasses);
+            const matchedModes = new Set();
+            let ambiguousCSS = false;
+            const simpleSelectorRe = /^(?:(html|body|:root))?(?:\.([a-zA-Z0-9_-]+))*$/i;
+            for (const rawCSS of collectedCSSTexts) {
+                const stripped = String(rawCSS).replace(/\/\*[\s\S]*?\*\//g, '');
+                if (!/writing-mode/i.test(stripped)) continue;
+                if (/@(?:media|supports|layer|container|import)\b|!important/i.test(stripped)) {
+                    ambiguousCSS = true;
+                    break;
+                }
+                const ruleRe = /([^{}@;]+)\{([^{}]*)\}/g;
+                let matchedRule = false;
+                let m;
+                while ((m = ruleRe.exec(stripped)) !== null) {
+                    matchedRule = true;
+                    const decls = m[2];
+                    if (!/(?:-webkit-)?writing-mode\s*:/i.test(decls)) continue;
+                    let ruleMode = null;
+                    for (const dm of decls.matchAll(/(?:^|;)\s*(?:-webkit-)?writing-mode\s*:\s*([^;]+)/gi)) {
+                        const val = dm[1].trim().toLowerCase();
+                        if (val === 'vertical-rl' || val === 'vertical-lr' || val === 'horizontal-tb') {
+                            ruleMode = val;
+                        } else {
+                            ambiguousCSS = true;
+                            break;
+                        }
+                    }
+                    if (ambiguousCSS || !ruleMode) {
+                        ambiguousCSS = true;
+                        break;
+                    }
+                    for (const rawSel of m[1].split(',')) {
+                        const sel = rawSel.trim();
+                        if (!sel) continue;
+                        const sm = simpleSelectorRe.exec(sel);
+                        if (!sm) {
+                            if (/(?:html|body|:root)/i.test(sel)) {
+                                ambiguousCSS = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        const tagPart = sm[1]?.toLowerCase() ?? null;
+                        const classes = sel.match(/\.([a-zA-Z0-9_-]+)/g)?.map(c => c.slice(1)) ?? [];
+                        const matchesRoot = (tagPart === null || tagPart === 'html' || tagPart === ':root')
+                            && (tagPart !== null || classes.length > 0)
+                            && classes.every(c => rootClassSet.has(c));
+                        const matchesBody = (tagPart === null || tagPart === 'body')
+                            && (tagPart !== null || classes.length > 0)
+                            && classes.every(c => bodyClassSet.has(c));
+                        if (matchesRoot || matchesBody) {
+                            matchedModes.add(ruleMode);
+                        }
+                    }
+                    if (ambiguousCSS) break;
+                }
+                if (ambiguousCSS || !matchedRule) {
+                    ambiguousCSS = true;
+                    break;
+                }
+            }
+            if (!ambiguousCSS && matchedModes.size === 1) {
+                const mode = Array.from(matchedModes)[0];
+                if (mode === 'vertical-rl' || mode === 'vertical-lr') {
+                    return cacheAndReturnFastResult({ direction: 'vertical', writingMode: mode });
+                }
+                if (mode === 'horizontal-tb') {
+                    const rootClass = String(doc.documentElement?.getAttribute?.('class') ?? '');
+                    const bodyClass = String(doc.body?.getAttribute?.('class') ?? '');
+                    if (rootClass.split(/\s+/).includes('hltr') || bodyClass.length > 0) {
+                        return cacheAndReturnFastResult({ direction: 'horizontal', writingMode: 'horizontal-tb' });
+                    }
+                }
+            }
+        }
+
+        // Materialize stylesheet blobs only when falling through to the iframe probe.
+        for (const item of linkResults) {
+            if (!item || !item.expandedCSS || !item.link) continue;
+            const stylesheetBlobURL = URL.createObjectURL(new Blob([item.expandedCSS], { type: 'text/css' }));
+            blobURLs.push(stylesheetBlobURL);
+            item.link.setAttribute('href', stylesheetBlobURL);
+        }
 
         if (signal?.aborted) return null;
         const bodyClone = doc.body?.cloneNode?.(false) ?? cloneDoc.createElement('body');
@@ -1071,6 +1247,7 @@ const computeRawSectionWritingDirectionFromText = async (
         }
 
         iframe = document.createElement('iframe');
+        iframe.name = 'manabi-writing-mode-probe';
         iframe.style.cssText = 'position:fixed;visibility:hidden;width:0;height:0;border:0;contain:strict;';
         document.documentElement.appendChild(iframe);
         const documentBlobURL = URL.createObjectURL(new Blob(
@@ -1098,8 +1275,9 @@ const computeRawSectionWritingDirectionFromText = async (
             iframe.src = documentBlobURL;
         });
         if (!loaded || signal?.aborted) return null;
-        await new Promise(resolve => scheduleNextFrame(resolve));
-        if (signal?.aborted) return null;
+        // getComputedStyle() synchronously flushes styles immediately after the
+        // iframe load event; waiting for requestAnimationFrame stalls on macOS
+        // when the window is occluded or still launching.
         const probeDoc = iframe.contentDocument;
         const bodyStyle = iframe.contentWindow?.getComputedStyle?.(probeDoc?.body);
         const rootStyle = iframe.contentWindow?.getComputedStyle?.(probeDoc?.documentElement);
@@ -1111,28 +1289,33 @@ const computeRawSectionWritingDirectionFromText = async (
         const hasVerticalWritingClass =
             probeDoc?.body?.classList?.contains?.('reader-vertical-writing') === true
             || probeDoc?.documentElement?.classList?.contains?.('vrtl') === true;
+        let probedResult = null;
         if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') {
-            return { direction: 'vertical', writingMode };
+            probedResult = { direction: 'vertical', writingMode };
+        } else if (hasVerticalWritingClass) {
+            probedResult = { direction: 'vertical', writingMode: 'vertical-rl' };
+        } else {
+            const rootClass = String(probeDoc?.documentElement?.className ?? '');
+            const bodyClass = String(probeDoc?.body?.className ?? '');
+            if (writingMode === 'horizontal-tb'
+                && (
+                    rootClass.split(/\s+/).includes('hltr')
+                    || bodyClass.length > 0
+                )) {
+                probedResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            } else if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
+                probedResult = { direction: 'vertical', writingMode: inlineWritingMode };
+            } else if (inlineWritingMode === 'horizontal-tb') {
+                probedResult = { direction: 'horizontal', writingMode: 'horizontal-tb' };
+            }
         }
-        if (hasVerticalWritingClass) {
-            return { direction: 'vertical', writingMode: 'vertical-rl' };
+        if (resolvedStylesheetKey) {
+            if (rawSectionStylesheetWritingDirectionCache.size >= 64) {
+                rawSectionStylesheetWritingDirectionCache.clear();
+            }
+            rawSectionStylesheetWritingDirectionCache.set(resolvedStylesheetKey, probedResult);
         }
-        const rootClass = String(probeDoc?.documentElement?.className ?? '');
-        const bodyClass = String(probeDoc?.body?.className ?? '');
-        if (writingMode === 'horizontal-tb'
-            && (
-                rootClass.split(/\s+/).includes('hltr')
-                || bodyClass.length > 0
-            )) {
-            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
-        }
-        if (inlineWritingMode === 'vertical-rl' || inlineWritingMode === 'vertical-lr') {
-            return { direction: 'vertical', writingMode: inlineWritingMode };
-        }
-        if (inlineWritingMode === 'horizontal-tb') {
-            return { direction: 'horizontal', writingMode: 'horizontal-tb' };
-        }
-        return null;
+        return probedResult;
     } finally {
         iframe?.remove?.();
         for (const url of blobURLs) {
@@ -1144,7 +1327,9 @@ const computeRawSectionWritingDirectionFromText = async (
 const computeRawSectionWritingDirection = async (
     sourceURL,
     href,
-    { loadText, resolveArchivePath, cache, isCurrent }
+    loadText = null,
+    cache = createOwnedAsyncCache({ shouldRemember: value => value != null }),
+    isCurrent = () => true
 ) => {
     const cacheKey = `${sourceURL || ''}|${href || ''}`;
     return cache.getOrCreate(cacheKey, signal => new Promise((resolve) => {
@@ -1152,7 +1337,6 @@ const computeRawSectionWritingDirection = async (
             resolve(null);
             return;
         }
-        const iframe = document.createElement('iframe');
         const rawProbeController = typeof AbortController === 'function'
             ? new AbortController()
             : null;
@@ -1165,7 +1349,6 @@ const computeRawSectionWritingDirection = async (
             if (timeout) clearTimeout(timeout);
             signal?.removeEventListener?.('abort', onAbort);
             try { rawProbeController?.abort(); } catch (_error) {}
-            iframe.remove();
             resolve(isCurrent() && !signal?.aborted ? value : null);
         };
         signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -1183,10 +1366,11 @@ const computeRawSectionWritingDirection = async (
                     return true;
                 }
                 const rawDirection = await computeRawSectionWritingDirectionFromText(
+                    href,
                     rawText,
                     loadText,
-                    resolveArchivePath,
-                    rawProbeController?.signal ?? signal
+                    rawProbeController?.signal ?? signal,
+                    sourceURL
                 );
                 if (!isCurrent() || signal?.aborted) {
                     finish(null);
@@ -1200,57 +1384,19 @@ const computeRawSectionWritingDirection = async (
             }
             return false;
         };
-        const startURLProbe = () => {
-            if (settled || signal?.aborted || !isCurrent()) {
-                finish(null);
-                return;
-            }
-            iframe.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden;pointer-events:none;';
-            iframe.addEventListener('load', () => {
-                if (signal?.aborted || !isCurrent()) {
-                    finish(null);
-                    return;
-                }
-                try {
-                    const doc = iframe.contentDocument;
-                    const body = doc?.body;
-                    const root = doc?.documentElement;
-                    const bodyStyle = iframe.contentWindow?.getComputedStyle?.(body);
-                    const rootStyle = iframe.contentWindow?.getComputedStyle?.(root);
-                    const writingMode = (
-                        normalizedComputedWritingMode(bodyStyle)
-                        || normalizedComputedWritingMode(rootStyle)
-                        || ''
-                    );
-                    if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') {
-                        finish({ direction: 'vertical', writingMode });
-                        return;
-                    }
-                } catch (_error) {}
-                finish(null);
-            }, { once: true });
-            iframe.addEventListener('error', () => finish(null), { once: true });
-            document.documentElement.appendChild(iframe);
-            try {
-                const sectionURL = new URL(sourceURL);
-                sectionURL.searchParams.set('subpath', href);
-                sectionURL.searchParams.set('directionProbe', '1');
-                iframe.src = sectionURL.toString();
-            } catch (_error) {
-                iframe.src = `${sourceURL}?subpath=${encodeURIComponent(href)}&directionProbe=1`;
-            }
-        };
         void finishWithRawText().then(done => {
-            if (!done) startURLProbe();
+            if (!done) finish(null);
         });
     }));
 };
 
-function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, packageSessionID = null } = {}) {
-    const rawSectionWritingDirectionCache = createOwnedAsyncCache();
+function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, packageSessionID = null, initialSectionWritingDirections = null } = {}) {
+    const rawSectionWritingDirectionCache = createOwnedAsyncCache({
+        shouldRemember: value => value != null,
+    });
     let destroyed = false;
     const isActive = () => !destroyed && isCurrent();
-    const replaceURL = async (href, mediaType, resolveArchivePath) => {
+    const replaceURL = async (href, mediaType) => {
         if (!isActive()) return null;
         if (mediaType !== 'application/xhtml+xml' && mediaType !== 'text/html') {
             return null;
@@ -1258,11 +1404,19 @@ function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, pa
         if (!href) {
             throw new Error('Direct processed section URL requires a spine href');
         }
+        const precomputedDirection = initialSectionWritingDirections && typeof initialSectionWritingDirections === 'object'
+            ? initialSectionWritingDirections[href]
+            : null;
         const writingDirection =
-            await computeRawSectionWritingDirection(
+            (precomputedDirection && typeof precomputedDirection.direction === 'string' && typeof precomputedDirection.writingMode === 'string'
+                ? precomputedDirection
+                : null)
+            ?? await computeRawSectionWritingDirection(
                 sourceURL,
                 href,
-                { loadText, resolveArchivePath, cache: rawSectionWritingDirectionCache, isCurrent: isActive }
+                loadText,
+                rawSectionWritingDirectionCache,
+                isActive
             )
             ?? null;
         if (!isActive()) return null;
@@ -1324,11 +1478,12 @@ const debounce = (fn, delay) => {
 const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult = null) => {
     let visibleSegmentCount = 0;
     for (const item of visibleSegmentsResult?.visibleSegments || []) {
-        const element = item.node?.nodeType === 3 ? item.node.parentElement : item.node;
-        if (element?.closest?.('svg title, svg desc, svg metadata, svg defs, svg symbol, [data-mnb-image-failure-recovery]')) {
+        const node = item.node;
+        const element = node?.nodeType === 3 ? node.parentElement : node;
+        if (element?.closest?.('svg title, svg desc, svg metadata, svg defs, svg symbol, [data-mnb-svg-image-failure-recovery]')) {
             continue;
         }
-        if ((item.node?.textContent || '').trim()) {
+        if ((node?.textContent || '').trim()) {
             visibleSegmentCount += 1;
         }
     }
@@ -1339,18 +1494,328 @@ const visibleJapaneseTextStateForVisibleSegmentsResult = (visibleSegmentsResult 
     };
 };
 
-const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null) => {
-    const text = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
-    if (text.hasVisibleJapaneseText) return { ...text, hasRenderableContent: true };
-    const display = probeUnsegmentedDisplay(
-        doc, viewportBoundsForReaderDocument(doc).visibleBounds, rectIntersectsBounds
-    );
+const decodedVisibleSVGImageSources = new WeakMap();
+const visibleSVGImageResourceKey = (image) => {
+    const href = image.getAttribute('href')
+        || image.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+        || image.href?.baseVal
+        || '';
+    if (!href.trim()) return '';
+    try { return new URL(href, image.baseURI).href; }
+    catch { return href; }
+};
+const visibleSVGImageReadiness = (image) => {
+    const resourceKey = visibleSVGImageResourceKey(image);
+    if (!resourceKey) return null;
+    const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
+    return state?.href === resourceKey ? state : null;
+};
+const hasHTMLImageSource = (image) => !!image.currentSrc
+    || image.hasAttribute('src') || image.hasAttribute('srcset');
+const visibleHTMLImageResourceKey = (image) => JSON.stringify({
+    currentSrc: image?.currentSrc || '',
+    src: image?.getAttribute?.('src') || '',
+    srcset: image?.getAttribute?.('srcset') || '',
+});
+const visibleImageFailureResourceKey = (image) => image?.localName === 'img'
+    ? visibleHTMLImageResourceKey(image)
+    : visibleSVGImageResourceKey(image);
+
+const svgImageFailureRecoveryAttribute = 'data-mnb-svg-image-failure-recovery';
+const imageFailureRecoveryAttribute = 'data-mnb-image-failure-recovery';
+const svgImageFailureRecoveryByDocument = new WeakMap();
+const svgImageFailureDisplayKey = (reader, doc) => JSON.stringify({
+    documentURL: doc?.location?.href ?? '',
+    page: reader?.navHUD?.rendererPageSnapshot?.current ?? null,
+});
+const removeSVGImageFailureRecovery = (doc, expectedRecord = null) => {
+    const record = svgImageFailureRecoveryByDocument.get(doc);
+    if (!record || (expectedRecord && record !== expectedRecord)) return false;
+    record.observer?.disconnect();
+    if (record.onImageLoad) record.image.removeEventListener('load', record.onImageLoad);
+    record.status?.remove();
+    svgImageFailureRecoveryByDocument.delete(doc);
+    return true;
+};
+const removeOwnedSVGImageFailureRecovery = (doc, reader, image, href, displayKey) => {
+    const record = svgImageFailureRecoveryByDocument.get(doc);
+    if (!record || record.reader !== reader || record.image !== image
+        || record.href !== href || record.displayKey !== displayKey) return false;
+    return removeSVGImageFailureRecovery(doc, record);
+};
+const hasCurrentSVGImageFailureRecovery = (doc, reader) => {
+    const record = svgImageFailureRecoveryByDocument.get(doc);
+    if (!record) return false;
+    const currentDisplayKey = svgImageFailureDisplayKey(reader, doc);
+    if (record.reader !== reader || record.displayKey !== currentDisplayKey
+        || record.image.ownerDocument !== doc || !record.image.isConnected
+        || visibleImageFailureResourceKey(record.image) !== record.href
+        || !record.status?.isConnected) {
+        removeSVGImageFailureRecovery(doc, record);
+        return false;
+    }
+    return true;
+};
+const showSVGImageFailureRecovery = (doc, failure, reader) => {
+    const image = failure?.image;
+    const href = failure?.href || visibleImageFailureResourceKey(image);
+    const kind = failure?.kind || (image?.localName === 'img' ? 'html' : 'svg');
+    // XML SVG documents have no HTML body. Use the displayed page's frame wrapper.
+    const frame = doc?.defaultView?.frameElement;
+    const parent = doc?.body ?? (frame?.getRootNode()?.host?.localName === 'foliate-fxl' ? frame.parentElement : null);
+    if (!parent || !image || image.ownerDocument !== doc || !image.isConnected || !href
+        || visibleImageFailureResourceKey(image) !== href) return false;
+    const displayKey = svgImageFailureDisplayKey(reader, doc);
+    const existing = svgImageFailureRecoveryByDocument.get(doc);
+    if (existing?.reader === reader && existing?.displayKey === displayKey
+        && existing?.image === image && existing.href === href && existing.status?.isConnected) return false;
+    removeSVGImageFailureRecovery(doc);
+
+    const status = parent.ownerDocument.createElement('div');
+    status.setAttribute(imageFailureRecoveryAttribute, '');
+    if (kind === 'svg') status.setAttribute(svgImageFailureRecoveryAttribute, '');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    status.textContent = 'Image unavailable';
+    Object.assign(status.style, {
+        position: doc.body ? 'fixed' : 'absolute', inset: '0', zIndex: '2147483646', display: 'flex',
+        alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box',
+        padding: '24px', background: 'var(--theme-background-color, Canvas)',
+        color: 'var(--theme-text-color, CanvasText)', font: '16px system-ui, sans-serif',
+        textAlign: 'center', pointerEvents: 'none',
+    });
+    const record = { reader, displayKey, image, href, status, observer: null, onImageLoad: null };
+    if (kind === 'html') {
+        // A picture can select a new source without changing any attribute
+        // on its img. The successful load belongs to this exact recovery.
+        record.onImageLoad = () => {
+            if (image.naturalWidth > 0) removeSVGImageFailureRecovery(doc, record);
+        };
+        image.addEventListener('load', record.onImageLoad);
+    }
+    const observer = new MutationObserver(() => {
+        if (image.ownerDocument !== doc || !image.isConnected || visibleImageFailureResourceKey(image) !== href) {
+            removeSVGImageFailureRecovery(doc, record);
+        }
+    });
+    record.observer = observer;
+    // MutationObserver attribute filters exclude namespaced XLink hrefs.
+    observer.observe(image, kind === 'html'
+        ? { attributes: true, attributeFilter: ['src', 'srcset'] }
+        : { attributes: true });
+    svgImageFailureRecoveryByDocument.set(doc, record);
+    parent.append(status);
+    doc.defaultView?.addEventListener?.('pagehide', () => removeSVGImageFailureRecovery(doc, record), { once: true });
+    return true;
+};
+
+// Page readiness also applies to title pages and illustrations that have no lookup targets.
+// Inspect the displayed chapter's layout only when the visible segment probe is empty.
+const visibleUnsegmentedContentKind = (
+    doc, pendingVisibleSVGImages = [], failedVisibleSVGImages = [], failedVisibleHTMLImages = []
+) => {
+    const root = doc?.querySelector('[data-mnb-reader-content-root]')
+        || doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
+    const win = doc?.defaultView;
+    if (!root || !win) return null;
+
+    let { visibleBounds } = viewportBoundsForReaderDocument(doc);
+    // A fixed-layout iframe shows a whole scaled page rather than paginator columns.
+    const frame = win.frameElement;
+    if (!visibleBounds && frame?.getRootNode()?.host?.localName === 'foliate-fxl') {
+        visibleBounds = { left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight };
+    }
+    if (!visibleBounds) return null;
+
+    const unsegmentedIgnoredTags = new Set([
+        'head', 'script', 'style', 'template', 'noscript', 'title', 'desc',
+        'metadata', 'defs', 'symbol', 'clippath', 'clipPath', 'mask', 'marker', 'pattern',
+    ]);
+    const unsegmentedMediaTags = new Set([
+        'img', 'image', 'video', 'canvas', 'object', 'embed', 'iframe', 'use',
+        'path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline',
+    ]);
+    const nodeTypes = NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION;
+    const walker = doc.createTreeWalker(root, nodeTypes, {
+        acceptNode(node) {
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                if (
+                    unsegmentedIgnoredTags.has(node.localName)
+                    || node.hasAttribute?.('data-mnb-image-failure-recovery')
+                    || node.hasAttribute?.('data-mnb-svg-image-failure-recovery')
+                ) {
+                    return NodeFilter.FILTER_REJECT;
+                }
+            }
+            return NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    const range = doc.createRange();
+    const ancestorRenderableCache = new WeakMap();
+    const elementVisibleCache = new WeakMap();
+    const isAncestorChainRenderable = (startElement) => {
+        if (!startElement) return true;
+        const cached = ancestorRenderableCache.get(startElement);
+        if (cached !== undefined) return cached;
+        const chain = [];
+        let cursor = startElement;
+        let result = true;
+        while (cursor) {
+            const known = ancestorRenderableCache.get(cursor);
+            if (known !== undefined) {
+                result = known;
+                break;
+            }
+            const style = win.getComputedStyle(cursor);
+            if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) {
+                result = false;
+                ancestorRenderableCache.set(cursor, false);
+                break;
+            }
+            chain.push(cursor);
+            cursor = cursor.parentElement;
+        }
+        for (let i = 0; i < chain.length; i += 1) {
+            ancestorRenderableCache.set(chain[i], result);
+        }
+        return result;
+    };
+    const isElementEffectivelyVisible = (element) => {
+        if (!element) return false;
+        const cached = elementVisibleCache.get(element);
+        if (cached !== undefined) return cached;
+        const style = win.getComputedStyle(element);
+        let visible = style.visibility === 'visible'
+            && style.display !== 'none'
+            && style.contentVisibility !== 'hidden'
+            && Number(style.opacity) !== 0;
+        if (visible) {
+            visible = isAncestorChainRenderable(element.parentElement);
+            ancestorRenderableCache.set(element, visible);
+        } else if (style.display === 'none' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) {
+            ancestorRenderableCache.set(element, false);
+        }
+        elementVisibleCache.set(element, visible);
+        return visible;
+    };
+    const visiblePendingImageAnchor = (rect) => Number.isFinite(rect?.left)
+        && Number.isFinite(rect?.top)
+        && rect.left >= visibleBounds.left
+        && rect.left < visibleBounds.right
+        && rect.top >= visibleBounds.top
+        && rect.top < visibleBounds.bottom;
+    let hasPendingVisibleImage = false;
+    let hasFailedVisibleImage = false;
+    let hasVisibleHTMLImageFallback = false;
+    let hasPendingVisibleSVGImage = false;
+    for (let node = root; node; node = walker.nextNode()) {
+        const text = node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE;
+        if (text ? !node.data.trim() : !unsegmentedMediaTags.has(node.localName)) continue;
+        if (text) range.selectNodeContents(node);
+        const rects = (text ? range : node).getClientRects();
+        const isImage = !text && node.localName === 'img';
+        const imageHasSource = isImage && hasHTMLImageSource(node);
+        const pendingImage = isImage
+            && (node.complete !== true || (node.naturalWidth <= 0 && !imageHasSource));
+        const failedImage = isImage && imageHasSource
+            && node.complete === true && node.naturalWidth <= 0;
+        let intersectsVisibleBounds = false;
+        let imageHasVisibleAnchor = false;
+        const needsAnchorCheck = pendingImage || failedImage;
+        for (let i = 0; i < rects.length; i += 1) {
+            const rect = rects[i];
+            if (!intersectsVisibleBounds && rectIntersectsBounds(rect, visibleBounds)) {
+                intersectsVisibleBounds = true;
+                break;
+            }
+            if (needsAnchorCheck && !imageHasVisibleAnchor && visiblePendingImageAnchor(rect)) {
+                imageHasVisibleAnchor = true;
+            }
+        }
+        // An intrinsic-size image can expose only its insertion point until it decodes.
+        if (!intersectsVisibleBounds && needsAnchorCheck && !imageHasVisibleAnchor && rects.length === 0) {
+            imageHasVisibleAnchor = visiblePendingImageAnchor(node.getBoundingClientRect());
+        }
+        if (!intersectsVisibleBounds && !imageHasVisibleAnchor) continue;
+
+        const element = text ? node.parentElement : node;
+        if (isElementEffectivelyVisible(element)) {
+            if (text) return 'text';
+            if (failedImage) {
+                hasFailedVisibleImage = true;
+                const hasFallback = !!node.alt?.trim()
+                    || node.hasAttribute('width') || node.hasAttribute('height')
+                    || !!node.style?.width || !!node.style?.height;
+                if (hasFallback) {
+                    hasVisibleHTMLImageFallback = true;
+                } else {
+                    failedVisibleHTMLImages.push({
+                        image: node,
+                        href: visibleHTMLImageResourceKey(node),
+                        kind: 'html',
+                    });
+                }
+                continue;
+            }
+            if (pendingImage) {
+                hasPendingVisibleImage = true;
+                continue;
+            }
+            if (node.localName === 'image' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
+                const resourceKey = visibleSVGImageResourceKey(node);
+                const readiness = visibleSVGImageReadiness(node);
+                if (resourceKey && (
+                    decodedVisibleSVGImageSources.get(node) === resourceKey
+                    || (typeof node.decode !== 'function' && readiness?.status === 'loaded')
+                )) return 'media';
+                if (resourceKey && readiness?.status === 'error') {
+                    failedVisibleSVGImages.push({ image: node, href: resourceKey });
+                    continue;
+                }
+                hasPendingVisibleSVGImage = true;
+                pendingVisibleSVGImages.push(node);
+                continue;
+            }
+            return 'media';
+        }
+    }
+    if (hasPendingVisibleImage || hasPendingVisibleSVGImage) return 'pending-image';
+    if (hasVisibleHTMLImageFallback) return 'media';
+    if (failedVisibleSVGImages.length) return 'failed-svg-image';
+    if (failedVisibleHTMLImages.length) return 'failed-html-image';
+    return hasFailedVisibleImage ? 'media' : null;
+};
+
+const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = null, reader = null) => {
+    const textState = visibleJapaneseTextStateForVisibleSegmentsResult(visibleSegmentsResult);
+    const pendingVisibleSVGImages = [];
+    const failedVisibleSVGImages = [];
+    const failedVisibleHTMLImages = [];
+    const unsegmentedKind = textState.hasVisibleJapaneseText
+        ? null : visibleUnsegmentedContentKind(
+            doc, pendingVisibleSVGImages, failedVisibleSVGImages, failedVisibleHTMLImages
+        );
+    const hasVisibleMedia = unsegmentedKind === 'media';
+    const hasVisibleRecovery = hasCurrentSVGImageFailureRecovery(doc, reader);
     return {
-        ...text,
-        ...display,
-        hasVisibleSingleMedia: display.kind === 'media'
+        ...textState,
+        hasPendingVisibleImage: unsegmentedKind === 'pending-image',
+        pendingVisibleSVGImages,
+        visibleSVGImagesToObserve: [
+            ...pendingVisibleSVGImages,
+            ...failedVisibleSVGImages.map(failure => failure.image),
+        ],
+        hasPendingVisibleSVGImage: pendingVisibleSVGImages.length + failedVisibleSVGImages.length > 0,
+        failedVisibleSVGImages,
+        failedVisibleHTMLImages,
+        hasTerminalVisibleSVGFailure: unsegmentedKind === 'failed-svg-image',
+        hasTerminalVisibleHTMLImageFailure: unsegmentedKind === 'failed-html-image',
+        hasVisibleMedia,
+        hasVisibleRecovery,
+        hasVisibleSingleMedia: hasVisibleMedia
             && doc.body?.classList.contains('reader-is-single-media-element-without-text') === true,
-        hasRenderableContent: !!display.kind,
+        hasRenderableContent: textState.hasVisibleJapaneseText
+            || unsegmentedKind === 'text' || hasVisibleMedia || hasVisibleRecovery,
     };
 };
 
@@ -1395,58 +1860,95 @@ const getVisibleJapaneseTextStateForRenderer = (renderer, visibleRange = null, v
 
 const manabiElementTextContainsJapanese = (element) => /[\u3040-\u30ff\u3400-\u9fff]/.test(element?.textContent ?? '');
 
+const isManabiWhitespaceOnlyText = (value) => {
+    const len = value.length;
+    if (len === 0) return true;
+    const first = value.charCodeAt(0);
+    if (first > 32 && first < 160) return false;
+    return /^\s*$/.test(value);
+};
+
+const compactManabiSegmentSubtree = (container, isWhitespaceStripContainer, isInlineTrimContainer) => {
+    for (let node = container.firstChild; node;) {
+        const next = node.nextSibling;
+        if (node.nodeType === Node.TEXT_NODE) {
+            const value = node.nodeValue ?? '';
+            if (isWhitespaceStripContainer) {
+                if (isManabiWhitespaceOnlyText(value)) {
+                    node.remove();
+                }
+            } else if (isInlineTrimContainer && value.length > 0) {
+                const first = value.charCodeAt(0);
+                const last = value.charCodeAt(value.length - 1);
+                if (first <= 32 || first >= 160 || last <= 32 || last >= 160) {
+                    const trimmed = value.trim();
+                    if (trimmed.length > 0 && trimmed !== value) {
+                        node.nodeValue = trimmed;
+                    }
+                }
+            }
+        } else if (node.nodeType === Node.ELEMENT_NODE && node.firstChild) {
+            const tag = node.localName || node.tagName?.toLowerCase?.() || '';
+            compactManabiSegmentSubtree(
+                node,
+                tag === 'ruby',
+                tag === 'm-t' || tag === 'rt'
+            );
+        }
+        node = next;
+    }
+};
+
 const normalizeManabiSegmentWhitespace = (doc) => {
     try {
         if (!doc?.body || isCacheWarmerDocument(doc)) return;
         const shouldRemoveInterSegmentWhitespace =
             doc.body.classList?.contains?.('reader-vertical-writing') === true
             && doc.body.dataset?.isEbook === 'true';
+        const shouldCompactIntraSegmentWhitespace =
+            doc.body.dataset?.mnbSegmentWhitespaceCompacted !== 'true';
+        if (!shouldRemoveInterSegmentWhitespace && !shouldCompactIntraSegmentWhitespace) return;
+        const segments = doc.getElementsByTagName?.('m-m') ?? [];
         if (shouldRemoveInterSegmentWhitespace) {
-            const segments = doc.getElementsByTagName?.('m-m') ?? [];
+            let cachedJapaneseElement = null;
+            let cachedJapaneseResult = false;
             for (let index = 0; index < segments.length; index += 1) {
                 const previous = segments[index];
-                const removableNodes = [];
                 let sibling = previous.nextSibling;
+                if (!sibling || sibling.nodeType === Node.ELEMENT_NODE) continue;
+                let removableNodes = null;
                 let gapContainsText = false;
                 while (sibling && sibling.nodeType !== Node.ELEMENT_NODE) {
                     if (sibling.nodeType === Node.TEXT_NODE) {
                         const value = sibling.nodeValue ?? '';
-                        if (value.length > 0 && !/^\s+$/.test(value)) {
+                        if (value.length > 0 && !isManabiWhitespaceOnlyText(value)) {
                             gapContainsText = true;
                             break;
                         }
                         if (value.length > 0) {
-                            removableNodes.push(sibling);
+                            if (removableNodes === null) removableNodes = [sibling];
+                            else removableNodes.push(sibling);
                         }
                     }
                     sibling = sibling.nextSibling;
                 }
-                if (gapContainsText || sibling?.tagName?.toLowerCase?.() !== 'm-m') continue;
-                if (!manabiElementTextContainsJapanese(previous) || !manabiElementTextContainsJapanese(sibling)) continue;
+                if (gapContainsText || removableNodes === null || sibling?.tagName?.toLowerCase?.() !== 'm-m') continue;
+                const previousHasJapanese = (previous === cachedJapaneseElement)
+                    ? cachedJapaneseResult
+                    : manabiElementTextContainsJapanese(previous);
+                if (!previousHasJapanese) continue;
+                const siblingHasJapanese = manabiElementTextContainsJapanese(sibling);
+                cachedJapaneseElement = sibling;
+                cachedJapaneseResult = siblingHasJapanese;
+                if (!siblingHasJapanese) continue;
                 for (const node of removableNodes) {
                     node.remove();
                 }
             }
         }
-        if (doc.body.dataset?.mnbSegmentWhitespaceCompacted !== 'true') {
-            for (const segment of doc.querySelectorAll?.('m-m') ?? []) {
-                for (const containerNode of [segment, ...Array.from(segment.querySelectorAll?.('ruby') ?? [])]) {
-                    for (const node of Array.from(containerNode.childNodes ?? [])) {
-                        if (node?.nodeType === Node.TEXT_NODE && /^\s*$/.test(node.nodeValue ?? '')) {
-                            node.remove();
-                        }
-                    }
-                }
-                for (const inlineNode of segment.querySelectorAll?.('m-t, rt') ?? []) {
-                    for (const node of Array.from(inlineNode.childNodes ?? [])) {
-                        if (node?.nodeType !== Node.TEXT_NODE) continue;
-                        const value = node.nodeValue ?? '';
-                        const trimmed = value.trim();
-                        if (trimmed.length > 0 && trimmed !== value) {
-                            node.nodeValue = trimmed;
-                        }
-                    }
-                }
+        if (shouldCompactIntraSegmentWhitespace) {
+            for (let index = 0; index < segments.length; index += 1) {
+                compactManabiSegmentSubtree(segments[index], true, false);
             }
         }
     } catch (_error) {}
@@ -1501,77 +2003,17 @@ const finishForegroundCriticalSection = (token, reason = 'unspecified') => {
     }
 };
 
-const classifySingleMediaDocumentForInitialLayout = (doc, _reason = 'unknown') => {
+const classifySingleMediaDocumentForInitialLayout = (doc) => {
     const body = doc?.body;
-    if (!body || body.dataset?.mnbSingleMediaInitialLayoutChecked === 'true') {
-        return {
-            applied: false,
-            reason: body ? 'already-checked' : 'missing-body',
-        };
-    }
+    if (!body || body.dataset.mnbSingleMediaInitialLayoutChecked === 'true') return;
     body.dataset.mnbSingleMediaInitialLayoutChecked = 'true';
-    if (body.dataset?.mnbHasReaderSegments === 'true') {
-        return {
-            applied: false,
-            reason: 'reader-segments',
-        };
-    }
-    const mediaSelector = 'img, svg, image, picture, video, object';
-    const mediaElements = Array.from(body.querySelectorAll?.(mediaSelector) ?? [])
-        // An SVG <image> is a resource inside its owning SVG, not a second
-        // page-level media item. Count the SVG as one surface so an error on
-        // its only image resource can release the broken-media fallback.
-        .filter((element) => !(element.localName === 'image' && element.closest('svg')));
-    const textLength = body.textContent?.trim?.().length ?? 0;
-    if (textLength > 0 || mediaElements.length !== 1) {
-        return {
-            applied: false,
-            reason: 'not-single-media',
-            textLength,
-            mediaCount: mediaElements.length,
-            substantiveElementCount: null,
-        };
-    }
-    const textNodeType = doc.defaultView?.Node?.TEXT_NODE ?? 3;
-    const substantiveElements = Array.from(body.querySelectorAll?.('*') ?? [])
-        .filter((element) => {
-            if (element?.nodeType !== 1) return false;
-            if (element.matches(mediaSelector)) return false;
-            if (element.closest('m-m, .mnb-tracking-container')) return false;
-            if (element.matches('.h-valign-width, .v-valign-height, .inline-width, .inline-height')) return false;
-            const tagName = element.tagName?.toLowerCase?.() ?? '';
-            if (tagName === 'br' || tagName === 'script' || tagName === 'style') return false;
-            const ownText = Array.from(element.childNodes ?? [])
-                .filter((node) => node.nodeType === textNodeType)
-                .map((node) => node.textContent ?? '')
-                .join('')
-                .trim();
-            return ownText.length > 0;
-        });
-    const shouldApply = textLength === 0 && mediaElements.length === 1 && substantiveElements.length === 0;
-    if (!shouldApply) {
-        return {
-            applied: false,
-            reason: 'not-single-media',
-            textLength,
-            mediaCount: mediaElements.length,
-            substantiveElementCount: substantiveElements.length,
-        };
-    }
+    if (body.dataset.mnbHasReaderSegments === 'true' || !hasSingleMediaWithoutText(body)) return;
     const htmlWritingMode = doc.defaultView?.getComputedStyle?.(doc.documentElement)?.writingMode || '';
     const bodyWritingMode = doc.defaultView?.getComputedStyle?.(body)?.writingMode || '';
     if (htmlWritingMode.startsWith('vertical') || bodyWritingMode.startsWith('vertical')) {
         body.classList.add('reader-vertical-writing');
     }
     body.classList.add('reader-is-single-media-element-without-text');
-    return {
-        applied: true,
-        reason: 'single-media',
-        textLength,
-        mediaCount: mediaElements.length,
-        htmlWritingMode,
-        bodyWritingMode,
-    };
 };
 
 const ignoreNextIncomingHideNavigation = (_source) => {
@@ -1605,18 +2047,9 @@ const recordPageTurnNavigationIntent = (direction, _source, _details = {}) => {
     }
 };
 
-// These messages are sent by the viewer frame, even when the contact
-// originated inside a chapter. Native admission proves the sender's clock.
-const postViewerTouch = payload => {
-    window.webkit?.messageHandlers?.touchstartCallbackHandler?.postMessage?.({
-        ...payload,
-        documentStartedAtMs: readerDocumentStartedAtMs(window),
-    });
-};
-
 const requestLookupCloseForPageMotion = (reason, _details = {}) => {
     try {
-        postViewerTouch({
+        postViewerTouchStart({
             touchedEntryWithElementId: null,
             wasAlreadySelected: false,
             lookupCloseReason: reason,
@@ -1658,8 +2091,6 @@ const runWithNavigationIntent = async (intent, operation, { timeoutMs = null } =
     }
 };
 
-
-
 const getLoadedEbookDocuments = (explicitDoc = null) => {
     const docs = [];
     const addDoc = (doc) => {
@@ -1686,21 +2117,14 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
         : null;
     const nextHidden = !!hidden;
     let changed = previousHidden !== nextHidden;
-    const immediate = isPageTurnNavigationState && options.deferUntilHydration !== true;
-    const pending = body.__manabiPendingEbookNavigationTransition;
-    const navigationPaintID = options.navigationPaintID;
-    const replacesStage = pending && isPageTurnNavigationState
-        && navigationPaintID != null && pending.navigationPaintID !== navigationPaintID;
-    // A scheduled commit is still painting its source until the chapter
-    // reports the final frame. An echo cannot advance that paint boundary.
-    const paintedHidden = pending?.toHidden === previousHidden ? pending.fromHidden : previousHidden;
-    const needsTransition = isPageTurnNavigationState && changed
-        && typeof paintedHidden === 'boolean' && paintedHidden !== nextHidden;
-    if (immediate || changed || replacesStage) {
-        pending?.cancel?.();
-        body.__manabiPendingEbookNavigationTransition = null;
-        body.__manabiPreviousNavigationHiddenDueToScroll = needsTransition ? paintedHidden : nextHidden;
+    if (isPageTurnNavigationState && previousHidden !== null && previousHidden !== nextHidden) {
+        body.__manabiPendingEbookNavigationTransition = {
+            fromHidden: previousHidden,
+            toHidden: nextHidden,
+            reason,
+        };
     }
+    body.__manabiPreviousNavigationHiddenDueToScroll = previousHidden ?? nextHidden;
     body.__manabiNavigationHiddenDueToScroll = nextHidden;
     // Keep bookkeeping on the body object rather than in attributes or classes.
     // Either DOM mutation makes WebKit reconsider broad body selectors across the
@@ -1728,63 +2152,20 @@ const applyNavigationHiddenVisualStateToEbookBody = (body, hidden, options = {})
             changed = true;
         }
     }
-    const doc = body.ownerDocument;
-    const frame = doc?.defaultView;
-    const refresh = (cancelTransitionStage, snap = false) => {
+    let refreshResult = null;
+    if (refreshPaint) {
         try {
-            const result = frame?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHidden, {
-                source: reason, cancelTransitionStage, snap,
+            refreshResult = body.ownerDocument?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(hidden, {
+                source: reason,
             });
-            if (result?.mutatedCount > 0) changed = true;
-        } catch {}
-    };
-    if (needsTransition) {
-        let timer;
-        const transition = {
-            navigationPaintID,
-            fromHidden: paintedHidden,
-            toHidden: nextHidden,
-            cancel: () => { if (timer != null) clearTimeout(timer); },
-        };
-        const finish = snap => {
-            if (body.__manabiPendingEbookNavigationTransition !== transition) return;
-            transition.cancel();
-            body.__manabiPendingEbookNavigationTransition = null;
-            if ((doc && doc.body !== body) || body.__manabiNavigationHiddenDueToScroll !== nextHidden) return;
-            body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
-            if (snap) refresh(true, true);
-            options.onPaint?.(nextHidden);
-        };
-        body.__manabiPendingEbookNavigationTransition = transition;
-        try {
-            // Stage before the HUD awaits progress. Hydration must see the
-            // source opacity even if another status update gets there first.
-            const stage = frame?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
-                fromHidden: paintedHidden, toHidden: nextHidden, reason,
-                onCommit: () => finish(false),
-            });
-            if (stage?.staged) {
-                transition.commit = () => {
-                    if (body.__manabiPendingEbookNavigationTransition !== transition) return;
-                    transition.commit = null;
-                    try {
-                        if (frame.manabi_commitEbookTrackingPaintNavigationTransition?.(stage.token)?.committed) return;
-                    } catch {}
-                    finish(true);
-                };
-                options.onPaint?.(paintedHidden);
-                // A cancelled relocation can lose the hydration callback.
-                if (typeof setTimeout === 'function') timer = setTimeout(() => finish(true), 1000);
-                if (immediate) transition.commit();
-                return true;
+            if (refreshResult?.mutatedCount > 0) {
+                changed = true;
             }
-        } catch {}
-        finish(true);
-    } else if (immediate || replacesStage || (previousHidden !== null && previousHidden !== nextHidden)) {
-        refresh(true, !!pending && isPageTurnNavigationState);
-        options.onPaint?.(nextHidden);
-    } else if (refreshPaint && !body.__manabiPendingEbookNavigationTransition) {
-        refresh(false);
+        } catch (_error) {}
+    }
+    if (!isPageTurnNavigationState) {
+        body.__manabiPreviousNavigationHiddenDueToScroll = nextHidden;
+        body.__manabiPendingEbookNavigationTransition = null;
     }
     return changed;
 };
@@ -1955,7 +2336,9 @@ const installReaderPresentationState = (settings = null, reason = 'unknown') => 
     if (normalized.readerFontSizeCSS) globalThis.manabiReaderFontSizeCSS = normalized.readerFontSizeCSS;
     if (normalized.maxWidthOverride) globalThis.manabiReaderMaxWidthOverride = normalized.maxWidthOverride;
     if (normalized.writingDirection) globalThis.__manabiEbookViewerWritingDirection = normalized.writingDirection;
-    applyReaderPresentationStateToDocument(document, normalized, reason);
+    if (applyReaderPresentationStateToDocument(document, normalized, reason)) {
+        window.manabiInvalidateEBookSlideSnapshots?.(`presentation:${reason}`, true);
+    }
     return normalized;
 };
 
@@ -2164,11 +2547,11 @@ const buildGoToSnapshotChapters = (book) => {
 // belongs to that identity; only navigation URI references contain fragments.
 const normalizeSpineStoragePath = (path) => {
     if (typeof path !== 'string') return null;
-    return path.trim() || null;
+    return path || null;
 };
 
 const normalizeSpineHref = (href) => {
-    const trimmed = normalizeSpineStoragePath(href);
+    const trimmed = normalizeSpineStoragePath(href)?.trim();
     if (!trimmed) return null;
     const hashIndex = trimmed.indexOf('#');
     return hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed;
@@ -2214,13 +2597,7 @@ const setNativeHideNavigationState = (shouldHide, source = 'native-bridge') => {
     return normalized;
 };
 
-window.manabiSetHideNavigationDueToScroll = (
-    shouldHide, source = 'window.manabiSetHideNavigationDueToScroll', observedWebVisibilityID
-) => {
-    const hud = globalThis.reader?.navHUD;
-    if (observedWebVisibilityID !== undefined && (hud?.webNavigationVisibilityID ?? null) !== observedWebVisibilityID) {
-        return hud?.hideNavigationDueToScroll === true;
-    }
+window.manabiSetHideNavigationDueToScroll = (shouldHide, source = 'window.manabiSetHideNavigationDueToScroll') => {
     const requestedHide = !!shouldHide;
     if (requestedHide) {
         const ignoreCount = Number(globalThis.__manabiIgnoreNextIncomingHideNavigationCount || 0);
@@ -2240,7 +2617,6 @@ window.manabiSetHideNavigationDueToScroll = (
         const lastBackwardPageTurnRevealAtMs = Number(globalThis.__manabiLastBackwardPageTurnRevealAtMs || 0);
         const isStaleSwiftRevealAfterForwardPageTurn =
             source === 'swift.bindingPush'
-            && observedWebVisibilityID === undefined
             && lastForwardPageTurnHideAtMs > lastBackwardPageTurnRevealAtMs
             && now - lastForwardPageTurnHideAtMs < 1500
             && globalThis.reader?.navHUD?.hideNavigationDueToScroll === true;
@@ -2286,6 +2662,16 @@ window.manabiSetCompactNavigationSheetDetentState = (state = {}) => {
         sidePaginationDisabled,
     };
 };
+
+window.manabiSuppressLookupPagination = (durationMs) =>
+    extendLookupPaginationSuppression(durationMs, { target: globalThis });
+
+window.manabiSetLookupPresentationState = (options = {}) =>
+    setLookupPresentationState({
+        ...options,
+        document,
+        target: globalThis,
+    });
 
 const normalizeChromeInsetCSSValue = (value) => {
     if (typeof value === 'number' && Number.isFinite(value)) {
@@ -2395,6 +2781,7 @@ const getNextChromeInsetRevision = () => {
 const applyResolvedChromeInsetState = (state) => {
     for (const target of [document.documentElement, document.body].filter(Boolean)) {
         target.style.setProperty('--mnb-reader-stage-top-inset', state.obscuredTopInset);
+        target.style.removeProperty('--mnb-ebook-full-bleed-top-inset');
         target.style.setProperty('--mnb-toolbar-bottom-offset', state.toolbarBottomOffset);
     }
     const readerStage = document.getElementById('reader-stage');
@@ -2423,6 +2810,17 @@ const applyStoredChromeInsets = (reason = 'unknown', incomingState = null) => {
     let nextState = incomingState
         ? normalizeChromeInsetState(incomingState, reason)
         : previousState;
+    if (incomingState && incomingState.obscuredTopInset == null) {
+        const preservedTop = parseChromeInsetPixelValue(previousState.obscuredTopInset) > 0
+            ? previousState.obscuredTopInset
+            : (globalThis.__manabiLastPositiveChromeInsets?.obscuredTopInset ?? null);
+        if (preservedTop && parseChromeInsetPixelValue(preservedTop) > 0) {
+            nextState = {
+                ...nextState,
+                obscuredTopInset: preservedTop,
+            };
+        }
+    }
 
     if (!Number.isFinite(nextState.revision)) {
         nextState.revision = incomingState ? getNextChromeInsetRevision() : previousState.revision;
@@ -2554,10 +2952,10 @@ const manabiFractionFromLocation = (location) => (
 const resolveBookRestoreLocator = (view, saved) => {
     const locator = resolveRestoreLocator(saved);
     if (!Number.isInteger(locator.spineSectionIndex)
-        || (locator.usesFraction && !view?.isFixedLayout)) return locator;
+        || (locator.usesFraction && !view.isFixedLayout)) return locator;
 
-    const index = view?.resolveNavigation(saved.cfi.trim())?.index;
-    const valid = Number.isInteger(index) && index >= 0 && index < view.book?.sections?.length;
+    const index = view.resolveNavigation(saved.cfi.trim())?.index;
+    const valid = Number.isInteger(index) && index >= 0 && index < view.book.sections.length;
     // Each fixed-layout spine item identifies an entire page. Its saved
     // completion is the end of that page, which can resolve to the next one.
     return {
@@ -2775,13 +3173,6 @@ const emptySegmentMetadataBootstrap = () => ({
     sentenceArchive: new Map(),
 });
 
-const stableSegmentID = (sentenceID, segmentHash) => (
-    typeof sentenceID === 'string' && sentenceID.length > 0
-    && typeof segmentHash === 'string' && segmentHash.length > 0
-        ? `${sentenceID}-${segmentHash}`
-        : null
-);
-
 const mapLikeOrEmpty = (value) => (
     value && typeof value.get === 'function' && typeof value.keys === 'function'
         ? value
@@ -2894,14 +3285,18 @@ const prepareVisibleSegmentItem = (item, bootstrap = null) => {
 };
 
 const prepareVisibleSegmentsResult = (visibleSegmentsResult, doc = null) => {
-    if (visibleSegmentsResult?.preparedVisiblePayload === true && visibleSegmentsResult?.segmentMetadataBootstrap) {
+    const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
+    const hasRealBootstrap = Boolean(existingBootstrap && existingBootstrap.renderabilityOnly !== true);
+    if (visibleSegmentsResult?.preparedVisiblePayload === true && hasRealBootstrap) {
         return visibleSegmentsResult;
     }
     const visibleSegments = visibleSegmentsResult?.visibleSegments;
     if (!Array.isArray(visibleSegments) || visibleSegments.length === 0) {
         return visibleSegmentsResult;
     }
-    const bootstrap = visibleSegmentsResult?.segmentMetadataBootstrap || segmentMetadataBootstrap(doc || visibleSegments[0]?.node?.ownerDocument);
+    const bootstrap = hasRealBootstrap
+        ? existingBootstrap
+        : segmentMetadataBootstrap(doc || visibleSegments[0]?.node?.ownerDocument);
     for (const item of visibleSegments) {
         prepareVisibleSegmentItem(item, bootstrap);
     }
@@ -2934,6 +3329,10 @@ const normalizeArticleReadingProgress = (articleReadingProgress = {}) => ({
         ? articleReadingProgress.manualSupportRevision
         : null,
     manualOverlayUnmarkEnabled: articleReadingProgress?.manualOverlayUnmarkEnabled === true,
+    chapterReadStatusesByLocation: articleReadingProgress?.chapterReadStatusesByLocation
+        && typeof articleReadingProgress.chapterReadStatusesByLocation === 'object'
+        ? articleReadingProgress.chapterReadStatusesByLocation
+        : null,
     articleSentenceCount: Number.isFinite(articleReadingProgress?.articleSentenceCount)
         ? articleReadingProgress.articleSentenceCount
         : null,
@@ -3012,35 +3411,55 @@ const positiveBoundingClientRectForNode = (node) => {
     return rect && rect.width > 0 && rect.height > 0 ? rect : null;
 };
 
-// A sentinel, a nearby DOM node or a sampled caret is only a candidate.
-// Foliate can put the rest of that range in an adjacent offscreen column.
+const positiveClientRectsForNode = (node, {
+    includeBoundingFallback = true,
+} = {}) => {
+    if (typeof node?.getClientRects === 'function') {
+        const rects = Array.from(node.getClientRects()).filter((rect) => rect && rect.width > 0 && rect.height > 0);
+        if (rects.length > 0) {
+            return rects;
+        }
+    }
+    if (!includeBoundingFallback) {
+        return [];
+    }
+    const boundingRect = positiveBoundingClientRectForNode(node);
+    return boundingRect ? [boundingRect] : [];
+};
+
+const visibleClientRectsForNode = (node, bounds, measuredBoundingRect = null) => {
+    const clientRects = positiveClientRectsForNode(node, { includeBoundingFallback: false });
+    const visibleRects = clientRects.filter((rect) => rectIntersectsBounds(rect, bounds));
+    if (visibleRects.length > 0) {
+        return visibleRects;
+    }
+    const boundingRect = measuredBoundingRect || positiveBoundingClientRectForNode(node);
+    return rectIntersectsBounds(boundingRect, bounds) ? [boundingRect] : [];
+};
+
 const measuredVisibleRectsForSegmentNode = (segmentNode, visibleBounds, {
+    assumeInVisibleRange = false,
     includeClientRects = true,
     measuredBoundingRect = null,
 } = {}) => {
-    const empty = { rect: null, rects: [] };
-    if (!visibleBounds) return empty;
-    if (!includeClientRects || measuredBoundingRect) {
-        measuredBoundingRect ??= positiveBoundingClientRectForNode(segmentNode);
-        if (!rectIntersectsBounds(measuredBoundingRect, visibleBounds)) return empty;
-        // Avoid a second layout read for a tracking-only box wholly on page.
-        if (!includeClientRects
-            && measuredBoundingRect.left >= visibleBounds.left && measuredBoundingRect.right <= visibleBounds.right
-            && measuredBoundingRect.top >= visibleBounds.top && measuredBoundingRect.bottom <= visibleBounds.bottom) {
-            return { rect: measuredBoundingRect, rects: [] };
-        }
+    if (includeClientRects) {
+        const rects = assumeInVisibleRange
+            ? positiveClientRectsForNode(segmentNode)
+            : visibleClientRectsForNode(segmentNode, visibleBounds, measuredBoundingRect);
+        return {
+            rect: rects[0] ?? null,
+            rects,
+        };
     }
-    const fragments = segmentNode.getClientRects?.();
-    if (fragments?.length) {
-        // A bounding rectangle can bridge two distinct fragments without
-        // any text on this page. Never replace a negative fragment test.
-        const rects = Array.from(fragments).filter(rect => rectIntersectsBounds(rect, visibleBounds));
-        return { rect: rects[0] ?? null, rects: includeClientRects ? rects : [] };
-    }
-    const rect = measuredBoundingRect || positiveBoundingClientRectForNode(segmentNode);
-    return rectIntersectsBounds(rect, visibleBounds)
-        ? { rect, rects: includeClientRects ? [rect] : [] }
-        : empty;
+    const boundingRect = measuredBoundingRect || positiveBoundingClientRectForNode(segmentNode);
+    const rect = (assumeInVisibleRange && !!boundingRect)
+        || rectIntersectsBounds(boundingRect, visibleBounds)
+        ? boundingRect
+        : null;
+    return {
+        rect,
+        rects: [],
+    };
 };
 
 const viewportBoundsForReaderDocument = (doc) => {
@@ -3336,7 +3755,6 @@ const visibleSegmentCollectionCacheKey = (doc, visibleRange, visibleBounds, {
 } = {}) => {
     const view = doc?.defaultView ?? null;
     return [
-        visibleSegmentDocumentKey(doc, includeSegmentMetadata),
         view?.__manabiVisibleSegmentCollectionGeneration ?? 0,
         view?.__manabiReaderRenderToken ?? '',
         includeClientRects ? 'rects' : 'bounds',
@@ -3515,6 +3933,19 @@ const collectViewportSampleSegmentNodes = (doc, visibleBounds, {
             for (let index = windowStart; index <= windowEnd; index += 1) {
                 appendNearbySegment(allSegments[index] ?? null);
             }
+            // On illustrated pages the sample grid can miss every line above
+            // or below the art. Extend only through visible neighbors, under
+            // the same per-page budget, using the existing segment order.
+            const extendVisibleEdge = (start, step) => {
+                for (let i = start; i >= 0 && i < allSegments.length
+                    && candidateSegments.length < candidateExpansionLimit; i += step) {
+                    const node = allSegments[i];
+                    if (!rectIntersectsBounds(positiveBoundingClientRectForNode(node), visibleBounds)) break;
+                    appendNearbySegment(node);
+                }
+            };
+            extendVisibleEdge(windowStart - 1, -1);
+            extendVisibleEdge(windowEnd + 1, 1);
         } else {
             for (const segment of [...candidateSegments]) {
                 const index = indexByNode.get(segment);
@@ -3602,6 +4033,7 @@ const measureVisibleSegmentsInWindow = (segmentNodes, visibleRange, visibleBound
             }
         }
         const { rect, rects } = measuredVisibleRectsForSegmentNode(segmentNode, visibleBounds, {
+            assumeInVisibleRange,
             includeClientRects,
             measuredBoundingRect,
         });
@@ -3663,6 +4095,8 @@ const mergeMeasuredVisibleSegments = (baseSegments, measuredSegments) => {
 
 const orderedSeedWindowForVisibleBounds = (segmentNodes, visibleBounds, {
     margin = 6,
+    horizontalRTL = false,
+    horizontalAxisPrimary = false,
 } = {}) => {
     if (!Array.isArray(segmentNodes) || segmentNodes.length === 0 || !visibleBounds) {
         return null;
@@ -3698,10 +4132,17 @@ const orderedSeedWindowForVisibleBounds = (segmentNodes, visibleBounds, {
     };
     const positionForRect = (rect) => {
         if (!rect) return 'unknown';
-        if (rect.bottom <= visibleBounds.top) return 'before';
-        if (rect.top >= visibleBounds.bottom) return 'after';
-        if (rect.right <= visibleBounds.left) return 'before';
-        if (rect.left >= visibleBounds.right) return 'after';
+        if (horizontalRTL) {
+            if (rect.left >= visibleBounds.right) return 'before';
+            if (rect.right <= visibleBounds.left) return 'after';
+        } else {
+            if (rect.right <= visibleBounds.left) return 'before';
+            if (rect.left >= visibleBounds.right) return 'after';
+        }
+        if (!horizontalAxisPrimary) {
+            if (rect.bottom <= visibleBounds.top) return 'before';
+            if (rect.top >= visibleBounds.bottom) return 'after';
+        }
         return 'intersects';
     };
     let low = 0;
@@ -3773,7 +4214,7 @@ const collectExpandedRangeSegments = (doc, visibleRange, visibleBounds, {
     includeClientRects = true,
     bootstrap = null,
 } = {}) => {
-    if (!visibleBounds || !visibleRange || visibleRange.collapsed === true) {
+    if (!visibleRange || visibleRange.collapsed === true) {
         return null;
     }
     const isEbookDoc = isEbookContentDocument(doc);
@@ -3980,12 +4421,62 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
     const expandedRangeResult = useVisibleRange
         ? collectExpandedRangeSegments(doc, visibleRange, visibleBounds, { includeClientRects, bootstrap })
         : null;
+    const orderedWindowAxis = (() => {
+        if (!isEbookDoc) return { horizontalRTL: false, horizontalAxisPrimary: false };
+        // When paginator lays pages vertically via scrollTop, pages stack along Y
+        // regardless of writing-mode; check frame vs container aspect first.
+        if (
+            frameRect
+            && containerRect
+            && containerRect.height > 0
+            && containerRect.width > 0
+            && frameRect.height > containerRect.height * 1.25
+            && frameRect.width <= containerRect.width * 1.25
+        ) {
+            return { horizontalRTL: false, horizontalAxisPrimary: false };
+        }
+        let bodyWritingMode = '';
+        let rootWritingMode = '';
+        let bodyDirection = '';
+        let rootDirection = '';
+        try {
+            const rootStyle = doc.defaultView?.getComputedStyle?.(doc.documentElement);
+            const bodyStyle = doc.body ? doc.defaultView?.getComputedStyle?.(doc.body) : null;
+            bodyWritingMode = String(bodyStyle?.writingMode || '').toLowerCase();
+            rootWritingMode = String(rootStyle?.writingMode || '').toLowerCase();
+            bodyDirection = String(bodyStyle?.direction || '').toLowerCase();
+            rootDirection = String(rootStyle?.direction || '').toLowerCase();
+        } catch (_error) {}
+        const explicitVerticalMode = [bodyWritingMode, rootWritingMode].find(
+            mode => mode === 'vertical-rl' || mode === 'sideways-rl' || mode === 'vertical-lr' || mode === 'sideways-lr'
+        ) || '';
+        if (explicitVerticalMode === 'vertical-rl' || explicitVerticalMode === 'sideways-rl') {
+            return { horizontalRTL: true, horizontalAxisPrimary: true };
+        }
+        if (explicitVerticalMode === 'vertical-lr' || explicitVerticalMode === 'sideways-lr') {
+            return { horizontalRTL: false, horizontalAxisPrimary: true };
+        }
+        const isVertical = doc.body?.dataset?.mnbFoliateWritingDirection === 'vertical'
+            || doc.body?.classList?.contains?.('reader-vertical-writing') === true;
+        if (isVertical) {
+            // Vertical EPUBs (Japanese tategaki) default to vertical-rl (right-to-left horizontal progression).
+            return { horizontalRTL: true, horizontalAxisPrimary: true };
+        }
+        const rootDir = (doc.body?.getAttribute?.('dir') || doc.documentElement?.getAttribute?.('dir') || '').toLowerCase();
+        const computedDirection = bodyDirection || rootDirection;
+        const horizontalRTL = rootDir === 'rtl' || computedDirection === 'rtl';
+        return { horizontalRTL, horizontalAxisPrimary: false };
+    })();
     const orderedDocumentWindowCandidate = isEbookDoc
         && useOrderedDocumentWindow === true
         && !expandedRangeResult
         && normalizedSeedSegmentNodes.length === 0
         && !!visibleBounds
-        ? orderedSeedWindowForVisibleBounds(orderedSegmentNodesForDocument(doc).nodes, visibleBounds, { margin: 8 })
+        ? orderedSeedWindowForVisibleBounds(orderedSegmentNodesForDocument(doc).nodes, visibleBounds, {
+            margin: 8,
+            horizontalRTL: orderedWindowAxis.horizontalRTL,
+            horizontalAxisPrimary: orderedWindowAxis.horizontalAxisPrimary,
+        })
         : null;
     const orderedDocumentWindow = (orderedDocumentWindowCandidate?.segmentNodes?.length ?? 0) > 0
         ? orderedDocumentWindowCandidate
@@ -4057,7 +4548,11 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
             )
         )
         && !!visibleBounds
-        ? (orderedDocumentWindow ?? orderedSeedWindowForVisibleBounds(viewportSampleSegmentNodes, visibleBounds, { margin: 8 }))
+        ? (orderedDocumentWindow ?? orderedSeedWindowForVisibleBounds(viewportSampleSegmentNodes, visibleBounds, {
+            margin: 8,
+            horizontalRTL: orderedWindowAxis.horizontalRTL,
+            horizontalAxisPrimary: orderedWindowAxis.horizontalAxisPrimary,
+        }))
         : null;
     const boundedSegmentNodes = expandedRangeResult?.segmentNodes ?? orderedSeedWindow?.segmentNodes ?? viewportSampleSegmentNodes ?? null;
     const shouldUseRangeAncestorFallback = !isEbookDoc
@@ -4172,6 +4667,7 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
             }
         }
         const { rect, rects } = measuredVisibleRectsForSegmentNode(segmentNode, visibleBounds, {
+            assumeInVisibleRange: shouldTrustEbookViewportSample,
             includeClientRects,
             measuredBoundingRect,
         });
@@ -4197,7 +4693,7 @@ const collectVisibleSegmentNodesFromRange = (doc, visibleRange = null, {
                 }
             })()
             : (useViewportFallback && !!rect);
-        if (!rect || !isInVisibleRange) {
+        if (!isInVisibleRange) {
             outOfViewportCount += 1;
             continue;
         }
@@ -4465,7 +4961,6 @@ const buildVisiblePageLookupIndex = (doc, visibleSegmentsResult, reason = 'unspe
         indexSegmentNode(node, item, 'visible');
     }
     const index = {
-        documentKey: visibleSegmentDocumentKey(doc),
         byElementID,
         bySegmentIdentifier,
         idsByEntryID,
@@ -4733,6 +5228,7 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
     let lookupPayloadTargetCount = 0;
     let suppliedSuspiciousRectCount = 0;
     let droppedSuspiciousRectCount = 0;
+    const bookReadingScope = globalThis.reader?.bookReadingRuntime?.captureScope(doc) ?? null;
     const messageTargets = [];
     for (const target of targets) {
         if (target?.rectSource === 'surface-text') {
@@ -4754,8 +5250,16 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
                 elementId: target.elementId,
                 rects: target.rects,
             };
-            if (target.lookupPayload) {
-                messageTarget.lookupPayload = { ...target.lookupPayload, bookReadingScope: globalThis.reader?.bookReadingRuntime?.captureScope(doc) ?? null };
+            // Cached words omit their semantic payload. Writing direction belongs
+            // to this render pass and cannot be reconstructed from the sidecar.
+            const isVerticalWriting = target.lookupPayload?.isVerticalWriting
+                ?? target.stylePayload?.isVerticalWriting
+                ?? viewportPayload.stylePayload?.isVerticalWriting;
+            if (target.lookupPayload || bookReadingScope || typeof isVerticalWriting === 'boolean') {
+                const payload = { ...target.lookupPayload };
+                if (target.lookupPayload || bookReadingScope) payload.bookReadingScope = bookReadingScope;
+                if (typeof isVerticalWriting === 'boolean') payload.isVerticalWriting = isVerticalWriting;
+                messageTarget.lookupPayload = payload;
             }
             messageTargets.push(messageTarget);
         }
@@ -4765,6 +5269,7 @@ const postNativeLookupHitTargetsForVisibleSegments = (doc, visibleSegmentsResult
         reason,
         nativeLookupFrameKey,
         nativeLookupDocumentURL: publicationIdentity.documentURL,
+        bookReadingScope,
         isExplicitReset: false,
         isAuthoritativeTargetSet: true,
         visualViewportScale,
@@ -4852,7 +5357,6 @@ const visibleTrackingSignatureForResult = (doc, visibleSegmentsResult, extraPart
     const trackingEnabledForSignature = doc?.body?.dataset?.mnbTrackingEnabled === 'true'
         || (isEbookDoc && doc?.manabi_trackedWordsInitialized === true);
     return [
-        visibleSegmentDocumentKey(doc),
         visibleSegments
             .map((item) => item?.node?.id || item?.segmentIdentifier || item?.node?.getAttribute?.('id') || '')
             .join(','),
@@ -4897,142 +5401,11 @@ const hydrationItemForSegmentNode = (segmentNode, bootstrap = null) => {
     }, bootstrap);
 };
 
-const expandedVisibleSegmentsResultForStatusHydration = (doc, visibleSegmentsResult, {
-    adjacentSegmentCount = 0,
-} = {}) => {
-    const visibleSegments = visibleSegmentsResult?.visibleSegments ?? [];
-    if (!isDocumentLike(doc) || visibleSegments.length === 0 || adjacentSegmentCount <= 0) {
-        return visibleSegmentsResult;
-    }
-    const bootstrap = visibleSegmentsResult?.segmentMetadataBootstrap || segmentMetadataBootstrap(doc);
-    prepareVisibleSegmentsResult(visibleSegmentsResult, doc);
-    const orderedSegments = orderedSegmentNodesForDocument(doc);
-    const indexByNode = orderedSegments.indexByNode;
-    const visibleIndexes = visibleSegments
-        .map((item) => indexByNode.get(item?.node))
-        .filter((index) => Number.isFinite(index));
-    if (visibleIndexes.length === 0) {
-        return visibleSegmentsResult;
-    }
-    const firstIndex = Math.min(...visibleIndexes);
-    const lastIndex = Math.max(...visibleIndexes);
-    const windowStart = Math.max(0, firstIndex - adjacentSegmentCount);
-    const windowEnd = Math.min(orderedSegments.nodes.length - 1, lastIndex + adjacentSegmentCount);
-    const seenNodes = new Set();
-    const expandedSegments = [];
-    for (const item of visibleSegments) {
-        if (!item?.node || seenNodes.has(item.node)) {
-            continue;
-        }
-        seenNodes.add(item.node);
-        expandedSegments.push(item);
-    }
-    let addedCount = 0;
-    for (let index = windowStart; index <= windowEnd; index += 1) {
-        const node = orderedSegments.nodes[index];
-        if (!node || seenNodes.has(node)) {
-            continue;
-        }
-        const item = hydrationItemForSegmentNode(node, bootstrap);
-        if (!item) {
-            continue;
-        }
-        seenNodes.add(node);
-        expandedSegments.push(item);
-        addedCount += 1;
-    }
-    if (addedCount === 0) {
-        return visibleSegmentsResult;
-    }
-    return {
-        ...visibleSegmentsResult,
-        visibleSegments: expandedSegments,
-        segmentMetadataBootstrap: bootstrap,
-        preparedVisiblePayload: true,
-        hydrationStrictVisibleSegmentCount: visibleSegments.length,
-        hydrationExpandedSegmentCount: expandedSegments.length,
-        hydrationAdjacentAddedSegmentCount: addedCount,
-        hydrationAdjacentSegmentCount: adjacentSegmentCount,
-    };
-};
-
-const hydrateVisibleTrackingStatusesForVisibleSegments = (doc, visibleSegmentsResult, reason = 'unspecified', {
-    synchronous = true,
-    adjacentSegmentCount = 0,
-    allowPartialTrackedWords = false,
-    retainHiddenEbookStatusClasses = false,
-} = {}) => {
-    const startedAt = performanceNowMs();
-    const view = doc?.defaultView ?? null;
-    const hydrator = view?.manabi_hydrateVisibleTrackingStatuses ?? null;
-    if (typeof hydrator !== 'function') {
-        return null;
-    }
-    const expandedHydrationResult = expandedVisibleSegmentsResultForStatusHydration(doc, visibleSegmentsResult, {
-        adjacentSegmentCount,
-    });
-    const hydrationResult = expandedHydrationResult?.preparedVisiblePayload === true
-        ? expandedHydrationResult
-        : prepareVisibleSegmentsResult(expandedHydrationResult, doc);
-    const visibleSegments = hydrationResult?.visibleSegments ?? [];
-    const signature = visibleTrackingSignatureForResult(doc, hydrationResult, [
-        `strict=${hydrationResult?.hydrationStrictVisibleSegmentCount ?? visibleSegments.length}`,
-        `expanded=${hydrationResult?.hydrationExpandedSegmentCount ?? visibleSegments.length}`,
-        `adjacent=${hydrationResult?.hydrationAdjacentSegmentCount ?? 0}`,
-        `partial=${allowPartialTrackedWords === true}`,
-        `retainHidden=${retainHiddenEbookStatusClasses === true}`,
-    ]);
-    if (doc.__manabiLastVisibleStatusHydrationRequestSignature === signature) {
-        const coverage = {
-            visibleSegmentCount: visibleSegments.length,
-            skipped: true,
-            skippedByParent: true,
-            signatureLength: signature.length,
-            mutatedCount: 0,
-            wouldMutateCount: 0,
-        };
-        manabiTimelineMeasure('visibleStatusHydration.call', startedAt, {
-            reason,
-            visibleSegmentCount: visibleSegments.length,
-            skipped: true,
-            skippedByParent: true,
-            signatureLength: signature.length,
-        }, 0);
-        return coverage;
-    }
-    doc.__manabiLastVisibleStatusHydrationRequestSignature = signature;
-    let coverage = null;
-    try {
-        coverage = hydrator(visibleSegments, reason, {
-            synchronous,
-            allowPartialTrackedWords,
-            retainHiddenEbookStatusClasses,
-        }) ?? null;
-    } catch {
-        if (doc) {
-            doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
-        }
-        return null;
-    } finally {
-        manabiTimelineMeasure('visibleStatusHydration.call', startedAt, {
-            reason,
-            visibleSegmentCount: visibleSegments.length,
-            skipped: coverage?.skipped ?? null,
-            signatureLength: coverage?.signatureLength ?? null,
-            mutatedCount: coverage?.mutatedCount ?? null,
-            wouldMutateCount: coverage?.wouldMutateCount ?? null,
-            synchronous,
-            scheduled: coverage?.scheduled ?? null,
-            allowPartialTrackedWords,
-            retainHiddenEbookStatusClasses,
-            strictVisibleSegmentCount: hydrationResult?.hydrationStrictVisibleSegmentCount ?? visibleSegments.length,
-            expandedSegmentCount: hydrationResult?.hydrationExpandedSegmentCount ?? visibleSegments.length,
-            adjacentAddedSegmentCount: hydrationResult?.hydrationAdjacentAddedSegmentCount ?? 0,
-            adjacentSegmentCount: hydrationResult?.hydrationAdjacentSegmentCount ?? 0,
-        }, coverage?.skipped ? 0 : 50);
-    }
-    return coverage;
-};
+const hydrateVisibleTrackingStatusesForVisibleSegments = createVisibleStatusHydrator({
+    isDocumentLike, segmentMetadataBootstrap, orderedSegmentNodesForDocument,
+    prepareVisibleSegmentsResult, hydrationItemForSegmentNode, visibleTrackingSignatureForResult,
+    performanceNowMs, manabiTimelineMeasure,
+});
 
 const buildVisiblePageTrackingStates = (
     doc,
@@ -5106,41 +5479,9 @@ const buildVisiblePageTrackingStates = (
         .filter((identifier) => readSentenceIdentifiers.has(identifier))
         .length;
     if (isRead) {
-        const manualSupportRevision = normalizedProgress.manualSupportRevision;
-        const canUnmarkBase = normalizedProgress.manualOverlayUnmarkEnabled === true
-            && normalizedProgress.articleMarkedAsFinished !== true
-            && typeof manualSupportRevision === 'string'
-            && manualSupportRevision.length > 0
-            && !!recentPageMarkUndoOffer
-            && recentPageMarkUndoOffer.document === doc
-            && recentPageMarkUndoOffer.manualSupportRevision === manualSupportRevision
-            && nativeSidecarContentFingerprint.length > 0
-            && recentPageMarkUndoOffer.nativeSidecarContentFingerprint === nativeSidecarContentFingerprint
-            && Date.now() < recentPageMarkUndoOffer.expiresAtMs
-            && Array.isArray(recentPageMarkUndoOffer.segments)
-            && recentPageMarkUndoOffer.segments.length > 0;
-        let matchesRecentOffer = false;
-        if (canUnmarkBase) {
-            const visibleSidecarMetadata = visibleMarkReadSidecarSelection({
-                visibleSegmentIdentifiers: visibleSegmentIdentifierList,
-                metadataByID: bootstrap.byID,
-                segmentIDsBySentenceID: bootstrap.segmentIDsBySentenceID,
-            }) || [];
-            const visibleStableIDs = new Set(visibleSidecarMetadata.map((metadata) => metadata.sid));
-            const offerStableIDs = recentPageMarkUndoOffer.stableSegmentIDSet;
-            if (offerStableIDs?.size > 0 && visibleStableIDs.size > 0) {
-                // A new layout can clip an edge or expose a little more of
-                // this page. Match the full page even when the only newly
-                // marked word was at the clipped edge. Undo still submits
-                // the native receipt's exact command.
-                let overlap = 0;
-                for (const id of visibleStableIDs) {
-                    if (offerStableIDs.has(id)) overlap++;
-                }
-                matchesRecentOffer = overlap >= Math.max(offerStableIDs.size, visibleStableIDs.size) * 0.85;
-            }
-        }
-        const canUnmark = canUnmarkBase && matchesRecentOffer;
+        const canUnmark = matchesVisiblePageUndoOffer(
+            doc, normalizedProgress, recentPageMarkUndoOffer, visibleSegmentIdentifierList, bootstrap
+        );
         const states = [{
             id: 'visible-screen',
             payload: {
@@ -5218,18 +5559,8 @@ const buildVisiblePageTrackingStates = (
     // The native transaction derives sentence completion from its current
     // committed support. Page Mark never extends its selection offscreen.
     const sentenceIdentifiers = [];
-    // A partially read page submits only its unread subjects. Keep the full
-    // visible set separately so Undo can match the page without unmarking
-    // pre-existing support or following the subset onto a different page.
-    const pageMetadata = readVisibleSegmentIdentifiers.length === 0 ? selectedMetadata
-        : visibleMarkReadSidecarSelection({
-            visibleSegmentIdentifiers: visibleSegmentIdentifierList,
-            metadataByID: bootstrap.byID,
-            segmentIDsBySentenceID: bootstrap.segmentIDsBySentenceID,
-        });
     const states = dedupedSegments.size > 0 ? [{
         id: 'visible-screen',
-        visibleStableSegmentIDs: missingIdentifierCount === 0 ? (pageMetadata || []).map(item => item.sid) : [],
         payload: {
             stableIdentityVersion: stableEbookSegmentIdentityVersion,
             nativeSidecarContentFingerprint,
@@ -5238,6 +5569,7 @@ const buildVisiblePageTrackingStates = (
         },
         isRead,
         canUnmark: false,
+        visiblePageStableSegmentIDs: missingIdentifierCount === 0 ? visibleSegmentIdentifierList : [],
         hasAnyMarkedReadContent,
         unreadVisibleSegmentCount,
         visibleSegmentCount: visibleSegmentIdentifiers.size,
@@ -5272,6 +5604,34 @@ const buildVisiblePageTrackingStates = (
             readVisibleSegmentIdentifierSample,
         },
     };
+};
+
+// Both the live control and the incoming card use the same native receipt,
+// validated against the visible sidecar. Only the live control sends commands.
+const matchesVisiblePageUndoOffer = (doc, progress, offer, identifiers, bootstrap) => {
+    if (!offer || offer.document !== doc || progress?.manualOverlayUnmarkEnabled !== true
+        || progress.articleMarkedAsFinished === true
+        || typeof offer.manualSupportRevision !== 'string' || !offer.manualSupportRevision
+        || offer.manualSupportRevision !== progress.manualSupportRevision
+        || (Number.isFinite(offer.expiresAtMs) && Date.now() >= offer.expiresAtMs)
+        || !Array.isArray(offer.segments) || !offer.segments.length
+        || !offer.stableSegmentIDSet?.size) return false;
+    const selection = visibleMarkReadSidecarSelection({
+        visibleSegmentIdentifiers: identifiers,
+        metadataByID: bootstrap?.byID,
+        segmentIDsBySentenceID: bootstrap?.segmentIDsBySentenceID,
+    });
+    if (!selection) return false;
+    const targets = offer.stableSegmentIDSet;
+    const overlap = selection.filter(item => targets.has(item.sid)).length;
+    if (overlap === targets.size || (targets.size >= 4 && overlap / targets.size >= 0.85)) return true;
+    // On a mostly read page, the submitted Mark can be just one word at a
+    // clipped edge. Recognize the original viewport using its full sidecar
+    // selection. Undo still sends the native receipt's exact command.
+    const originalPage = offer.visiblePageStableSegmentIDSet;
+    if (!originalPage?.size) return false;
+    const pageOverlap = selection.filter(item => originalPage.has(item.sid)).length;
+    return pageOverlap >= Math.max(originalPage.size, selection.length) * 0.85;
 };
 
 const isZip = async (file) => {
@@ -5315,22 +5675,33 @@ const readNativeEntryBlob = async (response) => {
     return new Blob([arrayBuffer], mimeType ? { type: mimeType } : undefined)
 }
 
-const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => {
+const makeNativeEpubLoader = async (source, { isCurrent = () => true, nativeBootstrap = null } = {}) => {
     const url = source.url
     if (!isCurrent()) throw readerOpenSupersededError()
+    const hasValidBootstrap =
+        source.packageSessionID != null
+        && nativeBootstrap != null
+        && Array.isArray(nativeBootstrap.entries)
+        && typeof nativeBootstrap.packageDocumentPath === 'string'
+        && nativeBootstrap.packageDocumentPath.length > 0
     const {
         entries: rawEntries = [],
         packageDocumentPath = null,
         preloadedTextEntries: rawPreloadedTextEntries = null,
-    } = await fetchNativeEntries(source)
+        preloadedTexts: rawBootstrapPreloadedTexts = null,
+        initialSectionWritingDirections = null,
+    } = hasValidBootstrap
+        ? nativeBootstrap
+        : await fetchNativeEntries(source)
     if (source.packageSessionID != null && (typeof packageDocumentPath !== 'string' || !packageDocumentPath)) {
         throw new Error('Missing native EPUB rendition')
     }
     if (!isCurrent()) throw readerOpenSupersededError()
     const preloadedTextEntries = new Map()
-    if (rawPreloadedTextEntries && typeof rawPreloadedTextEntries === 'object') {
-        for (const [key, value] of Object.entries(rawPreloadedTextEntries)) {
-            if (typeof value === 'string') {
+    const bootstrapTexts = rawBootstrapPreloadedTexts ?? rawPreloadedTextEntries
+    if (bootstrapTexts && typeof bootstrapTexts === 'object') {
+        for (const [key, value] of Object.entries(bootstrapTexts)) {
+            if (typeof key === 'string' && typeof value === 'string') {
                 preloadedTextEntries.set(key, value)
             }
         }
@@ -5364,7 +5735,11 @@ const makeNativeEpubLoader = async (source, { isCurrent = () => true } = {}) => 
         const text = await readNativeEntryText(response)
         return isActive() ? text : null
     }
-    const replaceURL = makeReplaceURL(url, loadText, { isCurrent: isActive, packageSessionID: source.packageSessionID })
+    const replaceURL = makeReplaceURL(url, loadText, {
+        isCurrent: isActive,
+        packageSessionID: source.packageSessionID,
+        initialSectionWritingDirections,
+    })
     return {
         entries,
         loadText,
@@ -5488,8 +5863,8 @@ const destroyReaderSource = source => {
     } catch (_error) {}
 }
 
-const initializeEPUBBook = async (EPUB, loader) => {
-    const book = new EPUB(loader)
+const initializeEPUBBook = async (EPUB, loader, { deferNavigationParsing = false } = {}) => {
+    const book = new EPUB(deferNavigationParsing ? { ...loader, deferNavigationParsing: true } : loader)
     try {
         return await book.init()
     } catch (error) {
@@ -5501,14 +5876,21 @@ const initializeEPUBBook = async (EPUB, loader) => {
 const getView = async (source, {
     isCurrent = () => true,
     onViewCreated = null,
+    deferNavigationParsing = false,
+    nativeBootstrap = null,
 } = {}) => {
     let book
+    const perf = globalThis.__manabiLoadEBookPerf
     if (source?.kind === 'native' && source.url) {
-        const {
-            EPUB
-        } = await import('./epub.js')
-        const loader = await makeNativeEpubLoader(source, { isCurrent })
-        book = await initializeEPUBBook(EPUB, loader)
+        const t0 = perf ? performance.now() : 0
+        const [{ EPUB }, loader] = await Promise.all([
+            import('./epub.js'),
+            makeNativeEpubLoader(source, { isCurrent, nativeBootstrap }),
+        ])
+        if (perf) perf.loaderMs = Math.round(performance.now() - t0)
+        const t1 = perf ? performance.now() : 0
+        book = await initializeEPUBBook(EPUB, loader, { deferNavigationParsing })
+        if (perf) perf.bookInitMs = Math.round(performance.now() - t1)
     } else if (source?.kind === 'file' && source.file?.size) {
         const file = source.file
         if (await isZip(file)) {
@@ -5572,7 +5954,9 @@ const getView = async (source, {
     (readerStage || document.body).append(view);
     forwardShadowErrors(view.shadowRoot);
     try {
+        const tViewOpen = perf ? performance.now() : 0
         const opened = await view.open(book)
+        if (perf) perf.viewOpenMs = Math.round(performance.now() - tViewOpen)
         if (opened !== true || !isCurrent()) {
             throw readerOpenSupersededError()
         }
@@ -5642,29 +6026,247 @@ const percentFormat = new Intl.NumberFormat(locales, {
 
 const loadingVisualDelayMs = 200;
 const navSpinnerMaximumMs = 1200;
+const MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS = 1500;
+
+const getNativeSlideControllerBridge = () => {
+    const handler = globalThis.webkit?.messageHandlers?.ebookSlideController;
+    return typeof handler?.postMessage === 'function' ? handler : null;
+};
+
+window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) => {
+    const reader = globalThis.reader;
+    const renderer = reader?.view?.renderer;
+    if (!renderer || typeof renderer.completeNativeSlideTurn !== 'function') {
+        return { ok: false, moved: false };
+    }
+    if (options?.clearDeferredSwipe === true) {
+        renderer.clearDeferredSlideSwipe?.({
+            suppressActivePointer: false, maxTouchStartEpochMs: options.maxTouchStartEpochMs,
+        });
+    }
+    return runNativeSlideCommitWithPaint(reader, renderer, {
+        seq,
+        sourceNavHidden: committed ? options?.sourceNavHidden : null,
+        kind: options?.kind ?? 'sameSection',
+        direction: typeof options?.direction === 'number' ? options.direction : null,
+        committed: Boolean(committed),
+        runCommit: () => renderer.completeNativeSlideTurn(seq, committed, options),
+    });
+};
+
+window.manabiCommitNativeChainedTurn = async (payload = {}) => {
+    const reader = globalThis.reader;
+    const renderer = reader?.view?.renderer;
+    if (!renderer || typeof renderer.commitNativeChainedTurn !== 'function') {
+        return { ok: false, committed: false, moved: false };
+    }
+    // Ending a peek can synchronously resume a queued gesture. Consume only
+    // the native-owned contact before allowing that handoff.
+    if (Number.isFinite(payload?.maxTouchStartEpochMs)) {
+        renderer.clearDeferredSlideSwipe?.({
+            suppressActivePointer: false, maxTouchStartEpochMs: payload.maxTouchStartEpochMs,
+        });
+    }
+    return runNativeSlideCommitWithPaint(reader, renderer, {
+        seq: payload?.seq ?? null,
+        kind: payload?.kind ?? 'sameSection',
+        direction: typeof payload?.direction === 'number' ? payload.direction : null,
+        sourceNavHidden: payload?.sourceNavHidden,
+        committed: true,
+        runCommit: () => renderer.commitNativeChainedTurn(payload),
+    });
+};
+
+async function runNativeSlideCommitWithPaint(reader, renderer, options) {
+    const hasSourcePaint = reader && options.kind === 'sameSection' && typeof options.sourceNavHidden === 'boolean';
+    const previousSourceNavHidden = reader?.pendingNativeChainedSourceNavHidden ?? null;
+    const finishInput = options.committed ? renderer.beginNativeSlideCommit?.() : null;
+    try {
+        if (hasSourcePaint) reader.pendingNativeChainedSourceNavHidden = options.sourceNavHidden;
+        return await runNativeSlideCommitWithTelemetry(reader, renderer, options);
+    } finally {
+        if (hasSourcePaint) reader.pendingNativeChainedSourceNavHidden = previousSourceNavHidden;
+        finishInput?.();
+    }
+}
+
+async function runNativeSlideCommitWithTelemetry(
+    reader,
+    renderer,
+    { seq = null, kind = 'sameSection', direction = null, sourceNavHidden = null, committed = true, runCommit }
+) {
+    const nowMs = () => (typeof performance !== 'undefined' && typeof performance?.now === 'function' ? performance.now() : Date.now());
+    const startedAt = nowMs();
+    const supersededByLiveJump = committed
+        && renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind) === true;
+    let finalizedPeekWithoutScrollRestore = false;
+    if (
+        committed
+        && !supersededByLiveJump
+        && renderer.snapshotPeekActive === true
+        && typeof reader?.finalizePeekForCommittedTurn === 'function'
+    ) {
+        reader.finalizePeekForCommittedTurn();
+        finalizedPeekWithoutScrollRestore = true;
+    }
+    const result = await runCommit();
+    const scrollDoneAt = nowMs();
+    // The renderer releases its lock before the paint waits. A newer
+    // jump may now own both the peek suppression and the reveal token.
+    if (result?.supersededByChainedJump === true) return result;
+    const lostJumpOwnership = () => committed && kind === 'sameSection'
+        && renderer.isNativeSlideTurnSupersededByLiveJump?.(seq, kind) === true;
+    const supersededReceipt = { ok: true, committed: true, moved: false, supersededByChainedJump: true };
+    if (supersededByLiveJump || lostJumpOwnership()) return supersededReceipt;
+    if (
+        committed
+        && result?.moved
+        && typeof reader?.waitForPendingNativeSlideRelocatePaint === 'function'
+    ) {
+        await reader.waitForPendingNativeSlideRelocatePaint();
+        if (lostJumpOwnership()) return supersededReceipt;
+    }
+    if (finalizedPeekWithoutScrollRestore && result?.moved !== true) {
+        reader?.cleanupPendingPeekTransitionSuppression?.({ discardDeferredPageProgress: true });
+    } else {
+        reader?.cleanupPendingPeekTransitionSuppression?.();
+    }
+    let didSyncSamePageNav = false;
+    if (
+        committed
+        && kind === 'sameSection'
+        && result?.ok === true
+        && result.committed === true
+        && result.moved === false
+        && typeof direction === 'number'
+        && direction !== 0
+        && typeof reader?.applySamePageNativeSlideNavigationVisibility === 'function'
+    ) {
+        const outcome = await reader.applySamePageNativeSlideNavigationVisibility(
+            direction,
+            { sourceNavHidden, renderer }
+        );
+        if (lostJumpOwnership()) return supersededReceipt;
+        if (outcome === 'superseded') {
+            return { ok: true, committed: false, moved: false, reason: 'paintSuperseded' };
+        }
+        didSyncSamePageNav = outcome === 'staged';
+    }
+    const relocateDoneAt = nowMs();
+    if (result && typeof result === 'object') {
+        if (reader?.navHUD && typeof reader.navHUD.hideNavigationDueToScroll === 'boolean') {
+            result.liveNavHidden = reader.navHUD.hideNavigationDueToScroll === true;
+        }
+        if (typeof reader?.getNativeSlideTrackingSignature === 'function') {
+            result.trackingSignature = reader.getNativeSlideTrackingSignature();
+        }
+        const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if ((result.moved || didSyncSamePageNav) && reader?.pendingSlideHighlightID != null) {
+            result.highlightTransition = reader.pendingSlideHighlightID;
+            const transition = reader.pendingSlideHighlightTransition;
+            if (transition) {
+                result.highlightTransitionFromHidden = transition.fromHidden;
+                result.highlightTransitionToHidden = transition.toHidden;
+            }
+        }
+        result.traceScrollMs = Math.round((scrollDoneAt - startedAt) * 10) / 10;
+        result.traceRelocateWaitMs = Math.round((relocateDoneAt - scrollDoneAt) * 10) / 10;
+        result.tracePaintVer = Number(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0) || 0;
+        result.traceMutVer = Number(primaryDoc?.manabi_trackingMutationVersion ?? 0) || 0;
+    }
+    return result;
+}
+
+window.manabiInvalidateEBookSlideSnapshots = (reason = 'manual', reschedule = true, options = null) => {
+    const normalizedReason = String(reason || 'manual');
+    const liveNavHidden = typeof options?.liveNavHidden === 'boolean' ? options.liveNavHidden : null;
+    const isTerminalInvalidation = normalizedReason === 'pageTurnStyleInstant'
+        || normalizedReason === 'close'
+        || normalizedReason === 'destroy';
+    if (!isTerminalInvalidation && globalThis.reader?.view?.renderer?.snapshotPeekActive === true) {
+        const prev = globalThis.__manabiDeferredEBookSlideInvalidation;
+        const reasonToKeep = prev
+            && prev.reason !== 'navHiddenChanged'
+            && normalizedReason === 'navHiddenChanged'
+            ? prev.reason
+            : normalizedReason;
+        const deferred = {
+            reason: reasonToKeep,
+            reschedule: Boolean(reschedule) || Boolean(prev?.reschedule),
+        };
+        if (liveNavHidden !== null) {
+            deferred.liveNavHidden = liveNavHidden;
+        } else if (typeof prev?.liveNavHidden === 'boolean') {
+            deferred.liveNavHidden = prev.liveNavHidden;
+        }
+        globalThis.__manabiDeferredEBookSlideInvalidation = deferred;
+        return false;
+    }
+    if (isTerminalInvalidation) {
+        globalThis.__manabiDeferredEBookSlideInvalidation = null;
+    }
+    const bridge = getNativeSlideControllerBridge();
+    if (!bridge) return false;
+    try {
+        const payload = {
+            action: 'invalidate',
+            reason: normalizedReason,
+            reschedule: isTerminalInvalidation ? false : Boolean(reschedule),
+        };
+        if (liveNavHidden !== null) {
+            payload.liveNavHidden = liveNavHidden;
+        }
+        bridge.postMessage(payload);
+        globalThis.reader?.resetNativeSlideStateDedupe?.();
+        return true;
+    } catch (_error) {
+        return false;
+    }
+};
 
 class Reader {
     #closed = false;
+    #snapshotPeekGeneration = 0;
+    #navHiddenHarvestRescheduleTimer = null;
+    #snapshotPeekSavedState = null;
+    #snapshotPeekSavedTransitionSuppressed = null;
+    #snapshotPeekSavedReadMarkerTransition = undefined;
+    #snapshotPeekPendingPagePaintTransitionRestore = null;
+    #snapshotPeekEndTailPending = false;
+    #lastPostedNativeSlideStateKey = null;
+    #lastPostedNativeSlideTrackingState = null;
+    #nativeSlideProgressState = null;
+    #nativeSlideSnapshotReadProofs = new WeakMap();
+    #nextNativeSlideSnapshotReadProof = 0;
+    #deferredTrackingStatusRefreshReason = null;
+    #deferredPageTrackingSync = false;
+    #deferredNativeSlideStateReadyReason = null;
+    #deferredNativeLookupHitTargetRefreshReason = null;
+    #slidePaint = new NativeSlidePaintGate();
+    #highlightSerial = 0;
+    #pendingSlideHighlights = null;
+    #pendingNativeChainedSourceNavHidden = null;
     #pageLifetime = {};
-    #turnLifetime = {};
     #successfulBookReadPublication = null;
     #markAdvance = new PageMarkAdvance();
     #markReadProducerReadiness = null;
+    #pendingNativeMarkReadStateRefresh = null;
     #markReadDiagnosticGeneration = 0;
-    #markReadBusyOwners = new Map();
     #pageActionFeedback = null;
+    #markReadBusyOwners = new Map();
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
     #didDisplaySequence = 0;
-    #displayImageWatch = null;
-    #loadingNavigation = null;
+    #lastSlidePreviewEndedAtMs = 0;
+    #slideCoverSuppressedLoadingIndicator = false;
     #listenerCleanups = new Set();
     #globalBindingCleanups = new Set();
     #documentScopes = new Map();
     #documentScopeSequence = 0;
-    #lastPublishedCurrentContentPageKey = null;
     #nativePackageSource = null
+    #lastPublishedCurrentContentPageKey = null;
     #postInitialOpenWorkHandle = null;
+    #pendingPostInitialOpenWork = null;
     #sidebarCloseHandle = null;
     #navButtonOperations = new Set();
     #navButtonOperationSequence = 0;
@@ -5675,9 +6277,7 @@ class Reader {
     #bookPositionRefreshNeeded = false;
     #confirmedTurnAwaitingChapter = null;
     #recentPageMarkUndoOffer = null;
-    #retiredPageMarkSequence = 0;
-    #bookReadPublicationReconciling = false;
-    #suspendedMarkGeneration = null;
+    #retiredPageUndoSequence = 0;
     get isClosed() {
         return this.#closed;
     }
@@ -5767,9 +6367,12 @@ class Reader {
         return handle;
     }
     #releaseDocumentScope(doc, _reason = 'document-unload') {
-        if (doc && this.#displayImageWatch?.doc === doc) this.#retireDisplayImages();
         const scope = doc ? this.#documentScopes.get(doc) : null;
         if (!scope) return false;
+        if (this.#pendingReadAloudMarker?.doc === doc) this.#pendingReadAloudMarker = null;
+        if (this.#readAloudMarker?.node.ownerDocument === doc) {
+            this.clearReadAloudSentence(this.#readAloudMarker.owner);
+        }
         this.#documentScopes.delete(doc);
         for (const handle of scope.animationFrames) cancelAnimationFrame(handle);
         scope.animationFrames.clear();
@@ -5798,14 +6401,20 @@ class Reader {
         const primaryContent = getPrimaryRendererContent(this.view?.renderer)
         const doc = explicitDoc ?? primaryContent?.doc ?? null
         if (!isDocumentLike(doc)) return false;
-        const currentPageURL = doc.location?.href ?? null;
+        let currentPageURL = doc.location?.href ?? null;
+        const nativeEbookSection = committedNativeEbookSection(
+            this.#nativePackageSource, this.view?.book?.sections, primaryContent, doc
+        )
+        if (!this.#nativePackageSource?.packageSessionID && currentPageURL?.startsWith('blob:')) {
+            const sourceHref = doc.body?.dataset?.mnbSourceHref?.trim?.() || '';
+            if (sourceHref) {
+                currentPageURL = processedSectionURLForHref(window.top.location.href, sourceHref) ?? currentPageURL;
+            }
+        }
         if (!currentPageURL) return false;
         const key = `${window.top.location.href}\n${currentPageURL}`;
         if (this.#lastPublishedCurrentContentPageKey === key) return false;
         this.#lastPublishedCurrentContentPageKey = key;
-        const nativeEbookSection = committedNativeEbookSection(
-            this.#nativePackageSource, this.view?.book?.sections, primaryContent, doc
-        )
         window.webkit?.messageHandlers?.updateCurrentContentPage?.postMessage?.({
             topWindowURL: window.top.location.href,
             currentPageURL,
@@ -5905,9 +6514,54 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
-        this.#cancelMainDocumentSwipe();
-        this.#retireDisplayImages();
-        this.#nativePackageSource = null;
+        this.#pendingReadAloudMarker = null;
+        this.clearReadAloudSentence(this.#readAloudMarker?.owner);
+        this.#snapshotPeekGeneration += 1;
+        clearTimeout(this.#pendingSlideHighlights?.fallback);
+        this.#pendingSlideHighlights = null;
+        clearTimeout(this.#navHiddenHarvestRescheduleTimer);
+        this.#navHiddenHarvestRescheduleTimer = null;
+        const savedPeekState = this.#snapshotPeekSavedState;
+        savedPeekState?.restorePagePaint?.();
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        try { pendingPagePaintRestore?.(); } catch (_error) {}
+        this.#snapshotPeekSavedState = null;
+        this.#snapshotPeekSavedTransitionSuppressed = null;
+        if (this.#snapshotPeekSavedReadMarkerTransition !== undefined && document.body) {
+            try {
+                if (this.#snapshotPeekSavedReadMarkerTransition === null) {
+                    document.body.removeAttribute?.('data-page-read-marker-transition');
+                } else {
+                    document.body.setAttribute?.('data-page-read-marker-transition', this.#snapshotPeekSavedReadMarkerTransition);
+                }
+            } catch (_error) {}
+        }
+        this.#snapshotPeekSavedReadMarkerTransition = undefined;
+        this.#snapshotPeekEndTailPending = false;
+        this.#deferredTrackingStatusRefreshReason = null;
+        this.#deferredPageTrackingSync = false;
+        this.#deferredNativeSlideStateReadyReason = null;
+        if (savedPeekState?.navBar?.classList) {
+            try {
+                const targetNavBarHidden = typeof this.navHUD?.hideNavigationDueToScroll === 'boolean'
+                    ? this.navHUD.hideNavigationDueToScroll
+                    : Boolean(savedPeekState.savedNavBarHidden);
+                savedPeekState.navBar.classList.toggle?.('nav-hidden-due-to-scroll', targetNavBarHidden);
+                this.navHUD?._applyLabelVariant?.();
+            } catch (_error) {}
+        }
+        try {
+            document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
+        } catch (_error) {}
+        globalThis.__manabiDeferredEBookSlideInvalidation = null;
+        try {
+            getNativeSlideControllerBridge()?.postMessage?.({
+                action: 'invalidate',
+                reason: 'close',
+                reschedule: false,
+            });
+        } catch (_error) {}
         this.#markAdvance.cancel();
         // Dispose transport while the original generation still identifies
         // the current chapter. The coordinator compares exact ownership and
@@ -5915,9 +6569,11 @@ class Reader {
         this.nativeMarkReadRequestCoordinator?.close?.();
         this.#markReadProducerReadiness?.close();
         this.#markReadProducerReadiness = null;
+        this.#pendingNativeMarkReadStateRefresh = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
         this.#pageActionFeedback = null;
+        this.#pendingCommittedUnmarkProjection = null;
         this.#renderPageTrackingButtons('reader-closed');
         this.#lifecycleGeneration += 1;
         this.#relocateSequence += 1;
@@ -5935,6 +6591,7 @@ class Reader {
 
         this.#cancelScheduledJumps();
         this.#publishConfirmedPageTurnProgress?.cancel?.();
+        this.#deferredPageProgress = null;
         this.#postUpdateReadingProgressMessage?.cancel?.();
         this.#bookPositionRefreshNeeded = false;
         this.#confirmedTurnAwaitingChapter = null;
@@ -5942,6 +6599,7 @@ class Reader {
         this.loadingVisualTimer = null;
         clearTimeout(this.#postInitialOpenWorkHandle);
         this.#postInitialOpenWorkHandle = null;
+        this.#pendingPostInitialOpenWork = null;
         clearTimeout(this.#sidebarCloseHandle);
         this.#sidebarCloseHandle = null;
 
@@ -5986,6 +6644,7 @@ class Reader {
         this.#finishNavButtonOperations();
         this.navHUD?.destroy?.();
         this.#releaseAllDocumentScopes(`reader-closed:${reason}`);
+        this.#nativePackageSource = null
         this.#lastPublishedCurrentContentPageKey = null;
         this.#removeOwnedListenersAndBindings();
         resetReaderTransientState(globalThis, {
@@ -6001,6 +6660,7 @@ class Reader {
             URL.revokeObjectURL(this.#sidebarCoverObjectURL);
             this.#sidebarCoverObjectURL = null;
         }
+        $('#side-bar-cover')?.removeAttribute?.('src');
 
         this.#retireRecentPageMarkUndoOffer('reader-closed');
         this.bookReadingRuntime?.close();
@@ -6035,8 +6695,9 @@ class Reader {
     setLoadingIndicator(visible, reason = 'unspecified', {
         paintCommitted = false,
         terminal = false,
+        didDisplayPerf = null,
     } = {}) {
-        if (this.#closed || globalThis.reader !== this) return;
+        if (this.#closed) return;
         const body = document.body;
         if (!body) return;
         const loadingIndicator = document.getElementById('loading-indicator');
@@ -6061,7 +6722,6 @@ class Reader {
                 return;
             }
             this.loadingPaintPending = false;
-            this.#loadingNavigation = null;
         }
         if (nextVisible) {
             loadingIndicator?.removeAttribute?.('hidden');
@@ -6089,18 +6749,20 @@ class Reader {
         if (!nextVisible) {
             this.#flushPendingNativeLookupHitTargetRefresh('loading-cleared');
             this.#flushPendingBookContentHideNavigationDueToScroll('loading-cleared');
+            this.#flushPendingNativeMarkReadStateRefresh('loading-cleared', { synchronous: true });
         }
-        // Flushing deferred work may have replaced this reader or started another load.
-        if (this.#closed || globalThis.reader !== this || body.classList.contains('loading') !== nextVisible) return;
-        if (previousVisible !== nextVisible || (terminal && !nextVisible)
-            || (nextVisible && reason === 'loadEBook.start')) {
-            const source = nextVisible ? 'loading-started' : 'loading-cleared';
+        if (previousVisible !== nextVisible || (terminal && !nextVisible) || (nextVisible && reason === 'loadEBook.start')) {
+            const loadingSource = nextVisible ? 'loading-started' : 'loading-cleared';
+            const extra = didDisplayPerf ? { didDisplayPerf } : null;
             if (typeof this.navHUD?._postNativeOverlayState === 'function') {
-                this.navHUD._postNativeOverlayState(source);
+                this.navHUD._postNativeOverlayState(loadingSource, extra);
             } else {
                 try {
                     window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
-                        isLoading: nextVisible, loadingOnly: true, source,
+                        isLoading: nextVisible,
+                        loadingOnly: true,
+                        source: loadingSource,
+                        ...(extra || null),
                     });
                 } catch (_error) {}
             }
@@ -6115,46 +6777,35 @@ class Reader {
             timerPending: this.loadingVisualTimer != null,
         });
     }
-    reconcileOpeningPaint() {
-        if (this.#closed || globalThis.reader !== this || !this.loadingPaintPending
-            || !this.initialDisplaySettled) return;
-        const renderer = this.view?.renderer;
-        const lifecycle = this.#lifecycleGeneration;
-        const display = this.#didDisplaySequence;
-        const doc = getPrimaryRendererContent(renderer)?.doc;
-        if (!doc) return;
-        // Geometry can settle after didDisplay sampled an empty chapter. The
-        // ready message isn't proof of paint. Re-sample the committed document
-        // after layout and keep the normal image and paint guards on release.
-        requestAnimationFrame(() => {
-            if (!this.#isRendererLifecycleCurrent(lifecycle, renderer) || globalThis.reader !== this
-                || display !== this.#didDisplaySequence || !this.loadingPaintPending
-                || doc !== getPrimaryRendererContent(renderer)?.doc
-                || rendererNavigationInFlight(renderer) || globalThis.__manabiRestoreInProgress
-                || lastPositionRestoreCoordinator.current?.context?.reader === this) return;
-            void this.clearLoadingForRelocatedVisibleContent('readerOpenResolved')
-                .catch(error => console.error(error));
-        });
-    }
     finishRestoreLoading(settleResult, reason) {
-        if (settleResult?.reason === 'visible-image-pending') return;
-        finishInitialRestoreRenderReadyGateWithTerminalResult(reason);
-        if (settleResult?.settled !== true) {
+        const hasVisibleContent = settleResult?.settled === true;
+        if (!hasVisibleContent) {
             this.setLoadingIndicator(false, `${reason}.terminal`, { terminal: true });
             return;
         }
-        if (!this.loadingPaintPending || this.#closed) return;
-        const renderer = this.view?.renderer;
-        const lifecycle = this.#lifecycleGeneration;
-        const display = this.#didDisplaySequence;
-        finishRestoreAfterPaint({
-            isCurrent: () => this.loadingPaintPending
-                && this.#isRendererLifecycleCurrent(lifecycle, renderer)
-                && this.#didDisplaySequence === display,
-            navigationInFlight: () => rendererNavigationInFlight(renderer),
-            requestFrame: callback => requestAnimationFrame(callback),
-            clear: options => this.setLoadingIndicator(false, `${reason}.visibleContent`, options),
-        });
+        const clearReason = `${reason}.visibleContent`;
+        if (!this.loadingPaintPending || this.hasReachedLoadingDidDisplayBoundary === true) {
+            this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
+            return;
+        }
+        const maxPendingNavigationFrames = 8;
+        const scheduleClear = (remainingFrames) => {
+            requestAnimationFrame(() => {
+                if (this.#closed || !this.loadingPaintPending) {
+                    return;
+                }
+                if (this.view?.renderer?.navigationInFlight === true) {
+                    if (remainingFrames > 0) {
+                        scheduleClear(remainingFrames - 1);
+                    } else {
+                        this.setLoadingIndicator(false, `${reason}.navigationInFlightTimeout`, { terminal: true });
+                    }
+                    return;
+                }
+                this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
+            });
+        };
+        scheduleClear(maxPendingNavigationFrames);
     }
     #tocView
     #sidebarCurrentHref = null
@@ -6207,15 +6858,27 @@ class Reader {
     }
     articleReadingProgress = normalizeArticleReadingProgress();
     pageTrackingStates = [];
+    // Progress can publish before the reply. A layout invalidation retires
+    // tap authority, but the same displayed page may still await its receipt.
+    #isPageTrackingBusy(stateID) {
+        const owner = this.#markReadBusyOwners.get(stateID);
+        if (!owner) return false;
+        if (this.#isMarkReadOwnerCurrent(owner)) return true;
+        const metrics = this.#displayedPageReadMetrics();
+        return !!owner.pendingPage && owner.pendingPage.index === metrics?.index
+            && owner.pendingPage.page === metrics?.page && this.#ownsSubmittedMarkReceipt(owner);
+    }
     pageTrackingAnimateReadStateIDs = new Set();
-    pageReadMarkerAwaitingPageState = false;
-    #lastReadMarkerOwner = null;
     optimisticReadSegmentIdentifiers = new Set();
     optimisticSentenceIdentifiersRead = new Set();
     nativeMarkReadRequestCoordinator = null;
     lastPageTrackingStateSignature = null;
     lastPageTrackingStateSnapshot = null;
     lastRenderedPageTrackingSignature = null;
+    #lastPageReadAppearance = null;
+    #bookReadPublicationReconciling = false;
+    #pendingCommittedUnmarkProjection = null;
+    #suspendedMarkGeneration = null;
     pageTrackingStatesGeneration = -1;
     pageTrackingRetryHandle = null;
     pageTrackingDeferredHandle = null;
@@ -6246,14 +6909,17 @@ class Reader {
         $('#side-bar').removeAttribute('hidden')
         $('#dimming-overlay').classList.add('show')
         $('#side-bar').classList.add('show')
+        window.manabiInvalidateEBookSlideSnapshots?.('openSideBar', false)
+        this.#postNativeSlideStateReady('openSideBar')
+        this.#flushPendingPostInitialOpenWork()
         void this.#ensureSidebarCoverLoaded()
         this.#syncSidebarChapter(true)
         return true
     }
     #syncSidebarChapter(force = false) {
         if (!this.#tocView || !$('#side-bar').classList.contains('show')) return
-        // View resolves the chapter fragment. Keep a reader's collapsed groups
-        // and scroll position intact when a page turn stays in this chapter.
+        // View owns the resolved TOC item, including its fragment. Avoid
+        // scrolling or reopening collapsed groups on same-chapter page turns.
         const href = this.view?.lastLocation?.tocItem?.href ?? null
         if (!force && href === this.#sidebarCurrentHref) return
         this.#sidebarCurrentHref = href
@@ -6268,7 +6934,8 @@ class Reader {
         const book = this.#bookForSidebarCover
         if (typeof book?.getCover !== 'function') return Promise.resolve()
         const lifecycleGeneration = this.#lifecycleGeneration
-        this.#sidebarCoverLoadPromise = Promise.resolve(book.getCover())
+        const loadPromise = Promise.resolve()
+            .then(() => book.getCover())
             .then(blob => {
                 if (!blob || !this.#isLifecycleCurrent(lifecycleGeneration)) return
                 if (this.#sidebarCoverObjectURL) {
@@ -6277,8 +6944,13 @@ class Reader {
                 this.#sidebarCoverObjectURL = URL.createObjectURL(blob)
                 coverElement.src = this.#sidebarCoverObjectURL
             })
-            .catch(() => {})
-        return this.#sidebarCoverLoadPromise
+            .catch(() => {
+                if (this.#sidebarCoverLoadPromise === loadPromise) {
+                    this.#sidebarCoverLoadPromise = null
+                }
+            })
+        this.#sidebarCoverLoadPromise = loadPromise
+        return loadPromise
     }
     closeSideBar() {
         if (this.#closed) return false
@@ -6294,6 +6966,7 @@ class Reader {
             if (!$('#side-bar').classList.contains('show')) {
                 $('#dimming-overlay').setAttribute('hidden', '')
                 $('#side-bar').setAttribute('hidden', '')
+                this.#postNativeSlideStateReady('closeSideBar')
             }
         }, 360)
         return true
@@ -6338,8 +7011,8 @@ class Reader {
         const renderer = this.view.renderer;
         const isScrolled = renderer?.scrolled === true
             || (renderer?.scrolled == null && this.navHUD?.rendererPageSnapshot?.scrolled === true);
-        const target = historyRendererTarget(descriptor, this.view, isScrolled, this.navHUD?.currentLocationDescriptor);
-        if (target && renderer?.goTo) {
+        const fractionInSection = historyPageAnchor(descriptor, isScrolled);
+        if (fractionInSection != null && renderer?.goTo) {
             try {
                 const result = await runWithNavigationIntent({
                     source: 'goToDescriptor',
@@ -6347,9 +7020,12 @@ class Reader {
                     sectionIndex: descriptor.sectionIndex,
                     localSectionIndex: descriptor.localSectionIndex,
                     rendererTotal: descriptor.rendererTotal,
-                    fractionInSection: typeof target.anchor === 'number' ? target.anchor : null,
+                    fractionInSection,
                     pageItemKey: descriptor.pageItemKey ?? null,
-                }, () => renderer.goTo(target, { ...navigationOptions, requireNavigationReceipt: true }));
+                }, () => this.view.renderer.goTo({
+                    index: Math.max(0, Math.round(descriptor.sectionIndex)),
+                    anchor: fractionInSection,
+                }, navigationOptions));
                 return rendererNavigationAccepted(result);
             } catch (error) {
                 console.error(error);
@@ -6363,7 +7039,7 @@ class Reader {
                     target: 'view.goTo',
                     cfiLength: descriptor.cfi.length,
                     pageItemKey: descriptor.pageItemKey ?? null,
-                }, () => this.view.goTo(descriptor.cfi, { ...navigationOptions, requireNavigationReceipt: true }));
+                }, () => this.view.goTo(descriptor.cfi, navigationOptions));
                 return result != null;
             } catch (error) {
                 console.error(error);
@@ -6380,8 +7056,9 @@ class Reader {
         }
         return false;
     }
-    async goToHref(href, source = 'unknown') {
-        if (!this.view || typeof href !== 'string' || !href) {
+    async goToHref(href, source = 'unknown', documentIsCurrent = null) {
+        const view = this.view;
+        if (!view || typeof href !== 'string' || !href) {
             return false;
         }
         return await this.#performExplicitRelocateNavigation(
@@ -6391,7 +7068,8 @@ class Reader {
                 target: 'view.goTo',
                 href,
                 requestSource: source,
-            }, () => this.view.goTo(href, { relocationID })),
+            }, () => view === this.view && (!documentIsCurrent || documentIsCurrent())
+                ? view.goTo(href, { relocationID }) : null),
             result => result != null
         );
     }
@@ -6450,8 +7128,21 @@ class Reader {
         return await this.goToLocationNumber(pageNumber, source);
     }
     async buildGoToSheetSnapshot() {
-        const chapters = buildGoToSnapshotChapters(this.view?.book);
-        const linearSectionEntries = buildLinearSectionEntries(this.view?.book);
+        const lifecycleGeneration = this.#lifecycleGeneration;
+        const book = this.view?.book;
+        if (book?.ensureNavigationLoaded) {
+            const isCurrent = () => this.#isLifecycleCurrent(lifecycleGeneration) && this.view?.book === book;
+            try {
+                await book.ensureNavigationLoaded();
+            } catch (error) {
+                if (!isCurrent()) return null;
+                throw error;
+            }
+            if (!isCurrent()) return null;
+            this.view?.refreshNavigationProgress?.();
+        }
+        const chapters = buildGoToSnapshotChapters(book);
+        const linearSectionEntries = buildLinearSectionEntries(book);
         const linearSectionStartPercentByHref = buildLinearSectionStartPercentByHref(this.view?.book);
         const currentLocationDescriptor = this.navHUD?.getCurrentLocationDescriptor?.() ?? null;
         const currentFraction = getAuthoritativeReaderFraction({
@@ -6466,18 +7157,8 @@ class Reader {
         const currentPercent = currentFraction != null
             ? safeRound(currentFraction * 100, 1)
             : null;
-        // Index encoded navigation URLs once. The producer's decoded archive
-        // identifier can contain literal #, % and trailing whitespace.
-        const locations = new Map();
-        for (const section of this.view?.book?.sections ?? []) {
-            if (typeof section?.href === 'string' && typeof section.id === 'string') {
-                locations.set(section.href, section.id);
-            }
-        }
         for (const entry of chapters) {
             const href = entry.href;
-            const location = locations.get(href.split('#', 1)[0]);
-            if (location) entry.sectionLocation = location;
             let percent = null;
             let percentSource = null;
             const normalizedHref = normalizeSpineHref(href);
@@ -6491,14 +7172,10 @@ class Reader {
             entry.percent = percent;
             entry.percentSource = percentSource;
         }
-        // The renderer can commit a scrub before the HUD receives its relocation event.
-        const displayedSectionIndex = getPrimaryRendererContentIndex(this.view?.renderer);
-        const resolvedSectionIndex = Number.isInteger(displayedSectionIndex) && displayedSectionIndex >= 0
-            ? { index: displayedSectionIndex, source: 'renderer.displayed-section' }
-            : (this.navHUD?._resolveSectionIndex?.(this.navHUD?.lastRelocateDetail ?? {}) ?? {
-                index: null,
-                source: 'nav-hud-unavailable',
-            });
+        const resolvedSectionIndex = this.navHUD?._resolveSectionIndex?.(this.navHUD?.lastRelocateDetail ?? {}) ?? {
+            index: null,
+            source: 'nav-hud-unavailable',
+        };
         const currentSectionIndex = typeof resolvedSectionIndex?.index === 'number'
             ? resolvedSectionIndex.index
             : null;
@@ -6540,7 +7217,6 @@ class Reader {
             navLastSectionIndexSeen: this.navHUD?.lastSectionIndexSeen ?? null,
             currentSectionHref,
             normalizedCurrentSectionHref,
-            chapterReadStatuses: this.bookReadingRuntime?.state?.chapterReadStatuses ?? null,
             chapters,
         };
         return snapshot;
@@ -6557,13 +7233,14 @@ class Reader {
         this.pendingBookContentHideNavigationDueToScroll = null;
         this.#applyHideNavigationDueToScrollToBookContent(pending.hidden, `${pending.reason}.flush:${reason}`);
     }
-    #applyHideNavigationDueToScrollToBookContent(shouldHide, reason = 'unspecified', deferUntilHydration = false) {
+    #applyHideNavigationDueToScrollToBookContent(shouldHide, reason = 'unspecified') {
         if (MANABI_DISABLE_NAV_HIDDEN_LAYOUT_CLASSES) {
             return;
         }
         const hidden = !!shouldHide;
         const mainBody = document.body;
-        if (mainBody?.classList?.contains?.('nav-hidden-due-to-scroll') !== hidden) {
+        const previousMainHidden = mainBody?.classList?.contains?.('nav-hidden-due-to-scroll') === true;
+        if (previousMainHidden !== hidden) {
             mainBody?.classList?.toggle?.('nav-hidden-due-to-scroll', hidden);
         }
         if (mainBody?.dataset) {
@@ -6573,47 +7250,52 @@ class Reader {
             this.pendingBookContentHideNavigationDueToScroll = { hidden, reason };
             return;
         }
-        this.pendingBookContentHideNavigationDueToScroll = null;
-        const generation = this.#lifecycleGeneration;
-        const navigationPaintID = this.navHUD?.navigationPaintID;
-        const primary = getPrimaryRendererContent(this.view?.renderer)?.doc;
-        for (const content of this.view?.renderer?.getContents?.() || []) {
-            const doc = content?.doc;
-            const body = doc?.body;
+        const isPageTurnNavigationState = reason.includes('relocate.page-turn')
+            || reason.includes('navHUD.visibilityChange.relocate.page-turn');
+        const contents = this.view?.renderer?.getContents?.() || [];
+        for (const content of contents) {
+            const body = content?.doc?.body;
             if (!body) continue;
             applyNavigationHiddenVisualStateToEbookBody(body, hidden, {
                 reason,
-                navigationPaintID,
-                deferUntilHydration: deferUntilHydration && doc === primary,
-                refreshPaint: !reason.includes('relocate.page-turn'),
-                onPaint: doc !== primary ? null : paintedHidden => {
-                    if (!this.#isLifecycleCurrent(generation) || globalThis.reader !== this || doc.body !== body
-                        || this.navHUD?.navigationPaintID !== navigationPaintID
-                        || getPrimaryRendererContent(this.view?.renderer)?.doc !== doc
-                        || body.__manabiNavigationHiddenDueToScroll !== hidden) return;
-                    try {
-                        window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
-                            navigationPaintOnly: true, navigationPaintID, targetHidden: hidden, paintedHidden,
-                        });
-                    } catch {}
-                },
+                refreshPaint: !isPageTurnNavigationState,
             });
+        }
+        if (
+            previousMainHidden !== hidden
+            && !isPageTurnNavigationState
+            && !reason.includes('didDisplay')
+            && !reason.includes('updateNavButtons.reapply')
+            && !reason.includes('snapshot-peek')
+        ) {
+            const transitionSettleMs = 380;
+            const untilMs = performanceNowMs() + transitionSettleMs;
+            for (const content of contents) {
+                if (content?.doc?.body) {
+                    content.doc.body.__manabiNavigationTransitionUntilMs = untilMs;
+                }
+            }
+            // Purge stale snapshots immediately without scheduling the 90ms curtain harvest
+            // mid-transition; reschedule harvest only after the 300ms highlight transition finishes.
+            window.manabiInvalidateEBookSlideSnapshots?.('navHiddenChanged', false, {
+                liveNavHidden: Boolean(hidden),
+            });
+            clearTimeout(this.#navHiddenHarvestRescheduleTimer);
+            this.#navHiddenHarvestRescheduleTimer = setTimeout(() => {
+                this.#navHiddenHarvestRescheduleTimer = null;
+                if (!this.#closed) {
+                    this.#postNativeSlideStateReady('navHiddenTransitionSettled');
+                }
+            }, transitionSettleMs);
         }
     }
     constructor() {
         applyStoredChromeInsets('reader.constructor');
-        this.#listen(document, 'visibilitychange', () => {
-            if (document.hidden) {
-                this.#turnLifetime = {};
-                this.#cancelMainDocumentSwipe();
-            }
-        });
         this.#listen(window, 'pagehide', () => {
-            this.#cancelMainDocumentSwipe();
             this.#pageLifetime = {};
             this.#pageActionFeedback = null;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#markAdvance.cancel();
-            this.#retireRecentPageMarkUndoOffer('pagehide', false);
         });
         const historyRecoveryLocations = new WeakMap()
         const ownsHistoryRecoveryLocation = (context, runtime) => {
@@ -6627,7 +7309,15 @@ class Reader {
                 if (!handler) throw new Error("Pending command control bridge unavailable")
                 handler.postMessage(packet)
             },
-            onPending: presentNativeMarkReadPending,
+            onPending: state => {
+                // Ordinary slow saves and in-flight recovery keep feedback on the
+                // native Mark Read control rather than injecting an unstyled DOM
+                // banner at the top of the book. Only surface fatal recovery-failed
+                // guidance (and always allow finished cleanup).
+                if (state?.phase === 'recovery-failed' || state?.phase === 'finished') {
+                    presentNativeMarkReadPending(state)
+                }
+            },
             onRecovery: ({ owner, context, message, isCurrent, observation }) => {
                 // The viewer owns a separate native chapter-state query. A
                 // frame-local Core history projection cannot renew its context.
@@ -6674,6 +7364,11 @@ class Reader {
             },
             postMessage: message => {
                 window.webkit.messageHandlers.markSectionAsRead.postMessage(message);
+                // The scoped runtime publishes the committed progress separately. The
+                // command can fail or be cancelled before any snapshot pixels change.
+                if (!this.bookReadingRuntime) {
+                    window.manabiInvalidateEBookSlideSnapshots?.('markSectionAsRead', true);
+                }
             },
             isOwnerCurrent: owner => this.#ownsMarkReadOwner(owner),
             canRetainSubmittedReceipt: owner => this.#ownsSubmittedMarkReceipt(owner),
@@ -6683,14 +7378,7 @@ class Reader {
             getRenderer: () => this.view?.renderer,
             onJumpRequest: (descriptor, options) => this._goToDescriptor(descriptor, options),
             onHideNavigationDueToScrollChange: (hidden, details = {}) => {
-                // An echo may carry the original page-turn source string.
-                const paintReason = details?.context?.bridgeSource ? 'native-bridge'
-                    : details?.context?.reason === 'same-page-swipe'
-                        ? 'relocate.page-turn.same-page' : details?.source || 'navHUD.visibilityChange';
-                // Only a normal page relocation has a deferred hydration pass.
-                // Chapter navigation, same-page reversals and loading flushes do not.
-                this.#applyHideNavigationDueToScrollToBookContent(hidden, paintReason,
-                    paintReason === 'relocate.page-turn' && details?.context?.reason === 'page');
+                this.#applyHideNavigationDueToScrollToBookContent(hidden, details?.source || 'navHUD.visibilityChange');
                 if (details?.context?.bridgeSource) {
                     return;
                 }
@@ -6699,9 +7387,6 @@ class Reader {
                     `navHUD.visibilityChange.${details?.source || 'unknown'}`,
                     {
                         previous: details?.previous ?? null,
-                        navigationPaintID: this.navHUD?.navigationPaintID,
-                        webNavigationVisibilityID: this.navHUD?.webNavigationVisibilityID,
-                        direction: details?.context?.direction ?? null,
                         context: details?.context ?? null,
                     }
                 );
@@ -6715,9 +7400,7 @@ class Reader {
             const scrubDocument = scrubSession
                 ? readerProgressScrubDocuments.get(scrubSession)
                 : null;
-            const scrubSessionIsCurrent = () => typeof scrubSession === 'string'
-                ? nativeProgressScrub.ownsPreview(scrubSession, this)
-                : !scrubSession || (
+            const scrubSessionIsCurrent = () => !scrubSession || (
                 globalThis.reader === this
                 && scrubDocument?.reader === this
                 && scrubDocument.view === this.view
@@ -6767,11 +7450,13 @@ class Reader {
                 && currentLocationTotal === targetLocationTotal;
             const samePercent = roundedCurrentPercent != null && roundedCurrentPercent === roundedTargetPercent;
             const renderer = this.view.renderer;
-            if (Number.isInteger(targetPage) && Number.isInteger(renderer?.currentIndex)) {
-                // Returning to the displayed page must supersede an older load.
-                if (targetPage === renderer.currentIndex && !renderer.navigationInFlight && !this.bookEndcap?.visible) return;
-            } else if (sameFraction || sameLocation || samePercent) {
-                return;
+            if (!renderer?.navigationInFlight && !this.bookEndcap?.visible) {
+                if (Number.isInteger(targetPage) && Number.isInteger(renderer?.currentIndex)) {
+                    // Returning to the displayed page must supersede an older load.
+                    if (targetPage === renderer.currentIndex) return;
+                } else if (sameFraction || sameLocation || samePercent) {
+                    return;
+                }
             }
             runWithNavigationIntent({
                 source: 'live-schedule',
@@ -6992,11 +7677,7 @@ class Reader {
             if (!stateID) {
                 return;
             }
-            const state = this.pageTrackingStates.find(item => item.id === stateID);
-            const operation = state?.canUnmark
-                ? this.unmarkVisiblePageAsRead('page-tracking-button')
-                : this.#markPageClusterAsRead(stateID);
-            operation.catch((error) => console.error(error));
+            this.#markPageClusterAsRead(stateID).catch((error) => console.error(error));
         });
         this.#bindGlobal(window, 'manabi_markVisiblePageAsRead', async (
             source = 'native', originAccountPresentation = null, feedbackID = null
@@ -7012,7 +7693,14 @@ class Reader {
                 source, originAccountPresentation, feedbackID
             );
         });
-        this.#bindGlobal(window, 'manabiRetireRecentPageMarkUndoPresentation', (cutoffSequence = null) => {
+        this.#bindGlobal(window, 'manabi_markCurrentChapterAsRead', async (
+            source = 'native', originAccountPresentation = null
+        ) => {
+            return await this.markCurrentChapterAsRead(
+                source, originAccountPresentation
+            );
+        });
+        this.#bindGlobal(window, 'manabiRetireRecentMarkUndoPresentation', (cutoffSequence = null) => {
             this.#retireRecentPageMarkUndoOfferIfAtOrBefore(cutoffSequence);
         });
         this.#listen(window, 'resize', () => {
@@ -7023,12 +7711,22 @@ class Reader {
         });
         this.#bindGlobal(window, 'manabiInvalidateVisiblePageSegmentSnapshot', (reason = 'manual') => {
             this.#invalidateVisiblePageSegmentSnapshot(reason);
+            window.manabiInvalidateEBookSlideSnapshots?.(reason, true);
         });
         this.#bindGlobal(window, 'manabiRefreshVisibleTrackingStatuses', async (reason = 'manual') => {
+            if (this.view?.renderer?.snapshotPeekActive === true) {
+                this.#deferredTrackingStatusRefreshReason = String(reason || 'manual');
+                return;
+            }
             const docs = this.#lookupContentWindows().map((view) => view.document).filter(isDocumentLike);
             for (const doc of docs) {
-                const snapshot = this.#currentVisiblePageSnapshot(doc);
-                if ((snapshot?.result?.visibleSegments?.length ?? 0) > 0) {
+                const snapshot = this.visiblePageSegmentSnapshot;
+                if (
+                    snapshot
+                    && snapshot.generation === this.visiblePageCollectionGeneration
+                    && snapshot.doc === doc
+                    && (snapshot.result?.visibleSegments?.length ?? 0) > 0
+                ) {
                     this.#restoreVisiblePageLookupIndex(
                         doc,
                         snapshot,
@@ -7046,15 +7744,22 @@ class Reader {
                 });
             }
             await this.#syncPageTrackingButtons(`visible-status:${reason}`);
+            this.#postNativeSlideStateReady(`trackingStatuses:${reason}`);
         });
         this.#listen(screen.orientation, 'change', () => {
             this.#invalidateVisiblePageSegmentSnapshot();
         });
     }
+    #clearDocumentSegmentCache(doc) {
+        doc.__manabiVisibleSegmentCollectionCache = null;
+        doc.manabiVisiblePageLookupIndex = null;
+        if (doc.defaultView) doc.defaultView.__manabiVisiblePageLookupIndex = null;
+    }
     #invalidateVisiblePageSegmentSnapshot(sourceReason = 'unspecified') {
         const shouldResetVisibleGeometry = shouldInvalidateVisibleSegmentGeometryForReason(sourceReason);
         if (shouldResetVisibleGeometry) {
             this.#markAdvance.cancel();
+            this.#pendingCommittedUnmarkProjection = null;
             this.visiblePageCollectionGeneration += 1;
             if (this.visiblePageSegmentSnapshot) {
                 this.lastInvalidatedVisiblePageSegmentSnapshot = this.visiblePageSegmentSnapshot;
@@ -7085,9 +7790,7 @@ class Reader {
         for (const content of contents) {
             const doc = content?.doc ?? content?.document ?? null;
             if (!isDocumentLike(doc)) { continue; }
-            if (shouldResetVisibleGeometry) {
-                doc.__manabiVisibleSegmentCollectionCache = null;
-            }
+            if (shouldResetVisibleGeometry) this.#clearDocumentSegmentCache(doc);
             if (shouldResetNativeLookupTargets) {
                 doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
@@ -7122,22 +7825,12 @@ class Reader {
         if (!shouldResetNativeLookupTargets && this.hasCompletedLastPositionLoadAttempt === true) {
             this.#scheduleNativeLookupHitTargetRefreshSettle(`invalidation:${sourceReason}`);
         }
-        if (shouldResetVisibleGeometry) {
+        if (shouldResetVisibleGeometry && sourceReason !== 'page-turn-swipe-intent') {
             this.#renderPageTrackingButtons(`invalidation:${sourceReason}`);
+            if (!shouldResetNativeLookupTargets && this.hasCompletedLastPositionLoadAttempt === true) {
+                this.#schedulePageTrackingSync(`invalidation:${sourceReason}`, null, 2);
+            }
         }
-    }
-    #livePageUndoOffer() {
-        // Foreground rendering may run before WebKit drains expired timers.
-        // Both the live control and cached neighbors use the same deadline.
-        const offer = this.#recentPageMarkUndoOffer;
-        return offer && Date.now() < offer.expiresAtMs ? offer : null;
-    }
-    #pageUndoOfferForDocument(doc) {
-        const offer = this.#livePageUndoOffer();
-        if (!doc || offer?.document !== doc) return null;
-        if (offer.nativeSidecarContentFingerprint
-            && offer.nativeSidecarContentFingerprint !== doc.body?.dataset?.mnbNativeSidecarContentFingerprint) return null;
-        return offer;
     }
     // Demand hydration and background paint must agree on both the
     // subjects and the exact Undo receipt that produced this snapshot.
@@ -7173,6 +7866,7 @@ class Reader {
         return { states, diagnostics, buildStatesElapsedMs };
     }
     async #syncPageTrackingButtons(reason = 'unspecified', explicitDoc = null, retryCount = 0) {
+        if (this.#deferPageTrackingDuringPeek()) return;
         const syncStartedAt = performance.now();
         const isRestorePending =
             reason === 'document-load'
@@ -7193,6 +7887,7 @@ class Reader {
             }
             this.pageTrackingStates = [];
             this.pageTrackingStatesGeneration = -1;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#renderPageTrackingButtons(reason);
             this.#queuePageTrackingRetry(reason, explicitDoc, retryCount);
             return;
@@ -7200,6 +7895,11 @@ class Reader {
         if (this.pageTrackingRetryHandle) {
             cancelAnimationFrame(this.pageTrackingRetryHandle);
             this.pageTrackingRetryHandle = null;
+        }
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pendingUnmark && !this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
+            this.#renderPageTrackingButtons(reason);
+            return;
         }
         const syncGeneration = this.visiblePageCollectionGeneration;
         const visibleRangeStartedAt = performanceNowMs();
@@ -7243,6 +7943,7 @@ class Reader {
         }
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
+        this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
         const renderStartedAt = performanceNowMs();
         const renderReason = states.length === 0 && typeof reason === 'string' && reason.startsWith('invalidation:')
             ? `sync-empty:${reason}`
@@ -7262,14 +7963,26 @@ class Reader {
             clusterCount: diagnostics.clusterCount,
         }, 100);
     }
+    #livePageUndoOffer() {
+        // Foreground rendering may run before WebKit drains expired timers.
+        // Both the live control and cached neighbors use the same deadline.
+        const offer = this.#recentPageMarkUndoOffer;
+        return offer && Date.now() < offer.expiresAtMs ? offer : null;
+    }
+    #pageUndoOfferForDocument(doc) {
+        const offer = this.#livePageUndoOffer();
+        if (!doc || offer?.document !== doc) return null;
+        if (offer.nativeSidecarContentFingerprint
+            && offer.nativeSidecarContentFingerprint !== doc.body?.dataset?.mnbNativeSidecarContentFingerprint) return null;
+        return offer;
+    }
     #setRecentPageMarkUndoOffer(offer) {
-        if (!offer || this.#closed || globalThis.reader !== this) return;
-        if (offer.stateSnapshotSequence <= this.#retiredPageMarkSequence
-            || offer.stateSnapshotSequence <= (this.#recentPageMarkUndoOffer?.stateSnapshotSequence ?? 0)) return;
+        if (!offer || this.#closed || globalThis.reader !== this
+            || offer.stateSnapshotSequence <= this.#retiredPageUndoSequence) return;
         this.#retireRecentPageMarkUndoOffer('replaced', false);
         const remainingMs = Number(offer.remainingMs);
         if (!Number.isFinite(remainingMs) || remainingMs <= 0) return;
-        if (!offer.stableSegmentIDs?.length) return;
+        if (!offer.segments?.length) return;
         const entry = new PageMarkUndoOffer(offer, Date.now() + remainingMs);
         const delayMs = Math.min(remainingMs, 2_147_483_647);
         entry.timer = setTimeout(() => {
@@ -7278,30 +7991,30 @@ class Reader {
             }
         }, delayMs);
         this.#recentPageMarkUndoOffer = entry;
-        // A full native projection can arrive before the command reply. Its
-        // already-rendered Read state still needs to pick up this new offer.
+        // A newer full publication can paint Read before this command's
+        // acknowledgement. It will not publish again just to expose Undo.
+        this.pageTrackingStatesGeneration = -1;
         if (this.#bookReadPublicationReconciling) return;
-        if (this.articleReadingProgress.manualSupportRevision === entry.manualSupportRevision) {
-            this.pageTrackingStatesGeneration = -1;
-            this.#scheduleNativeMarkReadStateRefresh('undo-offer');
+        if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
+            this.#schedulePageTrackingSync('undo-offered', entry.document);
+        } else if (this.articleReadingProgress?.manualSupportRevision === entry.manualSupportRevision) {
+            // The read projection won the race. Sample its receipt before
+            // releasing the busy button or starting the next card.
+            void this.#ensureVisiblePageTrackingState('undo-offered', entry.document)
+                .catch(error => console.error(error));
         }
+        this.#postNativeSlideStateReady('undo-offered');
     }
     #retireRecentPageMarkUndoOffer(reason = 'retired', refreshUI = true) {
         const previous = this.#recentPageMarkUndoOffer;
         if (!previous) return false;
         this.#recentPageMarkUndoOffer = null;
-        // State refresh can be delayed while the reader is hidden. Revoke the
-        // command immediately, retaining the last confirmed read projection.
-        this.pageTrackingStates = this.pageTrackingStates.map(state => state.canUnmark
-            ? { ...state, canUnmark: false, unmarkPayload: null, fullLabel: 'Read', shortLabel: 'Read' }
-            : state);
         if (previous.timer != null) {
             clearTimeout(previous.timer);
         }
         if (refreshUI && !this.#closed && globalThis.reader === this) {
             this.lastPageTrackingStateSignature = null;
             this.lastPageTrackingStateSnapshot = null;
-            this.#renderPageTrackingButtons('undo-retired');
             if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
                 this.#syncPageTrackingButtons(`undo-retired:${reason}`, null, 2).catch(() => {});
             } else {
@@ -7309,16 +8022,59 @@ class Reader {
                 this.#scheduleNativeMarkReadStateRefresh(`undo-retired:${reason}`);
             }
         }
+        // The visible page can be unchanged while a cached neighbor loses Undo.
+        if (!this.#closed && globalThis.reader === this) {
+            // A peek or highlight hydration can withhold stateReady. A
+            // sequence-specific retirement never needs a page sample.
+            if (typeof getNativeSlideControllerBridge === 'function') {
+                try {
+                    getNativeSlideControllerBridge()?.postMessage?.({
+                        action: 'pageUndoRetired', pageUndoSequence: previous.stateSnapshotSequence,
+                        packageURL: String(globalThis.manabiLoadEBookURL || ''),
+                    });
+                } catch (_error) {}
+            }
+            this.#postNativeSlideStateReady(`undo-retired:${reason}`);
+        }
         return true;
     }
     #retireRecentPageMarkUndoOfferIfAtOrBefore(cutoffSequence = null) {
-        // Retirement can arrive before the Mark reply, even when no offer is visible.
-        const cutoff = Number(cutoffSequence);
-        if (cutoffSequence != null && Number.isSafeInteger(cutoff)) {
-            this.#retiredPageMarkSequence = Math.max(this.#retiredPageMarkSequence, cutoff);
-            if (this.#recentPageMarkUndoOffer?.stateSnapshotSequence > cutoff) return false;
+        // A native retirement can overtake the corresponding Mark reply.
+        if (Number.isSafeInteger(Number(cutoffSequence))) {
+            this.#retiredPageUndoSequence = Math.max(this.#retiredPageUndoSequence, Number(cutoffSequence));
         }
-        return this.#retireRecentPageMarkUndoOffer('native-retirement');
+        const offer = this.#recentPageMarkUndoOffer;
+        if (!offer) return false;
+        if (cutoffSequence == null || !Number.isSafeInteger(Number(cutoffSequence))
+            || offer.stateSnapshotSequence <= Number(cutoffSequence)) {
+            return this.#retireRecentPageMarkUndoOffer('native-retirement');
+        }
+        return false;
+    }
+    #resolveTOCLocation(href) {
+        if (typeof href !== 'string' || !href) return null;
+        try {
+            const resolved = this.view?.book?.resolveHref?.(href);
+            if (resolved && Number.isInteger(resolved.index)) {
+                const section = this.view?.book?.sections?.[resolved.index];
+                // section.id in foliate-js EPUB is the raw decoded archive path
+                // (preserving literal '#' in filenames), matching BookReadingChapterLocation.
+                if (typeof section?.id === 'string' && section.id.length > 0) {
+                    return section.id.replace(/^\/+/, '');
+                }
+                if (typeof section?.href === 'string' && section.href.length > 0) {
+                    const bare = section.href.split('#')[0].replace(/^\/+/, '');
+                    try { return decodeURIComponent(bare); } catch (_) { return bare; }
+                }
+            }
+        } catch (_) {}
+        const bare = href.split('#')[0].replace(/^\/+/, '');
+        try { return decodeURIComponent(bare); } catch (_) { return bare; }
+    }
+    #syncTOCReadStatuses() {
+        if (!this.#tocView?.setChapterReadStatuses) return;
+        const statuses = this.articleReadingProgress?.chapterReadStatusesByLocation ?? {};
+        this.#tocView.setChapterReadStatuses(statuses, (href) => this.#resolveTOCLocation(href));
     }
     #invalidateBookReadProjection(details) {
         this.#markAdvance.cancel();
@@ -7326,9 +8082,7 @@ class Reader {
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
         this.#bookReadPublicationReconciling = details?.publicationReconciling === true;
-        if (this.#lastReadMarkerOwner) {
-            this.#lastReadMarkerOwner.awaitingReconciledSample = this.#bookReadPublicationReconciling;
-        }
+        this.#pendingCommittedUnmarkProjection = null;
         const offer = this.#recentPageMarkUndoOffer;
         if (offer && !offer.retainOnInvalidation(details)) {
             this.#retireRecentPageMarkUndoOffer('chapter-state-unavailable', false);
@@ -7350,7 +8104,7 @@ class Reader {
         this.#bookReadPublicationReconciling = false;
         this.#successfulBookReadPublication = null;
         if (passChanged) {
-            this.#lastReadMarkerOwner = null;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#suspendedMarkGeneration = null;
             this.nativeMarkReadRequestCoordinator?.cancelAll('chapter-pass-changed');
             this.#clearOptimisticMarkReadState('chapter-pass-changed');
@@ -7364,16 +8118,22 @@ class Reader {
             && this.bookReadingRuntime === runtime
             && runtime?.state?.snapshotRevision === state.revision
             && (owner ? this.#isMarkReadOwnerCurrent(owner) : runtime?.state?.context?.isEndPage === true);
-        if (!current()) return;
+        if (!current()) {
+            this.#pendingCommittedUnmarkProjection = null;
+            return;
+        }
+        if (!owner) {
+            this.#pendingCommittedUnmarkProjection = null;
+        }
         const offer = this.#recentPageMarkUndoOffer;
-        if (offer && (Date.now() >= offer.expiresAtMs || !offer.acceptProjection(state, {
+        if (offer && !offer.acceptProjection(state, {
             accountPresentation: runtime.state.accountPresentation,
             document: this.#currentPageTrackingDocument(),
             endcapVisible: this.bookEndcap?.visible === true,
-        }))) {
+        })) {
             this.#retireRecentPageMarkUndoOffer('projection-changed', false);
+            if (!current()) return;
         }
-        if (!current()) return;
         applyBookReadingProjection(this, state, progress =>
             this.applyBookReadingProgress(progress, 'native-chapter-publication', true));
         this.#resumeConfirmedTurnAfterChapterAdmission();
@@ -7416,9 +8176,11 @@ class Reader {
         }
         incomingProgress.readSegmentIdentifiers = Array.from(incomingReadSegmentIdentifiers);
         incomingProgress.sentenceIdentifiersRead = Array.from(incomingSentenceIdentifiersRead);
+        const previousSlideTrackingSignature = this.#nativeSlideTrackingSignature();
         this.articleReadingProgress = incomingProgress;
         this.markedAsFinished = !!this.articleReadingProgress.articleMarkedAsFinished;
         this.bookEndcap?.setFinished(this.markedAsFinished);
+        this.#syncTOCReadStatuses();
         this.lastPageTrackingStateSignature = null;
         this.lastPageTrackingStateSnapshot = null;
         for (const content of this.view?.renderer?.getContents?.() || []) {
@@ -7435,10 +8197,24 @@ class Reader {
         if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
             this.#syncPageTrackingButtons('progress-applied', null, 2).catch((error) => console.error(error));
         } else {
-            // Keep the last projection visible while recomputing this same
-            // page. The previous generation is no longer valid for a command.
             this.pageTrackingStatesGeneration = -1;
-            this.#scheduleNativeMarkReadStateRefresh('progress-applied');
+            if (this.#canPublishNativeMarkReadStateNow()
+                && !this.#lastPageReadAppearance
+                && !this.#pageActionFeedback
+                && !this.#pendingCommittedUnmarkProjection
+                && this.#markReadBusyOwners.size === 0) {
+                if (this.nativeMarkReadStateRefreshHandle) {
+                    cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                    this.nativeMarkReadStateRefreshHandle = null;
+                }
+                this.#pendingNativeMarkReadStateRefresh = null;
+                void this.#ensureVisiblePageTrackingState('progress-applied').catch((error) => console.error(error));
+            } else {
+                this.#scheduleNativeMarkReadStateRefresh('progress-applied');
+            }
+        }
+        if (this.#nativeSlideTrackingSignature() !== previousSlideTrackingSignature) {
+            this.#postNativeSlideStateReady('progress-applied');
         }
     }
     async navigateBookReadingAction(target) {
@@ -7532,7 +8308,9 @@ class Reader {
                 optimisticReadSegmentCount: this.optimisticReadSegmentIdentifiers.size,
             };
         }
-        const snapshotVisibleSegments = this.#currentVisiblePageSnapshot(doc)?.result?.visibleSegments ?? [];
+        const snapshotVisibleSegments = this.visiblePageSegmentSnapshot?.doc === doc
+            ? (this.visiblePageSegmentSnapshot?.result?.visibleSegments ?? [])
+            : [];
         const segmentNodes = snapshotVisibleSegments.length > 0
             ? snapshotVisibleSegments
                 .map((item) => item?.node ?? null)
@@ -7772,12 +8550,9 @@ class Reader {
         originAccountPresentation = null,
         diagnosticGeneration = null,
         refreshCommittedVisibleState = false,
-        visibleStableSegmentIDs = null,
+        captureRecentUndoOffer = false,
     }) {
         const bookReadingRuntime = this.bookReadingRuntime;
-        const requestAction = diagnosticGeneration === null ? 'markAll'
-            : payload?.desiredState === 'unmarked' ? 'unmark' : 'mark';
-        this.lastNativeMarkReadRequestAction = requestAction;
         const validatedPayload = this.#validatedMarkReadPayload(payload);
         if (!validatedPayload) {
             this.lastNativeMarkReadRequestOutcome = 'failed';
@@ -7796,9 +8571,10 @@ class Reader {
             this.lastNativeMarkReadRequestErrorCode = 'staleChapterPass';
             return { success: false, mayAdvance: false };
         }
-        if (owner?.capturesUndoOffer) {
+        if (captureRecentUndoOffer) {
             owner.submittedVisibleStableSegmentIDs = validatedPayload.segments.map(segment => segment.stableSegmentID);
         }
+        this.#pendingCommittedUnmarkProjection = null;
         const outcome = await this.nativeMarkReadRequestCoordinator.request({
             sectionID,
             owner,
@@ -7828,8 +8604,8 @@ class Reader {
         if (receipt?.accept(diagnosticGeneration, outcome)
             && diagnosticGeneration !== this.#markReadDiagnosticGeneration
             && this.#isMarkReadOwnerCurrent(receipt.owner)) {
-            // Chapter commands may own the diagnostics while native settles
-            // this page tap. Refresh the projection without restoring advance.
+            // A chapter command took the diagnostics. Still obtain the
+            // authoritative full projection, without reviving auto-advance.
             refreshCommittedVisibleMarkReadState({ outcome, state: bookReadingRuntime?.state,
                 isOwnerCurrent: () => receipt === this.#pageActionFeedback
                     && this.#isMarkReadOwnerCurrent(receipt.owner) });
@@ -7840,7 +8616,6 @@ class Reader {
         if (diagnosticGeneration !== null && (diagnosticGeneration !== this.#markReadDiagnosticGeneration
             || !this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
             || globalThis.reader !== this)) return completed;
-        this.lastNativeMarkReadRequestAction = requestAction;
         this.lastNativeMarkReadRequestOutcome = outcome.outcomeKnown === false
             ? 'unavailable'
             : outcome.success === true
@@ -7849,8 +8624,7 @@ class Reader {
         this.lastNativeMarkReadRequestErrorCode = outcome.errorCode ?? '';
         const isUnmarkCommand = validatedPayload.desiredState === 'unmarked';
         if (!completed.success) {
-            if (isUnmarkCommand && outcome.errorCode !== 'cancelled'
-                && this.#isMarkReadOwnerCurrent(owner)) {
+            if (isUnmarkCommand && outcome.errorCode !== 'cancelled') {
                 const shouldRetireOffer = outcome.nativeResult?.retireRecentMarkUndoPresentation === true
                     || [
                         'unavailable', 'expired', 'targetMismatch',
@@ -7859,17 +8633,22 @@ class Reader {
                 if (shouldRetireOffer) {
                     this.#retireRecentPageMarkUndoOffer('unmark-rejected');
                 }
-                if (this.#isMarkReadOwnerCurrent(owner)) this.bookReadingRuntime?.state?.refresh?.();
+                if (this.#isMarkReadOwnerCurrent(owner)) {
+                    this.bookReadingRuntime?.state?.refresh?.();
+                }
             }
             return completed;
         }
         if (outcome.stale || outcome.presentationAllowed === false) return completed;
         try {
             const current = this.#isMarkReadOwnerCurrent(owner);
-            if (!current && !(visibleStableSegmentIDs?.length && this.#ownsSubmittedMarkReceipt(owner))) return completed;
+            if (!current && !(captureRecentUndoOffer && this.#ownsSubmittedMarkReceipt(owner))) return completed;
+            const priorUndoOffer = isUnmarkCommand
+                ? (this.#recentPageMarkUndoOffer ?? this.#lastPageReadAppearance?.undoOffer ?? null)
+                : null;
             if (isUnmarkCommand) {
                 this.#retireRecentPageMarkUndoOffer('unmark-committed', false);
-            } else if (visibleStableSegmentIDs?.length > 0
+            } else if (captureRecentUndoOffer
                 && outcome.nativeResult?.recentMarkUndoAvailable === true
                 && typeof outcome.nativeResult?.manualSupportRevision === 'string'
                 && outcome.nativeResult.manualSupportRevision.length > 0
@@ -7878,12 +8657,11 @@ class Reader {
                 && Number(outcome.nativeResult?.recentMarkUndoRemainingMilliseconds) > 0) {
                 this.#setRecentPageMarkUndoOffer({
                     scope: { ...owner.bookReadingScope },
-                    scopeKey: bookScopeKey(owner.bookReadingScope),
                     accountPresentation: owner.accountPresentation,
                     document: owner?.document ?? null,
-                    stableSegmentIDs: visibleStableSegmentIDs,
                     sentenceIdentifiers: validatedPayload.sentenceIdentifiers,
                     segments: validatedPayload.segments,
+                    visiblePageStableSegmentIDs: owner.visiblePageStableSegmentIDs,
                     stableIdentityVersion: validatedPayload.stableIdentityVersion,
                     nativeSidecarContentFingerprint: validatedPayload.nativeSidecarContentFingerprint ?? '',
                     manualSupportRevision: outcome.nativeResult.manualSupportRevision,
@@ -7894,20 +8672,70 @@ class Reader {
                 this.#retireRecentPageMarkUndoOffer('superseded-by-mark', false);
             }
             if (!current) {
-                // The receipt can outlive the sample, but a superseded page
-                // never inherits the right to navigate or paint its subjects.
+                // Refresh the current chapter through its own projection. The
+                // original visible selection cannot paint or advance the page.
                 const state = this.bookReadingRuntime?.state;
                 refreshCommittedVisibleMarkReadState({ outcome, state,
                     isOwnerCurrent: () => state?.ready === true && this.#ownsSubmittedMarkReceipt(owner) });
                 return completed;
             }
             if (refreshCommittedVisibleState) {
-                owner.minimumReadSnapshotSequence = outcome.nativeResult?.stateSnapshotSequence;
-                const refreshedVisibleState = refreshCommittedVisibleMarkReadState({
-                    outcome,
-                    state: this.bookReadingRuntime?.state,
-                    isOwnerCurrent: () => this.#isMarkReadOwnerCurrent(owner),
-                });
+                const sequence = outcome.nativeResult?.stateSnapshotSequence;
+                owner.minimumReadSnapshotSequence = sequence;
+                const state = this.bookReadingRuntime?.state;
+                const alreadyProjected = state?.ready === true
+                    && Number.isSafeInteger(state.snapshotRevision)
+                    && Number.isSafeInteger(sequence)
+                    && state.snapshotRevision >= sequence;
+                const needsFreshUnmarkSample = !alreadyProjected
+                    || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration;
+                const pendingUnmark = isUnmarkCommand
+                    && needsFreshUnmarkSample
+                    && Number.isSafeInteger(sequence)
+                    && sequence > 0
+                    ? {
+                        owner,
+                        runtime: this.bookReadingRuntime,
+                        document: owner?.document ?? this.#currentPageTrackingDocument(),
+                        visiblePageCollectionGeneration: this.visiblePageCollectionGeneration,
+                        markReadDiagnosticGeneration: this.#markReadDiagnosticGeneration,
+                        minimumSnapshotSequence: sequence,
+                        undoOffer: priorUndoOffer,
+                    }
+                    : null;
+                if (pendingUnmark) {
+                    this.#pendingCommittedUnmarkProjection = pendingUnmark;
+                }
+                let refreshedVisibleState = false;
+                try {
+                    refreshedVisibleState = refreshCommittedVisibleMarkReadState({
+                        outcome,
+                        state,
+                        isOwnerCurrent: () => this.#isMarkReadOwnerCurrent(owner),
+                    });
+                } finally {
+                    if (pendingUnmark && !refreshedVisibleState
+                        && this.#pendingCommittedUnmarkProjection === pendingUnmark) {
+                        this.#pendingCommittedUnmarkProjection = null;
+                    }
+                }
+                if (pendingUnmark && refreshedVisibleState
+                    && this.#activePendingCommittedUnmarkProjection() === pendingUnmark) {
+                    // Hold the button busy while the fresh post-Unmark chapter
+                    // projection and its visible page sample are in flight so
+                    // stale pageTrackingStates never flash read=true, undo=false, busy=false.
+                    this.pageTrackingStates = [];
+                    this.pageTrackingStatesGeneration = -1;
+                    this.lastPageTrackingStateSignature = null;
+                    this.lastPageTrackingStateSnapshot = null;
+                    if (this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
+                        if (MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) {
+                            this.#syncPageTrackingButtons('unmark-committed', null, 2).catch(() => {});
+                        } else {
+                            this.#scheduleNativeMarkReadStateRefresh('unmark-committed');
+                        }
+                    }
+                }
                 // A successful native commit still paints after Cancel, but
                 // the user's cancellation withdraws optional page advancement.
                 completed.mayAdvance = refreshedVisibleState && outcome.cancellationRequested !== true;
@@ -7950,6 +8778,7 @@ class Reader {
         if (!isDocumentLike(doc)) {
             return null;
         }
+        const bootstrap = segmentMetadataBootstrap(doc);
         const segmentNodes = Array.from(doc.querySelectorAll(manabiReaderSegmentSelector))
             .filter((segmentNode) => !segmentNode.closest('.tippy-box'));
         const segmentsByIdentifier = new Map();
@@ -7960,8 +8789,8 @@ class Reader {
             if (sentenceIdentifier) sentenceIdentifiers.add(sentenceIdentifier);
         }
         for (const segmentNode of segmentNodes) {
-            const metadata = segmentMetadataForNode(segmentNode);
-            const identity = segmentIdentityForNode(segmentNode, null, metadata);
+            const metadata = segmentMetadataForNode(segmentNode, bootstrap);
+            const identity = segmentIdentityForNode(segmentNode, bootstrap, metadata);
             const stableSegmentID = identity.stableID;
             if (typeof stableSegmentID !== 'string' || stableSegmentID.length === 0) {
                 return null;
@@ -7977,18 +8806,18 @@ class Reader {
                 continue;
             }
             const sentenceNode = segmentNode.closest(manabiReaderSentenceSelector);
-            const sentenceIdentifier = sentenceIdentifierForNode(sentenceNode);
+            const sentenceIdentifier = sentenceIdentifierForNode(sentenceNode) || metadata?.sentenceID || null;
             if (sentenceIdentifier) {
                 sentenceIdentifiers.add(sentenceIdentifier);
             }
             const { sentenceHTML, sentenceJMDictIDs } = buildExampleSentenceForSegment(
                 segmentNode,
-                null,
+                bootstrap,
                 metadata
             );
             segmentsByIdentifier.set(stableSegmentID, {
-                jmdictEntryIds: segmentEntryIDsForNode(segmentNode, 'jmdict', null, metadata),
-                jmnedictEntryIds: segmentEntryIDsForNode(segmentNode, 'jmnedict', null, metadata),
+                jmdictEntryIds: segmentEntryIDsForNode(segmentNode, 'jmdict', bootstrap, metadata),
+                jmnedictEntryIds: segmentEntryIDsForNode(segmentNode, 'jmnedict', bootstrap, metadata),
                 searchString,
                 displayText: metadata?.x || segmentNode.textContent?.trim?.() || searchString,
                 runtimeElementID: identity.elementID,
@@ -7997,6 +8826,48 @@ class Reader {
                 segmentIdentifier: stableSegmentID,
                 exampleSentence: sentenceHTML,
                 exampleSentenceJMDictIDs: sentenceJMDictIDs,
+            });
+        }
+        if (bootstrap?.segmentIDsBySentenceID instanceof Map) {
+            for (const sentenceID of bootstrap.segmentIDsBySentenceID.keys()) {
+                if (typeof sentenceID === 'string' && sentenceID.length > 0) {
+                    sentenceIdentifiers.add(sentenceID);
+                }
+            }
+        }
+        if (bootstrap?.sentenceArchive instanceof Map) {
+            for (const sentenceID of bootstrap.sentenceArchive.keys()) {
+                if (typeof sentenceID === 'string' && sentenceID.length > 0) {
+                    sentenceIdentifiers.add(sentenceID);
+                }
+            }
+        }
+        // bootstrap.byID is keyed by BOTH runtime element IDs (metadata.i) and
+        // stable IDs (metadata.sid). Always extract canonical metadata.sid so
+        // runtime element IDs are never submitted as stableSegmentIDs.
+        const bootstrapSegments = Array.isArray(bootstrap?.segments) && bootstrap.segments.length > 0
+            ? bootstrap.segments
+            : (bootstrap?.byID instanceof Map ? Array.from(bootstrap.byID.values()) : []);
+        for (const metadata of bootstrapSegments) {
+            const stableSegmentID = metadata?.sid;
+            if (typeof stableSegmentID !== 'string' || stableSegmentID.length === 0) continue;
+            if (typeof metadata?.sentenceID === 'string' && metadata.sentenceID.length > 0) {
+                sentenceIdentifiers.add(metadata.sentenceID);
+            }
+            if (segmentsByIdentifier.has(stableSegmentID)) continue;
+            const searchString = metadata?.s || metadata?.ns || metadata?.x || '';
+            const sidecarSentence = bootstrap?.sentenceArchive?.get?.(metadata.sentenceID);
+            segmentsByIdentifier.set(stableSegmentID, {
+                jmdictEntryIds: segmentEntryIDsForMetadata(metadata, 'jmdict'),
+                jmnedictEntryIds: segmentEntryIDsForMetadata(metadata, 'jmnedict'),
+                searchString,
+                displayText: metadata.x || searchString,
+                runtimeElementID: metadata.i ?? null,
+                stableSegmentID,
+                sentenceIdentifier: metadata.sentenceID ?? null,
+                segmentIdentifier: stableSegmentID,
+                exampleSentence: sidecarSentence?.sentenceHTML ?? null,
+                exampleSentenceJMDictIDs: sidecarSentence?.sentenceJMDictIDs ?? null,
             });
         }
         const payloadSegments = Array.from(segmentsByIdentifier.values());
@@ -8046,138 +8917,98 @@ class Reader {
             ? (payload.segments.length || payload.sentenceIdentifiers.length)
             : 0;
     }
-    async #markPageClusterAsRead(
-        stateID, producerOwner = null, bookEvent = null,
-        originAccountPresentation = null,
-        diagnosticGeneration = null, unmark = false
+    async markCurrentChapterAsRead(
+        source = 'native-chapter-mark', originAccountPresentation = null
     ) {
-        // Shell tracking buttons enter here directly; native admission already
-        // supplies its generation before demand hydration.
-        if (diagnosticGeneration === null) {
-            this.#markAdvance.cancel();
-            diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
-        }
-        producerOwner ??= this.#captureProducerEvidence();
-        const pageTrackingState = this.pageTrackingStates.find((state) => state.id === stateID);
-        if (!pageTrackingState || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration) {
-            return this.#rejectNativeMarkRead('visiblePageUnavailable', diagnosticGeneration);
-        }
-        const payload = unmark ? pageTrackingState.unmarkPayload : pageTrackingState.payload;
-        const doc = this.#currentPageTrackingDocument();
-        if (unmark) {
-            const offer = this.#recentPageMarkUndoOffer;
-            if (!pageTrackingState.isRead || !pageTrackingState.canUnmark || !offer || !payload
-                || offer.document !== doc || Date.now() >= offer.expiresAtMs
-                || offer.accountPresentation !== this.bookReadingRuntime?.state.accountPresentation
-                || offer.scopeKey !== bookScopeKey(bookEvent?.scope)
-                || offer.segments !== payload.segments
-                || offer.manualSupportRevision !== this.articleReadingProgress.manualSupportRevision
-                || offer.nativeSidecarContentFingerprint !== doc?.body?.dataset?.mnbNativeSidecarContentFingerprint
-                || !this.articleReadingProgress.manualOverlayUnmarkEnabled || this.markedAsFinished) {
-                return this.#rejectNativeMarkRead('unmarkUnavailable', diagnosticGeneration);
-            }
-        }
-        if (payload.segments.length === 0 && payload.sentenceIdentifiers.length === 0) {
-            return this.#rejectNativeMarkRead('emptyPayload', diagnosticGeneration);
-        }
-        if (pageTrackingState.isRead && !unmark) return true;
-        if (!isDocumentLike(doc)) return this.#rejectNativeMarkRead('visiblePageUnavailable', diagnosticGeneration);
-        bookEvent ??= this.bookReadingRuntime?.captureEvent(doc) ?? null;
-        if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) return this.#rejectNativeMarkRead('staleChapterPass', diagnosticGeneration);
-        const advanceOwner = this.#markReadOwner({
-            document: doc,
-            requireVisibleGeneration: true,
-            bookReadingScope: bookEvent?.scope ?? null,
-        });
-        advanceOwner.diagnosticGeneration = diagnosticGeneration;
-        advanceOwner.bookEvent = bookEvent;
-        advanceOwner.capturesUndoOffer = !unmark;
-        if (!unmark) advanceOwner.navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
-        this.lastNativeMarkReadRequestAction = unmark ? 'unmark' : 'mark';
-        this.lastNativeMarkReadRequestOutcome = 'pending';
-        this.lastNativeMarkReadRequestErrorCode = '';
-        const actionLabel = unmark ? 'unmark-read' : 'mark-read';
-        this.#markReadBusyOwners.set(stateID, advanceOwner);
-        this.#renderPageTrackingButtons(`${actionLabel}-busy`);
-        try {
-            // Both directions share the exact section admitted by the trusted page tap.
-            const result = await this.#submitMarkReadPayload(payload, {
-                sectionID: `ebook-page:${stateID}:${this.visiblePageCollectionGeneration}`,
-                owner: advanceOwner,
-                reason: unmark ? 'native-unmark-read-committed' : 'native-mark-read-committed',
-                refreshCommittedVisibleState: true,
-                visibleStableSegmentIDs: unmark ? null : pageTrackingState.visibleStableSegmentIDs,
-                animateStateID: unmark ? null : stateID,
-                producerOwner,
-                originAccountPresentation,
-                diagnosticGeneration,
-            });
-            if (!result.success) return false;
-            if (!unmark && result.mayAdvance) {
-                try { this.#advanceAfterMarkRead(advanceOwner); }
-                catch (_error) { /* Navigation cannot replace committed success. */ }
-            }
-            return true;
-        } finally {
-            if (this.#markReadBusyOwners.get(stateID) === advanceOwner) {
-                this.#markReadBusyOwners.delete(stateID);
-                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons(`${actionLabel}-finished`);
-            }
-        }
-    }
-    markVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
-        return this.#setVisiblePageReadState(source, originAccountPresentation, false, feedbackID);
-    }
-    unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
-        return this.#setVisiblePageReadState(source, originAccountPresentation, true, feedbackID);
-    }
-    async #setVisiblePageReadState(source, originAccountPresentation, unmark, feedbackID) {
         this.#markAdvance.cancel();
-        this.#pageActionFeedback = null;
         const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
         const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
         if (this.#closed || globalThis.reader !== this) return false;
-        if (this.bookEndcap?.visible || (this.bookReadingRuntime && !this.bookReadingRuntime.state.ready)) return reject('chapterStateUnavailable');
+        if (this.bookEndcap?.visible || (this.bookReadingRuntime && !this.bookReadingRuntime.state.ready)) {
+            return reject('chapterStateUnavailable');
+        }
         if (originAccountPresentation !== null) {
             if (typeof originAccountPresentation !== 'string'
-                || this.bookReadingRuntime?.state?.accountPresentation
-                    !== originAccountPresentation) {
+                || this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
                 return reject('staleAccount');
             }
         }
-        // Capture before any demand-hydration await. A command admitted under A
-        // must never acquire B's grant after a same-document lifetime rotation.
+        const producerOwner = this.#captureProducerEvidence();
+        if (!producerOwner) return reject('producerUnavailable');
+        const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        if (!isDocumentLike(doc)) return reject('visiblePageUnavailable');
+        const bookEvent = this.bookReadingRuntime?.captureEvent(doc) ?? null;
+        if (this.bookReadingRuntime && !bookEvent) return reject('staleChapterPass');
+        const payload = this.buildMarkAllSectionsAsReadPayload();
+        if (!payload) return reject('emptyPayload');
+        const result = await this.#submitMarkReadPayload(payload, {
+            sectionID: `ebook-chapter-mark:${this.#lifecycleGeneration}:${diagnosticGeneration}`,
+            owner: this.#markReadOwner({
+                document: doc,
+                bookReadingScope: bookEvent?.scope ?? null,
+            }),
+            reason: 'native-chapter-mark-read-committed',
+            refreshCommittedVisibleState: true,
+            producerOwner,
+            originAccountPresentation,
+            diagnosticGeneration,
+        });
+        return result.success === true;
+    }
+    markVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#performPageReadAction('mark', source, originAccountPresentation, feedbackID);
+    }
+    unmarkVisiblePageAsRead(source = 'native', originAccountPresentation = null, feedbackID = null) {
+        return this.#performPageReadAction('unmark', source, originAccountPresentation, feedbackID);
+    }
+    async #performPageReadAction(action, source, originAccountPresentation, feedbackID) {
+        this.#markAdvance.cancel();
+        const diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
+        const reject = code => this.#rejectNativeMarkRead(code, diagnosticGeneration);
+        if (this.#closed || globalThis.reader !== this) return false;
+        if (this.bookEndcap?.visible || (this.bookReadingRuntime && !this.bookReadingRuntime.state.ready)) {
+            return reject('chapterStateUnavailable');
+        }
+        if (originAccountPresentation !== null) {
+            if (typeof originAccountPresentation !== 'string'
+                || this.bookReadingRuntime?.state?.accountPresentation !== originAccountPresentation) {
+                return reject('staleAccount');
+            }
+        }
+        // Capture both owners before demand hydration. A replacement
+        // lifetime cannot grant authority to a tap on the old page.
         const producerOwner = this.#captureProducerEvidence();
         if (!producerOwner) return reject('producerUnavailable');
         const doc = this.#currentPageTrackingDocument();
         if (!isDocumentLike(doc)) return reject('visiblePageUnavailable');
         const bookEvent = this.bookReadingRuntime?.captureEvent(doc) ?? null;
         if (this.bookReadingRuntime && !bookEvent) return reject('staleChapterPass');
+        const stateID = 'visible-screen';
         const owner = this.#markReadOwner({
             document: doc,
             requireVisibleGeneration: true,
             bookReadingScope: bookEvent?.scope ?? null,
         });
+        owner.diagnosticGeneration = diagnosticGeneration;
+        owner.bookEvent = bookEvent;
         this.#pageActionFeedback = typeof feedbackID === 'string' && feedbackID
             ? new PageActionReceipt(feedbackID, diagnosticGeneration, {
                 ...owner, requireVisibleGeneration: false, locationRevision: bookEvent?.locationRevision,
             })
             : null;
+        const isMark = action === 'mark';
+        const actionLabel = isMark ? 'mark-read' : 'unmark-read';
         const ownsPreparation = () => this.#isRendererLifecycleCurrent(owner.lifecycleGeneration, owner.renderer)
             && owner.visiblePageCollectionGeneration === this.visiblePageCollectionGeneration
             && diagnosticGeneration === this.#markReadDiagnosticGeneration
             && globalThis.reader === this;
-        const stateID = 'visible-screen';
-        const action = unmark ? 'unmark-read' : 'mark-read';
         this.#markReadBusyOwners.set(stateID, owner);
         try {
-            this.#renderPageTrackingButtons(`${action}-busy`);
+            this.#renderPageTrackingButtons(`${actionLabel}-busy`);
             if (!ownsPreparation()) return false;
-            const currentState = this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
-                ? this.pageTrackingStates.find((state) => state.id === stateID)
-                : null;
-            const demand = unmark ? 'native-unmark-demand' : 'native-demand';
-            const pageTrackingState = currentState ?? await this.#ensureVisiblePageTrackingState(`${demand}:${source}`, doc);
+            const demand = isMark ? 'native-demand' : 'native-unmark-demand';
+            const pageTrackingState = this.#cachedVisiblePageState(doc)
+                ?? await this.#ensureVisiblePageTrackingState(`${demand}:${source}`, doc);
             if (!ownsPreparation()) return false;
             if (!readerArticleProducerOwnerIsCurrent(producerOwner)) return reject('producerUnavailable');
             if (originAccountPresentation !== null
@@ -8188,29 +9019,166 @@ class Reader {
                 return reject('staleChapterPass');
             }
             if (!pageTrackingState || this.#currentPageTrackingDocument() !== doc
-                || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
-                || !this.pageTrackingStates.includes(pageTrackingState)) {
+                || this.#cachedVisiblePageState(doc) !== pageTrackingState) {
                 return reject('visiblePageUnavailable');
             }
-            // Submission installs its busy owner before waiting for native.
-            return this.#markPageClusterAsRead(
-                stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration, unmark
-            );
+            if (isMark) {
+                // Submission installs its own busy owner before its first await.
+                return this.#markPageClusterAsRead(
+                    stateID, producerOwner, bookEvent, originAccountPresentation, diagnosticGeneration
+                );
+            }
+            if (!this.#undoOfferForPageState(doc, pageTrackingState)) return reject('unmarkUnavailable');
+            const result = await this.#submitMarkReadPayload(pageTrackingState.unmarkPayload, {
+                sectionID: `ebook-page-unmark:${stateID}:${this.visiblePageCollectionGeneration}`,
+                owner,
+                reason: 'native-unmark-read-committed',
+                refreshCommittedVisibleState: true,
+                producerOwner,
+                originAccountPresentation,
+                diagnosticGeneration,
+            });
+            return result.success === true;
         } finally {
             if (this.#markReadBusyOwners.get(stateID) === owner) {
                 this.#markReadBusyOwners.delete(stateID);
-                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons(`${action}-finished`);
+                if (!this.#closed && globalThis.reader === this) {
+                    this.#renderPageTrackingButtons(`${actionLabel}-finished`);
+                }
+            }
+        }
+    }
+    async #markPageClusterAsRead(
+        stateID, producerOwner = null, bookEvent = null,
+        originAccountPresentation = null,
+        diagnosticGeneration = null
+    ) {
+        // Shell tracking buttons enter here directly; native admission already
+        // supplies its generation before demand hydration.
+        if (diagnosticGeneration === null) {
+            this.#markAdvance.cancel();
+            diagnosticGeneration = ++this.#markReadDiagnosticGeneration;
+        }
+        producerOwner ??= this.#captureProducerEvidence();
+        const pageTrackingState = this.pageTrackingStates.find((state) => state.id === stateID);
+        if (!pageTrackingState) {
+            return this.#rejectNativeMarkRead('visiblePageUnavailable', diagnosticGeneration);
+        }
+        if (pageTrackingState.payload.segments.length === 0
+            && pageTrackingState.payload.sentenceIdentifiers.length === 0) {
+            return this.#rejectNativeMarkRead('emptyPayload', diagnosticGeneration);
+        }
+        if (pageTrackingState.isRead) {
+            return true;
+        }
+        const doc = this.#currentPageTrackingDocument();
+        if (!isDocumentLike(doc)) return this.#rejectNativeMarkRead('visiblePageUnavailable', diagnosticGeneration);
+        bookEvent ??= this.bookReadingRuntime?.captureEvent(doc) ?? null;
+        if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) return this.#rejectNativeMarkRead('staleChapterPass', diagnosticGeneration);
+        const advanceOwner = this.#markReadOwner({
+            document: doc,
+            requireVisibleGeneration: true,
+            bookReadingScope: bookEvent?.scope ?? null,
+        });
+        advanceOwner.diagnosticGeneration = diagnosticGeneration;
+        advanceOwner.bookEvent = bookEvent;
+        advanceOwner.capturesUndoOffer = true;
+        advanceOwner.visiblePageStableSegmentIDs = pageTrackingState.visiblePageStableSegmentIDs;
+        const metrics = this.#displayedPageReadMetrics();
+        if (Number.isInteger(metrics?.index) && Number.isInteger(metrics.page)) {
+            advanceOwner.pendingPage = { index: metrics.index, page: metrics.page };
+        }
+        advanceOwner.navigationIsCurrent = captureVisibleMarkReadNavigation(doc);
+        this.lastNativeMarkReadRequestOutcome = 'pending';
+        this.lastNativeMarkReadRequestErrorCode = '';
+        this.#markReadBusyOwners.set(stateID, advanceOwner);
+        try {
+            this.#renderPageTrackingButtons('mark-read-busy');
+            const result = await this.#submitMarkReadPayload(pageTrackingState.payload, {
+                sectionID: `ebook-page:${stateID}:${this.visiblePageCollectionGeneration}`,
+                owner: advanceOwner,
+                reason: 'native-mark-read-committed',
+                refreshCommittedVisibleState: true,
+                captureRecentUndoOffer: true,
+                animateStateID: stateID,
+                producerOwner,
+                originAccountPresentation,
+                diagnosticGeneration,
+            });
+            if (!result.success) return false;
+            if (result.mayAdvance) {
+                try { this.#advanceAfterMarkRead(advanceOwner); }
+                catch (_error) { /* Navigation cannot replace committed success. */ }
+            }
+            return true;
+        } finally {
+            if (this.#markReadBusyOwners.get(stateID) === advanceOwner) {
+                this.#markReadBusyOwners.delete(stateID);
+                if (!this.#closed && globalThis.reader === this) this.#renderPageTrackingButtons('mark-read-finished');
             }
         }
     }
     #rejectNativeMarkRead(errorCode, generation) {
         if (generation !== this.#markReadDiagnosticGeneration || this.#closed || globalThis.reader !== this) return false;
-        this.lastNativeMarkReadRequestAction = 'none';
         this.lastNativeMarkReadRequestOutcome = 'failed';
         this.lastNativeMarkReadRequestErrorCode = errorCode;
         console.debug('# READER ebook-native-mark', 'phase=rejected', `errorCode=${errorCode}`);
         this.#renderPageTrackingButtons('mark-read-rejected');
         return false;
+    }
+    #deferPageTrackingDuringPeek() {
+        // The renderer is temporarily scrolled to a neighbor for a card
+        // snapshot. Never publish its subjects or read marker as the live page.
+        if (!this.view?.renderer?.snapshotPeekActive) return false;
+        this.#deferredPageTrackingSync = true;
+        return true;
+    }
+    #cachedVisiblePageState(doc) {
+        if (!doc || this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration) return null;
+        if (this.lastPageTrackingStateSnapshot && this.lastPageTrackingStateSnapshot.document !== doc) return null;
+        const state = this.pageTrackingStates.find(item => item.id === 'visible-screen');
+        if (!state || (state.payload?.nativeSidecarContentFingerprint || '')
+            !== (doc.body?.dataset?.mnbNativeSidecarContentFingerprint || '')) return null;
+        return state;
+    }
+    #undoOfferForPageState(doc, state) {
+        if (!state?.isRead || !state.canUnmark) return null;
+        const offer = this.#pageUndoOfferForDocument(doc);
+        return offer && state.unmarkPayload?.segments === offer.segments
+            && state.unmarkPayload.expectedManualSupportRevision === offer.manualSupportRevision ? offer : null;
+    }
+    #activePendingCommittedUnmarkProjection(doc = this.#currentPageTrackingDocument()) {
+        const pending = this.#pendingCommittedUnmarkProjection;
+        if (!pending) return null;
+        const runtime = this.bookReadingRuntime;
+        const isValid = !this.#closed
+            && globalThis.reader === this
+            && !this.bookEndcap?.visible
+            && isDocumentLike(doc)
+            && pending.document === doc
+            && pending.visiblePageCollectionGeneration === this.visiblePageCollectionGeneration
+            && pending.markReadDiagnosticGeneration === this.#markReadDiagnosticGeneration
+            && runtime === pending.runtime
+            && runtime?.state?.ready === true
+            && this.#isMarkReadOwnerCurrent(pending.owner);
+        if (!isValid) {
+            this.#pendingCommittedUnmarkProjection = null;
+            return null;
+        }
+        return pending;
+    }
+    #isPendingCommittedUnmarkProjected(pending = this.#pendingCommittedUnmarkProjection) {
+        if (!pending) return true;
+        const revision = pending.runtime?.state?.snapshotRevision;
+        return pending.runtime?.state?.ready === true
+            && Number.isSafeInteger(revision)
+            && revision >= pending.minimumSnapshotSequence;
+    }
+    #clearPendingCommittedUnmarkProjectionIfSatisfied(doc = this.#currentPageTrackingDocument()) {
+        const pending = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pending && this.#isPendingCommittedUnmarkProjected(pending)) {
+            this.#pendingCommittedUnmarkProjection = null;
+        }
     }
     async #ensureVisiblePageTrackingState(reason = 'native-demand', explicitDoc = null) {
         const doc = this.#currentPageTrackingDocument(explicitDoc);
@@ -8220,18 +9188,27 @@ class Reader {
         if (!isDocumentLike(doc)) {
             this.pageTrackingStates = [];
             this.pageTrackingStatesGeneration = -1;
+            this.#pendingCommittedUnmarkProjection = null;
             this.#renderPageTrackingButtons(`${reason}:no-doc`);
             return null;
         }
-        const currentVisibleState = this.pageTrackingStates.find((state) => state.id === 'visible-screen') ?? null;
-        if (currentVisibleState && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration) {
-            return currentVisibleState;
-        }
-        const syncGeneration = this.visiblePageCollectionGeneration;
-        const visibleRange = this.#visibleRangeForDocument(doc);
-        if (visibleRange?.collapsed === true) {
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        if (pendingUnmark && !this.#isPendingCommittedUnmarkProjected(pendingUnmark)) {
             return null;
         }
+        const cached = this.#cachedVisiblePageState(doc);
+        if (cached) {
+            this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
+            return cached;
+        }
+        if (this.#deferPageTrackingDuringPeek()) return null;
+        const syncGeneration = this.visiblePageCollectionGeneration;
+        const visibleRange = this.#visibleRangeForDocument(doc);
+        // A collapsed range cannot authorize a new action or advance. A
+        // committed Undo already owns this document and page generation.
+        // Reproject it using the same snapshot/viewport geometry as button
+        // sync, so a missing range never consumes the only publication.
+        if (visibleRange?.collapsed === true && !pendingUnmark) return null;
         const visibleSegmentsResult = this.#visiblePageSegmentResult(
             doc,
             visibleRange,
@@ -8256,47 +9233,79 @@ class Reader {
         const { states } = sample;
         this.pageTrackingStates = states;
         this.pageTrackingStatesGeneration = syncGeneration;
+        this.#clearPendingCommittedUnmarkProjectionIfSatisfied(doc);
         this.#renderPageTrackingButtons(reason);
         return states.find((state) => state.id === 'visible-screen') ?? null;
     }
-    #isPageTrackingBusy(stateID) {
-        return this.#isMarkReadOwnerCurrent(this.#markReadBusyOwners.get(stateID));
-    }
     #renderPageTrackingButtons(reason = 'unspecified') {
         if (globalThis.reader !== this) return;
-        if (this.#bookReadPublicationReconciling && !this.#closed) reason = 'invalidation:same-page-reconciling';
         const container = document.getElementById('page-tracking-container');
         const buttonHost = document.getElementById('page-tracking-buttons');
+        const notifyPageTrackingSideEffects = (available) => {
+            try {
+                if (previous?.undoOffer !== this.#lastPageReadAppearance?.undoOffer) {
+                    this.#postNativeSlideStateReady('undo-appearance');
+                }
+                const sampled = !this.bookEndcap?.visible && this.bookReadingRuntime?.state.ready === true
+                    && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
+                // An empty page or a hidden control can hand off immediately.
+                // A real button still awaiting its producer cannot.
+                const needsControl = mayShowPage && (!!visibleState || !!completionAction);
+                this.view?.renderer?.pageTrackingDidPublish?.(available || (sampled && !needsControl));
+            } catch (_error) {}
+        };
         const postNativeMarkReadState = (available, state = null, isBusy = false) => {
             try {
                 window.webkit?.messageHandlers?.ebookNativeMarkReadState?.postMessage?.({
                     available: !!available,
                     isRead: !!state?.isRead,
-                    canUnmark: !!available && !!state?.canUnmark,
+                    canUnmark: !!state?.canUnmark,
                     isBusy: !!isBusy,
                     hasAnyMarkedReadContent: !!state?.hasAnyMarkedReadContent,
                     settledPageActionID,
                     stateID: state?.id ?? null,
                     reason,
-                    requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
                     requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                     requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
                 });
             } catch (_error) {}
+            notifyPageTrackingSideEffects(available);
         };
-        // WebKit can resume and render before a suspended expiry timer runs.
-        const doc = this.#currentPageTrackingDocument();
-        const actionable = this.#pageUndoOfferForDocument(doc);
-        const pageTrackingStates = (this.pageTrackingStates || []).map(state =>
-            state.canUnmark && (!actionable || state.unmarkPayload?.segments !== actionable.segments)
-                ? { ...state, canUnmark: false, unmarkPayload: null, fullLabel: 'Read', shortLabel: 'Read' }
-                : state);
+        const pageTrackingStates = this.pageTrackingStates || [];
         const hasStates = pageTrackingStates.length > 0;
         const completionAction = this.completionAction;
         const producerReady = this.#markReadProducerReadiness?.ready
             ?? (globalThis.manabiArticleProducer == null);
-        const markReadButtonsVisible = !this.#closed && producerReady && !this.bookEndcap?.visible && (!this.bookReadingRuntime || this.bookReadingRuntime.state.ready) && document.body?.dataset?.mnbMarkReadButtonsVisible !== 'false';
+        const mayShowPage = !this.#closed && !this.bookEndcap?.visible
+            && (!this.bookReadingRuntime || this.bookReadingRuntime.state.ready)
+            && document.body?.dataset?.mnbMarkReadButtonsVisible !== 'false';
+        const markReadButtonsVisible = mayShowPage && producerReady;
         const visibleState = pageTrackingStates.find((state) => state.id === 'visible-screen') ?? null;
+        // Layout invalidation can land between the committed read sample and
+        // the Mark request's final control update. Keep the same page's paint
+        // while it is awaiting a sample, including through those control renders.
+        const metrics = this.#displayedPageReadMetrics();
+        const doc = this.#currentPageTrackingDocument();
+        const pageOffer = this.#undoOfferForPageState(doc, visibleState);
+        const previous = this.#lastPageReadAppearance;
+        const samePage = metrics && doc && previous?.doc === doc && previous.index === metrics.index
+            && previous.page === metrics.page && !completionAction && !this.#closed && !this.bookEndcap?.visible;
+        const awaitingSample = !visibleState && mayShowPage
+            && this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
+            && (reason === 'invalidation:renderer.relocate'
+                || reason === 'invalidation:renderer.goTo' || reason === 'invalidation:document-load'
+                || /^invalidation:(font-(size|family)-change(-child)?|layout-change|resize|orientation)$/.test(reason)
+                || /^(un)?mark-read-(busy|finished|rejected)$/.test(reason)
+                || reason === 'producer-ready' || reason === 'producer-unavailable');
+        const pendingUnmark = this.#activePendingCommittedUnmarkProjection(doc);
+        const awaitingUnmarkProjection = pendingUnmark !== null;
+        const holdSamePageAppearance = samePage && (awaitingSample || this.#bookReadPublicationReconciling || awaitingUnmarkProjection);
+        if (!holdSamePageAppearance) {
+            this.#lastPageReadAppearance = visibleState && !completionAction && mayShowPage && doc && Number.isInteger(metrics?.page)
+                ? { doc, index: metrics.index, page: metrics.page, isRead: !!visibleState.isRead,
+                    undoOffer: pageOffer }
+                : null;
+        }
         const nativeMarkReadState = completionAction
             ? {
                 id: `completion-action:${completionAction.type ?? 'unknown'}`,
@@ -8305,16 +9314,27 @@ class Reader {
             }
             : visibleState;
         const nativeMarkReadAvailable = markReadButtonsVisible && (!!completionAction || !!nativeMarkReadState);
+        const nativeAppearance = holdSamePageAppearance ? {
+            isRead: previous.isRead,
+            canUnmark: awaitingUnmarkProjection
+                ? Boolean(pendingUnmark.undoOffer ?? previous.undoOffer)
+                : this.#hasCurrentPageUndoAppearance(),
+        } : nativeMarkReadState?.canUnmark && !pageOffer
+            ? { ...nativeMarkReadState, canUnmark: false } : nativeMarkReadState;
+        if (holdSamePageAppearance) reason = (this.#bookReadPublicationReconciling || awaitingUnmarkProjection)
+            ? 'invalidation:same-page-reconciling' : 'invalidation:same-page';
+        else if (!producerReady && mayShowPage && visibleState) reason = 'producer-unavailable';
         const nativeMarkReadBusy = completionAction
             ? !!this.completionActionBusy
-            : markReadButtonsVisible && this.#isPageTrackingBusy('visible-screen');
+            : (mayShowPage || holdSamePageAppearance)
+                && (this.#isPageTrackingBusy('visible-screen') || (holdSamePageAppearance && awaitingUnmarkProjection));
         if (this.#pageActionFeedback && doc && this.#pageActionFeedback.owner.document !== doc) {
             this.#pageActionFeedback = null;
         }
         const feedback = this.#pageActionFeedback;
         const publication = this.#successfulBookReadPublication;
         const settledPageActionID = feedback && this.#isMarkReadOwnerCurrent(feedback.owner)
-            && nativeMarkReadAvailable && !nativeMarkReadBusy && !completionAction
+            && nativeMarkReadAvailable && !nativeMarkReadBusy && !completionAction && !holdSamePageAppearance
             && this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration
             && this.#isMarkReadOwnerCurrent(publication?.owner)
             ? feedback.settledID(this.bookReadingRuntime?.state, publication.revision) : null;
@@ -8322,7 +9342,6 @@ class Reader {
             hasContainer: container instanceof HTMLElement,
             hasButtonHost: buttonHost instanceof HTMLElement,
             visible: markReadButtonsVisible,
-            holdReadMarker: this.#holdsReadMarkerDuringReconciliation(doc),
             endcapVisible: !!this.bookEndcap?.visible,
             completion: completionAction ? {
                 type: completionAction.type ?? null,
@@ -8343,12 +9362,11 @@ class Reader {
             native: {
                 available: !!nativeMarkReadAvailable,
                 stateID: nativeMarkReadState?.id ?? null,
-                isRead: !!nativeMarkReadState?.isRead,
-                canUnmark: !!nativeMarkReadState?.canUnmark,
+                isRead: !!nativeAppearance?.isRead,
+                canUnmark: !!nativeAppearance?.canUnmark,
                 isBusy: !!nativeMarkReadBusy,
                 settledPageActionID,
                 hasAnyMarkedReadContent: !!nativeMarkReadState?.hasAnyMarkedReadContent,
-                requestAction: this.lastNativeMarkReadRequestAction ?? 'none',
                 requestOutcome: this.lastNativeMarkReadRequestOutcome ?? 'none',
                 requestErrorCode: this.lastNativeMarkReadRequestErrorCode ?? '',
                 unavailableReason: nativeMarkReadAvailable
@@ -8357,6 +9375,7 @@ class Reader {
             },
         });
         if (this.lastRenderedPageTrackingSignature === renderSignature) {
+            notifyPageTrackingSideEffects(nativeMarkReadAvailable);
             return;
         }
         this.lastRenderedPageTrackingSignature = renderSignature;
@@ -8368,10 +9387,14 @@ class Reader {
             }
         };
 
+        const deferReadMarker = holdSamePageAppearance || (reason === 'invalidation:renderer.relocate'
+            && this.view?.renderer?.nativeSlideCommitActive === true);
         const finishWithoutHTMLButtons = (available = nativeMarkReadAvailable) => {
-            this.#updatePageReadMarker(reason, visibleState);
+            if (!deferReadMarker) {
+                this.#updatePageReadMarker(reason, visibleState);
+            }
             this.navHUD?.refreshAuxiliaryLayout?.();
-            postNativeMarkReadState(available, nativeMarkReadState, nativeMarkReadBusy);
+            postNativeMarkReadState(available, nativeAppearance, nativeMarkReadBusy);
         };
         if (!(container instanceof HTMLElement) || !(buttonHost instanceof HTMLElement)) {
             finishWithoutHTMLButtons();
@@ -8415,9 +9438,14 @@ class Reader {
             postNativeMarkReadState(true, nativeMarkReadState, isBusy);
             return;
         }
-        postNativeMarkReadState(nativeMarkReadAvailable, nativeMarkReadState, nativeMarkReadBusy);
+        postNativeMarkReadState(
+            nativeMarkReadAvailable,
+            nativeAppearance,
+            nativeMarkReadBusy
+        );
         buttonHost.innerHTML = pageTrackingStates.map((state) => {
-            const isBusy = this.#isPageTrackingBusy(state.id);
+            const isBusy = this.#isPageTrackingBusy(state.id)
+                || (state.id === 'visible-screen' && holdSamePageAppearance && awaitingUnmarkProjection);
             const readState = isBusy ? 'pending' : (state.isRead ? 'complete' : 'ready');
             const shouldAnimateRead = this.pageTrackingAnimateReadStateIDs.has(state.id)
                 && state.id === 'visible-screen'
@@ -8435,7 +9463,7 @@ class Reader {
                     data-mnb-tracking-section-read="${state.isRead ? 'true' : 'false'}"
                     data-mnb-has-any-marked-read="${state.hasAnyMarkedReadContent ? 'true' : 'false'}"
                     aria-label="${state.fullLabel}"
-                    ${(state.isRead && !state.canUnmark) || isBusy ? 'disabled' : ''}
+                    ${state.isRead || isBusy ? 'disabled' : ''}
                 >
                     <span class="mnb-tracking-button-status" aria-hidden="true">
                         <span class="mnb-tracking-status-checkmark" aria-hidden="true"></span>
@@ -8445,7 +9473,7 @@ class Reader {
                 </button>
             `;
         }).join('');
-        this.#updatePageReadMarker(reason);
+        this.#updatePageReadMarker(reason, visibleState);
         this.navHUD?.syncPageTrackingButtonsNavigationDisabled?.();
         this.navHUD?.refreshAuxiliaryLayout?.();
         this.#scheduleInitialPaginatorSettle('page-tracking-render');
@@ -8474,24 +9502,11 @@ class Reader {
                 message: error?.message || String(error),
             });
         }
-        postEbookNavigationVisibilityToNative?.(this.navHUD?.hideNavigationDueToScroll ?? shouldHide, source, {
-            navigationPaintID: this.navHUD?.navigationPaintID,
-            webNavigationVisibilityID: this.navHUD?.webNavigationVisibilityID,
+        postEbookNavigationVisibilityToNative?.(shouldHide, source, {
             direction,
             isRTL: this.isRTL,
             ...details,
         });
-    }
-    #capturePageTurnOwner() {
-        const generation = this.#lifecycleGeneration;
-        const view = this.view, renderer = view?.renderer;
-        const lifetime = this.#pageLifetime, turnLifetime = this.#turnLifetime;
-        const runtime = this.bookReadingRuntime;
-        const account = runtime?.state?.accountPresentation;
-        return () => this.#isRendererLifecycleCurrent(generation, renderer)
-            && this.view === view && this.#pageLifetime === lifetime
-            && this.#turnLifetime === turnLifetime && this.bookReadingRuntime === runtime
-            && runtime?.state?.accountPresentation === account;
     }
     async #runPageTurn({
         stage,
@@ -8499,11 +9514,11 @@ class Reader {
         move,
         complete = null,
         markInputSource = null,
+        clearReadChromeReason = 'page-turn-start',
+        deferVisiblePageResetUntilMovement = false,
         ignoreIfPageTurnInFlight = false,
         ignoreIfRendererNavigationInFlight = false,
         serializedContinuation = false,
-        ownsTurn = this.#capturePageTurnOwner(),
-        supersededTouch = this.view?.renderer?.pageTurnContact ?? null,
         details = {},
         producerOwner = this.#captureProducerEvidence(),
     }) {
@@ -8513,14 +9528,18 @@ class Reader {
         if (typeof move !== 'function') {
             return { ignored: true, reason: 'missingMoveHandler' };
         }
-        // Admission supersedes the current optional Mark advance and contact.
-        // Draining the queue must never revoke a newer page's input.
-        if (!serializedContinuation) {
-            this.#markAdvance.cancel();
-            this.#cancelMainDocumentSwipe();
-            const frame = this.#currentPageTrackingDocument()?.defaultView;
-            try { frame?.manabiObserveAutomaticScrollNavigation?.(); } catch (_) {}
-        }
+        // Revoke even while a native turn is preparing or waiting in the
+        // existing queue: its intent already supersedes optional Mark advance.
+        this.#markAdvance.cancel();
+        const frame = this.#currentPageTrackingDocument()?.defaultView;
+        try { frame?.manabiObserveAutomaticScrollNavigation?.(); } catch (_) {}
+        const turnOriginScope = this.bookReadingRuntime?.state.snapshotScope;
+        const turnOrigin = turnOriginScope ? {
+            lifecycleGeneration: this.#lifecycleGeneration,
+            renderer: this.view?.renderer,
+            accountPresentation: this.bookReadingRuntime.state.accountPresentation,
+            scope: { ...turnOriginScope },
+        } : null;
         if (this.#pageTurnInFlight && !serializedContinuation) {
             if (ignoreIfPageTurnInFlight) {
                 return { ignored: true, reason: 'pageTurnInFlight' };
@@ -8529,6 +9548,7 @@ class Reader {
                 ignored: true,
                 reason: 'pageTurnQueuedSuperseded',
             });
+            this.view?.renderer?.preemptSlideSettle?.();
             return await new Promise((resolve, reject) => {
                 this.#queuedPageTurnRun = {
                     stage,
@@ -8536,22 +9556,51 @@ class Reader {
                     move,
                     complete,
                     markInputSource,
+                    clearReadChromeReason,
+                    deferVisiblePageResetUntilMovement,
                     ignoreIfPageTurnInFlight,
                     ignoreIfRendererNavigationInFlight,
                     details,
                     producerOwner,
-                    ownsTurn,
-                    supersededTouch,
                     resolve,
                     reject,
                 };
             });
         }
 
+        // Slide previews and speculative peeks are reversible. Let relocation
+        // withdraw the old marker and lookup targets only after real movement.
+        deferVisiblePageResetUntilMovement ||= this.#usesSlidePageTurns();
+        const renderer = this.view?.renderer;
+        const lifetime = this.#pageLifetime;
+        const generation = this.#lifecycleGeneration;
+        const runtime = this.bookReadingRuntime;
+        const account = runtime?.state?.accountPresentation;
+        const turnOwnerIsCurrent = () => globalThis.reader === this
+            && this.#isRendererLifecycleCurrent(generation, renderer)
+            && lifetime === this.#pageLifetime && runtime === this.bookReadingRuntime
+            && account === runtime?.state?.accountPresentation;
+        const isLookupTurn = details.lookupRelocateSequence != null;
+        const lookupOriginIsCurrent = () => !isLookupTurn
+            || (turnOwnerIsCurrent() && details.lookupRelocateSequence === this.#relocateSequence);
+        const staleLookupTurn = () => ({
+            ignored: true,
+            reason: 'lookupNavigationSuperseded',
+            movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned,
+        });
+        const waitForSlideInput = async () => {
+            let pending;
+            while ((pending = renderer.pendingSlideInput)) {
+                if (!await pending || !turnOwnerIsCurrent() || !lookupOriginIsCurrent()) return false;
+            }
+            return true;
+        };
         const startedAt = performanceNowMs();
         this.#pageTurnInFlight = true;
         let result = null;
+        let restoredUncommittedTargets = false;
         let moveStarted = false;
+        let visibleResetAttempted = false;
         let completionPublished = false;
         const publishCompletion = (value) => {
             if (completionPublished || typeof complete !== 'function') return;
@@ -8577,28 +9626,19 @@ class Reader {
                 movementUncertain:
                     movementDisposition === PAGE_TURN_MOVEMENT_DISPOSITION.unknown,
                 movementDisposition,
+                ...(restoredUncommittedTargets
+                    ? { restoredUncommittedTargets: true }
+                    : {}),
             };
         };
-        // Repeated keys can start from the previous key's destination. A
-        // lookup may only turn from the relocation that requested it.
-        const ownsSource = () => ownsTurn() && (details.lookupRelocateSequence == null
-            || details.lookupRelocateSequence === this.#relocateSequence);
-        const staleTurn = () => ({ ignored: true, reason: 'pageTurnOriginReplaced',
-            moved: false, movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned });
         try {
-            const turnOriginScope = this.bookReadingRuntime?.state.snapshotScope;
-            const turnOrigin = turnOriginScope ? {
-                lifecycleGeneration: this.#lifecycleGeneration,
-                renderer: this.view?.renderer,
-                accountPresentation: this.bookReadingRuntime.state.accountPresentation,
-                scope: { ...turnOriginScope },
-            } : null;
+            // Never use the temporary viewport as the keyboard/lookup origin.
             const rendererOwnershipRefusedBeforeSetup =
-                ignoreIfRendererNavigationInFlight
-                && rendererNavigationInFlight(this.view?.renderer);
+                (renderer?.pendingSlideInput && !await waitForSlideInput())
+                || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer));
             let preparedMove;
-            if (!ownsSource()) {
-                result = staleTurn();
+            if (!lookupOriginIsCurrent()) {
+                result = staleLookupTurn();
             } else if (rendererOwnershipRefusedBeforeSetup) {
                 result = {
                     ignored: true,
@@ -8614,12 +9654,12 @@ class Reader {
                     : undefined;
                 if (this.#closed) {
                     result = this.#readerClosedPageTurnResult('after-prepare');
-                } else if (!ownsSource()) {
-                    result = staleTurn();
+                } else if (!lookupOriginIsCurrent()) {
+                    result = staleLookupTurn();
                 } else {
                     const rendererOwnershipRefused =
-                        ignoreIfRendererNavigationInFlight
-                        && rendererNavigationInFlight(this.view?.renderer);
+                        (renderer?.pendingSlideInput && !await waitForSlideInput())
+                        || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer));
                     if (preparedMove?.skipMove === true) {
                         result = preparedMove.result;
                     } else if (rendererOwnershipRefused) {
@@ -8633,13 +9673,12 @@ class Reader {
                             if (this.#closed) {
                                 return this.#readerClosedPageTurnResult('before-renderer-attempt');
                             }
-                            if (!ownsSource()) return staleTurn();
                             // runWithNavigationIntent enters through a promise boundary.
                             // Recheck renderer ownership inside that boundary before the
-                            // renderer call takes ownership of the turn.
+                            // destructive reset and renderer call become one attempt.
                             if (
-                                ignoreIfRendererNavigationInFlight
-                                && rendererNavigationInFlight(this.view?.renderer)
+                                (renderer?.pendingSlideInput && !await waitForSlideInput())
+                                || (ignoreIfRendererNavigationInFlight && rendererNavigationInFlight(this.view?.renderer))
                             ) {
                                 return {
                                     ignored: true,
@@ -8647,13 +9686,16 @@ class Reader {
                                     rendererOwnershipPhase: 'renderer-attempt',
                                 };
                             }
-                            // A requested turn can still hit an edge or lose
-                            // ownership. Relocation withdraws the source page.
+                            if (!lookupOriginIsCurrent()) return staleLookupTurn();
+                            if (!deferVisiblePageResetUntilMovement) {
+                                visibleResetAttempted = true;
+                                this.#clearVisiblePageReadChrome(clearReadChromeReason);
+                            }
                             // Errors before this point are safe, authoritative no-ops.
                             // Once the renderer is invoked, a throw can follow visible
                             // mutation or relocation and must remain ambiguous.
                             moveStarted = true;
-                            return await move(preparedMove, supersededTouch);
+                            return await move(preparedMove);
                         };
                         result = markInputSource
                             ? await runWithNavigationIntent({
@@ -8668,11 +9710,11 @@ class Reader {
             }
             if (this.#closed) {
                 result = this.#readerClosedPageTurnResult('after-renderer-attempt');
-            } else if (!ownsTurn() || (!ownsSource()
-                && pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.noMove)) {
-                // A late edge receipt cannot declare a successor relocation
-                // ready. A successful turn is itself expected to relocate.
-                result = staleTurn();
+            } else if (isLookupTurn && (!turnOwnerIsCurrent() || (!lookupOriginIsCurrent()
+                && pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.noMove))) {
+                // A move can relocate itself, while a late no-move receipt
+                // cannot declare a competing relocation's targets ready.
+                result = staleLookupTurn();
             }
             const movementDisposition = pageTurnMovementDisposition(result);
             if (shouldRequestConfirmedPageTurnProgress(movementDisposition)) {
@@ -8680,17 +9722,36 @@ class Reader {
                 // The callback may run after a frame or chapter-pass change.
                 this.#postConfirmedPageTurnProgress(producerOwner, turnOrigin);
             }
+            if (
+                movementDisposition === PAGE_TURN_MOVEMENT_DISPOSITION.noMove
+                && !deferVisiblePageResetUntilMovement
+            ) {
+                this.#restoreNativeLookupTargetsAfterUncommittedPageTurn(
+                    `${stage}.no-move`
+                );
+                restoredUncommittedTargets = true;
+            }
+            // A tentative lookup turn never commits its reset here. A real move
+            // emits renderer relocation, whose normal invalidation is the single
+            // destructive commit point. This avoids clearing freshly collected
+            // destination geometry if relocation settled before this promise.
             let returnValue;
             if (result && typeof result === 'object') {
                 returnValue = {
                     ...result,
                     movementDisposition,
+                    ...(restoredUncommittedTargets
+                        ? { restoredUncommittedTargets: true }
+                        : {}),
                 };
             } else if (result === true || result === false) {
                 returnValue = result;
             } else {
                 returnValue = {
                     movementDisposition,
+                    ...(restoredUncommittedTargets
+                        ? { restoredUncommittedTargets: true }
+                        : {}),
                 };
             }
             publishCompletion(completionValue(returnValue, movementDisposition));
@@ -8701,10 +9762,10 @@ class Reader {
                 publishCompletion(closedResult);
                 return closedResult;
             }
-            if (!ownsTurn() || (!moveStarted && !ownsSource())) {
-                const stale = staleTurn();
-                publishCompletion(stale);
-                return stale;
+            if (!moveStarted && !lookupOriginIsCurrent()) {
+                const superseded = staleLookupTurn();
+                publishCompletion(superseded);
+                return superseded;
             }
             if (!moveStarted) {
                 const rendererOwnershipRefused =
@@ -8723,6 +9784,14 @@ class Reader {
                     publishCompletion(setupOwnershipResult);
                     return setupOwnershipResult;
                 }
+                if (visibleResetAttempted) {
+                    try {
+                        this.#restoreNativeLookupTargetsAfterUncommittedPageTurn(
+                            `${stage}.setup-error`
+                        );
+                        restoredUncommittedTargets = true;
+                    } catch (_restoreError) {}
+                }
                 manabiTimelineMark('pageTurn.reader.run.setupError', {
                     stage,
                     markInputSource,
@@ -8735,6 +9804,9 @@ class Reader {
                     movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.noMove,
                     failureReason: 'pageTurnSetupError',
                     error: error?.message || String(error),
+                    ...(restoredUncommittedTargets
+                        ? { restoredUncommittedTargets: true }
+                        : {}),
                 };
                 publishCompletion(setupErrorResult);
                 return setupErrorResult;
@@ -8745,6 +9817,10 @@ class Reader {
                 message: error?.message || String(error),
                 elapsedMs: safeRound(performanceNowMs() - startedAt, 1),
             });
+            if (document.body?.classList?.contains?.('loading')
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.setLoadingIndicator(false, 'pageTurn.error', { terminal: true });
+            }
             throw error;
         } finally {
             manabiTimelineMeasure('pageTurn.run', startedAt, {
@@ -8774,14 +9850,25 @@ class Reader {
             }
         }
     }
+    #restoreNativeLookupTargetsAfterUncommittedPageTurn(reason) {
+        this.#scheduleNativeLookupHitTargetRefreshSettle(
+            `page-turn-uncommitted:${reason}`
+        );
+        postNativeLookupPageTurnDisplayReady(
+            `page-turn-uncommitted:${reason}`
+        );
+    }
     #pageReadMarkerTransitionMode(reason = 'unspecified') {
-        const value = String(reason || '').replace(/^lazy:/, '');
+        const value = String(reason || '');
         if (
             value === 'page-turn-start'
-            || value.startsWith('invalidation:renderer.relocate')
-            || value.startsWith('invalidation:renderer.goTo')
-            || value.startsWith('invalidation:page-turn')
             || value.startsWith('relocate')
+            || value.startsWith('lazy:relocate')
+            || value.startsWith('invalidation:renderer.relocate')
+            || value.startsWith('lazy:invalidation:renderer.relocate')
+            || value.startsWith('invalidation:renderer.goTo')
+            || value.startsWith('lazy:invalidation:renderer.goTo')
+            || value.startsWith('invalidation:page-turn')
             || value.startsWith('goTo')
             || value.startsWith('did-display')
             || value.startsWith('page-tracking-visibility.relocate')
@@ -8790,50 +9877,41 @@ class Reader {
         }
         return 'animated';
     }
-    #holdsReadMarkerDuringReconciliation(doc) {
-        const owner = this.#lastReadMarkerOwner;
-        const runtime = this.bookReadingRuntime;
-        // A completed sample can legitimately contain no markable text.
-        const sampled = this.pageTrackingStatesGeneration === this.visiblePageCollectionGeneration;
-        return owner?.awaitingReconciledSample === true && (this.#bookReadPublicationReconciling || !sampled)
-            && !this.#closed
-            && !this.completionAction && !this.bookEndcap?.visible
-            && owner.doc === doc && owner.renderer === this.view?.renderer
-            && owner.account === runtime?.state.accountPresentation
-            && owner.locationRevision === runtime?.state.locationRevision
-            && owner.relocateSequence === this.#relocateSequence;
-    }
-    #updatePageReadMarker(reason = 'unspecified', explicitState = null, explicitDoc = null) {
-        const transitionMode = this.#pageReadMarkerTransitionMode(reason);
-        const state = explicitState || (this.pageTrackingStates || []).find((candidate) => candidate.id === 'visible-screen') || null;
-        let isRead = !!state?.isRead && !this.completionAction && !this.bookEndcap?.visible;
-        if (explicitState) {
-            this.pageReadMarkerAwaitingPageState = false;
-        } else if (this.pageReadMarkerAwaitingPageState && isRead) {
-            isRead = false;
-        }
+    #updatePageReadMarker(reason, state, explicitDoc = null) {
+        const isRead = !!state?.isRead && !this.#closed && !this.completionAction && !this.bookEndcap?.visible;
         const doc = isDocumentLike(explicitDoc)
             ? explicitDoc
             : (getPrimaryRendererContent(this.view?.renderer)?.doc ?? null);
-        // A withdrawn projection disables commands immediately. The same
-        // committed page can keep its last confirmed marker while it resamples.
-        if (this.#holdsReadMarkerDuringReconciliation(doc)) return;
-        const runtime = this.bookReadingRuntime;
-        this.#lastReadMarkerOwner = isRead && doc ? {
-            doc,
-            renderer: this.view?.renderer,
-            account: runtime?.state.accountPresentation,
-            locationRevision: runtime?.state.locationRevision,
-            relocateSequence: this.#relocateSequence,
-        } : null;
+        // A silent peek owns the outer marker until capture finishes. A
+        // producer refresh or Undo can still replace the live page's state.
+        // Save it for restoration without touching the neighbor's pixels.
+        const peek = this.#snapshotPeekSavedState;
+        if (peek && peek.doc === doc && this.view?.renderer?.snapshotPeekActive) {
+            const value = isRead ? 'true' : 'false';
+            if (peek.savedPageReadMarkerRead !== value) {
+                peek.savedPageReadMarkerRead = value;
+                peek.didModifyPageReadMarker = true;
+                this.#postNativeSlideStateReady(`page-read-marker:${reason}`);
+            }
+            return;
+        }
         const body = document.body;
+        this.#syncPageReadMarkerAxis(doc);
         const previousRead = body?.getAttribute?.('data-page-read-marker-read');
         const read = isRead ? 'true' : 'false';
-        if (isRead || previousRead === 'true') this.#syncPageReadMarkerGeometry(doc);
-        else this.#syncPageReadMarkerAxis(doc);
-        if (previousRead !== read) {
-            body?.setAttribute?.('data-page-read-marker-transition', transitionMode);
-            body?.setAttribute?.('data-page-read-marker-read', read);
+        if (!isRead && previousRead !== 'true') {
+            if (previousRead !== read) {
+                body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
+                body?.setAttribute?.('data-page-read-marker-read', read);
+            }
+            return;
+        }
+        this.#syncPageReadMarkerGeometry(doc);
+        if (previousRead === read) return;
+        body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
+        body?.setAttribute?.('data-page-read-marker-read', read);
+        if ((previousRead === 'true') !== isRead && this.view?.renderer?.snapshotPeekActive !== true) {
+            this.#postNativeSlideStateReady(`page-read-marker:${reason}`);
         }
     }
     #syncPageReadMarkerAxis(doc) {
@@ -8842,6 +9920,7 @@ class Reader {
         if (body?.getAttribute?.('data-page-read-marker-axis') !== axis) {
             body?.setAttribute?.('data-page-read-marker-axis', axis);
         }
+        return axis;
     }
     #syncPageReadMarkerGeometry(doc) {
         this.#syncPageReadMarkerAxis(doc);
@@ -8897,7 +9976,11 @@ class Reader {
         }
     }
     #clearVisiblePageReadChrome(reason = 'unspecified') {
-        this.#lastReadMarkerOwner = null;
+        this.#lastPageReadAppearance = null;
+        if (reason === 'page-turn-start') {
+            this.#invalidateVisiblePageSegmentSnapshot(reason);
+        }
+        if (document.body?.getAttribute?.('data-page-read-marker-read') === 'false') return;
         document.body?.setAttribute?.('data-page-read-marker-transition', this.#pageReadMarkerTransitionMode(reason));
         document.body?.setAttribute?.('data-page-read-marker-read', 'false');
     }
@@ -8963,25 +10046,54 @@ class Reader {
         }
         runOnStableFrame();
     }
+    #canPublishNativeMarkReadStateNow() {
+        return !this.#closed
+            && globalThis.__manabiRestoreInProgress !== true
+            && document.body?.classList?.contains?.('loading') !== true;
+    }
+    #flushPendingNativeMarkReadStateRefresh(flushReason = 'unspecified', { synchronous = false } = {}) {
+        if (!this.#canPublishNativeMarkReadStateNow()) return;
+        const pending = this.#pendingNativeMarkReadStateRefresh;
+        const needsInitialPublish =
+            this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration
+            && (!this.bookReadingRuntime || this.bookReadingRuntime.state?.ready === true);
+        if (!pending && !needsInitialPublish) return;
+        this.#pendingNativeMarkReadStateRefresh = null;
+        const effectiveReason = pending ? `${pending.reason}.flush:${flushReason}` : flushReason;
+        const effectiveDoc = pending?.explicitDoc ?? null;
+        if (synchronous) {
+            if (this.nativeMarkReadStateRefreshHandle) {
+                cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                this.nativeMarkReadStateRefreshHandle = null;
+            }
+            void this.#ensureVisiblePageTrackingState(effectiveReason, effectiveDoc).catch((error) => console.error(error));
+            return;
+        }
+        this.#scheduleNativeMarkReadStateRefresh(effectiveReason, effectiveDoc);
+    }
     #scheduleNativeMarkReadStateRefresh(reason = 'unspecified', explicitDoc = null) {
         if (this.#closed) return;
+        if (!this.#canPublishNativeMarkReadStateNow()) {
+            this.#pendingNativeMarkReadStateRefresh = { reason, explicitDoc };
+            if (this.nativeMarkReadStateRefreshHandle) {
+                cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                this.nativeMarkReadStateRefreshHandle = null;
+            }
+            return;
+        }
+        this.#pendingNativeMarkReadStateRefresh = null;
         if (this.nativeMarkReadStateRefreshHandle) {
             cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
             this.nativeMarkReadStateRefreshHandle = null;
         }
         this.nativeMarkReadStateRefreshHandle = requestAnimationFrame(() => {
-            if (this.#closed) {
-                this.nativeMarkReadStateRefreshHandle = null;
+            this.nativeMarkReadStateRefreshHandle = null;
+            if (this.#closed) return;
+            if (!this.#canPublishNativeMarkReadStateNow()) {
+                this.#pendingNativeMarkReadStateRefresh = { reason, explicitDoc };
                 return;
             }
-            this.nativeMarkReadStateRefreshHandle = requestAnimationFrame(() => {
-                this.nativeMarkReadStateRefreshHandle = null;
-                if (this.#closed) return;
-                if (globalThis.__manabiRestoreInProgress === true || document.body?.classList?.contains?.('loading') === true) {
-                    return;
-                }
-                this.#ensureVisiblePageTrackingState(`lazy:${reason}`, explicitDoc).catch((error) => console.error(error));
-            });
+            this.#ensureVisiblePageTrackingState(`lazy:${reason}`, explicitDoc).catch((error) => console.error(error));
         });
     }
     #visibleRangeForDocument(doc) {
@@ -9038,6 +10150,10 @@ class Reader {
     }
     #postVisiblePageLookupTargets(doc, result, reason = 'unspecified', shouldPost = true) {
         if (!shouldPost) return null;
+        if (this.view?.renderer?.pageTurnPreviewActive || this.view?.renderer?.snapshotPeekActive) {
+            this.#deferredNativeLookupHitTargetRefreshReason = String(reason || 'unspecified');
+            return null;
+        }
         // A delayed callback must never publish after its iframe stops being
         // the renderer's committed displayed document.
         if (getCurrentRendererDocument(this.view?.renderer, doc) !== doc) return null;
@@ -9066,20 +10182,12 @@ class Reader {
         this.nativeLookupPublishedFrameKey = transition.frameKey;
         return postNativeLookupHitTargetsForVisibleSegments(doc, result, reason);
     }
-    #hydrateVisiblePageTracking(doc, result, reason = 'unspecified', hydrateStatuses = true, {
-        synchronous = true,
-        adjacentSegmentCount = 0,
-        allowPartialTrackedWords = false,
-        retainHiddenEbookStatusClasses = false,
-    } = {}) {
-        if (hydrateStatuses && (result?.visibleSegments?.length ?? 0) > 0) {
-            hydrateVisibleTrackingStatusesForVisibleSegments(doc, result, reason, {
-                synchronous,
-                adjacentSegmentCount,
-                allowPartialTrackedWords,
-                retainHiddenEbookStatusClasses,
-            });
-        }
+    #hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, options = {}) {
+        if (!hydrateStatuses || !result?.visibleSegments?.length) return;
+        hydrateVisibleTrackingStatusesForVisibleSegments(doc, result, reason, {
+            ...options,
+            adjacentSegmentCount: statusHydrationRadius(this.view?.renderer, options.adjacentSegmentCount),
+        });
     }
     #renderableContentProbeResult(doc, visibleRange = null, reason = 'initial-renderable-probe') {
         // This probe only decides whether content is ready to reveal. Finishing the
@@ -9088,14 +10196,144 @@ class Reader {
         // paint. The deferred visible-target refresh finishes that work after reveal.
         return renderableContentProbeResultForDocument(doc, visibleRange, reason);
     }
-    #currentVisiblePageSnapshot(doc, documentKey = null) {
-        const snapshot = this.visiblePageSegmentSnapshot;
-        if (!snapshot || snapshot.doc !== doc || snapshot.generation !== this.visiblePageCollectionGeneration) {
-            return null;
+    #readAloudMarker = null;
+    #pendingReadAloudMarker = null;
+    #flushReadAloudMarker() {
+        const pending = this.#pendingReadAloudMarker;
+        if (!pending) return;
+        this.#pendingReadAloudMarker = null;
+        if (this.view?.renderer !== pending.renderer || this.#currentPageTrackingDocument() !== pending.doc) return;
+        // The preview belongs to the user. Restore only the latest highlight,
+        // without starting a second turn, whether they committed or cancelled.
+        return this.setReadAloudSentence(pending.id, pending.sectionIndex, pending.owner, false, pending.start, pending.length);
+    }
+    clearReadAloudSentence(owner) {
+        if (!owner) return false;
+        const queued = this.#pendingReadAloudMarker?.owner === owner;
+        if (queued) this.#pendingReadAloudMarker = null;
+        if (this.#readAloudMarker?.owner !== owner) return queued;
+        this.#readAloudMarker.node.ownerDocument.defaultView?.manabi_clearReadAloudWord?.();
+        this.#readAloudMarker.node.classList.remove('mnb-tts-current-sentence');
+        this.#readAloudMarker = null;
+        return true;
+    }
+    async setReadAloudSentence(id, sectionIndex, owner, follow, start = 0, length = 0, paused = false) {
+        const renderer = this.view?.renderer;
+        const doc = this.#currentPageTrackingDocument();
+        if (!doc || !id || !owner || this.#closed || globalThis.reader !== this
+            || this.bookEndcap?.visible || getPrimaryRendererContentIndex(renderer) !== sectionIndex) return false;
+        this.#pendingReadAloudMarker = null;
+        const previous = this.#readAloudMarker;
+        if (paused && previous?.owner === owner) {
+            // Pause can arrive with the same spoken range while a turn is
+            // waiting to commit. Retire the turn without clearing that paint.
+            previous.turn = {};
+            previous.seekOrigin = null;
         }
-        // Callers without a specific collection key need prepared metadata.
-        if (documentKey === null && !snapshot.includeSegmentMetadata) return null;
-        return snapshot.documentKey === (documentKey ?? visibleSegmentDocumentKey(doc)) ? snapshot : null;
+        if (renderer.snapshotPeekActive || renderer.pageTurnPreviewActive) {
+            if (previous && previous.owner !== owner) this.clearReadAloudSentence(previous.owner);
+            this.#pendingReadAloudMarker = { renderer, doc, id, sectionIndex, owner, start, length };
+            return false;
+        }
+        const sameSentence = previous?.id === id && previous.owner === owner
+            && previous.node.ownerDocument === doc && previous.node.isConnected;
+        if (sameSentence && previous.start === start && previous.length === length) return true;
+        const node = sameSentence ? previous.node : doc.querySelector(`m-s[sid="${CSS.escape(id)}"]`);
+        if (!sameSentence) this.clearReadAloudSentence(previous?.owner);
+        if (!node) return false;
+        if (!sameSentence) node.classList.add('mnb-tts-current-sentence');
+        const word = doc.defaultView?.manabi_updateReadAloudWord?.(node, start, length, { includeFragments: true });
+        // didFinish may already be turning to this sentence when its first
+        // willSpeak arrives. Share that turn only during continuous playback.
+        const turn = sameSentence && follow && length > 0 ? previous.turn : {};
+        // A playing seek briefly clears the spoken range. Keep its origin
+        // for the first real word, subject to navigation since the seek.
+        const seekOrigin = sameSentence && follow && !length && previous.word
+            ? { word: previous.word, isCurrent: captureVisibleMarkReadNavigation(doc) } : null;
+        const marker = { id, node, owner, start, length, word, turn, seekOrigin };
+        this.#readAloudMarker = marker;
+        // The first word can be on the previous page of a split sentence.
+        // Follow only after a spoken word was actually visible here.
+        const origin = sameSentence ? previous.word ?? previous.seekOrigin?.word : previous?.word;
+        if (sameSentence && (!origin || !word || origin === word)) return true;
+
+        // Only follow continuous playback from a sentence still on screen.
+        // Starting, restoring, or reading ahead by hand must never pull the
+        // reader back to the beginning of a sentence on the previous page.
+        if (!follow || previous?.owner !== owner || previous.node.ownerDocument !== doc
+            || !previous.node.isConnected || !renderer.scrollToReadAloudSentence) return true;
+        const navigationIsCurrent = sameSentence && previous.seekOrigin
+            ? previous.seekOrigin.isCurrent : captureVisibleMarkReadNavigation(doc);
+        const canFollow = () => navigationIsCurrent?.() === true
+            && this.#readAloudMarker?.turn === turn && !this.#closed && globalThis.reader === this
+            && this.view?.renderer === renderer && this.#currentPageTrackingDocument() === doc
+            && !this.bookEndcap?.visible && !this.#pageTurnInFlight && !this.#markAdvance.pending
+            && !renderer.scrolled && !renderer.navigationInFlight && !renderer.pageTurnPreviewActive
+            && !renderer.snapshotPeekActive && !renderer.pendingSlideInput
+            && !isLookupPresented(document.body);
+        if (!canFollow()) return true;
+        const { visibleBounds } = viewportBoundsForReaderDocument(doc);
+        // Sentence wrappers use display:contents. Measure their painted text.
+        const isVisible = target => {
+            if (Array.isArray(target)) return target.some(isVisible);
+            const range = target.startContainer ? target : doc.createRange();
+            if (range !== target) range.selectNodeContents(target);
+            return positiveClientRectsForNode(range, { includeBoundingFallback: false })
+                .some(rect => rectIntersectsBounds(rect, visibleBounds));
+        };
+        const target = word || node;
+        if (!visibleBounds || isVisible(target) || !isVisible(origin || previous.node)) return true;
+        try {
+            await renderer.scrollToReadAloudSentence(Array.isArray(target) ? target[0] : target, () => {
+                if (!canFollow()) throw new DOMException('Read Aloud navigation superseded', 'AbortError');
+            });
+        } catch (error) {
+            if (error?.name !== 'AbortError' && canFollow()) throw error;
+        }
+        return this.#readAloudMarker?.turn === turn;
+    }
+    async readAloudPage(doc) {
+        const renderer = this.view?.renderer;
+        const sequence = this.#relocateSequence;
+        const generation = this.visiblePageCollectionGeneration;
+        const isCurrent = () => !this.#closed && globalThis.reader === this
+            && renderer === this.view?.renderer && this.#relocateSequence === sequence
+            && generation === this.visiblePageCollectionGeneration && !renderer.pageTurnPreviewActive
+            && !this.bookEndcap?.visible && this.#currentPageTrackingDocument() === doc;
+        if (!renderer || !isCurrent()) return null;
+        // Snapshot capture scrolls the live frame under a cover. Text can
+        // finish loading during capture, so check the page again before sampling.
+        let pending = renderer.pendingSlideInput;
+        if (renderer.snapshotPeekActive && !pending) return null;
+        await doc.defaultView?.manabi_waitForExternalSegmentSidecar?.();
+        if (!isCurrent()) return null;
+        pending ??= renderer.pendingSlideInput;
+        while (pending) {
+            if (!await pending || !isCurrent()) return null;
+            pending = renderer.pendingSlideInput;
+        }
+        if (renderer.snapshotPeekActive) return null;
+        // A chapter iframe can span many vertical pages. Use the same clipped
+        // page geometry as lookup, without publishing targets or painting.
+        const result = this.#visiblePageSegmentResult(doc, this.#visibleRangeForDocument(doc), 'read-aloud', {
+            includeClientRects: false, postLookupTargets: false,
+            prepareLookupIndex: false, hydrateStatuses: false,
+        });
+        // Lookup sampling includes neighboring segments to avoid misses at
+        // page boundaries. Only painted fragments on this page can start speech.
+        const { visibleBounds } = viewportBoundsForReaderDocument(doc);
+        const sentenceIdentifiers = new Set();
+        for (const item of result.visibleSegments) {
+            const id = item.segmentMetadata?.sentenceID || item.sentenceIdentifier;
+            if (!id || sentenceIdentifiers.has(id)) continue;
+            if (positiveClientRectsForNode(item.node).some(rect => rectIntersectsBounds(rect, visibleBounds))) {
+                sentenceIdentifiers.add(id);
+            }
+        }
+        return {
+            sectionIndex: getPrimaryRendererContentIndex(this.view?.renderer),
+            sentenceIdentifiers: [...sentenceIdentifiers],
+        };
     }
     visiblePageSegmentResult(doc, visibleRange = null, reason = 'visible-page-segment-result', options = {}) {
         return this.#visiblePageSegmentResult(doc, visibleRange, reason, options);
@@ -9110,7 +10348,7 @@ class Reader {
             prepareLookupIndex = true,
             hydrateStatuses = true,
             hydrateStatusesSynchronously = true,
-            hydrateAdjacentStatusSegmentCount = 0,
+            hydrateAdjacentStatusSegmentCount,
             hydrateAllowPartialTrackedWords = false,
             hydrateRetainHiddenEbookStatusClasses = false,
             viewportSampleDensity = null,
@@ -9121,24 +10359,22 @@ class Reader {
             includeLookupSurfaceText = true,
         } = resolvedOptions;
         const collectionStartedAt = performanceNowMs();
+        const hydration = {
+            synchronous: hydrateStatusesSynchronously,
+            adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
+            allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
+            retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
+        };
         const effectivePostLookupTargets = postLookupTargets;
         const effectiveIncludeClientRects = includeClientRects;
         const collectionVisibleRange = visibleRange;
         if (doc?.defaultView) {
             doc.defaultView.__manabiVisibleSegmentCollectionGeneration = this.visiblePageCollectionGeneration;
         }
-        const documentKey = visibleSegmentDocumentKey(doc, includeSegmentMetadata);
-        const snapshot = this.#currentVisiblePageSnapshot(doc, documentKey);
-        // A tracking-only collection may defer rebuilding the index. Withdraw
-        // the old publication immediately so a lookup cannot use stale IDs.
-        const published = doc?.manabiVisiblePageLookupIndex;
-        if (includeSegmentMetadata && published && published.documentKey !== documentKey) {
-            doc.manabiVisiblePageLookupIndex = null;
-            if (doc.defaultView?.__manabiVisiblePageLookupIndex === published) {
-                doc.defaultView.__manabiVisiblePageLookupIndex = null;
-            }
-        }
+        const snapshot = this.visiblePageSegmentSnapshot;
         if (snapshot
+            && snapshot.generation === this.visiblePageCollectionGeneration
+            && snapshot.doc === doc
             && snapshot.visibleRange === collectionVisibleRange
             && snapshot.includeSegmentMetadata === includeSegmentMetadata
             && (snapshot.includeClientRects === effectiveIncludeClientRects || (snapshot.includeClientRects === true && effectiveIncludeClientRects === false))) {
@@ -9166,12 +10402,7 @@ class Reader {
             this.#restoreVisiblePageLookupIndex(doc, snapshot, `${reason}:cached`, prepareLookupIndex, {
                 includeSurfaceText: includeLookupSurfaceText,
             });
-            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:cached`, hydrateStatuses, {
-                synchronous: hydrateStatusesSynchronously,
-                adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-                allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-                retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-            });
+            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:cached`, hydrateStatuses, hydration);
             return snapshot.result;
         }
         const result = this.#collectVisiblePageSegmentGeometry(doc, collectionVisibleRange, reason, {
@@ -9192,23 +10423,18 @@ class Reader {
             );
         if (isEmptyBroadEbookResult
             && snapshot
+            && snapshot.doc === doc
             && snapshot.includeSegmentMetadata === includeSegmentMetadata
             && (snapshot.result?.visibleSegments?.length ?? 0) > 0) {
             this.#restoreVisiblePageLookupIndex(doc, snapshot, `${reason}:preserved`, prepareLookupIndex, {
                 includeSurfaceText: includeLookupSurfaceText,
             });
-            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:preserved`, hydrateStatuses, {
-                synchronous: hydrateStatusesSynchronously,
-                adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-                allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-                retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-            });
+            this.#hydrateVisiblePageTracking(doc, snapshot.result, `${reason}:preserved`, hydrateStatuses, hydration);
             return snapshot.result;
         }
         this.visiblePageSegmentSnapshot = {
             generation: this.visiblePageCollectionGeneration,
             doc,
-            documentKey,
             visibleRange: collectionVisibleRange,
             includeClientRects: effectiveIncludeClientRects,
             includeSegmentMetadata,
@@ -9241,12 +10467,7 @@ class Reader {
         if (result && postedTargetCount !== null) {
             result.nativeLookupTargetCount = postedTargetCount;
         }
-        this.#hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, {
-            synchronous: hydrateStatusesSynchronously,
-            adjacentSegmentCount: hydrateAdjacentStatusSegmentCount,
-            allowPartialTrackedWords: hydrateAllowPartialTrackedWords,
-            retainHiddenEbookStatusClasses: hydrateRetainHiddenEbookStatusClasses,
-        });
+        this.#hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, hydration);
         return result;
     }
     #scheduleNativeLookupHitTargetRefreshSettle(reason = 'unspecified', explicitDoc = null) {
@@ -9301,6 +10522,33 @@ class Reader {
             let primaryVisibleResult = null;
             try {
                 for (const doc of currentDocs) {
+                    if (
+                        doc?.body?.dataset?.mnbNativeSidecarDelivery === 'external'
+                        && !doc.manabiExternalSegmentSidecar
+                        && typeof doc.defaultView?.manabi_waitForExternalSegmentSidecar === 'function'
+                    ) {
+                        await doc.defaultView.manabi_waitForExternalSegmentSidecar();
+                        if (this.#closed || generation !== this.nativeLookupHitTargetRefreshGeneration) {
+                            return;
+                        }
+                        const refreshedDocuments = this.#lookupContentWindows()
+                            .map((view) => view.document)
+                            .filter(isDocumentLike);
+                        if (!shouldPublishForDocumentFrame({
+                            scheduledGeneration: generation,
+                            currentGeneration: this.nativeLookupHitTargetRefreshGeneration,
+                            // A refresh without an explicit target still captured a
+                            // specific frame before yielding to the sidecar load.
+                            explicitDocument: doc,
+                            currentDocuments: refreshedDocuments,
+                        })) {
+                            return;
+                        }
+                        if (this.#shouldDeferNativeLookupHitTargetRefresh(reason)) {
+                            this.#deferNativeLookupHitTargetRefresh(reason, explicitDoc);
+                            return;
+                        }
+                    }
                     const visibleRange = this.#visibleRangeForDocument(doc);
                     const result = this.#visiblePageSegmentResult(
                         doc,
@@ -9361,6 +10609,10 @@ class Reader {
             : null;
     }
     #shouldDeferNativeLookupHitTargetRefresh(reason = 'unspecified') {
+        if (this.view?.renderer?.pageTurnPreviewActive === true
+            || this.view?.renderer?.snapshotPeekActive === true) {
+            return true;
+        }
         if (reason === 'manual') {
             return false;
         }
@@ -9393,6 +10645,7 @@ class Reader {
         // restore attempt became terminal. Flush at that state transition;
         // otherwise a failed restore leaves the terminal visible page inert.
         this.#flushPendingNativeLookupHitTargetRefresh(`last-position-attempt-completed:${reason}`);
+        this.#flushPendingNativeMarkReadStateRefresh(`last-position-attempt-completed:${reason}`, { synchronous: true });
     }
     completeLastPositionLoad(reason = 'unspecified') {
         this.hasLoadedLastPosition = true;
@@ -9417,19 +10670,1372 @@ class Reader {
         const docs = this.view?.renderer?.getContents?.()
             ?.map((content) => content?.doc)
             ?.filter(isDocumentLike) || [];
+        let changed = false;
         for (const doc of docs) {
             const body = doc.body;
             if (!body) continue;
             const isSubscribed = body.getAttribute('data-mnb-subscription-is-active') === 'true'
                 || body.getAttribute('data-manabi-subscription-is-active') === 'true';
             const previewValue = !isSubscribed && isFirstPageInSection ? 'true' : 'false';
+            let docChanged = false;
             if (body.getAttribute('data-mnb-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-mnb-ebook-subscription-preview-page', previewValue);
+                docChanged = true;
             }
             if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
                 body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
+                docChanged = true;
+            }
+            if (docChanged) {
+                changed = true;
+                doc.manabi_lastVisibleTrackingStatusHydrationSignature = null;
+                doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
             }
         }
+        return changed;
+    }
+    #nativeSlideThemeBackground() {
+        try {
+            const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+            for (const el of [document.body, document.documentElement, primaryDoc?.body, primaryDoc?.documentElement]) {
+                if (!el) continue;
+                const view = el.ownerDocument?.defaultView ?? globalThis;
+                const bg = view?.getComputedStyle?.(el)?.backgroundColor || '';
+                if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+                    return bg;
+                }
+            }
+        } catch (_error) {}
+        return '';
+    }
+    #nativeSlidePresentationSignature() {
+        const renderer = this.view?.renderer ?? null;
+        const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const metrics = renderer?.settledSlideMetricsSnapshot ?? null;
+        const mainBody = document.body;
+        const docBody = primaryDoc?.body ?? null;
+        return [
+            mainBody?.dataset?.mnbReaderPresentationStateSignature ?? '',
+            docBody?.dataset?.mnbReaderPresentationStateSignature ?? '',
+            mainBody?.getAttribute?.('data-mnb-color-scheme') ?? '',
+            mainBody?.getAttribute?.('data-mnb-light-theme') ?? '',
+            mainBody?.getAttribute?.('data-mnb-dark-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-color-scheme') ?? '',
+            docBody?.getAttribute?.('data-mnb-light-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-dark-theme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-color-scheme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-light-theme') ?? '',
+            mainBody?.getAttribute?.('data-manabi-dark-theme') ?? '',
+            docBody?.getAttribute?.('data-mnb-subscription-is-active') ?? '',
+            docBody?.getAttribute?.('data-manabi-subscription-is-active') ?? '',
+            docBody?.getAttribute?.('data-mnb-writing-direction') ?? '',
+            docBody?.dataset?.mnbFoliateWritingMode ?? '',
+            metrics?.vertical ?? '',
+            metrics?.rtl ?? '',
+            docBody?.dataset?.mnbFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbFuriganaOriginalOnly ?? '',
+            docBody?.dataset?.mnbRomajiModeEnabled ?? '',
+            docBody?.dataset?.mnbFamiliarFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbLearningFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbKnownFuriganaEnabled ?? '',
+            docBody?.dataset?.mnbLearningStatusVisibility ?? '',
+            docBody?.dataset?.mnbShowFamiliar ?? '',
+            docBody?.dataset?.mnbShowKnown ?? '',
+            docBody?.dataset?.mnbJlptLevelsEnabled ?? '',
+            docBody?.dataset?.mnbTrackingHighlightsEnabled ?? '',
+            docBody?.dataset?.mnbStatusFilter ?? '',
+            globalThis.manabiReaderFontSizeCSS ?? '',
+            docBody?.style?.fontSize ?? '',
+            docBody?.style?.fontWeight ?? '',
+            mainBody?.style?.getPropertyValue?.('--mnb-webview-obscured-top-inset') ?? '',
+            mainBody?.style?.getPropertyValue?.('--mnb-webview-obscured-bottom-inset') ?? '',
+            this.#nativeSlideThemeBackground(),
+        ].join('|');
+    }
+    #nativeSlideTrackingState() {
+        const primaryDoc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+        const docBody = primaryDoc?.body ?? null;
+        const progress = this.articleReadingProgress ?? primaryDoc?.manabi_articleReadingProgress;
+        const hasServerPrepaint = Boolean(primaryDoc?.getElementById?.('manabi-ebook-initial-paint-css'));
+        const trackingEnabledRaw = docBody?.dataset?.mnbTrackingEnabled ?? '';
+        const trackingEnabledToken = hasServerPrepaint && (trackingEnabledRaw === '' || trackingEnabledRaw === 'true')
+            ? 'prepaint'
+            : trackingEnabledRaw;
+        const trackingModelVersion = Number(hasServerPrepaint
+            ? primaryDoc?.manabi_trackingMutationVersion
+            : primaryDoc?.manabi_trackingModelVersion) || 0;
+        const paintSignature = [
+            trackingEnabledToken,
+            hasServerPrepaint ? '1' : (primaryDoc?.manabi_trackedWordsInitialized === true ? '1' : '0'),
+            hasServerPrepaint ? '1' : (primaryDoc?.manabi_ebookTrackingInitialized === true ? '1' : '0'),
+            String(primaryDoc?.manabi_visibleTrackingPaintVersion ?? 0),
+            progress?.articleMarkedAsFinished === true ? '1' : '0',
+        ].join('|');
+        const previous = this.#nativeSlideProgressState;
+        const segmentList = progress?.readSegmentIdentifiers;
+        const sentenceList = progress?.sentenceIdentifiersRead;
+        if (!previous || previous.segmentList !== segmentList || previous.sentenceList !== sentenceList) {
+            const segments = new Set(segmentList ?? []);
+            const sentences = new Set(sentenceList ?? []);
+            const sameMembers = (before, after) => {
+                if (before?.size !== after.size) return false;
+                for (const value of after) {
+                    if (!before.has(value)) return false;
+                }
+                return true;
+            };
+            const unchanged = previous
+                && sameMembers(previous.segments, segments) && sameMembers(previous.sentences, sentences);
+            this.#nativeSlideProgressState = {
+                segmentList, sentenceList, segments, sentences,
+                revision: (previous?.revision ?? 0) + (unchanged ? 0 : 1),
+            };
+        }
+        const progressState = this.#nativeSlideProgressState;
+        const signature = [
+            paintSignature,
+            trackingModelVersion,
+            progressState.revision,
+            String(progress?.manualSupportRevision ?? ''),
+        ].join('|');
+        return { signature, paintSignature, progressState, hasServerPrepaint, trackingModelVersion };
+    }
+    #displayedPageReadMetrics() {
+        const renderer = this.view?.renderer;
+        if (!renderer?.stagingDifferentSection) return renderer?.settledSlideMetricsSnapshot;
+        // The paginator's layout index advances before the visible iframe
+        // commits. Font callbacks during staging still belong to the outgoing
+        // card. Use its last page for paint only, never to authorize a tap.
+        const previous = this.#lastPageReadAppearance;
+        return previous && previous.index === renderer.displayedIndex
+            && previous.doc === this.#currentPageTrackingDocument() ? previous : null;
+    }
+    #hasCurrentPageUndoAppearance() {
+        const offer = this.#recentPageMarkUndoOffer;
+        const appearance = this.#lastPageReadAppearance;
+        const metrics = this.#displayedPageReadMetrics();
+        return !!offer && appearance?.undoOffer === offer && this.#pageUndoOfferForDocument(appearance.doc) === offer
+            && appearance.index === metrics?.index && appearance.page === metrics?.page
+            && appearance.doc === getPrimaryRendererContent(this.view.renderer)?.doc;
+    }
+    #nativeSlideTrackingSignature() {
+        return this.#nativeSlideTrackingState().signature;
+    }
+    #nativeSlideTrackingReuse(previous, next) {
+        if (!previous || previous.signature === next.signature
+            || previous.doc !== next.doc || previous.layout !== next.layout
+            || previous.paintSignature !== next.paintSignature
+            || MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS) return null;
+        let changedEntryIDs = null;
+        if (previous.trackingModelVersion !== next.trackingModelVersion) {
+            const mutation = next.doc?.manabi_lastSnapshotWordMutation;
+            if (!previous.hasServerPrepaint || !next.hasServerPrepaint
+                || next.trackingModelVersion !== previous.trackingModelVersion + 1
+                || mutation?.version !== next.trackingModelVersion
+                || !Array.isArray(mutation.entryIDs) || mutation.entryIDs.length === 0
+                || mutation.entryIDs.length > 128) return null;
+            changedEntryIDs = mutation.entryIDs;
+        }
+        const subjectsUnchanged = (subjects, before, after) => {
+            for (const subject of subjects) {
+                if (before.has(subject) !== after.has(subject)) return false;
+            }
+            return true;
+        };
+        const proofs = this.#nativeSlideSnapshotReadProofs.get(next.doc);
+        if (!proofs) return null;
+        const tokens = [];
+        for (const [token, proof] of proofs) {
+            if (proof.signature !== previous.signature || proof.layout !== next.layout
+                || proof.metadataGeneration !== next.metadataGeneration) continue;
+            if (changedEntryIDs && (!proof.entryIDs || changedEntryIDs.some(id => proof.entryIDs.has(id)))) continue;
+            if (!subjectsUnchanged(proof.segments, previous.progressState.segments, next.progressState.segments)
+                || !subjectsUnchanged(proof.sentences, previous.progressState.sentences, next.progressState.sentences)) continue;
+            proof.signature = next.signature;
+            tokens.push(token);
+        }
+        return tokens.length > 0 ? { from: previous.signature, tokens } : null;
+    }
+    #nativeSlideProofLayout(metrics, presentationSignature, packageURL) {
+        return JSON.stringify([packageURL, metrics?.index, metrics?.pages, metrics?.size, metrics?.scrollProp,
+            metrics?.vertical, metrics?.rtl, presentationSignature]);
+    }
+    #liveNavigationHiddenState() {
+        if (this.navHUD && typeof this.navHUD.hideNavigationDueToScroll === 'boolean') {
+            return this.navHUD.hideNavigationDueToScroll === true;
+        }
+        return document.body?.classList?.contains?.('nav-hidden-due-to-scroll') === true;
+    }
+    getNativeSlideTrackingSignature() {
+        return this.#nativeSlideTrackingSignature();
+    }
+    notifyNativeSlideStateReady(reason = 'manual') {
+        this.#postNativeSlideStateReady(reason);
+    }
+    resetNativeSlideStateDedupe() {
+        this.#lastPostedNativeSlideStateKey = null;
+        this.#lastPostedNativeSlideTrackingState = null;
+    }
+    #postNativeSlideStateReady(reason = 'unknown') {
+        const bridge = typeof getNativeSlideControllerBridge === 'function'
+            ? getNativeSlideControllerBridge()
+            : null;
+        if (!bridge) return;
+        if (this.#closed) {
+            this.resetNativeSlideStateDedupe();
+            try { bridge.postMessage({ action: 'stateReady', enabled: false, reason: 'closed' }); } catch (_error) {}
+            return;
+        }
+        const renderer = this.view?.renderer;
+        if (!renderer) return;
+        if (renderer.snapshotPeekActive === true) {
+            this.#deferredNativeSlideStateReadyReason = String(reason || 'unknown');
+            return;
+        }
+        const slideEnabled = renderer.getAttribute?.('page-turn') === 'slide'
+            && !renderer.scrolled
+            && $('#side-bar')?.classList?.contains?.('show') !== true
+            && this.bookEndcap?.visible !== true;
+        if (!slideEnabled) {
+            this.resetNativeSlideStateDedupe();
+            try { bridge.postMessage({ action: 'stateReady', enabled: false, reason }); } catch (_error) {}
+            return;
+        }
+        if (document.body?.classList?.contains?.('loading') === true
+            || document.documentElement?.dataset?.mnbReaderRenderReady !== '1') {
+            return;
+        }
+        const primaryDoc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const activeHydrationCount = typeof primaryDoc?.__manabiVisibleStatusHydrationActiveCount === 'number'
+            ? primaryDoc.__manabiVisibleStatusHydrationActiveCount
+            : (globalThis.__manabiVisibleStatusHydrationActiveCount || 0);
+        const metrics = renderer.settledSlideMetricsSnapshot;
+        if (!metrics || !Number.isFinite(metrics.page) || !Number.isFinite(metrics.pages) || metrics.pages < 3) {
+            return;
+        }
+        const packageURL = String(globalThis.manabiLoadEBookURL || '');
+        if (this.#deferredTrackingStatusRefreshReason != null || activeHydrationCount > 0) {
+            // The committed control can be ready before the highlighted pixels.
+            // A turn may start before hydration finishes on this page.
+            if (reason === 'undo-appearance' && !renderer.stagingDifferentSection
+                && this.#lastPageReadAppearance?.isRead && this.#hasCurrentPageUndoAppearance()) {
+                const offer = this.#lastPageReadAppearance.undoOffer;
+                try {
+                    bridge.postMessage({
+                        action: 'pageUndoOffered', packageURL,
+                        sectionIndex: metrics.index, pageIndex: metrics.page, totalPages: metrics.pages,
+                        presentationSignature: this.#nativeSlidePresentationSignature(),
+                        currentPageIsRead: true, currentPageCanUnmark: true,
+                        pageUndoSequence: offer.stateSnapshotSequence,
+                    });
+                } catch (_error) {}
+            }
+            return;
+        }
+        const liveNavHidden = this.#liveNavigationHiddenState();
+        const presentationSignature = this.#nativeSlidePresentationSignature();
+        const trackingState = this.#nativeSlideTrackingState();
+        const trackingSignature = trackingState.signature;
+        const themeBackground = this.#nativeSlideThemeBackground();
+        const reading = metrics.reading ?? renderer.pageTurnDirection;
+        const hasPrevSection = metrics.hasPrevSection === true;
+        const hasNextSection = metrics.hasNextSection === true;
+        const currentPageIsRead = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
+        const pageUndoSequence = this.#livePageUndoOffer()?.stateSnapshotSequence ?? 0;
+        const currentPageCanUnmark = currentPageIsRead && this.#hasCurrentPageUndoAppearance();
+        const forcePost = reason === 'didDisplay'
+            || reason === 'navHiddenTransitionSettled'
+            || reason === 'pageTurnStyleSlide'
+            || reason === 'closeSideBar'
+            || reason === 'trackedWordsUpdated'
+            || reason === 'deferred:trackedWordsUpdated';
+        const stateKey = [
+            packageURL,
+            metrics.index,
+            metrics.page,
+            metrics.pages,
+            liveNavHidden ? '1' : '0',
+            presentationSignature,
+            trackingSignature,
+            themeBackground,
+            reading,
+            hasPrevSection ? '1' : '0',
+            hasNextSection ? '1' : '0',
+            currentPageIsRead ? '1' : '0',
+            currentPageCanUnmark ? '1' : '0',
+            pageUndoSequence,
+        ].join('\u001f');
+        if (!forcePost && this.#lastPostedNativeSlideStateKey === stateKey) {
+            return;
+        }
+        this.#lastPostedNativeSlideStateKey = stateKey;
+        const publication = {
+            ...trackingState,
+            doc: primaryDoc,
+            metadataGeneration: primaryDoc?.manabiSegmentMetadataGeneration ?? 0,
+            layout: this.#nativeSlideProofLayout(metrics, presentationSignature, packageURL),
+        };
+        const trackingReuse = this.#nativeSlideTrackingReuse(this.#lastPostedNativeSlideTrackingState, publication);
+        this.#lastPostedNativeSlideTrackingState = publication;
+        try {
+            bridge.postMessage({
+                action: 'stateReady',
+                enabled: true,
+                reason,
+                packageURL,
+                sectionIndex: metrics.index,
+                pageIndex: metrics.page,
+                totalPages: metrics.pages,
+                liveNavHidden,
+                presentationSignature,
+                trackingSignature,
+                ...(trackingReuse ? { trackingReuse } : {}),
+                themeBackground,
+                reading,
+                hasPrevSection,
+                hasNextSection,
+                currentPageIsRead,
+                currentPageCanUnmark,
+                pageUndoSequence,
+            });
+        } catch (_error) {}
+    }
+    canRunSilentSnapshotHarvest({ includeExpandDiag = false } = {}) {
+        if (this.#closed) return { ok: false, reason: 'closed' };
+        const renderer = this.view?.renderer;
+        if (!renderer) return { ok: false, reason: 'noRenderer' };
+        if (renderer.getAttribute?.('page-turn') !== 'slide' || renderer.scrolled) {
+            return { ok: false, reason: 'notSlidePaginated' };
+        }
+        if (
+            renderer.pageTurnPreviewActive
+            || renderer.navigationInFlight
+            || renderer.snapshotPeekActive
+            || this.#markAdvance.pending
+            || this.#pageTurnInFlight
+        ) {
+            return { ok: false, reason: 'busy' };
+        }
+        if (
+            document.body?.classList?.contains?.('loading') === true
+            || document.documentElement?.dataset?.mnbReaderRenderReady !== '1'
+        ) {
+            return { ok: false, reason: 'loading' };
+        }
+        if (isLookupPresented(document.body)) {
+            return { ok: false, reason: 'lookupPresented' };
+        }
+        if ($('#side-bar')?.classList?.contains?.('show') === true) {
+            return { ok: false, reason: 'sidebarOpen' };
+        }
+        if (this.bookEndcap?.visible) {
+            return { ok: false, reason: 'endcapVisible' };
+        }
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if (!isDocumentLike(doc) || !doc.body) {
+            return { ok: false, reason: 'noDocument' };
+        }
+        if (isLookupPresented(doc.body)) {
+            return { ok: false, reason: 'lookupPresented' };
+        }
+        if (
+            this.#pendingSlideHighlights
+            || doc.body.__manabiPendingEbookNavigationTransition != null
+            || doc.defaultView?.manabi_hasPendingEbookTrackingNavigationTransition?.() === true
+        ) {
+            return { ok: false, reason: 'pendingNavTransition' };
+        }
+        if (
+            typeof doc.body.__manabiNavigationTransitionUntilMs === 'number'
+            && performanceNowMs() < doc.body.__manabiNavigationTransitionUntilMs
+        ) {
+            return { ok: false, reason: 'navTransitionInFlight' };
+        }
+        try {
+            const selection = doc.defaultView?.getSelection?.();
+            if (selection && !selection.isCollapsed) {
+                return { ok: false, reason: 'selectionActive' };
+            }
+        } catch (_error) {}
+        if (this.#deferredTrackingStatusRefreshReason != null) {
+            return { ok: false, reason: 'pendingTrackingRefresh' };
+        }
+        if (
+            this.nativeMarkReadStateRefreshHandle != null
+            || this.pageTrackingDeferredHandle != null
+            || this.pageTrackingDeferredFrameHandle != null
+            || this.pageTrackingRetryHandle != null
+            || this.#pendingCommittedUnmarkProjection != null
+        ) {
+            return { ok: false, reason: 'pendingPageTrackingRefresh' };
+        }
+        const activeHydrationCount = typeof doc.__manabiVisibleStatusHydrationActiveCount === 'number'
+            ? doc.__manabiVisibleStatusHydrationActiveCount
+            : (globalThis.__manabiVisibleStatusHydrationActiveCount || 0);
+        if (activeHydrationCount > 0) {
+            return { ok: false, reason: 'hydrationInFlight' };
+        }
+        const metrics = renderer.settledSlideMetricsSnapshot;
+        if (
+            !metrics
+            || !Number.isFinite(metrics.page)
+            || !Number.isFinite(metrics.pages)
+            || metrics.pages < 3
+            || metrics.page < 1
+            || metrics.page > metrics.pages - 2
+        ) {
+            return { ok: false, reason: 'unsettledMetrics' };
+        }
+        // The read bar has its own opacity transition. Highlight transitions
+        // can start several frames after a reveal, especially under load.
+        // Capture settled pixels only, ignoring unrelated book animations.
+        const active = animation => animation.pending || animation.playState === 'running';
+        const markerAnimating = id => document.getElementById?.(id)?.getAnimations?.().some(active);
+        if (markerAnimating('page-read-marker-top') || markerAnimating('page-read-marker-side')
+            || doc.getAnimations?.().some(animation => active(animation)
+                && (animation.transitionProperty === '--mnb-seg-nav-color'
+                    || animation.transitionProperty === '--mnb-seg-highlight-color'
+                    || animation.transitionProperty === '--mnb-tracking-highlight-alpha'
+                    || animation.transitionProperty === '--mnb-highlight-fill-opacity'))) {
+            return { ok: false, reason: 'paintInFlight' };
+        }
+        const currentPageIsRead = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
+        const result = {
+            ok: true,
+            packageURL: String(globalThis.manabiLoadEBookURL || ''),
+            sectionIndex: metrics.index,
+            pageIndex: metrics.page,
+            stationaryPaint: `${this.#relocateSequence}:${currentPageIsRead ? 1 : 0}`,
+            totalPages: metrics.pages,
+            liveNavHidden: this.#liveNavigationHiddenState(),
+            presentationSignature: this.#nativeSlidePresentationSignature(),
+            trackingSignature: this.#nativeSlideTrackingSignature(),
+            themeBackground: this.#nativeSlideThemeBackground(),
+            reading: metrics.reading ?? renderer.pageTurnDirection,
+            hasPrevSection: metrics.hasPrevSection === true,
+            hasNextSection: metrics.hasNextSection === true,
+            currentPageIsRead,
+            currentPageCanUnmark: this.#hasCurrentPageUndoAppearance(),
+            pageUndoSequence: this.#livePageUndoOffer()?.stateSnapshotSequence ?? 0,
+        };
+        if (includeExpandDiag === true && typeof renderer.getExpandedSlideMetricsDiag === 'function') {
+            const expandDiag = renderer.getExpandedSlideMetricsDiag();
+            if (expandDiag) result.expandDiag = expandDiag;
+        }
+        return result;
+    }
+    async beginLiveSlideMissJump({ seq = null, page, simulatedNavHidden } = {}) {
+        const result = await this.beginSilentSnapshotPeek({
+            page,
+            simulatedNavHidden,
+            allowDuringCovering: true,
+            liveSlideJumpSeq: seq,
+        });
+        if (result?.ok) {
+            this.view?.renderer?.setLiveSlideJumpTarget?.(seq, result.page);
+        }
+        return result;
+    }
+    finalizePeekForCommittedTurn() {
+        ++this.#snapshotPeekGeneration;
+        this.#snapshotPeekEndTailPending = false;
+        const renderer = this.view?.renderer ?? null;
+        this.#snapshotPeekSavedState?.restorePagePaint?.();
+        this.#snapshotPeekSavedState = null;
+        // Intentionally preserve `#snapshotPeekSavedTransitionSuppressed` and
+        // `mnb-snapshot-peek-no-transition` until the committing `relocate`
+        // paint gate (or `cleanupPendingPeekTransitionSuppression`) finishes,
+        // so handing off a forward peek to a backward turn never flashes a transition.
+        renderer?.endSnapshotPeek?.({ keepSuppressedUntilCleared: false, skipScrollRestore: true });
+        return { ok: true };
+    }
+    #restorePendingPeekTransitionSuppression(source, targetDoc = null) {
+        const renderer = this.view?.renderer ?? null;
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        if (typeof pendingPagePaintRestore === 'function') {
+            try { pendingPagePaintRestore(); } catch (_error) {}
+        }
+        if (this.#snapshotPeekSavedReadMarkerTransition !== undefined) {
+            const savedTransition = this.#snapshotPeekSavedReadMarkerTransition;
+            this.#snapshotPeekSavedReadMarkerTransition = undefined;
+            if (document.body) {
+                try {
+                    if (savedTransition === null) {
+                        document.body.removeAttribute?.('data-page-read-marker-transition');
+                    } else {
+                        document.body.setAttribute?.('data-page-read-marker-transition', savedTransition);
+                    }
+                } catch (_error) {}
+            }
+        }
+        const transitionToRestore = this.#snapshotPeekSavedTransitionSuppressed;
+        this.#snapshotPeekSavedTransitionSuppressed = null;
+        if (!this.#closed && typeof transitionToRestore === 'boolean') {
+            const targetDocWin = targetDoc?.defaultView
+                ?? getPrimaryRendererContent(renderer)?.doc?.defaultView
+                ?? null;
+            try {
+                targetDocWin?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                    this.#liveNavigationHiddenState(),
+                    {
+                        source,
+                        suppressTransition: transitionToRestore,
+                    }
+                );
+            } catch (_error) {}
+        }
+        document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
+    }
+    cleanupPendingPeekTransitionSuppression({ discardDeferredPageProgress = false } = {}) {
+        if (discardDeferredPageProgress) {
+            // The failed turn skipped scroll restoration. Its temporary
+            // viewport cannot supply live controls or reading progress.
+            this.#deferredPageProgress = null;
+            this.#deferredPageTrackingSync = false;
+        }
+        const renderer = this.view?.renderer ?? null;
+        if (renderer?.snapshotPeekActive === true) return;
+        this.#restorePendingPeekTransitionSuppression('snapshot-peek-commit-cleanup');
+        if (!this.#closed && this.#snapshotPeekSavedState == null && !this.#snapshotPeekEndTailPending) {
+            this.#flushDeferredSnapshotPeekWork();
+        }
+    }
+    *#snapshotReadSubjects(doc, visibleSegmentsResult) {
+        const visibleSegments = visibleSegmentsResult?.visibleSegments;
+        if (!Array.isArray(visibleSegments) || visibleSegments.length === 0) return;
+        const existingBootstrap = visibleSegmentsResult?.segmentMetadataBootstrap;
+        const bootstrap = existingBootstrap && existingBootstrap.renderabilityOnly !== true
+            ? existingBootstrap
+            : segmentMetadataBootstrap(doc);
+        for (const item of visibleSegments) {
+            // The prepaint fast path measures geometry without decoding
+            // metadata. Resolve its runtime node through the actual sidecar.
+            const meta = item?.segmentMetadata
+                ?? bootstrap?.byID?.get?.(item?.node?.id)
+                ?? bootstrap?.byID?.get?.(item?.segmentIdentifier) ?? null;
+            const segmentIdentifier = item?.segmentIdentifier ?? meta?.sid;
+            if (typeof segmentIdentifier !== 'string' || segmentIdentifier.length === 0) continue;
+            const aliases = Array.isArray(item?.segmentIdentifierAliases) && item.segmentIdentifierAliases.length > 0
+                ? [...item.segmentIdentifierAliases]
+                : [segmentIdentifier];
+            if (typeof meta?.sid === 'string' && meta.sid.length > 0 && !aliases.includes(meta.sid)) {
+                aliases.push(meta.sid);
+            }
+            if (typeof meta?.i === 'string' && meta.i.length > 0 && !aliases.includes(meta.i)) {
+                aliases.push(meta.i);
+            }
+            yield {
+                segmentIdentifier,
+                snapshotSidecarMetadata: meta,
+                snapshotDOMSentenceIdentifier: item.sentenceIdentifier,
+                segmentIdentifierAliases: aliases,
+                sentenceIdentifier: meta?.sentenceID ?? item?.sentenceIdentifier,
+            };
+        }
+    }
+    #isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult) {
+        const { segments: readSegmentIdentifiers, sentences: readSentenceIdentifiers } =
+            this.#nativeSlideTrackingState().progressState;
+        if (readSegmentIdentifiers.size === 0 && readSentenceIdentifiers.size === 0) return false;
+        let visibleCount = 0;
+        for (const item of this.#snapshotReadSubjects(doc, visibleSegmentsResult)) {
+            visibleCount += 1;
+            if (!visibleMarkReadSegmentIsRead(item.segmentIdentifier, item, readSegmentIdentifiers, readSentenceIdentifiers)) return false;
+        }
+        return visibleCount > 0;
+    }
+    #snapshotWindowCoversPage(doc, result) {
+        if (result?.segmentCandidateSource !== 'ordered-document-window'
+            || !result.visibleSegments?.length || result.missingIdentifierCount > 0
+            || result.seedWindowUnknownProbeCount > 0) return false;
+        // A float or positioned block can bring a later run back on screen.
+        // Ask WebKit for the two excluded ranges, without enumerating their
+        // words or treating a binary search hit as evidence of completeness.
+        try {
+            const nodes = orderedSegmentNodesForDocument(doc).nodes;
+            const start = result.seedWindowStart;
+            const end = result.seedWindowEnd;
+            if (!Number.isInteger(start) || !Number.isInteger(end)
+                || start < 0 || start > end || end >= nodes.length) return false;
+            const bounds = viewportBoundsForReaderDocument(doc).visibleBounds;
+            if (!bounds) return false;
+            const outside = (first, last) => {
+                const range = doc.createRange();
+                range.setStartBefore(nodes[first]);
+                range.setEndAfter(nodes[last]);
+                const rect = range.getBoundingClientRect();
+                return rectHasPositiveFiniteSize(rect) && !rectIntersectsBounds(rect, bounds);
+            };
+            return (start === 0 || outside(0, start - 1))
+                && (end === nodes.length - 1 || outside(end + 1, nodes.length - 1));
+        } catch {
+            return false;
+        }
+    }
+    #rememberNativeSlideSnapshotReadState(doc, page, visibleSegmentsResult) {
+        const renderer = this.view?.renderer;
+        const metrics = renderer?.settledSlideMetricsSnapshot;
+        if (!metrics || getPrimaryRendererContent(renderer)?.doc !== doc
+            || !Number.isInteger(page) || page < 1 || page > metrics.pages - 2
+            || visibleSegmentsResult.visibleSegments.length > 2048) return null;
+        const segments = new Set();
+        const sentences = new Set();
+        let entryIDs = new Set();
+        let visibleCount = 0;
+        for (const item of this.#snapshotReadSubjects(doc, visibleSegmentsResult)) {
+            if (!item.snapshotSidecarMetadata) return null;
+            visibleCount += 1;
+            segments.add(item.segmentIdentifier);
+            for (const alias of item.segmentIdentifierAliases) segments.add(alias);
+            if (item.sentenceIdentifier) sentences.add(item.sentenceIdentifier);
+            if (item.snapshotDOMSentenceIdentifier) sentences.add(item.snapshotDOMSentenceIdentifier);
+            const { j, n } = item.snapshotSidecarMetadata;
+            const lexicalIDs = Array.isArray(j) && j.length === 0 && Array.isArray(n) ? n : j;
+            if (!Array.isArray(lexicalIDs) || !lexicalIDs.every(Number.isSafeInteger)) {
+                entryIDs = null;
+            } else if (entryIDs) {
+                for (const id of lexicalIDs) entryIDs.add(id);
+            }
+        }
+        if (visibleCount === 0 || visibleCount !== visibleSegmentsResult.visibleSegments.length) return null;
+        const token = ++this.#nextNativeSlideSnapshotReadProof;
+        const layout = this.#nativeSlideProofLayout(
+            metrics, this.#nativeSlidePresentationSignature(), String(globalThis.manabiLoadEBookURL || '')
+        );
+        let proofs = this.#nativeSlideSnapshotReadProofs.get(doc);
+        if (!proofs) {
+            proofs = new Map();
+            this.#nativeSlideSnapshotReadProofs.set(doc, proofs);
+        }
+        proofs.set(token, {
+            signature: this.#nativeSlideTrackingSignature(), layout, segments, sentences, entryIDs,
+            metadataGeneration: doc.manabiSegmentMetadataGeneration ?? 0,
+        });
+        // Keep at most two native lookahead windows. Losing evidence makes an entry stale.
+        if (proofs.size > 24) {
+            proofs.delete(proofs.keys().next().value);
+        }
+        return token;
+    }
+    async beginSilentSnapshotPeek({
+        page, simulatedNavHidden, allowDuringCovering = false, liveSlideJumpSeq = null,
+        nativeCaptureAfterScreenUpdates = false,
+    } = {}) {
+        const renderer = this.view?.renderer ?? null;
+        const clearStalePeekSuppressionIfIdle = (targetDoc = null) => {
+            if (this.#snapshotPeekSavedState != null || this.#snapshotPeekEndTailPending) return;
+            this.#restorePendingPeekTransitionSuppression('snapshot-peek-restore-flag', targetDoc);
+            renderer?.finishSnapshotPeekSuppression?.();
+            if (!this.#closed) {
+                this.#flushDeferredSnapshotPeekWork();
+            }
+        };
+        if (this.#closed || !renderer || typeof renderer.beginSnapshotPeek !== 'function') {
+            clearStalePeekSuppressionIfIdle();
+            return { ok: false, reason: 'unavailable' };
+        }
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        const body = doc?.body ?? null;
+        if (!isDocumentLike(doc) || !body) {
+            clearStalePeekSuppressionIfIdle(doc);
+            return { ok: false, reason: 'noDocument' };
+        }
+        let pendingSavedState = null;
+        if (!this.#snapshotPeekSavedState) {
+            const docWin = doc.defaultView;
+            const cloneSegmentSet = (value) => {
+                if (!value) return null;
+                if (value instanceof Set || (typeof docWin?.Set === 'function' && value instanceof docWin.Set)) {
+                    const SetCtor = typeof docWin?.Set === 'function' ? docWin.Set : Set;
+                    return new SetCtor(value);
+                }
+                return null;
+            };
+            const navBar = this.navHUD?.navBar ?? document.getElementById?.('nav-bar') ?? null;
+            const initialLiveNavHidden = this.#liveNavigationHiddenState();
+            pendingSavedState = {
+                doc,
+                body,
+                navBar,
+                savedNavBarHidden: navBar?.classList?.contains?.('nav-hidden-due-to-scroll') === true,
+                lastAppliedNavHidden: initialLiveNavHidden,
+                didModifyNavPaint: false,
+                didModifyNavBar: false,
+                didModifyPageReadMarker: false,
+                savedPageReadMarkerRead: document.body?.getAttribute?.('data-page-read-marker-read') ?? null,
+                savedPageReadMarkerTransition: this.#snapshotPeekSavedReadMarkerTransition !== undefined
+                    ? this.#snapshotPeekSavedReadMarkerTransition
+                    : (document.body?.getAttribute?.('data-page-read-marker-transition') ?? null),
+                liveNavHidden: initialLiveNavHidden,
+                previousBodyNavHidden: body.__manabiNavigationHiddenDueToScroll,
+                previousBodyPrevNavHidden: body.__manabiPreviousNavigationHiddenDueToScroll,
+                subPreviewMnb: body.getAttribute('data-mnb-ebook-subscription-preview-page'),
+                subPreviewManabi: body.getAttribute('data-manabi-ebook-subscription-preview-page'),
+                previousTransitionSuppressed: null,
+                savedVisibleTrackingSegments: cloneSegmentSet(docWin?.__manabiVisibleTrackingStatusSegments),
+                savedVisibleTrackingVisualSegments: cloneSegmentSet(docWin?.__manabiVisibleTrackingVisualStatusSegments),
+                savedVisibleJLPTLevelSegments: cloneSegmentSet(docWin?.__manabiVisibleJLPTLevelSegments),
+                savedHydrationSignature: doc.manabi_lastVisibleTrackingStatusHydrationSignature,
+                savedParentHydrationRequestSignature: doc.__manabiLastVisibleStatusHydrationRequestSignature,
+                savedTrackingModelVersion: Number(doc.manabi_trackingModelVersion ?? 0) || 0,
+            };
+        }
+        let docStyleMutated = false;
+        const pendingPagePaintRestore = this.#snapshotPeekPendingPagePaintTransitionRestore;
+        this.#snapshotPeekPendingPagePaintTransitionRestore = null;
+        if (typeof pendingPagePaintRestore === 'function') {
+            try { pendingPagePaintRestore(); } catch (_error) {}
+        }
+        const previous = this.#snapshotPeekSavedState;
+        if (previous?.restorePagePaint) {
+            previous.restorePagePaint();
+            previous.restorePagePaint = null;
+            docStyleMutated = true;
+        }
+        const peek = renderer.beginSnapshotPeek(page, { allowDuringCovering, liveSlideJumpSeq });
+        if (!peek?.ok) {
+            clearStalePeekSuppressionIfIdle(doc);
+            return { ok: false, reason: peek?.reason ?? 'peekFailed' };
+        }
+        const generation = ++this.#snapshotPeekGeneration;
+        this.#snapshotPeekEndTailPending = false;
+        if (!this.#snapshotPeekSavedState && pendingSavedState) {
+            this.#snapshotPeekSavedState = pendingSavedState;
+        }
+        // A staged card still paints its source even if the HUD already
+        // matches the jump. Retire its reveal before yielding to another frame.
+        if (liveSlideJumpSeq !== null && this.#pendingSlideHighlights?.doc === doc) {
+            const targetHidden = Boolean(simulatedNavHidden);
+            this.clearPendingSlideHighlights(doc, targetHidden);
+            docStyleMutated = true;
+            this.#snapshotPeekSavedTransitionSuppressed ??= false;
+            this.#snapshotPeekSavedState.lastAppliedNavHidden = targetHidden;
+            this.#snapshotPeekSavedState.didModifyNavPaint = true;
+        }
+        // WebKit may defer a programmatic scroll. Do not use the outgoing
+        // page's geometry to paint or identify the requested destination.
+        if (peek.atTarget?.() === false) {
+            await this.#waitForAnimationFrames(1);
+            if (this.#closed || generation !== this.#snapshotPeekGeneration
+                || this.view?.renderer !== renderer || !peek.atTarget()) {
+                return { ok: false, reason: 'positionChanged' };
+            }
+        }
+        let navBarNeedsOuterFrameFlush = false;
+        let peekPageIsRead = false;
+        let peekPageUndoSequence = 0;
+        let nativeSlideReadProofToken = null;
+        let traceCanSkip = false;
+        let traceDidHydrate = false;
+        const traceNowMs = () => (typeof performance !== 'undefined' && typeof performance?.now === 'function' ? performance.now() : Date.now());
+        const tracePeekStartedAt = traceNowMs();
+        let traceRafStartedAt = tracePeekStartedAt;
+        try {
+            const isFirstPageInSection = peek.page === 1;
+            const isSubscribed = body.getAttribute('data-mnb-subscription-is-active') === 'true'
+                || body.getAttribute('data-manabi-subscription-is-active') === 'true';
+            const previewValue = !isSubscribed && isFirstPageInSection ? 'true' : 'false';
+            if (body.getAttribute('data-mnb-ebook-subscription-preview-page') !== previewValue) {
+                body.setAttribute('data-mnb-ebook-subscription-preview-page', previewValue);
+                docStyleMutated = true;
+            }
+            if (body.getAttribute('data-manabi-ebook-subscription-preview-page') !== previewValue) {
+                body.setAttribute('data-manabi-ebook-subscription-preview-page', previewValue);
+                docStyleMutated = true;
+            }
+            const canSkipSnapshotPeekHydration = Boolean(doc.getElementById?.('manabi-ebook-initial-paint-css'))
+                && isSubscribed
+                && (Number(doc.manabi_trackingMutationVersion ?? 0) || 0) === 0
+                && (Number(doc.manabi_visibleTrackingPaintVersion ?? 0) || 0) === 0
+                && body.dataset?.mnbTrackingEnabled !== 'false'
+                && body.dataset?.mnbTrackingHighlightsEnabled !== 'false'
+                && body.dataset?.mnbLearningStatusVisibility !== 'hidden'
+                && body.dataset?.mnbJlptLevelsEnabled !== 'true'
+                && !body.dataset?.mnbStatusFilter
+                && body.dataset?.mnbShowKnown === 'false'
+                && body.dataset?.mnbShowFamiliar === 'false';
+            traceCanSkip = canSkipSnapshotPeekHydration;
+            const targetNavHidden = Boolean(simulatedNavHidden);
+            const saved = this.#snapshotPeekSavedState;
+            const navHiddenUnchanged = saved.lastAppliedNavHidden === targetNavHidden;
+            const localPaint = doc.defaultView?.manabi_applySnapshotNavigationPaint;
+            const useLocalPaint = !allowDuringCovering && liveSlideJumpSeq === null
+                && !saved.didModifyNavPaint && saved.liveNavHidden !== targetNavHidden
+                && typeof localPaint === 'function';
+            // Hydrate at the real visibility so retained words are still valid
+            // when a speculative capture ends. Live jumps keep their final paint.
+            body.__manabiNavigationHiddenDueToScroll = useLocalPaint ? saved.liveNavHidden : targetNavHidden;
+            const refreshChapterPaint = () => {
+                body.__manabiNavigationHiddenDueToScroll = targetNavHidden;
+                saved.didModifyNavPaint = true;
+                docStyleMutated = true;
+                return doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+                    targetNavHidden, { source: 'snapshot-peek', suppressTransition: true }
+                );
+            };
+            let refresh = !useLocalPaint && !navHiddenUnchanged ? refreshChapterPaint() : null;
+            let peekVisible = null;
+            const recordCoverage = !allowDuringCovering && liveSlideJumpSeq === null
+                && typeof localPaint === 'function';
+            const progressForPeek = this.articleReadingProgress;
+            const hasAnyChapterReadProgress = Boolean(
+                (Array.isArray(progressForPeek?.readSegmentIdentifiers) && progressForPeek.readSegmentIdentifiers.length > 0)
+                || (Array.isArray(progressForPeek?.sentenceIdentifiersRead) && progressForPeek.sentenceIdentifiersRead.length > 0)
+            );
+            if (!canSkipSnapshotPeekHydration || recordCoverage || hasAnyChapterReadProgress) {
+                // Bypass the live page's visiblePageSegmentSnapshot on every peek.
+                peekVisible = this.#collectVisiblePageSegmentGeometry(doc, null, 'snapshot-peek', {
+                    includeClientRects: false,
+                    includeSegmentMetadata: !canSkipSnapshotPeekHydration,
+                    useOrderedDocumentWindow: true,
+                });
+                if (!canSkipSnapshotPeekHydration && (peekVisible?.visibleSegments?.length ?? 0) > 0) {
+                    hydrateVisibleTrackingStatusesForVisibleSegments(doc, peekVisible, 'snapshot-peek', {
+                        synchronous: true,
+                        adjacentSegmentCount: 0,
+                        allowPartialTrackedWords: true,
+                        retainHiddenEbookStatusClasses: true,
+                    });
+                    traceDidHydrate = true;
+                    docStyleMutated = true;
+                }
+            }
+            const coversPage = !allowDuringCovering && this.#snapshotWindowCoversPage(doc, peekVisible);
+            if (useLocalPaint) {
+                if (coversPage) {
+                    saved.restorePagePaint = localPaint(peekVisible.visibleSegments, targetNavHidden);
+                    if (saved.restorePagePaint) docStyleMutated = true;
+                }
+                if (!saved.restorePagePaint) refresh = refreshChapterPaint();
+            }
+            peekPageIsRead = hasAnyChapterReadProgress && this.#isPeekVisibleSegmentsMarkedRead(doc, peekVisible);
+            if (peekPageIsRead && this.#recentPageMarkUndoOffer) {
+                const identifiers = Array.from(this.#snapshotReadSubjects(doc, peekVisible), item => item.segmentIdentifier);
+                const bootstrap = peekVisible?.segmentMetadataBootstrap;
+                const offer = this.#pageUndoOfferForDocument(doc);
+                if (matchesVisiblePageUndoOffer(
+                    doc, this.articleReadingProgress, offer, identifiers,
+                    bootstrap && !bootstrap.renderabilityOnly ? bootstrap : segmentMetadataBootstrap(doc)
+                )) peekPageUndoSequence = offer.stateSnapshotSequence;
+            }
+            if (coversPage) {
+                nativeSlideReadProofToken = this.#rememberNativeSlideSnapshotReadState(doc, peek.page, peekVisible);
+            }
+            let readMarkerMutated = false;
+            if (document.body?.setAttribute) {
+                const currentReadMarkerAttr = document.body.getAttribute?.('data-page-read-marker-read') === 'true';
+                if (currentReadMarkerAttr !== peekPageIsRead) {
+                    if (peekPageIsRead) {
+                        this.#syncPageReadMarkerGeometry(doc);
+                    }
+                    document.documentElement?.classList?.add?.('mnb-snapshot-peek-no-transition');
+                    document.body.setAttribute('data-page-read-marker-transition', 'instant');
+                    document.body.setAttribute('data-page-read-marker-read', peekPageIsRead ? 'true' : 'false');
+                    if (this.#snapshotPeekSavedState) {
+                        this.#snapshotPeekSavedState.didModifyPageReadMarker = true;
+                    }
+                    navBarNeedsOuterFrameFlush = true;
+                    readMarkerMutated = true;
+                }
+            }
+            const navBar = this.#snapshotPeekSavedState?.navBar
+                ?? this.navHUD?.navBar
+                ?? document.getElementById?.('nav-bar')
+                ?? null;
+            const navBarNeedsClassSync = Boolean(navBar?.classList)
+                && (navBar.classList.contains?.('nav-hidden-due-to-scroll') === true) !== targetNavHidden;
+            navBarNeedsOuterFrameFlush = navBarNeedsOuterFrameFlush || navBarNeedsClassSync;
+            if ((!navHiddenUnchanged || navBarNeedsClassSync) && navBar?.classList) {
+                document.documentElement?.classList?.add?.('mnb-snapshot-peek-no-transition');
+                navBar.classList.toggle?.('nav-hidden-due-to-scroll', targetNavHidden);
+                const navPrimaryText = this.navHUD?.navPrimaryText
+                    ?? document.getElementById?.('nav-primary-text')
+                    ?? null;
+                if (navPrimaryText?.dataset) {
+                    navPrimaryText.dataset.labelVariant = targetNavHidden ? 'compact' : 'full';
+                }
+                if (this.#snapshotPeekSavedState) {
+                    this.#snapshotPeekSavedState.didModifyNavBar = true;
+                }
+                if (navBarNeedsClassSync) {
+                    void navBar.offsetHeight;
+                }
+            }
+            if (readMarkerMutated && !navBarNeedsClassSync) {
+                void document.body.offsetHeight;
+            }
+            if (this.#snapshotPeekSavedState) {
+                saved.lastAppliedNavHidden = saved.restorePagePaint ? saved.liveNavHidden : targetNavHidden;
+            }
+            if (
+                this.#snapshotPeekSavedTransitionSuppressed === null
+                && typeof refresh?.previousTransitionSuppressed === 'boolean'
+            ) {
+                this.#snapshotPeekSavedTransitionSuppressed = refresh.previousTransitionSuppressed;
+            }
+            if (
+                this.#snapshotPeekSavedState
+                && this.#snapshotPeekSavedState.previousTransitionSuppressed === null
+                && typeof this.#snapshotPeekSavedTransitionSuppressed === 'boolean'
+            ) {
+                this.#snapshotPeekSavedState.previousTransitionSuppressed = this.#snapshotPeekSavedTransitionSuppressed;
+            }
+            if (docStyleMutated) {
+                void body.offsetHeight;
+            }
+        } catch (_error) {
+            return { ok: false, reason: 'snapshotPaintFailed' };
+        }
+        const docWin = doc.defaultView;
+        const waitForDocFrame = () => (
+            typeof docWin?.requestAnimationFrame === 'function'
+                ? new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        resolve();
+                    };
+                    const timer = setTimeout(done, 50);
+                    docWin.requestAnimationFrame(() => {
+                        clearTimeout(timer);
+                        done();
+                    });
+                })
+                : Promise.resolve()
+        );
+        traceRafStartedAt = traceNowMs();
+        // WebKit's afterScreenUpdates capture waits for the prepared DOM.
+        // Live jumps have no following capture and still need the frame here.
+        if (nativeCaptureAfterScreenUpdates !== true || liveSlideJumpSeq !== null) {
+            await (
+                (navBarNeedsOuterFrameFlush || allowDuringCovering) && docWin !== window
+                    ? Promise.all([waitForDocFrame(), this.#waitForAnimationFrames(1)])
+                    : waitForDocFrame()
+            );
+        }
+        const tracePeekDoneAt = traceNowMs();
+        if (
+            this.#closed
+            || this.#snapshotPeekGeneration !== generation
+            || this.view?.renderer !== renderer
+            || renderer.snapshotPeekActive !== true
+        ) {
+            return { ok: false, reason: 'aborted' };
+        }
+        if (peek.atTarget?.() === false) {
+            return { ok: false, reason: 'positionChanged' };
+        }
+        return {
+            ok: true,
+            page: peek.page,
+            totalPages: peek.totalPages,
+            pageIsRead: peekPageIsRead,
+            pageCanUnmark: peekPageUndoSequence > 0,
+            pageUndoSequence: peekPageUndoSequence,
+            nativeSlideReadProofToken,
+            traceCanSkip,
+            traceDidHydrate,
+            traceNavSync: navBarNeedsOuterFrameFlush,
+            traceDomMs: Math.round((traceRafStartedAt - tracePeekStartedAt) * 10) / 10,
+            traceRafMs: Math.round((tracePeekDoneAt - traceRafStartedAt) * 10) / 10,
+        };
+    }
+    peekSavedVisibleTrackingSegmentsForDocument(doc) {
+        const saved = this.#snapshotPeekSavedState;
+        if (!saved || saved.doc !== doc) return null;
+        return saved.savedVisibleTrackingSegments ?? null;
+    }
+    #restoreSnapshotPeekDomState(saved, { refreshNavPaint = true, deferTransitionRestore = false } = {}) {
+        if (typeof saved?.restorePagePaint === 'function') {
+            if (deferTransitionRestore) {
+                const finish = saved.restorePagePaint({ deferTransitionRestore: true });
+                if (typeof finish === 'function') {
+                    const prev = this.#snapshotPeekPendingPagePaintTransitionRestore;
+                    this.#snapshotPeekPendingPagePaintTransitionRestore = prev
+                        ? () => { try { prev(); } finally { finish(); } }
+                        : finish;
+                }
+            } else {
+                saved.restorePagePaint();
+            }
+        }
+        const didModifyNavPaint = saved?.didModifyNavPaint === true;
+        const didModifyNavBar = saved?.didModifyNavBar === true;
+        if (saved?.body) {
+            try {
+                if (saved.subPreviewMnb === null) {
+                    saved.body.removeAttribute('data-mnb-ebook-subscription-preview-page');
+                } else {
+                    saved.body.setAttribute('data-mnb-ebook-subscription-preview-page', saved.subPreviewMnb);
+                }
+                if (saved.subPreviewManabi === null) {
+                    saved.body.removeAttribute('data-manabi-ebook-subscription-preview-page');
+                } else {
+                    saved.body.setAttribute('data-manabi-ebook-subscription-preview-page', saved.subPreviewManabi);
+                }
+                saved.body.__manabiNavigationHiddenDueToScroll = saved.previousBodyNavHidden;
+                saved.body.__manabiPreviousNavigationHiddenDueToScroll = saved.previousBodyPrevNavHidden;
+                const docWin = saved.doc?.defaultView;
+                if (docWin) {
+                    if (saved.savedVisibleTrackingSegments) {
+                        docWin.__manabiVisibleTrackingStatusSegments = saved.savedVisibleTrackingSegments;
+                    } else {
+                        delete docWin.__manabiVisibleTrackingStatusSegments;
+                    }
+                    if (saved.savedVisibleTrackingVisualSegments) {
+                        docWin.__manabiVisibleTrackingVisualStatusSegments = saved.savedVisibleTrackingVisualSegments;
+                    } else {
+                        delete docWin.__manabiVisibleTrackingVisualStatusSegments;
+                    }
+                    if (saved.savedVisibleJLPTLevelSegments) {
+                        docWin.__manabiVisibleJLPTLevelSegments = saved.savedVisibleJLPTLevelSegments;
+                    } else {
+                        delete docWin.__manabiVisibleJLPTLevelSegments;
+                    }
+                }
+                if (saved.doc) {
+                    const currentModelVersion = Number(saved.doc.manabi_trackingModelVersion ?? 0) || 0;
+                    if (currentModelVersion === saved.savedTrackingModelVersion) {
+                        saved.doc.manabi_lastVisibleTrackingStatusHydrationSignature = saved.savedHydrationSignature;
+                        saved.doc.__manabiLastVisibleStatusHydrationRequestSignature = saved.savedParentHydrationRequestSignature;
+                    } else {
+                        saved.doc.manabi_lastVisibleTrackingStatusHydrationSignature = null;
+                        saved.doc.__manabiLastVisibleStatusHydrationRequestSignature = null;
+                        if (this.#deferredNativeSlideStateReadyReason !== 'trackedWordsUpdated') {
+                            this.#deferredTrackingStatusRefreshReason ??= 'tracking-model-advanced-during-peek';
+                        }
+                    }
+                }
+                if (refreshNavPaint && didModifyNavPaint) {
+                    docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(this.#liveNavigationHiddenState(), {
+                        source: 'snapshot-peek-restore',
+                        suppressTransition: true,
+                    });
+                }
+            } catch (_error) {}
+        }
+        if (didModifyNavBar && saved?.navBar?.classList) {
+            try {
+                const targetNavBarHidden = typeof this.navHUD?.hideNavigationDueToScroll === 'boolean'
+                    ? this.navHUD.hideNavigationDueToScroll
+                    : Boolean(saved.savedNavBarHidden);
+                saved.navBar.classList.toggle?.(
+                    'nav-hidden-due-to-scroll',
+                    targetNavBarHidden
+                );
+                this.navHUD?._applyLabelVariant?.();
+            } catch (_error) {}
+        }
+        if (saved?.didModifyPageReadMarker === true && document.body) {
+            try {
+                if (saved.savedPageReadMarkerRead === 'true') {
+                    this.#syncPageReadMarkerGeometry(saved.doc);
+                }
+                document.documentElement?.classList?.add?.('mnb-snapshot-peek-no-transition');
+                document.body.setAttribute?.('data-page-read-marker-transition', 'instant');
+                if (saved.savedPageReadMarkerRead === null) {
+                    document.body.removeAttribute?.('data-page-read-marker-read');
+                } else {
+                    document.body.setAttribute?.('data-page-read-marker-read', saved.savedPageReadMarkerRead);
+                }
+                void document.body.offsetHeight;
+                if (deferTransitionRestore) {
+                    if (this.#snapshotPeekSavedReadMarkerTransition === undefined) {
+                        this.#snapshotPeekSavedReadMarkerTransition = saved.savedPageReadMarkerTransition;
+                    }
+                } else if (saved.savedPageReadMarkerTransition === null) {
+                    document.body.removeAttribute?.('data-page-read-marker-transition');
+                } else {
+                    document.body.setAttribute?.('data-page-read-marker-transition', saved.savedPageReadMarkerTransition);
+                }
+            } catch (_error) {}
+        }
+    }
+    handleRendererSnapshotPeekEnd() {
+        this.#flushReadAloudMarker();
+        // When Reader itself ended the peek (`endSilentSnapshotPeek` or
+        // `finalizePeekForCommittedTurn`), `#snapshotPeekSavedState` is already cleared.
+        // Only clean up when the renderer terminated a peek externally (e.g. `#goTo`).
+        if (this.#closed || !this.#snapshotPeekSavedState) return;
+        ++this.#snapshotPeekGeneration;
+        this.#snapshotPeekEndTailPending = false;
+        const saved = this.#snapshotPeekSavedState;
+        this.#snapshotPeekSavedState = null;
+        const willRefreshInTransitionRestore = typeof this.#snapshotPeekSavedTransitionSuppressed === 'boolean';
+        this.#restoreSnapshotPeekDomState(saved, {
+            refreshNavPaint: !willRefreshInTransitionRestore,
+        });
+        this.#restorePendingPeekTransitionSuppression('snapshot-peek-aborted', saved?.doc ?? null);
+        this.#flushDeferredSnapshotPeekWork();
+    }
+    async endSilentSnapshotPeek({ skipScrollRestore = false } = {}) {
+        const generation = ++this.#snapshotPeekGeneration;
+        const renderer = this.view?.renderer ?? null;
+        renderer?.clearLiveSlideJumpTarget?.();
+        const saved = this.#snapshotPeekSavedState;
+        this.#snapshotPeekSavedState = null;
+        this.#restoreSnapshotPeekDomState(saved, {
+            refreshNavPaint: true,
+            deferTransitionRestore: !skipScrollRestore,
+        });
+        renderer?.endSnapshotPeek?.({ keepSuppressedUntilCleared: !skipScrollRestore, skipScrollRestore });
+        if (skipScrollRestore) {
+            this.#restorePendingPeekTransitionSuppression('snapshot-peek-restore-flag', saved?.doc ?? null);
+            this.#flushDeferredSnapshotPeekWork();
+            return { ok: true };
+        }
+        // Keep tracking and read-marker transitions suppressed across the 2-rAF paint fence
+        // on both the outer document and chapter iframe while the opaque native curtain is raised.
+        this.#snapshotPeekEndTailPending = true;
+        const docWin = saved?.doc?.defaultView ?? null;
+        const waitForDocFrames = async (count) => {
+            if (!docWin || docWin === window || typeof docWin.requestAnimationFrame !== 'function') return;
+            for (let i = 0; i < count; i += 1) {
+                await new Promise((resolve) => {
+                    let settled = false;
+                    const done = () => {
+                        if (settled) return;
+                        settled = true;
+                        resolve();
+                    };
+                    const timer = setTimeout(done, 50);
+                    docWin.requestAnimationFrame(() => {
+                        clearTimeout(timer);
+                        done();
+                    });
+                });
+            }
+        };
+        try {
+            await Promise.all([this.#waitForAnimationFrames(2), waitForDocFrames(2)]);
+        } finally {
+            if (this.#snapshotPeekGeneration === generation || this.#closed) {
+                this.#snapshotPeekEndTailPending = false;
+            }
+        }
+        if (this.#snapshotPeekGeneration === generation || this.#closed) {
+            this.#restorePendingPeekTransitionSuppression('snapshot-peek-restore-flag', saved?.doc ?? null);
+            renderer?.finishSnapshotPeekSuppression?.();
+            this.#flushDeferredSnapshotPeekWork();
+        }
+        return { ok: true };
+    }
+    #flushDeferredSnapshotPeekWork() {
+        if (this.#closed) return;
+        if (this.#deferredPageTrackingSync && !this.view?.renderer?.snapshotPeekActive) {
+            this.#deferredPageTrackingSync = false;
+            this.#schedulePageTrackingSync('snapshot-peek-ended', null, 2);
+        }
+        if (this.#deferredPageProgress && !this.view?.renderer?.snapshotPeekActive) {
+            const pending = this.#deferredPageProgress;
+            this.#deferredPageProgress = null;
+            if (pending.renderer === this.view?.renderer && pending.sequence === this.#relocateSequence) {
+                this.#dispatchUpdateReadingProgressMessage(pending.message);
+            }
+        }
+        if (!this.view?.renderer?.snapshotPeekActive && this.#bookPositionRefreshNeeded) {
+            this.#refreshBookPositionObservation();
+        }
+        const deferredInvalidation = globalThis.__manabiDeferredEBookSlideInvalidation;
+        if (deferredInvalidation) {
+            globalThis.__manabiDeferredEBookSlideInvalidation = null;
+            if (typeof deferredInvalidation.liveNavHidden === 'boolean') {
+                globalThis.manabiInvalidateEBookSlideSnapshots?.(
+                    deferredInvalidation.reason,
+                    deferredInvalidation.reschedule,
+                    { liveNavHidden: deferredInvalidation.liveNavHidden }
+                );
+            } else {
+                globalThis.manabiInvalidateEBookSlideSnapshots?.(
+                    deferredInvalidation.reason,
+                    deferredInvalidation.reschedule
+                );
+            }
+        }
+        let didTriggerTrackingRefresh = false;
+        const deferredTrackingRefreshReason = this.#deferredTrackingStatusRefreshReason;
+        const deferredStateReadyReason = this.#deferredNativeSlideStateReadyReason;
+        if (deferredStateReadyReason) {
+            this.#deferredNativeSlideStateReadyReason = null;
+        }
+        if (deferredTrackingRefreshReason) {
+            this.#deferredTrackingStatusRefreshReason = null;
+            if (typeof globalThis.manabiRefreshVisibleTrackingStatuses === 'function') {
+                didTriggerTrackingRefresh = true;
+                void Promise.resolve(
+                    globalThis.manabiRefreshVisibleTrackingStatuses(deferredTrackingRefreshReason)
+                ).catch(() => {
+                    if (deferredStateReadyReason && !this.#closed) {
+                        this.#postNativeSlideStateReady(`deferred:${deferredStateReadyReason}`);
+                    }
+                });
+            }
+        }
+        if (deferredStateReadyReason && !didTriggerTrackingRefresh) {
+            this.#postNativeSlideStateReady(`deferred:${deferredStateReadyReason}`);
+        }
+        const deferredLookupRefreshReason = this.#deferredNativeLookupHitTargetRefreshReason;
+        if (deferredLookupRefreshReason) {
+            this.#deferredNativeLookupHitTargetRefreshReason = null;
+            this.refreshNativeLookupHitTargets(`deferred:${deferredLookupRefreshReason}`);
+        } else {
+            this.#flushPendingNativeLookupHitTargetRefresh('snapshot-peek-ended');
+        }
+    }
+    get pendingSlideHighlightID() { return this.#pendingSlideHighlights?.id }
+    get pendingSlideHighlightTransition() {
+        const pending = this.#pendingSlideHighlights;
+        if (!pending) return null;
+        return {
+            id: pending.id,
+            fromHidden: pending.fromHidden,
+            toHidden: pending.toHidden,
+        };
+    }
+    get pendingNativeChainedSourceNavHidden() {
+        return this.#pendingNativeChainedSourceNavHidden;
+    }
+    set pendingNativeChainedSourceNavHidden(value) {
+        this.#pendingNativeChainedSourceNavHidden = typeof value === 'boolean' ? value : null;
+    }
+
+    clearPendingSlideHighlights(doc = null, targetHidden = null, { suppressTransition = true } = {}) {
+        const pending = this.#pendingSlideHighlights;
+        if (!pending) return false;
+        this.#pendingSlideHighlights = null;
+        clearTimeout(pending.fallback);
+        const targetDoc = doc ?? pending.doc ?? null;
+        const resolvedHidden = typeof targetHidden === 'boolean'
+            ? targetHidden
+            : this.#liveNavigationHiddenState();
+        targetDoc?.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(resolvedHidden, {
+            source: 'native-slide-clear-pending',
+            suppressTransition,
+            cancelTransitionStage: true,
+        });
+        return true;
+    }
+
+    async applySamePageNativeSlideNavigationVisibility(direction, { sourceNavHidden, renderer }) {
+        if (this.#closed || renderer !== this.view?.renderer) return 'superseded';
+        if (typeof this.navHUD?.hideNavigationDueToScroll !== 'boolean') {
+            return 'unchanged';
+        }
+        const desiredHidden = direction > 0;
+        const previousHidden = this.#liveNavigationHiddenState();
+        if (previousHidden !== desiredHidden) {
+            const logicalDirection = desiredHidden ? 'forward' : 'backward';
+            recordPageTurnNavigationIntent(logicalDirection, 'native-slide.same-page');
+            this.navHUD.setHideNavigationDueToScroll(desiredHidden, 'relocate.page-turn', {
+                direction: logicalDirection,
+                reportedDirection: logicalDirection,
+                isRTL: this.navHUD.isRTL,
+                reason: 'page',
+            });
+        }
+
+        // A deferred card can differ from WebKit's page, and the HUD can veto a reveal.
+        // Animate from the card the user saw to the visibility the HUD actually accepted.
+        const fromHidden = typeof sourceNavHidden === 'boolean' ? sourceNavHidden : previousHidden;
+        const toHidden = this.#liveNavigationHiddenState();
+        if (previousHidden === toHidden && fromHidden === toHidden && !this.#pendingSlideHighlights) {
+            return 'unchanged';
+        }
+        const sequence = this.#relocateSequence;
+        const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
+        if (!isDocumentLike(doc) || !doc.body) return 'unchanged';
+        doc.body.__manabiPendingEbookNavigationTransition = null;
+        doc.body.__manabiPreviousNavigationHiddenDueToScroll = toHidden;
+        doc.body.__manabiNavigationHiddenDueToScroll = toHidden;
+        const staged = this.stageNativeSlideHighlights(doc, fromHidden, toHidden);
+        let previousTransitionSuppressed;
+        if (!staged) {
+            previousTransitionSuppressed = this.clearPendingSlideHighlights(doc, toHidden) ? false
+                : doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(toHidden, {
+                    source: 'native-slide-same-page',
+                    suppressTransition: true,
+                    cancelTransitionStage: true,
+                })?.previousTransitionSuppressed;
+        }
+
+        // The paginator has released its lock. A relocation or a newer paint stage
+        // owns the page if it arrived while these frames were being drawn.
+        const pending = this.#pendingSlideHighlights;
+        await this.#waitForAnimationFrames(2);
+        if (this.#closed) return 'superseded';
+        const sameDocument = renderer === this.view?.renderer && doc === getPrimaryRendererContent(renderer)?.doc;
+        const liveHidden = this.#liveNavigationHiddenState();
+        if (sameDocument && !staged) {
+            this.#restoreNativeSlideTransitionSuppression(doc, previousTransitionSuppressed, 'native-slide-same-page.restore-flag');
+        }
+        if (pending !== this.#pendingSlideHighlights) return 'superseded';
+        if (!sameDocument || sequence !== this.#relocateSequence || toHidden !== liveHidden) {
+            if (pending) this.clearPendingSlideHighlights(doc, liveHidden, { suppressTransition: false });
+            return 'superseded';
+        }
+        return staged ? 'staged' : 'unchanged';
+    }
+
+    #restoreNativeSlideTransitionSuppression(doc, previous, source) {
+        const renderer = this.view?.renderer;
+        // Tracking can invalidate its geometry while the same document still
+        // owns the paint flag. Only a new stage or document replaces that owner.
+        if (this.#closed || typeof previous !== 'boolean' || !doc
+            || doc !== getPrimaryRendererContent(renderer)?.doc
+            || this.#pendingSlideHighlights?.doc === doc) return;
+        if (renderer?.snapshotPeekActive === true) {
+            // The peek sampled our temporary suppression. Pass it the original
+            // baseline without changing any pixels while it is being captured.
+            if (!previous) this.#snapshotPeekSavedTransitionSuppressed = false;
+            return;
+        }
+        doc.defaultView?.manabi_refreshEbookTrackingPaintNavigationState?.(
+            this.#liveNavigationHiddenState(), { source, suppressTransition: previous }
+        );
+    }
+
+    // Native commit can overlap the spring. The incoming page must keep
+    // the same paint as its snapshot until the cover actually comes off.
+    stageNativeSlideHighlights(doc, fromHidden, toHidden) {
+        if (!doc?.body || typeof fromHidden !== 'boolean' || fromHidden === toHidden) return false;
+        const stage = doc.defaultView?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
+            fromHidden, toHidden, reason: 'native-slide',
+        });
+        if (!stage?.staged) return false;
+        clearTimeout(this.#pendingSlideHighlights?.fallback);
+        const id = ++this.#highlightSerial;
+        const pending = { doc, id, token: stage.token, fromHidden, toHidden };
+        this.#pendingSlideHighlights = pending;
+        // A terminated native animation must not leave paint suppression latched.
+        pending.fallback = setTimeout(() => this.revealNativeSlideHighlights(id), 1000);
+        pending.fallback?.unref?.();
+        return true;
+    }
+
+    revealNativeSlideHighlights(id, { animate = true } = {}) {
+        const pending = this.#pendingSlideHighlights;
+        if (!pending || pending.id !== id) return false;
+        this.#pendingSlideHighlights = null;
+        clearTimeout(pending.fallback);
+        const { doc, token } = pending;
+        if (this.#closed || !doc.body) return false;
+        const result = doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(token, { animate });
+        if (!result?.committed) return false;
+        if (!animate) return true;
+        // Keep speculative harvest off the live page throughout the fade.
+        doc.body.__manabiNavigationTransitionUntilMs = performanceNowMs() + 380;
+        clearTimeout(this.#navHiddenHarvestRescheduleTimer);
+        this.#navHiddenHarvestRescheduleTimer = setTimeout(() => {
+            this.#navHiddenHarvestRescheduleTimer = null;
+            if (!this.#closed) this.#postNativeSlideStateReady('navHiddenTransitionSettled');
+        }, 380);
+        return true;
+    }
+
+    waitForPendingNativeSlideRelocatePaint(timeoutMs) {
+        return this.#slidePaint.wait(timeoutMs);
     }
     async #waitForAnimationFrames(count = 1) {
         const frameCount = Math.max(0, Number(count) || 0);
@@ -9532,8 +12138,29 @@ class Reader {
             sample: needsFeedback
                 ? () => this.#ensureVisiblePageTrackingState('mark-read-advance', owner.document)
                 : null,
-            render: () => this.#renderPageTrackingButtons('mark-read-advance'),
-            move: () => this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.(),
+            render: () => {
+                this.#renderPageTrackingButtons('mark-read-advance');
+                return this.lastRenderedPageTrackingSignature;
+            },
+            // WebKit runs frame callbacks before painting. Give the outgoing
+            // page one paint with its read marker and Undo before the slide.
+            waitForPaint: needsFeedback ? () => {
+                // An early publication can already have started the marker's
+                // fade. An unchanged read bit skips rendering, so finish that
+                // fade here before taking the outgoing snapshot.
+                document.body?.setAttribute?.('data-page-read-marker-transition', 'instant');
+                return this.#waitForAnimationFrames(2);
+            } : null,
+            move: () => {
+                // Settled metrics can change before relocate retires the
+                // visible generation. Never advance from the next page.
+                if (owner.pendingPage) {
+                    const metrics = owner.renderer.settledSlideMetricsSnapshot;
+                    if (owner.renderer.stagingDifferentSection || metrics?.index !== owner.pendingPage.index
+                        || metrics.page !== owner.pendingPage.page) return;
+                }
+                return this.isRTL ? this.view?.goLeft?.() : this.view?.goRight?.();
+            },
         });
     }
     #releaseSideNavChevronHoverSuppression(key) {
@@ -9582,7 +12209,14 @@ class Reader {
         icon.style.removeProperty('visibility');
         this.#chevronOpacityState[key] = 'hidden';
     }
+    #usesSlidePageTurns() {
+        return this.view?.renderer?.getAttribute?.('page-turn') === 'slide';
+    }
     #fadeSideNavChevronAfterFullOpacity(direction) {
+        if (this.#usesSlidePageTurns()) {
+            this.#resetSideNavChevrons();
+            return;
+        }
         const key = direction === 'left' ? 'l' : 'r';
         const icon = document.querySelector(`#btn-scroll-${direction} .icon`);
         if (!icon) {
@@ -9658,69 +12292,69 @@ class Reader {
         });
     }
     #onMainDocumentTouchStart(event) {
-        // Margins and the endcap live outside the paginator. Their swipes
-        // must use the same release decision as a contact in the chapter.
-        this.#cancelMainDocumentSwipe();
+        const clearSwipeState = () => {
+            const shouldFlush = this.#mainDocumentSwipeState?.deferredEndcapStateReady === true;
+            this.#mainDocumentSwipeState = null;
+            if (shouldFlush && !this.#closed) {
+                this.#postNativeSlideStateReady('book-endcap');
+            }
+        };
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || this.#usesSlidePageTurns()) {
+            clearSwipeState();
+            return;
+        }
+        if (event.touches?.length !== 1) {
+            clearSwipeState();
+            return;
+        }
         const touch = event.changedTouches?.[0];
         const target = event.target;
-        const renderer = this.view?.renderer;
-        if (window.manabiNativePageTurnOwnsDrag === true || event.touches?.length !== 1
-            || !touch || target?.ownerDocument !== document || !renderer || (renderer.scrolled && !this.bookEndcap?.visible)) return;
+        if (!touch || !target || target.ownerDocument !== document) {
+            clearSwipeState();
+            return;
+        }
         const isEndcapBackground = this.bookEndcap?.visible === true
             && target.closest?.('.manabi-book-endcap')
             && !target.closest?.('input, textarea, select, button, a, [role="button"], [contenteditable="true"]');
         const isExcludedTouchTarget = !isEndcapBackground && target.closest?.('#reader-stage, #side-bar, #page-tracking-container, #nav-hidden-overlay, .side-nav, input, textarea, select, button, a, [role="button"], [contenteditable="true"]');
         const isInteractiveNavTarget = target.closest?.('#progress-wrapper, #nav-primary-text, #nav-hidden-primary-text, #nav-bottom-row input, #nav-bottom-row button, .nav-relocate-button');
-        if (isExcludedTouchTarget || isInteractiveNavTarget) return;
+        if (isExcludedTouchTarget || isInteractiveNavTarget) {
+            clearSwipeState();
+            return;
+        }
         this.#mainDocumentSwipeState = {
-            identifier: touch.identifier,
             startX: touch.screenX,
             startY: touch.screenY,
-            initialY: touch.clientY,
-            samples: [{ time: event.timeStamp, x: touch.screenX }],
-            width: window.innerWidth,
-            height: window.innerHeight,
-            renderer,
-            ownsTurn: this.#capturePageTurnOwner(),
-            document: getCurrentRendererDocument(renderer),
-            generation: this.visiblePageCollectionGeneration,
-            endcap: this.bookEndcap?.visible === true,
+            startClientX: touch.clientX,
+            startClientY: touch.clientY,
+            startAtMs: Date.now(),
             triggered: false,
             chevronActive: false,
+            startedOnEndcap: Boolean(isEndcapBackground),
+            deferredEndcapStateReady: false,
         };
         // Margin touches do not reach the chapter's navigation listener.
         // Revoke both scheduled and still-committing Mark turns on contact.
         this.observeNativeNavigationIntent();
     }
-    #ownsMainDocumentSwipe(state) {
-        return state.ownsTurn() && window.manabiNativePageTurnOwnsDrag !== true
-            && state.renderer === this.view?.renderer && (state.endcap || !state.renderer.scrolled)
-            && state.width > 0 && state.width === window.innerWidth && state.height === window.innerHeight
-            && state.generation === this.visiblePageCollectionGeneration
-            && state.document === getCurrentRendererDocument(state.renderer)
-            && state.endcap === (this.bookEndcap?.visible === true);
-    }
-    #onMainDocumentTouchMove(event) {
-        const state = this.#mainDocumentSwipeState;
-        if (!state) return;
-        if (!this.#ownsMainDocumentSwipe(state) || event.defaultPrevented || event.touches.length !== 1) {
-            return this.#cancelMainDocumentSwipe();
+    async #onMainDocumentTouchMove(event) {
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || this.#usesSlidePageTurns()) {
+            return;
         }
-        const touch = Array.from(event.changedTouches).find(t => t.identifier === state.identifier);
-        if (!touch) return;
-        recordPageDrag(state, event, touch);
+        const state = this.#mainDocumentSwipeState;
+        if (!state || state.triggered) {
+            return;
+        }
+        const touch = event.changedTouches?.[0];
+        if (!touch) {
+            return;
+        }
         const dx = touch.screenX - state.startX;
         const dy = touch.screenY - state.startY;
         const minSwipe = 36;
-        const horizontal = Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8;
-        if (!state.triggered && horizontal) {
-            state.triggered = true;
-            if (!state.endcap && !isCacheWarmerDocument(state.document) && !rendererNavigationInFlight(state.renderer)) {
-                state.presentation = beginPageTurnPresentation(state.initialY, state.renderer);
-            }
-        }
-        state.presentation?.('drag', dx / state.width, touch.clientY);
-        if (!horizontal) {
+        if (Math.abs(dx) <= Math.abs(dy) || Math.abs(dx) <= 8) {
             if (state.chevronActive) {
                 this.view?.dispatchEvent?.(new CustomEvent('sideNavChevronOpacity', {
                     bubbles: true,
@@ -9755,11 +12389,43 @@ class Reader {
             },
         }));
         state.chevronActive = progress > 0;
+        if (Math.abs(dx) <= minSwipe) return;
+        state.triggered = true;
+        this.#fadeSideNavChevronAfterFullOpacity(chevronSide);
+        await this.#runPageTurn({
+            stage: 'pageTurn.mainDocumentSwipe',
+            markInputSource: `pageTurn.mainDocumentSwipe.${logicalDirection}`,
+            clearReadChromeReason: 'page-turn-swipe-intent',
+            ignoreIfRendererNavigationInFlight: true,
+            details: {
+                dx,
+                dy,
+                progress,
+                logicalDirection,
+                chevronSide,
+                swipedLeft,
+                isRTL: this.isRTL,
+            },
+            move: async () => logicalDirection === 'forward'
+                ? await this.view?.next?.(undefined, {
+                    ignoreIfNavigationInFlight: true,
+                })
+                : await this.view?.prev?.(undefined, {
+                    ignoreIfNavigationInFlight: true,
+                }),
+        });
     }
-    #cancelMainDocumentSwipe() {
+    #onMainDocumentTouchEnd(_event) {
         const state = this.#mainDocumentSwipeState;
-        this.#mainDocumentSwipeState = null;
-        state?.presentation?.('cancel', 0, 0);
+        const shouldFlushDeferredEndcapStateReady = state?.deferredEndcapStateReady === true;
+        if (window.manabiNativePageTurnOwnsDrag === true
+            || this.#usesSlidePageTurns()) {
+            this.#mainDocumentSwipeState = null;
+            if (shouldFlushDeferredEndcapStateReady && !this.#closed) {
+                this.#postNativeSlideStateReady('book-endcap');
+            }
+            return;
+        }
         if (state?.chevronActive) {
             this.view?.dispatchEvent?.(new CustomEvent('sideNavChevronOpacity', {
                 bubbles: true,
@@ -9767,51 +12433,21 @@ class Reader {
                 detail: { leftOpacity: '', rightOpacity: '', source: 'ebook-viewer', reason: 'mainDocumentSwipe.touchend' },
             }));
         }
-    }
-    async #onMainDocumentTouchEnd(event) {
-        const state = this.#mainDocumentSwipeState;
-        if (!state) return;
-        const touch = Array.from(event.changedTouches).find(t => t.identifier === state.identifier);
-        if (!touch || event.type !== 'touchend' || event.touches.length || !state.triggered
-            || !this.#ownsMainDocumentSwipe(state) || !pageDragCommits(state, event, touch)) {
-            return this.#cancelMainDocumentSwipe();
-        }
         this.#mainDocumentSwipeState = null;
-        const dx = touch.screenX - state.startX;
-        const logicalDirection = (dx < 0) !== !!this.isRTL ? 'forward' : 'backward';
-        const chevronSide = dx < 0 ? 'right' : 'left';
-        this.#fadeSideNavChevronAfterFullOpacity(chevronSide);
-        const present = state.presentation;
-        present?.('release', dx / state.width, touch.clientY);
-        let moved = false;
-        try {
-            const result = await this.#runPageTurn({
-                stage: 'pageTurn.mainDocumentSwipe',
-                markInputSource: `pageTurn.mainDocumentSwipe.${logicalDirection}`,
-                ignoreIfRendererNavigationInFlight: true,
-                details: { dx, dy: touch.screenY - state.startY, progress: Math.min(1, Math.abs(dx) / state.width),
-                    logicalDirection, chevronSide, swipedLeft: dx < 0, isRTL: this.isRTL },
-                move: async (_, supersededTouch) => logicalDirection === 'forward'
-                    ? await this.view?.next?.(undefined, { ignoreIfNavigationInFlight: true, supersededTouch })
-                    : await this.view?.prev?.(undefined, { ignoreIfNavigationInFlight: true, supersededTouch }),
-            });
-            moved = pageTurnMovementDisposition(result) === PAGE_TURN_MOVEMENT_DISPOSITION.moved;
-        } finally {
-            if (present && moved) requestAnimationFrame(() => requestAnimationFrame(() => present('commit', 0, 0)));
-            else present?.('cancel', 0, 0);
+        if (shouldFlushDeferredEndcapStateReady && !this.#closed) {
+            this.#postNativeSlideStateReady('book-endcap');
         }
     }
     async open(file, options = {}) {
         if (this.#closed) throw readerOpenSupersededError()
-        this.#nativePackageSource = null
         this.#markAdvance.cancel();
         const lifecycleGeneration = ++this.#lifecycleGeneration
         this.#confirmedTurnAwaitingChapter = null;
         this.#markReadProducerReadiness?.close();
         this.#markReadProducerReadiness = null;
+        this.#pendingNativeMarkReadStateRefresh = null;
         ++this.#markReadDiagnosticGeneration;
         this.#markReadBusyOwners.clear();
-        this.#pageActionFeedback = null;
         this.#renderPageTrackingButtons('producer-observation-retired');
         const isCurrent = () => this.#isLifecycleCurrent(lifecycleGeneration)
         this.setLoadingIndicator(true, 'reader.open');
@@ -9823,6 +12459,7 @@ class Reader {
         this.#resetInitialDisplaySettledPromise();
         this.lastCFIPersistenceObservation = null;
         this.unstableCFIs.clear();
+        this.#nativePackageSource = null
         this.#lastPublishedCurrentContentPageKey = null;
         this.nativeLookupPublishedFrameKey = null;
         if (this.initialPaginatorSettleHandle) {
@@ -9830,8 +12467,14 @@ class Reader {
             this.initialPaginatorSettleHandle = null;
         }
         this.hasSettledInitialPaginatorLayout = false;
+        if (file?.kind === 'native') this.#nativePackageSource = file
+        // Always defer TOC/nav parsing for native EPUBs so cold launch from
+        // page 1 is never blocked by nav.xhtml / toc.ncx XML parsing.
+        const deferNavigationParsing = file?.kind === 'native';
         const view = await getView(file, {
             isCurrent,
+            deferNavigationParsing,
+            nativeBootstrap: options?.nativeBootstrap ?? null,
             onViewCreated: candidate => {
                 if (isCurrent()) this.view = candidate
             },
@@ -9841,22 +12484,28 @@ class Reader {
             view.remove?.()
             throw readerOpenSupersededError()
         }
-        if (file?.kind === 'native') this.#nativePackageSource = file
         this.bookReadingRuntime = installBookReadingRuntime({
             reader: this, view, document, window, documentStartedAtMs: readerDocumentStartedAtMs(),
             invalidateProjection: details => this.#invalidateBookReadProjection(details),
             applyProjection: (state, details) => this.#applyNativeBookReadProjection(state, details),
             onVisibility: (visible, pageTurnDirection) => {
                 if (!visible && pageTurnDirection === 'backward') {
-                    globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay = false;
-                    globalThis.__manabiIgnoreNextIncomingRevealNavigationCount = 0;
-                    this.navHUD?.applyPageTurnNavigationVisibility?.(pageTurnDirection, {
+                    // The chapter location did not change, so there is no relocate
+                    // to update the HUD or repaint the revealed chapter.
+                    this.navHUD?.applyPageTurnNavigationVisibility(pageTurnDirection, {
                         source: 'book-endcap.backward',
                     });
                 }
                 this.#clearOptimisticMarkReadState('book-endcap');
                 this.#renderPageTrackingButtons('book-endcap');
                 void this.updateNavButtons();
+                if (this.bookEndcap?.visible !== true
+                    && this.#mainDocumentSwipeState?.startedOnEndcap === true
+                    && this.#mainDocumentSwipeState?.triggered === true) {
+                    this.#mainDocumentSwipeState.deferredEndcapStateReady = true;
+                } else {
+                    this.#postNativeSlideStateReady('book-endcap');
+                }
             },
         });
         this.bookEndcap = this.bookReadingRuntime?.endcap ?? null;
@@ -9896,18 +12545,73 @@ class Reader {
         if (typeof window.initialLayoutMode !== 'undefined') {
             this.view.renderer.setAttribute('flow', window.initialLayoutMode)
         }
+        // Flow determines whether Slide is supported. Admit the preference
+        // only after the renderer knows its initial layout mode.
+        applyViewerPageTurnStyle(this.view, globalThis.__manabiEbookPageTurnStyle ?? 'slide');
+        this.#listen(this.view.renderer, 'pageturnpreviewstart', () => {
+            // Native hit rectangles describe the stationary committed sheet.
+            // Retire them while it moves, then republish from the same sidecar
+            // on cancellation or the newly committed sidecar on completion.
+            this.#invalidateVisiblePageSegmentSnapshot('page-turn-swipe-intent');
+        });
+        this.#listen(this.view.renderer, 'pageturnpreviewend', () => {
+            this.#flushReadAloudMarker();
+            this.#lastSlidePreviewEndedAtMs = Date.now();
+            globalThis.__manabiLastSlidePreviewEndedAtMs = this.#lastSlidePreviewEndedAtMs;
+            if (this.#slideCoverSuppressedLoadingIndicator) {
+                this.#slideCoverSuppressedLoadingIndicator = false;
+                if (rendererNavigationInFlight(this.view?.renderer)) {
+                    this.setLoadingIndicator(true, 'renderer.slideCoverReleasedWhileLoading');
+                }
+            }
+            if (!rendererNavigationInFlight(this.view?.renderer)) {
+                postNativeLookupPageTurnDisplayReady('slide-preview-ended');
+            }
+            this.#deferredNativeLookupHitTargetRefreshReason = null;
+            this.refreshNativeLookupHitTargets('slide-preview-ended');
+            if ((this.pageTrackingStates?.length ?? 0) === 0
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.#schedulePageTrackingSync('slide-preview-ended', null, 1);
+            }
+        });
+        this.#listen(this.view.renderer, 'pageturnerror', e => {
+            console.error('pageturnerror:', e.detail);
+            manabiTimelineMark('pageTurn.slide.error', {
+                message: e.detail?.message ?? String(e.detail ?? ''),
+            });
+            if (document.body?.classList?.contains?.('loading')
+                && !rendererNavigationInFlight(this.view?.renderer)) {
+                this.setLoadingIndicator(false, 'renderer.pageturnerror', { terminal: true });
+            }
+        });
         this.#installVisibleRendererGoToGuard();
         this.#listen(this.view.renderer, 'goTo', this.#onGoTo.bind(this))
-        this.#listen(this.view.renderer, 'goToFailed', this.#onGoToFailed.bind(this))
-        this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
-        this.#listen(this.view.renderer, 'samePageSwipe', event => {
-            if (!this.#closed && event.currentTarget === this.view?.renderer) {
-                this.navHUD?.handleSamePageSwipe(event.detail?.direction);
+        this.#listen(this.view.renderer, 'snapshotpeekend', this.handleRendererSnapshotPeekEnd.bind(this))
+        this.#listen(this.view.renderer, 'goToFailed', e => {
+            const detail = e?.detail ?? {};
+            console.error('renderer.goToFailed:', detail.reason ?? detail.error);
+            manabiTimelineMark('renderer.goToFailed', {
+                index: detail.index ?? null,
+                currentIndex: detail.currentIndex ?? null,
+                willLoadNewIndex: detail.willLoadNewIndex === true,
+                reason: detail.reason ?? null,
+            });
+            this.#slideCoverSuppressedLoadingIndicator = false;
+            if (detail.reason !== 'rendererNavigationSuperseded') {
+                this.setLoadingIndicator(false, 'renderer.goToFailed', { terminal: true });
             }
         })
+        this.#listen(this.view.renderer, 'didDisplay', this.#onDidDisplay.bind(this))
         this.#listen(this.view, 'load', this.#onLoad.bind(this))
+        this.#listen(this.view, 'pageturnpreviewload', ({ detail: { doc } }) => {
+            this.#prepareDocumentLayout(doc, 'slide-preview', { skipWhitespaceNormalization: true });
+        })
         this.#listen(this.view, 'document-committed', this.#onDocumentCommitted.bind(this))
         this.#listen(this.view, 'document-unload', this.#onDocumentUnload.bind(this))
+        // Use the same receipt and scheduled-jump cancellation as the Go To
+        // sheet. View still owns link cancellation and the document lifetime.
+        view.navigateInternalLink = (href, documentIsCurrent) =>
+            isCurrent() && this.view === view && this.goToHref(href, 'internal-link', documentIsCurrent)
         this.#listen(this.view, 'relocate', this.#onRelocate.bind(this))
         this.#listen(this.view, 'spreadchange', ({ detail }) => {
             if (detail !== this.view?.lastLocation || !Number.isFinite(detail?.fraction)) return;
@@ -9994,76 +12698,25 @@ class Reader {
                                             this.#listen(btn, 'click', this.#onNavButtonClick.bind(this))
                                             );
         // Side-nav scroll handlers
-        const runSideButtonPageTurn = async (side, method, button, eventType) => {
-            const compactDisabled = isCompactNavigationSheetSidePaginationDisabled();
-            if (button?.disabled || compactDisabled) {
-                return;
-            }
-            if (side === 'left' || side === 'right') {
-                this.#fadeSideNavChevronAfterFullOpacity(side);
-            }
-            await this.#runPageTurn({
-                stage: 'pageTurn.sideButton',
-                markInputSource: `pageTurn.sideButton.${eventType ?? 'unknown'}`,
-                ignoreIfRendererNavigationInFlight: true,
-                details: {
-                    side,
-                    method,
-                    eventType,
-                },
-                move: async (_, supersededTouch) => method === 'goLeft'
-                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true, supersededTouch })
-                    : await this.view.goRight({ ignoreIfNavigationInFlight: true, supersededTouch }),
-            });
-        };
-        const leftSideBtn = document.getElementById('btn-scroll-left');
-        this.#listen(leftSideBtn, 'click', async () => {
-            const now = Date.now();
-            if (globalThis.__manabiLastSideButtonTouchActivation?.side === 'left'
-                && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700) {
-                return;
-            }
-            await runSideButtonPageTurn('left', 'goLeft', leftSideBtn, 'click');
-        });
-        const rightSideBtn = document.getElementById('btn-scroll-right');
-        this.#listen(rightSideBtn, 'click', async () => {
-            const now = Date.now();
-            if (globalThis.__manabiLastSideButtonTouchActivation?.side === 'right'
-                && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700) {
-                return;
-            }
-            await runSideButtonPageTurn('right', 'goRight', rightSideBtn, 'click');
-        });
-
-        // Immediate tap feedback for side-nav chevrons on iOS/touch
-        document.querySelectorAll('.side-nav').forEach(nav => {
-            this.#listen(nav, 'touchstart', () => {
-                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
-                nav.classList.add('pressed');
-            }, {
-                passive: true
-            });
-            this.#listen(nav, 'touchend', (event) => {
-                nav.classList.remove('pressed');
-                if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
-                const side = nav.id === 'btn-scroll-left' ? 'left' : (nav.id === 'btn-scroll-right' ? 'right' : null);
-                const method = side === 'left' ? 'goLeft' : (side === 'right' ? 'goRight' : null);
-                if (side && method) {
-                    event.preventDefault?.();
-                    globalThis.__manabiLastSideButtonTouchActivation = {
-                        side,
-                        timestamp: Date.now(),
-                    };
-                    runSideButtonPageTurn(side, method, nav, 'touchend').catch((error) => console.error(error));
-                }
-            });
-            this.#listen(nav, 'touchcancel', () => {
-                nav.classList.remove('pressed');
-            });
+        bindSideNavPagination({
+            document,
+            env: globalThis,
+            listen: (...args) => this.#listen(...args),
+            isCompactNavigationSheetDisabled: isCompactNavigationSheetSidePaginationDisabled,
+            usesSlidePageTurns: () => this.#usesSlidePageTurns(),
+            isPageTurnPreviewActive: () => Boolean(this.view?.renderer?.pageTurnPreviewActive),
+            fadeSideNavChevronAfterFullOpacity: (side) => this.#fadeSideNavChevronAfterFullOpacity(side),
+            runPageTurn: (options) => this.#runPageTurn(options),
+            goLeft: (options) => this.view.goLeft(options),
+            goRight: (options) => this.view.goRight(options),
         });
 
         // Side-nav opacity wiring
         this.#listen(this.view, 'sideNavChevronOpacity', e => {
+            if (this.#usesSlidePageTurns()) {
+                this.#resetSideNavChevrons();
+                return;
+            }
             const l = document.querySelector('#btn-scroll-left .icon');
             const r = document.querySelector('#btn-scroll-right .icon');
 
@@ -10226,6 +12879,10 @@ class Reader {
             return (dx * dx + dy * dy) <= (manabiSyntheticTouchMouseDistanceThreshold * manabiSyntheticTouchMouseDistanceThreshold);
         };
         const postNoElementNavigationTouchStart = (event, source, touchstartAtMs = Date.now()) => {
+            if (this.view?.renderer?.pageTurnPreviewActive === true
+                || (Date.now() - this.#lastSlidePreviewEndedAtMs) < 350) {
+                return;
+            }
             if (shouldSuppressMainDocumentSyntheticMouseBlankTap(event)) {
                 return;
             }
@@ -10242,7 +12899,7 @@ class Reader {
                     }
                     : null;
             }
-            postViewerTouch({
+            postViewerTouchStart({
                 touchedEntryWithElementId: null,
                 wasAlreadySelected: false,
                 touchstartAtMs,
@@ -10452,39 +13109,90 @@ class Reader {
         $('#side-bar-cover')?.removeAttribute?.('src')
 
         applyStoredChromeInsets('reader.open.beforeInitialDisplay');
+        const perf = globalThis.__manabiLoadEBookPerf;
+        const tDisplay = perf ? performance.now() : 0;
         await this.#displayInitialSection('reader.open', initialRestore);
+        if (perf) perf.displayMs = Math.round(performance.now() - tDisplay);
         if (!isCurrent()) throw readerOpenSupersededError()
         this.#schedulePostInitialOpenWork(book, lifecycleGeneration);
     }
 
     #schedulePostInitialOpenWork(book, lifecycleGeneration) {
         clearTimeout(this.#postInitialOpenWorkHandle)
-        this.#postInitialOpenWorkHandle = setTimeout(() => {
+        const run = () => {
+            if (this.#pendingPostInitialOpenWork !== run) return
+            this.#pendingPostInitialOpenWork = null
+            clearTimeout(this.#postInitialOpenWorkHandle)
             this.#postInitialOpenWorkHandle = null
             if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
             void this.#runPostInitialOpenWork(book, lifecycleGeneration).catch((error) => {
                 if (error?.code !== 'reader-open-superseded') console.error(error);
             });
-        }, 0);
+        };
+        this.#pendingPostInitialOpenWork = run;
+        if (this.hasReachedLoadingDidDisplayBoundary) {
+            this.#postInitialOpenWorkHandle = setTimeout(run, 0);
+            return;
+        }
+        // Wait for `didDisplay` to clear loading before parsing nav/TOC so it
+        // never competes with initial iframe load or `paginator.js render()`.
+        this.#postInitialOpenWorkHandle = setTimeout(run, 2500);
+    }
+
+    #flushPendingPostInitialOpenWork() {
+        const run = this.#pendingPostInitialOpenWork;
+        if (!run) return;
+        clearTimeout(this.#postInitialOpenWorkHandle);
+        this.#postInitialOpenWorkHandle = setTimeout(run, 0);
     }
 
     async #runPostInitialOpenWork(book, lifecycleGeneration) {
         if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+        if (book.ensureNavigationLoaded) {
+            await book.ensureNavigationLoaded()
+            if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+            this.view?.refreshNavigationProgress?.()
+            this.navHUD?.setPageTargets(book.pageList ?? [])
+            if (this.view?.lastLocation) {
+                this.navHUD?.refreshSpreadProgress?.(this.view.lastLocation)
+                this.navHUD?._postNativeOverlayState?.('navigation-loaded')
+            }
+            this.#syncSidebarChapter(true)
+        }
         const toc = book.toc
         if (toc && !this.#tocView) {
-            this.#tocView = createTOCView(toc, async (href) => {
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                this.#cancelScheduledJumps();
-                await runWithNavigationIntent({
-                    source: 'toc',
-                    target: 'view.goTo',
-                    href,
-                }, () => this.view.goTo(href)).catch(e => console.error(e))
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                this.closeSideBar()
-            })
-            $('#toc-view').append(this.#tocView.element)
-            this.#syncSidebarChapter(true)
+            const { createTOCView } = await import('./ui/tree.js')
+            if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+            if (!this.#tocView) {
+                this.#tocView = createTOCView(toc, async (href) => {
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    await this.goToHref(href, 'toc').catch(e => console.error(e))
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    this.closeSideBar()
+                }, (href, action) => {
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    const resolvedLocation = this.#resolveTOCLocation(href);
+                    const isOnEndcap = this.bookEndcap?.visible === true;
+                    const currentLocation = this.bookReadingRuntime?.state?.context?.sectionLocation ?? null;
+                    // Post synchronously inside the click turn so the isolated-world
+                    // WebViewTrustedUserAction admission is consumed before any async
+                    // chapter navigation can expire its 1.5s lifetime.
+                    window.webkit?.messageHandlers?.ebookTOCChapterAction?.postMessage?.({
+                        action,
+                        href,
+                        sectionLocation: resolvedLocation ?? null,
+                        topWindowURL: window.location.href,
+                        documentStartedAtMs: readerDocumentStartedAtMs(),
+                    });
+                    this.closeSideBar();
+                    if (isOnEndcap || (resolvedLocation && resolvedLocation !== currentLocation)) {
+                        this.goToHref(href, 'toc-chapter-action').catch(e => console.error(e));
+                    }
+                })
+                $('#toc-view').append(this.#tocView.element)
+                this.#syncTOCReadStatuses()
+                this.#syncSidebarChapter(true)
+            }
         }
 
         // load and show highlights embedded in the file by Calibre
@@ -10539,7 +13247,7 @@ class Reader {
                         })
             this.#listen(this.view, 'show-annotation', e => {
                 const annotation = this.annotationsByValue.get(e.detail.value)
-                if (annotation.note) alert(annotation.note)
+                if (annotation?.note) alert(annotation.note)
                     })
         }
     }
@@ -10720,7 +13428,10 @@ class Reader {
                     localPage: syntheticInitialRestore.localSectionIndex,
                     rendererTotal: syntheticInitialRestore.rendererTotal,
                 };
-                operation = () => restoreSyntheticPosition(this.view.renderer, syntheticInitialRestore);
+                operation = () => this.view.renderer.goTo?.({
+                    index: syntheticInitialRestore.sectionIndex,
+                    localPage: syntheticInitialRestore.localSectionIndex,
+                });
             } else if (hasSpineOnlyInitialRestore) {
                 if (initialRestoreUsesFraction) {
                     intent = {
@@ -10810,7 +13521,7 @@ class Reader {
             // makes the position authoritative immediately. Keeping the restore gate closed
             // here permanently defers initial lookup targets and tracking highlights because
             // there is no later native loadLastPosition call required to release it.
-            if (!hasInitialRestoreTarget && navigationResult?.ok === true) {
+            if (!hasInitialRestoreTarget && !initialLocator.invalid && navigationResult?.ok === true) {
                 this.completeLastPositionLoad('initial-display-no-restore-target');
                 if (!isCurrentInitialDisplay()) return false;
             }
@@ -10892,7 +13603,7 @@ class Reader {
             const terminalRestoreResult = publishInitialRestoreResult(
                 initialRestoreWillBeMarkedHandled
                     ? 'satisfied'
-                    : (initialRestoreRequested ? 'failed' : 'noTarget'),
+                    : (initialRestoreRequested || initialLocator.invalid ? 'failed' : 'noTarget'),
                 {
                     location,
                     navigationOk: navigationResult?.ok === true,
@@ -10910,6 +13621,7 @@ class Reader {
                 markReaderRenderReady('initialDisplay.restoreSatisfied');
                 recordHandledRestore(location, {
                     usedFraction: initialRestoreUsesFraction,
+                    requestedFraction: initialRestoreFraction,
                     cfi: typeof initialRestore?.cfi === 'string' ? initialRestore.cfi : '',
                     fractionalCompletion: terminalRestoreResult.handledFractionalCompletion,
                     sectionIndex: syntheticInitialRestore?.sectionIndex ?? settledSectionIndex,
@@ -10933,7 +13645,7 @@ class Reader {
             return true;
         } catch (error) {
             if (!isCurrentInitialDisplay()) return false;
-            publishInitialRestoreResult(hasInitialRestoreTarget ? 'failed' : 'noTarget', {
+            publishInitialRestoreResult(hasInitialRestoreTarget || initialLocator.invalid ? 'failed' : 'noTarget', {
                 error: error?.message || String(error),
                 navigationOk: false,
                 startedAt,
@@ -11149,6 +13861,8 @@ class Reader {
         }
 
         const ignoreIfPageTurnInFlight = navigationDetails.ignoreIfPageTurnInFlight === true;
+        const deferVisiblePageResetUntilMovement =
+            navigationDetails.deferVisiblePageResetUntilMovement === true;
         const rendererBusyResult = (phase) => detailedResult({
             movementDisposition: PAGE_TURN_MOVEMENT_DISPOSITION.notOwned,
             failureReason: 'rendererNavigationInFlight',
@@ -11157,6 +13871,7 @@ class Reader {
         const turnResult = await this.#runPageTurn({
             stage: 'pageTurn.keydown',
             markInputSource: `pageTurn.keydown.${k}`,
+            deferVisiblePageResetUntilMovement,
             ignoreIfPageTurnInFlight,
             ignoreIfRendererNavigationInFlight: true,
             complete: publishSerializedCompletion,
@@ -11166,7 +13881,16 @@ class Reader {
                 isRTL,
                 ...navigationDetails,
             },
+            // Renderer ownership is checked on both sides of the asynchronous
+            // metrics read. Once the second check succeeds, target invalidation
+            // and renderer invocation run synchronously in the same task.
             prepare: async () => {
+                if (rendererNavigationInFlight(renderer)) {
+                    return {
+                        skipMove: true,
+                        result: rendererBusyResult('before-position-snapshot'),
+                    };
+                }
                 const positionBeforeTurn = await this.#physicalPagePositionSnapshot();
                 if (rendererNavigationInFlight(renderer)) {
                     return {
@@ -11182,9 +13906,8 @@ class Reader {
             move: async ({
                 positionBeforeTurn,
                 displaySettledSequenceBeforeTurn,
-            } = {}, supersededTouch) => {
+            } = {}) => {
                 const turnOptions = {
-                    supersededTouch,
                     ignoreIfPageTurnInFlight,
                     ignoreIfNavigationInFlight: true,
                     allowBookEndcap: navigationDetails.allowBookEndcap !== false,
@@ -11339,8 +14062,9 @@ class Reader {
         const detailedTurnResult = await this.#handlePhysicalArrowKeyDetailed(
             physicalDirection,
             {
-                lookupRelocateSequence: this.#relocateSequence,
+                deferVisiblePageResetUntilMovement: true,
                 ignoreIfPageTurnInFlight: true,
+                lookupRelocateSequence: this.#relocateSequence,
                 allowBookEndcap: false,
             },
             (result) => {
@@ -11354,6 +14078,7 @@ class Reader {
                 if (
                     pageTurnMovementDisposition(result)
                         === PAGE_TURN_MOVEMENT_DISPOSITION.noMove
+                    && result?.restoredUncommittedTargets !== true
                 ) {
                     postNativeLookupPageTurnDisplayReady(
                         'lookup-navigation.terminal-edge'
@@ -11470,9 +14195,15 @@ class Reader {
             const sameIndex = typeof targetIndex === 'number'
                 && typeof currentIndex === 'number'
                 && targetIndex === currentIndex;
-            // Explicit page requests and restores requiring a receipt must
-            // reach the renderer even if the visible page appears unchanged.
+            const isScrolled = renderer.scrolled === true
+                || (renderer.scrolled == null && reader.navHUD?.rendererPageSnapshot?.scrolled === true);
+            // A synthetic restore carries localPage rather than anchor.
+            // Let the renderer reposition it and return an owned receipt.
+            // Never short-circuit while a navigation is in flight (returning to
+            // the visible page must supersede it) or in continuous scrolled mode.
             const sameVisiblePage = sameIndex
+                && !renderer.navigationInFlight
+                && !isScrolled
                 && !Number.isFinite(target?.localPage)
                 // A fragment or CFI resolver needs the mounted document before
                 // we can know which page it targets.
@@ -11538,17 +14269,21 @@ class Reader {
             }
         }
     }
-    #settleInitialDisplayFromVisibleContent(reason = 'unspecified') {
-        if (this.initialDisplaySettled) {
+    #settleInitialDisplayFromVisibleContent(reason = 'unspecified', { allowAfterInitialSettle = false } = {}) {
+        if (!allowAfterInitialSettle && this.initialDisplaySettled) {
             return {
                 settled: true,
                 reason: 'already-settled',
             };
         }
+        return this.#settleDisplayFromVisibleContent(reason);
+    }
+    #settleDisplayFromVisibleContent(reason) {
         const renderer = this.view?.renderer ?? null;
         const activeContents = activeRendererContentsForLookup(renderer);
         let observedSegmentCount = 0;
         let visibleSegmentCount = 0;
+        let terminalImageFailure = null;
         for (const content of activeContents) {
             const doc = content?.doc || content?.document || null;
             if (!isDocumentLike(doc)) { continue; }
@@ -11558,12 +14293,18 @@ class Reader {
                 visibleRange,
                 `initialDisplay.visible-content:${reason}`
             );
-            const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult);
+            const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult, this);
             observedSegmentCount += visibleContentState.observedSegmentCount;
             visibleSegmentCount += visibleContentState.visibleSegmentCount;
-            if (visibleContentState.images?.length) {
-                // Only the owning display may reveal an image or its painted failure notice.
-                return { settled: false, reason: 'visible-image-pending', visibleSegmentCount, observedSegmentCount };
+            if (visibleContentState.hasVisibleJapaneseText || visibleContentState.hasVisibleMedia) {
+                removeSVGImageFailureRecovery(doc);
+            }
+            if (visibleContentState.hasTerminalVisibleSVGFailure === true
+                && visibleContentState.failedVisibleSVGImages.length > 0) {
+                terminalImageFailure ??= { doc, failure: visibleContentState.failedVisibleSVGImages[0] };
+            } else if (visibleContentState.hasTerminalVisibleHTMLImageFailure === true
+                && visibleContentState.failedVisibleHTMLImages.length > 0) {
+                terminalImageFailure ??= { doc, failure: visibleContentState.failedVisibleHTMLImages[0] };
             }
             if (visibleContentState.hasRenderableContent === true) {
                 const clearReason = `initialDisplay.visible-content:${reason}`;
@@ -11594,6 +14335,16 @@ class Reader {
                 };
             }
         }
+        if (terminalImageFailure && showSVGImageFailureRecovery(
+            terminalImageFailure.doc, terminalImageFailure.failure, this
+        )) {
+            return {
+                settled: false,
+                reason: 'image-failure-recovery-added',
+                visibleSegmentCount,
+                observedSegmentCount,
+            };
+        }
         return {
             settled: false,
             reason: 'no-visible-text',
@@ -11623,43 +14374,6 @@ class Reader {
             }
         });
     }
-    #retireDisplayImages() {
-        this.#displayImageWatch?.dispose();
-        this.#displayImageWatch = null;
-    }
-    #observeDisplayImages(doc, state) {
-        // Relocate and didDisplay can both sample the same failure. Preserve the
-        // existing status through its first paint and avoid repeating announcements.
-        const existing = this.#displayImageWatch;
-        if (existing?.status?.isConnected && existing.doc === doc && state.failure === existing.failure
-            && existing.display === this.#didDisplaySequence
-            && existing.images.length === state.images.length
-            && state.images.every((image, index) => image === existing.images[index])) {
-            state.hasRenderableContent = true;
-            return;
-        }
-        this.#retireDisplayImages();
-        if (!state.images?.length || this.#closed) return;
-        const renderer = this.view?.renderer;
-        const display = this.#didDisplaySequence;
-        const watch = watchDisplayedImages(doc, state, () => {
-            if (this.#closed || this.#displayImageWatch !== watch
-                || renderer !== this.view?.renderer || display !== this.#didDisplaySequence
-                || getPrimaryRendererContent(renderer)?.doc !== doc) return;
-            const segments = this.#renderableContentProbeResult(
-                doc, this.#visibleRangeForDocument(doc), 'display.image-settled'
-            );
-            if (document.body?.classList.contains('loading')) {
-                void this.clearLoadingForRelocatedVisibleContent('image-settled', segments)
-                    .catch(error => console.error(error));
-            } else {
-                this.#observeDisplayImages(doc, visibleRenderableContentStateForDocument(doc, segments));
-            }
-        });
-        watch.display = display;
-        this.#displayImageWatch = watch;
-        if (watch.status?.isConnected) state.hasRenderableContent = true;
-    }
     async clearLoadingForRelocatedVisibleContent(reason = 'unspecified', visibleSegmentsResult = null) {
         if (!document.body?.classList?.contains?.('loading')) {
             return { cleared: false, reason: 'not-loading' };
@@ -11684,8 +14398,7 @@ class Reader {
                 }
             );
         }
-        const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult);
-        this.#observeDisplayImages(doc, visibleContentState);
+        const visibleContentState = visibleRenderableContentStateForDocument(doc, visibleSegmentsResult, this);
         if (visibleContentState.hasRenderableContent !== true) {
             return {
                 cleared: false,
@@ -11696,13 +14409,7 @@ class Reader {
             };
         }
         const collectionGeneration = this.visiblePageCollectionGeneration;
-        const display = this.#didDisplaySequence;
-        const imageWatch = this.#displayImageWatch;
         await this.#waitForAnimationFrames(1);
-        if (this.#closed || display !== this.#didDisplaySequence
-            || (imageWatch && (imageWatch !== this.#displayImageWatch || !imageWatch.status?.isConnected))) {
-            return { cleared: false, reason: 'stale-display' };
-        }
         const currentContent = getPrimaryRendererContent(this.view?.renderer);
         const currentDoc = currentContent?.doc ?? currentContent?.document ?? null;
         if (currentDoc !== doc || collectionGeneration !== this.visiblePageCollectionGeneration) {
@@ -11711,9 +14418,7 @@ class Reader {
         if (!document.body?.classList?.contains?.('loading')) {
             return { cleared: false, reason: 'already-cleared' };
         }
-        const clearReason = reason === 'image-settled' || imageWatch?.status
-            ? `initialDisplay.visible-content:${reason}`
-            : `relocate.visible-content:${reason}`;
+        const clearReason = `relocate.visible-content:${reason}`;
         this.setLoadingIndicator(false, clearReason, { paintCommitted: true });
         markReaderRenderReady(clearReason);
         globalThis.__manabiPostReaderDocStateEvent?.(clearReason);
@@ -11762,36 +14467,54 @@ class Reader {
         // Retire an outstanding display before the replacement iframe commits.
         // Document identity alone remains unchanged during that navigation gap.
         this.#didDisplaySequence += 1;
-        this.#retireDisplayImages();
-        this.#loadingNavigation = { navigation: goToDetail, source: this.#currentPageTrackingDocument() };
-        this.#clearVisiblePageReadChrome('goTo');
+        // The outgoing chapter still owns the screen during iframe setup.
+        // Withdraw tap subjects now and let the document/page change retire
+        // its appearance, even if producer setup resamples it in between.
         this.#invalidateVisiblePageSegmentSnapshot('renderer.goTo');
         requestLookupCloseForPageMotion('renderer.goTo', {
             willLoadNewIndex: true,
         });
-        this.setLoadingIndicator(true, 'renderer.goTo');
+        if (this.view?.renderer?.pageTurnPreviewCovering !== true) {
+            this.#slideCoverSuppressedLoadingIndicator = false;
+            this.setLoadingIndicator(true, 'renderer.goTo');
+        } else {
+            this.#slideCoverSuppressedLoadingIndicator = true;
+        }
     }
-    #onGoToFailed({ detail }) {
-        const pending = this.#loadingNavigation;
-        if (!pending || this.#closed || pending.navigation !== detail?.navigation) return;
-        const clearIfCurrent = () => {
-            if (this.#closed || this.#loadingNavigation !== pending) return;
-            this.#loadingNavigation = null;
-            this.setLoadingIndicator(false, 'renderer.goToFailed', { terminal: true });
-            // A rollback has no destination relocation or didDisplay. The
-            // original page needs new targets and a fresh read-state sample.
-            if (this.#closed || this.#loadingNavigation || !pending.source
-                || this.#currentPageTrackingDocument() !== pending.source) return;
-            this.#scheduleNativeLookupHitTargetRefreshSettle('navigation-rollback', pending.source);
-            this.#schedulePageTrackingSync('navigation-rollback', pending.source, 2);
+    async #onDidDisplay(event = {}) {
+        this.#slideCoverSuppressedLoadingIndicator = false;
+        let resolveCoverSettle = null;
+        let coverSettleTimeout = null;
+        let coverSettleDeferred = false;
+        const coverSettlePromise = typeof event?.detail?.waitUntil === 'function'
+            ? new Promise(resolve => { resolveCoverSettle = resolve; })
+            : null;
+        if (coverSettlePromise) {
+            event.detail.waitUntil(coverSettlePromise);
+        }
+        const finishCoverSettle = () => {
+            if (coverSettleTimeout !== null) {
+                clearTimeout(coverSettleTimeout);
+                coverSettleTimeout = null;
+            }
+            if (resolveCoverSettle) {
+                const done = resolveCoverSettle;
+                resolveCoverSettle = null;
+                done();
+            }
         };
-        // The successor may be a no-op. Give it a frame to claim the cover,
-        // then release the failed request's cover if nothing replaced it.
-        if (detail.reason === 'rendererNavigationSuperseded') requestAnimationFrame(clearIfCurrent);
-        else clearIfCurrent();
-    }
-    async #onDidDisplay({}) {
-        if (this.#closed) return;
+        const armDeferredCoverSettle = () => {
+            if (!coverSettlePromise || !resolveCoverSettle) return;
+            coverSettleDeferred = true;
+            if (coverSettleTimeout === null) {
+                coverSettleTimeout = setTimeout(() => {
+                    coverSettleTimeout = null;
+                    finishCoverSettle();
+                }, MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS);
+            }
+        };
+        if (this.#closed) { finishCoverSettle(); return; }
+        try {
         const lifecycleGeneration = this.#lifecycleGeneration;
         const renderer = this.view?.renderer ?? null;
         // Font/layout refreshes retire geometry, not the physical display. Its
@@ -11812,15 +14535,26 @@ class Reader {
         if (shouldSkipSameIndexDidDisplay) {
             this.sameIndexGoToDidDisplaySkips = Math.max(0, (this.sameIndexGoToDidDisplaySkips || 0) - 1);
             this.#resolveInitialDisplaySettled('didDisplay.skipSameIndex');
+            finishCoverSettle();
             return;
         }
+        const tDidDisplayStart = (globalThis.__manabiColdTrace === true && globalThis.__manabiLoadEBookPerf)
+            ? performanceNowMs()
+            : 0;
         let initialSettleResult = null;
         let postFrameSettleResult = null;
+        let waitedPostSettleFrame = false;
         try {
             applyStoredChromeInsets('reader.didDisplay');
             initialSettleResult = await this.#settleInitialPaginatorLayout('did-display.pre-clear', {
                 allowWhileLoading: true,
             });
+            const tAfterInitialSettle = tDidDisplayStart ? performanceNowMs() : 0;
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddSettleMs = Math.round(tAfterInitialSettle - tDidDisplayStart);
+                globalThis.__manabiLoadEBookPerf.ddSettleRendered = initialSettleResult?.rendered === true;
+                globalThis.__manabiLoadEBookPerf.ddSettleReason = initialSettleResult?.reason ?? 'none';
+            }
             if (!isCurrentDidDisplay()) return;
             const shouldRunPostFrameSettle =
                 MANABI_ENABLE_DID_DISPLAY_POST_FRAME_SETTLE
@@ -11843,6 +14577,13 @@ class Reader {
                         ? 'initial-settle-stable'
                         : 'post-frame-settle-disabled',
                 };
+            }
+            if (coverSettlePromise) {
+                await this.#waitForAnimationFrames(1);
+                waitedPostSettleFrame = true;
+            }
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddAfterRaf1Ms = Math.round(performanceNowMs() - tDidDisplayStart);
             }
         } catch (error) {
             postFrameSettleResult = {
@@ -11877,13 +14618,178 @@ class Reader {
                     }
                 );
                 didDisplayNativeLookupTargetCount = visibleSegmentsResult?.nativeLookupTargetCount ?? null;
-                didDisplayVisibleContentState = visibleRenderableContentStateForDocument(displayDocument, visibleSegmentsResult);
-                this.#observeDisplayImages(displayDocument, didDisplayVisibleContentState);
+                didDisplayVisibleContentState = visibleRenderableContentStateForDocument(displayDocument, visibleSegmentsResult, this);
             } catch {
             }
         };
         sampleCurrentDisplay();
         if (!isCurrentDidDisplay()) return;
+        const hasPendingVisibleImage = didDisplayVisibleContentState?.hasPendingVisibleImage === true;
+        const hasPendingVisibleSVGImage = didDisplayVisibleContentState?.hasPendingVisibleSVGImage === true;
+        let attachedVisibleMediaObserver = false;
+        const settleAfterImage = (reason) => {
+            let recoveryPaintFrameScheduled = false;
+            const settleAtFrame = () => {
+                if (!isCurrentDidDisplay() || !this.loadingPaintPending) {
+                    finishCoverSettle();
+                    return;
+                }
+                // Book-opening completion persists across chapters. Only content
+                // painted by this display can release its loading cover.
+                const settled = this.#settleDisplayFromVisibleContent(reason);
+                if (!isCurrentDidDisplay()) {
+                    finishCoverSettle();
+                    return;
+                }
+                if (settled?.reason === 'image-failure-recovery-added' && !recoveryPaintFrameScheduled) {
+                    recoveryPaintFrameScheduled = true;
+                    displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+                    return;
+                }
+                if (settled?.settled === true && document.body?.classList?.contains?.('loading')) {
+                    this.setLoadingIndicator(false, reason, { paintCommitted: true });
+                    markReaderRenderReady(reason);
+                }
+                finishCoverSettle();
+                this.#postNativeSlideStateReady('didDisplay.visible-image-settled');
+            };
+            displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
+        };
+        if (hasPendingVisibleImage) {
+            for (const image of displayDocument?.querySelectorAll?.('img') || []) {
+                if (image.complete && (
+                    image.naturalWidth > 0 || hasHTMLImageSource(image)
+                )) continue;
+                attachedVisibleMediaObserver = true;
+                const onImageSettled = () => {
+                    image.removeEventListener('load', onImageSettled);
+                    image.removeEventListener('error', onImageSettled);
+                    settleAfterImage('didDisplay.visible-image-settled');
+                };
+                image.addEventListener('load', onImageSettled, { once: true });
+                image.addEventListener('error', onImageSettled, { once: true });
+            }
+        } else if (didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+            && didDisplayVisibleContentState.hasVisibleRecovery !== true) {
+            armDeferredCoverSettle();
+            settleAfterImage('didDisplay.visible-image-settled');
+        }
+        if (hasPendingVisibleSVGImage) {
+            for (const image of didDisplayVisibleContentState.visibleSVGImagesToObserve || []) {
+                attachedVisibleMediaObserver = true;
+                let expectedResourceKey = visibleSVGImageResourceKey(image);
+                const readiness = displayDocument.defaultView?.__manabiSVGImageReadiness;
+                let completionScheduled = false;
+                const revealOwnedSVGResource = (state = null) => {
+                    if (completionScheduled) return true;
+                    if (!isCurrentDidDisplay()) return false;
+                    const currentResourceKey = visibleSVGImageResourceKey(image);
+                    if (!currentResourceKey || (expectedResourceKey && currentResourceKey !== expectedResourceKey)) {
+                        return false;
+                    }
+                    if (state && state.href === currentResourceKey && state.status === 'error') {
+                        settleAfterImage('didDisplay.visible-svg-image-error');
+                        return false;
+                    }
+                    if (state && (state.href !== currentResourceKey || state.status !== 'loaded')) return false;
+                    completionScheduled = true;
+                    decodedVisibleSVGImageSources.set(image, currentResourceKey);
+                    settleAfterImage('didDisplay.visible-svg-image-settled');
+                    return true;
+                };
+                const didDisplayRecoveryKey = svgImageFailureDisplayKey(this, displayDocument);
+                const hrefObserver = new MutationObserver(() => {
+                    if (!isCurrentDidDisplay()) {
+                        hrefObserver.disconnect();
+                        return;
+                    }
+                    const nextResourceKey = visibleSVGImageResourceKey(image);
+                    if (nextResourceKey === expectedResourceKey) return;
+                    const previousResourceKey = expectedResourceKey;
+                    expectedResourceKey = nextResourceKey;
+                    completionScheduled = false;
+                    decodedVisibleSVGImageSources.delete(image);
+                    removeOwnedSVGImageFailureRecovery(
+                        displayDocument, this, image, previousResourceKey, didDisplayRecoveryKey
+                    );
+                });
+                hrefObserver.observe(image, { attributes: true });
+                displayDocument.defaultView?.addEventListener?.('pagehide', () => hrefObserver.disconnect(), { once: true });
+                const capturedState = readiness?.stateFor?.(image);
+                const currentResourceKey = visibleSVGImageResourceKey(image);
+                if (capturedState?.href === currentResourceKey && capturedState.status === 'error') {
+                    if (typeof readiness?.observe === 'function') {
+                        const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                        displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                    } else {
+                        revealOwnedSVGResource(capturedState);
+                    }
+                    continue;
+                }
+                if (typeof image.decode === 'function') {
+                    if (!expectedResourceKey && typeof readiness?.observe === 'function') {
+                        const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                        displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                    } else {
+                        const decodeResourceKey = expectedResourceKey;
+                        try {
+                            Promise.resolve(image.decode()).then(
+                                () => revealOwnedSVGResource({ href: decodeResourceKey, status: 'loaded' }),
+                                () => {
+                                    const currentState = readiness?.stateFor?.(image);
+                                    if (currentState?.href === visibleSVGImageResourceKey(image)
+                                        && currentState.status === 'error') {
+                                        revealOwnedSVGResource(currentState);
+                                    } else if (typeof readiness?.observe === 'function') {
+                                        const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                                        displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                                    }
+                                }
+                            );
+                        } catch (_error) {
+                            const currentState = readiness?.stateFor?.(image);
+                            if (currentState?.href === visibleSVGImageResourceKey(image)
+                                && currentState.status === 'error') {
+                                revealOwnedSVGResource(currentState);
+                            } else if (typeof readiness?.observe === 'function') {
+                                const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                                displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (capturedState?.href === currentResourceKey && capturedState.status === 'loaded') {
+                    revealOwnedSVGResource(capturedState);
+                    continue;
+                }
+                if (typeof readiness?.observe === 'function') {
+                    const removeReadinessObserver = readiness.observe(image, revealOwnedSVGResource);
+                    displayDocument.defaultView?.addEventListener?.('pagehide', removeReadinessObserver, { once: true });
+                    continue;
+                }
+                const cleanupDisplayedResourceListeners = () => {
+                    image.removeEventListener('load', handleDisplayedResource);
+                    image.removeEventListener('error', handleDisplayedResource);
+                };
+                const handleDisplayedResource = (event) => {
+                    if (event.isTrusted !== true) return;
+                    const href = visibleSVGImageResourceKey(image);
+                    if (!href || (expectedResourceKey && href !== expectedResourceKey)) return;
+                    const settled = revealOwnedSVGResource({ href, status: event.type === 'load' ? 'loaded' : 'error' });
+                    if (settled) {
+                        cleanupDisplayedResourceListeners();
+                    }
+                };
+                image.addEventListener('load', handleDisplayedResource);
+                image.addEventListener('error', handleDisplayedResource);
+                displayDocument.defaultView?.addEventListener?.('pagehide', cleanupDisplayedResourceListeners, { once: true });
+            }
+        }
+        const hasPendingVisibleMedia = (hasPendingVisibleImage || hasPendingVisibleSVGImage) && attachedVisibleMediaObserver;
+        if (hasPendingVisibleMedia) {
+            armDeferredCoverSettle();
+        }
         // Keep the loading cover up through the first paint opportunity after the
         // final paginator settle. Large books can spend another frame (or several
         // blocked frames) applying the column geometry; clearing synchronously here
@@ -11913,34 +14819,63 @@ class Reader {
                 });
             };
             markLoadingPaintBoundary('before-frame-wait');
-            await this.#waitForAnimationFrames(1);
+            if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
+                globalThis.__manabiLoadEBookPerf.ddAfterSampleMs = Math.round(performanceNowMs() - tDidDisplayStart);
+            }
+            if (!waitedPostSettleFrame) {
+                await this.#waitForAnimationFrames(1);
+            }
             if (!isCurrentDidDisplay()) return;
             // The final paginator settle has completed and the renderability probe
             // already found visible content. One animation-frame boundary is the
             // first opportunity for that final geometry to paint; a second frame
             // repeats the same full-document layout on large vertical sections.
-            if (sampledGeometryGeneration !== this.visiblePageCollectionGeneration
-                || (didDisplayVisibleContentState.failure && !this.#displayImageWatch?.status?.isConnected)) {
+            if (sampledGeometryGeneration !== this.visiblePageCollectionGeneration) {
                 sampleCurrentDisplay();
             }
             if (!isCurrentDidDisplay()) return;
             markLoadingPaintBoundary('after-frame-1-before-clear');
             if (didDisplayVisibleContentState?.hasRenderableContent === true) {
-                this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true });
-                markReaderRenderReady(didDisplayVisibleContentState.failure
-                    ? 'initialDisplay.visible-content:image-failure' : 'didDisplay.loading-cleared');
+                let didDisplayPerf = null;
+                if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf && !globalThis.__manabiLoadEBookPerf.ddPerfPosted) {
+                    const p = globalThis.__manabiLoadEBookPerf;
+                    p.ddPerfPosted = true;
+                    p.ddClearMs = Math.round(performanceNowMs() - tDidDisplayStart);
+                    p.ddSinceLoadStartMs = Math.round(performanceNowMs() - (p.tStart || tDidDisplayStart));
+                    const postRenderMs = typeof p.paginator?.renderDoneAt === 'number'
+                        ? Math.round(tDidDisplayStart - p.paginator.renderDoneAt)
+                        : -1;
+                    const preIframeMs = p.paginator?.preIframeMs ?? -1;
+                    const renderSub = p.paginator?.renderSub;
+                    const geomPropsStr = (renderSub?.geomChg === 1 && renderSub?.geomProps)
+                        ? `,geomProps=${renderSub.geomProps},pre=${renderSub.preSz ?? -1},exp=${renderSub.expSz ?? -1}`
+                        : '';
+                    const renderSubStr = renderSub
+                        ? `[prep=${renderSub.prepMs ?? -1},kern=${renderSub.kernMs ?? -1},img=${renderSub.imgMs ?? -1},close=${renderSub.closeMs ?? -1},raf=${renderSub.rafMs ?? -1},meas=${renderSub.measMs ?? -1},geom=${renderSub.geomMs ?? -1},preHit=${renderSub.preHit ?? -1},geomChg=${renderSub.geomChg ?? -1}${geomPropsStr},onExp=${renderSub.onExpMs ?? -1}]`
+                        : '';
+                    const pagStr = p.paginator
+                        ? ` pag=(pre=${preIframeMs}ms iframe=${p.paginator.iframeLoadMs ?? -1}ms sidecar=${p.paginator.sidecarMs ?? -1}ms[f=${p.paginator.sidecarFetchMs ?? -1},p=${p.paginator.sidecarParseMs ?? -1}${p.paginator.sidecarDeferred ? ',def' : ''}] after=${p.paginator.afterLoadMs ?? -1}ms dir=${p.paginator.dirMs ?? -1}ms font=${p.paginator.fontMs ?? -1}ms before=${p.paginator.beforeRenderMs ?? -1}ms render=${p.paginator.renderMs ?? -1}ms${renderSubStr} post=${postRenderMs}ms)`
+                        : '';
+                    didDisplayPerf = `settle=${p.ddSettleMs ?? -1}ms(${p.ddSettleRendered ? 'ren' : p.ddSettleReason ?? '?'}) raf1=${p.ddAfterRaf1Ms ?? -1}ms sample=${p.ddAfterSampleMs ?? -1}ms clear=${p.ddClearMs ?? -1}ms sinceLoad=${p.ddSinceLoadStartMs ?? -1}ms${pagStr}`;
+                }
+                this.setLoadingIndicator(false, 'didDisplay', { paintCommitted: true, didDisplayPerf });
+                markReaderRenderReady('didDisplay.loading-cleared');
                 markLoadingPaintBoundary('after-clear');
             }
         }
         if (!isCurrentDidDisplay()) return;
         this.hasReachedLoadingDidDisplayBoundary = true;
+        this.#flushPendingPostInitialOpenWork();
         try {
             const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
             if (isDocumentLike(doc) && !(Number.isFinite(didDisplayNativeLookupTargetCount) && didDisplayNativeLookupTargetCount > 0)) {
                 this.#scheduleNativeLookupHitTargetRefreshSettle('didDisplay.render-ready', doc);
+            } else {
+                globalThis.__manabiFinishInitialForegroundCriticalSection?.('didDisplay.render-ready');
             }
         } catch (error) {
             console.error(error);
+            globalThis.__manabiFinishInitialForegroundCriticalSection?.('didDisplay.render-ready.error');
         }
         const hasRenderableContent = didDisplayVisibleContentState?.hasRenderableContent === true;
         if (hasRenderableContent) {
@@ -11950,8 +14885,56 @@ class Reader {
         if (hasRenderableContent) {
             this.#resolveInitialDisplaySettled('didDisplay.loading-cleared');
             this.#resolveDisplaySettledWaiters('didDisplay.loading-cleared');
+            if (!hasPendingVisibleMedia) {
+                finishCoverSettle();
+            }
         } else {
             this.#resolveDisplaySettledWaiters('didDisplay.no-visible-text');
+            const hasTerminalMediaFailure =
+                didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+                || didDisplayVisibleContentState?.hasTerminalVisibleSVGFailure === true;
+            if (!hasPendingVisibleMedia && hasTerminalMediaFailure) {
+                this.setLoadingIndicator(false, 'didDisplay.terminalMediaFailure', { terminal: true });
+                markReaderRenderReady('didDisplay.terminalMediaFailure');
+                this.#resolveInitialDisplaySettled('didDisplay.terminalMediaFailure');
+                globalThis.__manabiFinishInitialForegroundCriticalSection?.('didDisplay.terminalMediaFailure');
+                finishCoverSettle();
+                this.#postNativeSlideStateReady('didDisplay.terminalMediaFailure');
+            } else if (!hasPendingVisibleMedia && !hasTerminalMediaFailure) {
+                armDeferredCoverSettle();
+                void this.#waitForAnimationFrames(2).then(() => {
+                    if (!isCurrentDidDisplay()) {
+                        finishCoverSettle();
+                        return;
+                    }
+                    sampleCurrentDisplay();
+                    if (!isCurrentDidDisplay()) {
+                        finishCoverSettle();
+                        return;
+                    }
+                    if (
+                        didDisplayVisibleContentState?.hasPendingVisibleImage !== true
+                        && didDisplayVisibleContentState?.hasPendingVisibleSVGImage !== true
+                    ) {
+                        const terminalFallback =
+                            didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+                            || didDisplayVisibleContentState?.hasTerminalVisibleSVGFailure === true;
+                        const fallbackReason = terminalFallback
+                            ? 'didDisplay.settledTerminalMediaFailure'
+                            : 'didDisplay.settledEmptySectionFallback';
+                        this.setLoadingIndicator(
+                            false,
+                            fallbackReason,
+                            terminalFallback ? { terminal: true } : { paintCommitted: true }
+                        );
+                        markReaderRenderReady(fallbackReason);
+                        this.#resolveInitialDisplaySettled(fallbackReason);
+                        globalThis.__manabiFinishInitialForegroundCriticalSection?.(fallbackReason);
+                    }
+                    finishCoverSettle();
+                    this.#postNativeSlideStateReady('didDisplay.settledEmptySectionFallback');
+                });
+            }
         }
         if (!isCurrentDidDisplay()) return;
         if (hasRenderableContent) {
@@ -11976,6 +14959,50 @@ class Reader {
         }
         this.#applyHideNavigationDueToScrollToBookContent(this.navHUD?.hideNavigationDueToScroll === true, 'reader.didDisplay');
         this.#scheduleInitialPaginatorSettle('did-display');
+        this.#postNativeSlideStateReady('didDisplay');
+        } finally {
+            if (!coverSettleDeferred) {
+                finishCoverSettle();
+            }
+        }
+    }
+    #prepareDocumentLayout(doc, reason, { skipWhitespaceNormalization = false } = {}) {
+        applyLayoutSettingsToEbookDocument(doc);
+        applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, reason);
+        applyNavigationHiddenStateToEbookDocument(doc, reason);
+        if (!isCacheWarmerDocument(doc)) {
+            classifySingleMediaDocumentForInitialLayout(doc);
+        }
+        // Foliate fires document load before the paginator has rendered/columnized the
+        // content. Running visible-segment sampling here forces layout, finds no
+        // candidates, and cannot safely clear loading. The didDisplay path performs
+        // the real visible-content pass after render.
+        // Same-section slide previews clone the already-styled live chapter.
+        // Never invoke broadcast helpers that also iterate getContents() and
+        // touch the live document while preview.observer is watching it.
+        if (reason === 'slide-preview') {
+            try {
+                const sourceFontStyle = document.getElementById('mnb-custom-fonts-inline');
+                if (sourceFontStyle && doc) {
+                    forwardCustomReaderFontStyleToDocuments(sourceFontStyle, [doc], reason);
+                }
+            } catch {}
+            return;
+        }
+        try {
+            window.manabiForwardReaderFontToEbookDocuments?.(reason, doc);
+        } catch {
+        }
+        try {
+            window.manabiApplyReaderThemeToEbookDocuments?.(reason, doc);
+        } catch (_error) {}
+        try {
+            window.manabiApplyReaderFontSizeToEbookDocuments?.(reason, doc);
+        } catch {
+        }
+        if (!isCacheWarmerDocument(doc) && !skipWhitespaceNormalization) {
+            normalizeManabiSegmentWhitespace(doc);
+        }
     }
     #onLoad({
         detail: {
@@ -11988,36 +15015,27 @@ class Reader {
         const scope = this.#beginDocumentScope({ doc, location, index })
         if (!scope) return
         applyStoredChromeInsets('reader.documentLoad');
-        applyLayoutSettingsToEbookDocument(doc);
-        applyReaderPresentationStateToDocument(doc, globalThis.__manabiReaderPresentationState, 'document-load');
-        applyNavigationHiddenStateToEbookDocument(doc, 'document-load');
-        if (!isCacheWarmerDocument(doc)) {
-            classifySingleMediaDocumentForInitialLayout(doc, 'document-load');
-        }
-        // Foliate fires document load before the paginator has rendered/columnized the
-        // content. Running visible-segment sampling here forces layout, finds no
-        // candidates, and cannot safely clear loading. The didDisplay path performs
-        // the real visible-content pass after render.
-        try {
-            window.manabiForwardReaderFontToEbookDocuments?.('document-load', doc);
-        } catch {
-        }
-        try {
-            window.manabiApplyReaderThemeToEbookDocuments?.('document-load', doc);
-        } catch (_error) {}
-        try {
-            window.manabiApplyReaderFontSizeToEbookDocuments?.('document-load', doc);
-        } catch {
-        }
-        if (!isCacheWarmerDocument(doc)) {
-            normalizeManabiSegmentWhitespace(doc);
-        }
+        this.#prepareDocumentLayout(doc, 'document-load');
         if (doc?.fonts?.ready?.then) {
             doc.fonts.ready.then(() => {
                 this.#refreshCommittedDocumentAfterFonts(scope, 'document.fonts-ready');
             }).catch(() => {
             });
         }
+        this.#listenInDocumentScope(scope, doc, 'manabi-external-segment-sidecar-ready', () => {
+            if (!this.#isDocumentScopeCurrent(scope, { requireCommitted: true, requirePrimary: true })) return;
+            // Metadata enriched this page. Preserve the generation held by
+            // Read Aloud and pending Mark Read commands waiting on the same data.
+            this.#clearDocumentSegmentCache(doc);
+            this.visiblePageSegmentSnapshot = null;
+            this.lastPageTrackingStateSignature = null;
+            this.lastPageTrackingStateSnapshot = null;
+            this.pageTrackingStatesGeneration = -1;
+            this.#scheduleNativeLookupHitTargetRefreshSettle('external-sidecar-ready', doc);
+            if (!MANABI_ENABLE_EBOOK_PAGE_TRACKING_BUTTONS || this.hasCompletedLastPositionLoadAttempt) {
+                this.#schedulePageTrackingSync('external-sidecar-ready', doc, 2);
+            }
+        });
         this.#listenInDocumentScope(scope, doc, 'keydown', this.#handleKeydown.bind(this))
         if (
             doc
@@ -12086,6 +15104,11 @@ class Reader {
                 return null;
             };
             const postContentDocumentBlankPointerTap = (event, source, touchstartAtMs = Date.now()) => {
+                if (this.view?.renderer?.pageTurnPreviewActive === true
+                    || (Date.now() - this.#lastSlidePreviewEndedAtMs) < 350
+                    || (Date.now() - (doc.__manabiBlankTouchEndHandledAtMs || 0)) < 150) {
+                    return;
+                }
                 const target = event.target;
                 const targetElement = target?.nodeType === 1 ? target : target?.parentElement;
                 const excludedTarget = targetElement?.closest?.('a, button, input, textarea, select, [role="button"], [contenteditable="true"], m-m, m-s, m-t, .m-m, .m-sentence, ruby, rt');
@@ -12109,6 +15132,9 @@ class Reader {
                 ].join(':');
                 if (doc.__manabiLastBlankPointerPostKey !== eventKey) {
                     doc.__manabiLastBlankPointerPostKey = eventKey;
+                    if (event.type === 'touchend') {
+                        doc.__manabiBlankTouchEndHandledAtMs = Date.now();
+                    }
                     const ebookNavigationHidden =
                         globalThis.reader?.navHUD?.hideNavigationDueToScroll === true
                         || doc?.body?.__manabiNavigationHiddenDueToScroll === true
@@ -12125,7 +15151,7 @@ class Reader {
                     } else {
                         globalThis.__manabiPendingContentDocumentBlankNavigationEcho = null;
                     }
-                    postViewerTouch({
+                    postViewerTouchStart({
                         touchedEntryWithElementId: null,
                         wasAlreadySelected: false,
                         touchstartAtMs,
@@ -12275,6 +15301,10 @@ class Reader {
     #postConfirmedPageTurnProgress = (
         producerOwner = this.#captureProducerEvidence(), turnOrigin = null
     ) => {
+        globalThis.__manabiRestoreDebugLog?.('ebook.confirmedProgress.turn', {
+            hasBookScope: !!turnOrigin?.scope, ownerCurrent: readerArticleProducerOwnerIsCurrent(producerOwner),
+            locationRevision: this.bookReadingRuntime?.state.locationRevision ?? null,
+        });
         if (turnOrigin && (!this.#isRendererLifecycleCurrent(
                 turnOrigin.lifecycleGeneration, turnOrigin.renderer)
             || this.bookReadingRuntime?.state.accountPresentation !== turnOrigin.accountPresentation
@@ -12385,7 +15415,16 @@ class Reader {
         }
     }
 
+    #deferredPageProgress = null;
     #postUpdateReadingProgressMessage = debounce(message => {
+        // A neighbor snapshot can straddle the save timer. Read visibility
+        // only on the restored page, using the original event and owner.
+        const renderer = this.view?.renderer;
+        if (!this.#closed && renderer?.snapshotPeekActive === true) {
+            this.#deferredPageProgress = { renderer, sequence: this.#relocateSequence, message };
+            return;
+        }
+        this.#deferredPageProgress = null;
         this.#dispatchUpdateReadingProgressMessage(message);
     }, 400)
     #dispatchUpdateReadingProgressMessage = ({
@@ -12452,9 +15491,19 @@ class Reader {
             });
             return;
         }
+        if (this.view?.renderer?.snapshotPeekActive === true) {
+            if (observationOnly) {
+                this.#bookPositionRefreshNeeded = true;
+            }
+            return;
+        }
         const visibleRange = isDocumentLike(doc) ? this.#visibleRangeForDocument(doc) : null;
-        const visibleSnapshot = isDocumentLike(doc) ? this.#currentVisiblePageSnapshot(doc) : null;
-        const visibleSegmentsResult = visibleSnapshot && visibleSnapshot.visibleRange === visibleRange
+        const visibleSnapshot = this.visiblePageSegmentSnapshot;
+        const visibleSegmentsResult = isDocumentLike(doc)
+            && visibleSnapshot
+            && visibleSnapshot.generation === this.visiblePageCollectionGeneration
+            && visibleSnapshot.doc === doc
+            && visibleSnapshot.visibleRange === visibleRange
             ? visibleSnapshot.result
             : null;
         const visibleJapaneseTextState = getVisibleJapaneseTextStateForRenderer(
@@ -12517,16 +15566,185 @@ class Reader {
             return;
         }
         globalThis.__manabiRestoreDebugLog?.('ebook.updateReadingProgress.dispatch', {
-            hasProducerOwner: !!producerOwner, hasBookScope: !!bookEvent?.scope,
+            observationOnly, reason, hasProducerOwner: !!producerOwner, hasBookScope: !!bookEvent?.scope,
             locationRevision: bookEvent?.locationRevision ?? null, sectionIndex,
         });
         window.webkit.messageHandlers.updateReadingProgress.postMessage(progressMessage)
     }
 
+    #paintNativePageTurn(doc, sourceHidden, reason, hydratePage) {
+        // UI chrome is already at its destination. Stage learning paint
+        // independently so hydration cannot expose the final colors early.
+        const body = doc?.body ?? null;
+        const docWin = doc?.defaultView ?? null;
+        const nextHiddenValue = this.#liveNavigationHiddenState();
+        const previousBodyHidden = typeof body?.__manabiPendingEbookNavigationTransition?.fromHidden === 'boolean'
+            ? body.__manabiPendingEbookNavigationTransition.fromHidden
+            : sourceHidden;
+        const effectiveFromHidden = typeof this.#pendingNativeChainedSourceNavHidden === 'boolean'
+            ? this.#pendingNativeChainedSourceNavHidden
+            : previousBodyHidden;
+        const inheritedPeekTransition = this.#snapshotPeekSavedTransitionSuppressed;
+        if (typeof inheritedPeekTransition === 'boolean') {
+            this.#snapshotPeekSavedTransitionSuppressed = null;
+        }
+        if (body) {
+            body.__manabiPendingEbookNavigationTransition = null;
+            body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+            body.__manabiNavigationHiddenDueToScroll = nextHiddenValue;
+        }
+        const staged = this.stageNativeSlideHighlights(doc, effectiveFromHidden, nextHiddenValue);
+        const clearedPendingSlideHighlights = !staged && this.#pendingSlideHighlights != null
+            ? this.clearPendingSlideHighlights(doc, nextHiddenValue)
+            : false;
+        const needsNavPaintTransitionSuppression = previousBodyHidden !== nextHiddenValue
+            || effectiveFromHidden !== nextHiddenValue
+            || clearedPendingSlideHighlights
+            || typeof inheritedPeekTransition === 'boolean'
+            || document.documentElement?.classList?.contains?.('mnb-snapshot-peek-no-transition') === true;
+        let previousTransitionSuppressed = typeof inheritedPeekTransition === 'boolean'
+            ? inheritedPeekTransition
+            : (clearedPendingSlideHighlights ? false : null);
+        if (!staged && needsNavPaintTransitionSuppression) {
+            const preRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+                cancelTransitionStage: true,
+            });
+            if (previousTransitionSuppressed === null && typeof preRefresh?.previousTransitionSuppressed === 'boolean') {
+                previousTransitionSuppressed = preRefresh.previousTransitionSuppressed;
+            }
+        }
+        const relocatedVisibleSegmentsResult = hydratePage();
+        const didChangeReadMarkerAttr = isDocumentLike(doc)
+            ? this.#syncNativeSlideRelocateReadMarker(doc, relocatedVisibleSegmentsResult, reason, { flushLayout: true })
+            : false;
+        if (!staged && needsNavPaintTransitionSuppression) {
+            docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(nextHiddenValue, {
+                source: `native-slide-commit.post-hydrate.${reason ?? 'unknown'}`,
+                suppressTransition: true,
+            });
+        }
+        return this.#waitForAnimationFrames((needsNavPaintTransitionSuppression || didChangeReadMarkerAttr) ? 2 : 1).then(() => {
+            if (!staged) {
+                this.#restoreNativeSlideTransitionSuppression(
+                    doc, previousTransitionSuppressed, `native-slide-commit.restore-flag.${reason ?? 'unknown'}`
+                );
+            }
+            if (!this.#closed && this.view?.renderer?.snapshotPeekActive !== true
+                && doc === getPrimaryRendererContent(this.view?.renderer)?.doc) {
+                document.documentElement?.classList?.remove?.('mnb-snapshot-peek-no-transition');
+            }
+            if (!this.#closed) {
+                this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
+            }
+        });
+    }
+
+    #schedulePageTurnPaint(relocateVisibleTargetGeneration, reason, hydratePage) {
+        const scheduleVisibleTargetCollection =
+            typeof scheduleAfterNextFrame === 'function'
+                ? scheduleAfterNextFrame
+                : (typeof scheduleNextFrame === 'function'
+                    ? scheduleNextFrame
+                    : (callback) => callback());
+        scheduleVisibleTargetCollection(() => {
+            if (relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
+                return;
+            }
+            const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
+            const body = doc?.body ?? null;
+            const pendingNavigationTransition = body?.__manabiPendingEbookNavigationTransition ?? null;
+            const previousHiddenValue = typeof body?.__manabiPreviousNavigationHiddenDueToScroll === 'boolean'
+                ? body.__manabiPreviousNavigationHiddenDueToScroll
+                : null;
+            const nextHiddenValue = typeof body?.__manabiNavigationHiddenDueToScroll === 'boolean'
+                ? body.__manabiNavigationHiddenDueToScroll
+                : null;
+            const pendingTransitionMatchesCurrentState =
+                typeof pendingNavigationTransition?.fromHidden === 'boolean'
+                && typeof pendingNavigationTransition?.toHidden === 'boolean'
+                && pendingNavigationTransition.fromHidden !== pendingNavigationTransition.toHidden
+                && nextHiddenValue === pendingNavigationTransition.toHidden;
+            const hasExplicitHiddenTransitionState =
+                pendingTransitionMatchesCurrentState
+                || (
+                    typeof previousHiddenValue === 'boolean'
+                    && typeof nextHiddenValue === 'boolean'
+                    && previousHiddenValue !== nextHiddenValue
+                );
+            const transitionFromHidden = pendingTransitionMatchesCurrentState
+                ? pendingNavigationTransition.fromHidden
+                : previousHiddenValue === true;
+            const transitionToHidden = pendingTransitionMatchesCurrentState
+                ? pendingNavigationTransition.toHidden
+                : nextHiddenValue === true;
+            const transitionStage = hasExplicitHiddenTransitionState
+                ? doc?.defaultView?.manabi_prepareEbookTrackingPaintNavigationTransition?.({
+                    fromHidden: transitionFromHidden,
+                    toHidden: transitionToHidden,
+                    reason: `relocate.${reason ?? 'unknown'}`,
+                })
+                : null;
+            hydratePage();
+            if (transitionStage?.staged === true) {
+                doc.defaultView?.manabi_commitEbookTrackingPaintNavigationTransition?.(transitionStage.token);
+            }
+            if (body && typeof nextHiddenValue === 'boolean') {
+                body.__manabiPreviousNavigationHiddenDueToScroll = nextHiddenValue;
+            }
+            if (body?.__manabiPendingEbookNavigationTransition === pendingNavigationTransition) {
+                body.__manabiPendingEbookNavigationTransition = null;
+            }
+            this.#postNativeSlideStateReady(`relocate.hydrated:${reason ?? 'unknown'}`);
+        });
+    }
+
+    #syncNativeSlideRelocateReadMarker(doc, visibleSegmentsResult, reason, { flushLayout = false } = {}) {
+        const previousReadMarkerAttr = document.body?.getAttribute?.('data-page-read-marker-read') === 'true';
+        void this.#ensureVisiblePageTrackingState(
+            `relocate:native-slide-commit.${reason ?? 'unknown'}`,
+            doc
+        ).catch(() => {});
+        if (this.pageTrackingStatesGeneration !== this.visiblePageCollectionGeneration && document.body?.setAttribute) {
+            const fallbackPageIsRead = !this.completionAction && this.bookEndcap?.visible !== true
+                ? this.#isPeekVisibleSegmentsMarkedRead(doc, visibleSegmentsResult)
+                : false;
+            if (fallbackPageIsRead) {
+                this.#syncPageReadMarkerGeometry(doc);
+            }
+            if (previousReadMarkerAttr !== fallbackPageIsRead) {
+                document.body.setAttribute('data-page-read-marker-transition', 'instant');
+                document.body.setAttribute('data-page-read-marker-read', fallbackPageIsRead ? 'true' : 'false');
+                if (flushLayout) void document.body.offsetHeight;
+            }
+        }
+        return (document.body?.getAttribute?.('data-page-read-marker-read') === 'true') !== previousReadMarkerAttr;
+    }
+
+    #paintNativeRelocation(relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason) {
+        const docWin = relocatedDocument.defaultView ?? null;
+        this.#syncNativeSlideRelocateReadMarker(relocatedDocument, relocatedVisibleSegmentsResult, reason);
+        const snapRefresh = docWin?.manabi_refreshEbookTrackingPaintNavigationState?.(liveHidden, {
+            source: `native-slide-commit.non-page.${reason ?? 'unknown'}`,
+            suppressTransition: true,
+        });
+        const previousTransitionSuppressed = typeof snapRefresh?.previousTransitionSuppressed === 'boolean'
+            ? snapRefresh.previousTransitionSuppressed
+            : null;
+        const restoreSuppression = () => this.#restoreNativeSlideTransitionSuppression(
+            relocatedDocument, previousTransitionSuppressed, `native-slide-commit.non-page.restore-flag.${reason ?? 'unknown'}`
+        );
+        if ((snapRefresh?.mutatedCount ?? 0) > 0 && typeof previousTransitionSuppressed === 'boolean') {
+            return this.#waitForAnimationFrames(2).then(restoreSuppression);
+        }
+        restoreSuppression();
+    }
+
     async #onRelocate({
         detail
     }) {
-        if (this.#closed) return;
+        if (this.#closed || this.view?.renderer?.snapshotPeekActive === true) return;
         this.#syncSidebarChapter();
         this.#confirmedTurnAwaitingChapter = null;
         const producerOwner = this.#captureProducerEvidence();
@@ -12545,10 +15763,15 @@ class Reader {
             suppressNextSave: globalThis.__manabiSuppressNextRestoreRelocateSave === true,
             requiresUserInput: globalThis.__manabiRequireUserInputBeforePositionSave === true,
         });
+        this.#deferredPageProgress = null;
         const relocateSequence = ++this.#relocateSequence;
         const lifecycleGeneration = this.#lifecycleGeneration;
-        const isCurrentRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)
-            && relocateSequence === this.#relocateSequence;
+        // A peek can start at any await after relocation withdraws the
+        // old control. Leave sampling to peek completion if it interrupts
+        // this relocation, but never enqueue work for a superseded one.
+        const canContinueRelocate = () => this.#isLifecycleCurrent(lifecycleGeneration)
+            && relocateSequence === this.#relocateSequence
+            && !this.#deferPageTrackingDuringPeek();
         const {
             fraction,
             location,
@@ -12568,6 +15791,21 @@ class Reader {
         this.#publishCurrentContentPage(
             `relocate:${reason ?? 'unknown'}`
         );
+        // Update subscription preview-page state synchronously BEFORE hydrating
+        // visible tracking statuses so turning off page 1 never paints page 2
+        // with stale preview-page highlights from page 1.
+        const earlySlideMetrics = this.view?.renderer?.settledSlideMetricsSnapshot ?? null;
+        const earlyRendererPage = Number.isFinite(earlySlideMetrics?.page)
+            ? Math.round(earlySlideMetrics.page)
+            : (Number.isFinite(this.view?.renderer?.page) ? Math.round(this.view.renderer.page) : null);
+        if (earlyRendererPage != null && earlyRendererPage >= 1) {
+            this.#updateEbookSubscriptionPreviewPageState({
+                localSectionIndex: earlyRendererPage - 1,
+            });
+        }
+        // Capture ownership before the first lookup pass, while the native
+        // commit is still active. Its paint pass can resume after an await.
+        const isNativeSlideCommit = this.view?.renderer?.nativeSlideCommitActive === true;
         let relocatedVisibleSegmentsResult = null;
         const collectRelocatedVisibleTargets = ({
             collectionMode = null,
@@ -12581,7 +15819,7 @@ class Reader {
             const isPageRelocate = reason === 'page';
             const pageTurnHydrationOptions = {
                 synchronous: hydrateSynchronously === null ? !isPageRelocate : hydrateSynchronously === true,
-                adjacentSegmentCount: 0,
+                adjacentSegmentCount: isNativeSlideCommit ? 0 : undefined,
                 allowPartialTrackedWords: isPageRelocate,
                 // The relocated visible page is hydrated in the transition's
                 // previous state before commit. Retaining older pages only
@@ -12695,7 +15933,6 @@ class Reader {
             reason === 'page'
             && document.body?.classList?.contains?.('loading') !== true;
         const relocateVisibleTargetGeneration = this.visiblePageCollectionGeneration;
-        let postedPageTurnDisplayReady = false;
         const isInitialLoadingRelocate = document.body?.classList?.contains?.('loading') === true;
         if (isInitialLoadingRelocate) {
             // Initial rendering only needs enough identity/geometry to prove that
@@ -12718,7 +15955,6 @@ class Reader {
             this.#scheduleNativeLookupHitTargetRefreshSettle('relocate.initial-render-ready');
         } else if (shouldDeferVisibleTargetCollection) {
             postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
-            postedPageTurnDisplayReady = true;
             manabiTimelineMark('relocate.visible-targets.immediateLookupOnly', {
                 reason: reason ?? null,
                 generation: relocateVisibleTargetGeneration,
@@ -12732,50 +15968,64 @@ class Reader {
         } else {
             collectRelocatedVisibleTargets();
         }
-        await this.navHUD?.handleRelocate(detail);
-        if (!isCurrentRelocate()) return;
-        // A physical turn can move to another page in the same iframe without
-        // a new didDisplay. The previous page's failure must not cover it.
-        if (!document.body?.classList.contains('loading')) {
-            const doc = getPrimaryRendererContent(this.view?.renderer)?.doc;
-            if (isDocumentLike(doc) && (this.#displayImageWatch
-                || (!relocatedVisibleSegmentsResult?.visibleSegments?.length && doc.querySelector('img, image')))) {
-                const state = visibleRenderableContentStateForDocument(doc, relocatedVisibleSegmentsResult);
-                this.#observeDisplayImages(doc, state);
-            }
-        }
-        if (shouldDeferVisibleTargetCollection) {
-            if (!postedPageTurnDisplayReady) {
-                postNativeLookupPageTurnDisplayReady(`relocate:${reason ?? 'unknown'}`);
-                postedPageTurnDisplayReady = true;
-            }
-            const scheduleVisibleTargetCollection =
-                typeof scheduleAfterNextFrame === 'function'
-                    ? scheduleAfterNextFrame
-                    : (typeof scheduleNextFrame === 'function'
-                        ? scheduleNextFrame
-                        : (callback) => callback());
-            scheduleVisibleTargetCollection(() => {
-                if (!isCurrentRelocate() || relocateVisibleTargetGeneration !== this.visiblePageCollectionGeneration) {
-                    return;
+        const sourceHidden = isNativeSlideCommit ? this.#liveNavigationHiddenState() : null;
+        const finishPaint = isNativeSlideCommit ? this.#slidePaint.begin() : null;
+        let scheduledPaint;
+        try {
+            await this.navHUD?.handleRelocate(detail);
+            if (!canContinueRelocate()) return;
+            const relocatedContent = getPrimaryRendererContent(this.view?.renderer);
+            const relocatedDocument = relocatedContent?.doc ?? relocatedContent?.document ?? null;
+            if (isDocumentLike(relocatedDocument)) {
+                const relocatedState = visibleRenderableContentStateForDocument(
+                    relocatedDocument, relocatedVisibleSegmentsResult, this
+                );
+                if (relocatedState.hasVisibleJapaneseText || relocatedState.hasVisibleMedia) {
+                    removeSVGImageFailureRecovery(relocatedDocument);
+                } else if (relocatedState.hasTerminalVisibleSVGFailure
+                    && relocatedState.failedVisibleSVGImages.length > 0) {
+                    showSVGImageFailureRecovery(
+                        relocatedDocument, relocatedState.failedVisibleSVGImages[0], this
+                    );
+                } else if (relocatedState.hasTerminalVisibleHTMLImageFailure
+                    && relocatedState.failedVisibleHTMLImages.length > 0) {
+                    showSVGImageFailureRecovery(
+                        relocatedDocument, relocatedState.failedVisibleHTMLImages[0], this
+                    );
+                } else {
+                    // A real relocation owns a new visible-page decision. Do not let
+                    // a prior page's failed-image status follow the same iframe.
+                    removeSVGImageFailureRecovery(relocatedDocument);
                 }
-                const doc = getPrimaryRendererContent(this.view?.renderer)?.doc ?? null;
-                const body = doc?.body ?? null;
-                const pendingNavigationTransition = body?.__manabiPendingEbookNavigationTransition ?? null;
-                const needsDeferredLookupTargetPost = relocatedVisibleSegmentsResult === null;
-                collectRelocatedVisibleTargets({
-                    // Reuse the immediate geometry/identity post when it succeeded. If it could
-                    // not collect a document, this deferred pass remains responsible for posting.
-                    postLookupTargets: needsDeferredLookupTargetPost,
+            }
+            if (shouldDeferVisibleTargetCollection) {
+                // Lookup normally posts before the HUD update. Only retry if
+                // the initial pass didn't have a document to publish.
+                const hydratePage = () => collectRelocatedVisibleTargets({
+                    postLookupTargets: !Number.isFinite(relocatedVisibleSegmentsResult?.nativeLookupTargetCount),
                     hydrateStatuses: true,
                     hydrateSynchronously: true,
-                    markerReason: 'visible-targets',
                 });
-                pendingNavigationTransition?.commit?.();
-            });
+                if (isNativeSlideCommit) {
+                    scheduledPaint = this.#paintNativePageTurn(relocatedDocument, sourceHidden, reason, hydratePage);
+                } else {
+                    this.#schedulePageTurnPaint(relocateVisibleTargetGeneration, reason, hydratePage);
+                }
+            } else if (isDocumentLike(relocatedDocument) && relocatedDocument.body) {
+                const liveHidden = this.#liveNavigationHiddenState();
+                relocatedDocument.body.__manabiPendingEbookNavigationTransition = null;
+                relocatedDocument.body.__manabiPreviousNavigationHiddenDueToScroll = liveHidden;
+                if (isNativeSlideCommit) {
+                    scheduledPaint = this.#paintNativeRelocation(
+                        relocatedDocument, relocatedVisibleSegmentsResult, liveHidden, reason
+                    );
+                }
+            }
+        } finally {
+            finishPaint?.(scheduledPaint);
         }
         await this.clearLoadingForRelocatedVisibleContent?.(reason ?? 'relocate', relocatedVisibleSegmentsResult);
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         const primaryLabelDiagnostics = this.navHUD?.lastPrimaryLabelDiagnostics ?? null;
         const effectiveFractionDiagnostics = getAuthoritativeReaderFractionDiagnostics({
             navHUD: this.navHUD,
@@ -12783,15 +16033,13 @@ class Reader {
             fallbackFraction: fraction,
         });
         const effectiveFraction = effectiveFractionDiagnostics.fraction;
-        const progressUnavailable = detail.progressUnavailable === true
         const progressFraction = ebookProgressFractionForRelocate({
             relocateFraction: fraction,
             authoritativeFraction: effectiveFraction,
-            progressUnavailable,
-        })
-        const progressFractionSource = progressUnavailable
-            ? 'unavailable'
-            : (Number.isFinite(fraction) ? 'relocate-detail' : effectiveFractionDiagnostics.source)
+        });
+        const progressFractionSource = typeof fraction === 'number' && Number.isFinite(fraction)
+            ? 'relocate-detail'
+            : effectiveFractionDiagnostics.source;
         const currentPercent = typeof primaryLabelDiagnostics?.currentPercent === 'number'
             ? primaryLabelDiagnostics.currentPercent
             : null;
@@ -12813,6 +16061,7 @@ class Reader {
         const section = typeof sectionIndex === 'number'
             ? (this.view?.book?.sections?.[sectionIndex] ?? null)
             : null;
+        if (!canContinueRelocate()) return;
         let livePageMetrics = null;
         try {
             livePageMetrics = typeof this.view?.renderer?.pageMetrics === 'function'
@@ -12821,7 +16070,7 @@ class Reader {
         } catch (_error) {
             livePageMetrics = null;
         }
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
         const liveTextPageTotal = typeof livePageMetrics?.pages === 'number'
             ? Math.max(1, Math.round(livePageMetrics.pages) - 2)
             : null;
@@ -12841,7 +16090,7 @@ class Reader {
             && !!cfi
             && typeof sectionBaseCFI === 'string'
             && cfi === sectionBaseCFI;
-        const hasPageScopedObservation = !progressUnavailable && typeof sectionIndex === 'number'
+        const hasPageScopedObservation = typeof sectionIndex === 'number'
             && typeof localSectionIndex === 'number';
         const priorCFIObservation = this.lastCFIPersistenceObservation;
         let cfiIsUnstableAcrossPages = typeof cfi === 'string'
@@ -12857,27 +16106,30 @@ class Reader {
             this.unstableCFIs.add(cfi);
             cfiIsUnstableAcrossPages = true;
         }
-        if (!progressUnavailable) {
-            this.lastCFIPersistenceObservation = typeof cfi === 'string' && !!cfi && hasPageScopedObservation
-                ? {
-                    cfi,
-                    sectionIndex,
-                    localSectionIndex,
-                    rendererTotal: typeof rendererTotal === 'number' ? rendererTotal : null,
-                }
-                : null
-        }
-        const syntheticRestoreLocator = progressUnavailable ? null : makeSyntheticRestoreLocator({
+        this.lastCFIPersistenceObservation = typeof cfi === 'string' && !!cfi && hasPageScopedObservation
+            ? {
+                cfi,
+                sectionIndex,
+                localSectionIndex,
+                rendererTotal: typeof rendererTotal === 'number' ? rendererTotal : null,
+            }
+            : null;
+        const syntheticRestoreLocator = makeSyntheticRestoreLocator({
             sectionIndex,
             localSectionIndex,
             rendererTotal,
         });
-        this.#updateEbookSubscriptionPreviewPageState({
+        const didUpdateSubscriptionPreviewPage = this.#updateEbookSubscriptionPreviewPageState({
             sectionIndex,
             localSectionIndex,
             rendererTotal,
             reason,
         });
+        if (didUpdateSubscriptionPreviewPage && canContinueRelocate()) {
+            void Promise.resolve(
+                globalThis.manabiRefreshVisibleTrackingStatuses?.('subscription-preview-page-changed')
+            ).catch(() => {});
+        }
         const shouldPreferSyntheticRestoreLocator = !!syntheticRestoreLocator
             && this.view?.renderer?.localName === 'foliate-paginator'
             && (
@@ -12964,9 +16216,7 @@ class Reader {
         };
         manabiTimelineMark('viewer.progress.inputs', progressBridgePayload);
 
-        // Only a finite observation can consume restore suppression or enter the durable debounce.
-        if (Number.isFinite(progressFraction)
-            && this.hasLoadedLastPosition && !globalThis.__manabiRestoreInProgress) {
+        if (this.hasLoadedLastPosition && !globalThis.__manabiRestoreInProgress) {
             const normalizedRelocateReason = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
             const shouldSuppressRestoreSettleSave =
                 globalThis.__manabiSuppressNextRestoreRelocateSave === true
@@ -12987,7 +16237,7 @@ class Reader {
                 this.#postUpdateReadingProgressMessage({
                     bookEvent,
                     producerOwner,
-                    fraction: progressFraction,
+                    fraction: Number.isFinite(progressFraction) ? progressFraction : fraction,
                     cfi: persistedLocator,
                     reason,
                     currentPageNumber: typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
@@ -13005,12 +16255,13 @@ class Reader {
         }
 
         await this.updateNavButtons({ relocateSequence });
-        if (!isCurrentRelocate()) return;
+        if (!canContinueRelocate()) return;
 
         if (Number.isFinite(effectiveFraction)) {
             this.lastPercentValue = Math.round(effectiveFraction * 100);
             this.#syncPercentJump();
         }
+        this.#postNativeSlideStateReady(`relocate:${reason ?? 'unknown'}`);
     }
 
     async #onNavButtonClick(e) {
@@ -13114,6 +16365,30 @@ class Reader {
 //else dropTarget.style.visibility = 'visible'
 
 
+function applyViewerPageTurnStyle(view, style) {
+    view?.renderer?.setPageTurnStyle?.(style);
+    // Fixed layout/cache warmers can decline Slide. Only expand paper for a
+    // renderer that actually enabled it, including after a new book is opened.
+    const slideEnabled = view?.renderer?.getAttribute('page-turn') === 'slide';
+    const nativeSlideEnabled = slideEnabled && Boolean(globalThis.webkit?.messageHandlers?.ebookSlideController);
+    view?.toggleAttribute('data-slide-pages', slideEnabled);
+    view?.toggleAttribute('data-native-slide', nativeSlideEnabled);
+    document.body?.toggleAttribute?.('data-slide-pages', slideEnabled);
+    document.body?.toggleAttribute?.('data-native-slide', nativeSlideEnabled);
+    if (slideEnabled) {
+        document.dispatchEvent(new Event('resetSideNavChevrons'));
+        globalThis.reader?.notifyNativeSlideStateReady?.('pageTurnStyleSlide');
+    } else {
+        window.manabiInvalidateEBookSlideSnapshots?.('pageTurnStyleInstant', false);
+    }
+}
+
+window.setEbookViewerPageTurnStyle = (style) => {
+    const normalized = style === 'instant' ? 'instant' : 'slide';
+    globalThis.__manabiEbookPageTurnStyle = normalized;
+    applyViewerPageTurnStyle(globalThis.reader?.view, normalized);
+};
+
 window.setEbookViewerLayout = (layoutMode) => {
     const normalizedLayoutMode = typeof layoutMode === 'string' && layoutMode.length > 0 ? layoutMode : 'paginated';
     if (globalThis.__manabiEbookViewerLayoutMode === normalizedLayoutMode) {
@@ -13127,30 +16402,53 @@ window.setEbookViewerLayout = (layoutMode) => {
     globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('layout-change');
 }
 
+let ebookWritingDirectionRefresh = null;
+// A preference is available to loading chapters before the current chapter
+// has successfully reflowed. A failed application must remain retryable.
+const failedDirectionReflows = new WeakSet();
 window.setEbookViewerWritingDirection = writingDirection => {
     const next = normalizeBookWritingDirection(writingDirection);
-    if (globalThis.__manabiEbookViewerWritingDirection === next) return;
+    const renderer = globalThis.reader?.view?.renderer;
+    if (globalThis.__manabiEbookViewerWritingDirection === next) {
+        if (ebookWritingDirectionRefresh?.renderer === renderer) return ebookWritingDirectionRefresh?.done;
+        if (!failedDirectionReflows.has(renderer)) return;
+    }
     globalThis.__manabiEbookViewerWritingDirection = next;
     if (globalThis.__manabiReaderPresentationState) {
         globalThis.__manabiReaderPresentationState.writingDirection = next;
     }
-    const renderer = globalThis.reader?.view?.renderer;
-    if (!renderer?.refreshWritingDirection) return; // Fixed-layout books own their page artwork.
-    return renderer.refreshWritingDirection().then(() => {
-        if (renderer !== globalThis.reader?.view?.renderer
-            || next !== globalThis.__manabiEbookViewerWritingDirection) return;
+    if (!renderer?.refreshWritingDirection || renderer.scrolled) return;
+    const request = { renderer, done: null };
+    ebookWritingDirectionRefresh = request;
+    const isCurrent = () => ebookWritingDirectionRefresh === request
+        && renderer === globalThis.reader?.view?.renderer
+        && next === globalThis.__manabiEbookViewerWritingDirection;
+    window.manabiInvalidateEBookSlideSnapshots?.('writing-direction-change', false);
+    request.done = renderer.refreshWritingDirection(isCurrent).then(() => {
+        if (!isCurrent()) return;
+        failedDirectionReflows.delete(renderer);
         globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
+    }).catch(error => {
+        if (isCurrent()) {
+            failedDirectionReflows.add(renderer);
+            globalThis.manabiInvalidateVisiblePageSegmentSnapshot?.('writing-direction-change');
+        }
+        throw error;
+    }).finally(() => {
+        if (ebookWritingDirectionRefresh === request) ebookWritingDirectionRefresh = null;
     });
+    return request.done;
 };
 
 window.loadEBook = ({
     url,
     packageSessionID = null,
     layoutMode,
+    pageTurnStyle,
     initialRestore,
     readerPresentationState,
+    nativeBootstrap = null,
 }) => {
-    window.manabiMarkEbookViewerInitializedAck?.();
     packageSessionID = normalizeEbookPackageSessionID(packageSessionID);
     const requestedURL = typeof url === 'string' ? url : '';
     globalThis.__manabiRestoreDebugLog?.('ebook.loadEBook.incoming', {
@@ -13307,6 +16605,7 @@ window.loadEBook = ({
     globalThis.manabiLoadEBookStarted = true;
     globalThis.manabiLoadEBookStartedAt = Date.now();
     globalThis.manabiLoadEBookReady = false;
+    globalThis.__manabiLoadEBookPerf = { tStart: performance.now() };
     globalThis.manabiLoadEBookLastState = 'start';
     globalThis.__manabiInitialRestoreResult = null;
     resetRestoreTransactionGlobals({ clearHandled: true });
@@ -13318,6 +16617,7 @@ window.loadEBook = ({
             cfiLength: typeof effectiveInitialRestore?.cfi === 'string' ? effectiveInitialRestore.cfi.length : null,
         });
     }
+    window.manabiMarkEbookViewerInitializedAck?.();
     globalThis.manabiPendingLoadEBookArgs = {
         hasURL: typeof url === 'string' && url.length > 0,
         layoutMode: layoutMode || null,
@@ -13362,22 +16662,27 @@ window.loadEBook = ({
             replacedReader?.view?.remove?.()
         }
     } catch (_error) {}
-    // The HUD publishes an initial snapshot during construction, before loadEBook.start.
-    document.body?.classList.add('loading');
-    const reader = new Reader()
+    // Mark body as loading BEFORE constructing Reader/NavigationHUD so the
+    // constructor's initial `_postNativeOverlayState` never emits a transient
+    // `isLoading: false` dip before `loadEBook.start` runs.
+    document.body?.classList?.add?.('loading');
+    let reader = new Reader()
     globalThis.reader = reader
+    if (pageTurnStyle !== undefined) window.setEbookViewerPageTurnStyle(pageTurnStyle);
     const isCurrentLoad = () => globalThis.manabiLoadEBookToken === loadToken
         && globalThis.__manabiLoadRestoreMailbox === loadRestoreMailbox
         && globalThis.reader === reader
         && reader.isClosed !== true;
     reader.setLoadingIndicator(true, 'loadEBook.start');
 
+    const ebookSource = typeof url === 'string' && url.length > 0 && url.startsWith('ebook://')
+        ? makeNativeSource(url, packageSessionID)
+        : null
+
     if (url) {
         globalThis.manabiLoadEBookLastState = 'source-start';
-        // Native source validation can throw. Route it through the same owned
-        // error cleanup as a failed fetch so it cannot strand the loading cover.
-        const sourcePromise = typeof url === 'string' && url.startsWith('ebook://')
-            ? Promise.resolve().then(() => makeNativeSource(url, packageSessionID))
+        const sourcePromise = ebookSource
+            ? Promise.resolve(ebookSource)
             : fetch(url, {
                 headers: {
                     "IS-SWIFTUIWEBVIEW-VIEWER-FILE-REQUEST": "true",
@@ -13419,6 +16724,7 @@ window.loadEBook = ({
             await reader.open(source, {
                 initialRestore: initialRestoreForOpen,
                 readerPresentationState: normalizedReaderPresentationState,
+                nativeBootstrap,
             })
             if (!isCurrentLoad()) {
                 reader.close('loadEBook.superseded-after-open')
@@ -13504,6 +16810,7 @@ window.loadEBook = ({
                     && shouldDeferReaderOpenLoadingClear
                 ) {
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.pendingRestoreAfterApply');
+                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.pendingRestoreAfterApply');
                     reader.finishRestoreLoading(settled, 'loadEBook.pendingRestoreAfterApply');
                 }
                 if (initialRestoreForOpen && !globalThis.__manabiInitialRestoreHandled) {
@@ -13520,6 +16827,7 @@ window.loadEBook = ({
                         action: 'finishTerminalRestoreGate',
                     });
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.initialRestoreNotHandledAfterOpen');
+                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.initialRestoreNotHandledAfterOpen');
                     // The visible fallback remains interactive, but it is not a
                     // successful restore and must not overwrite the saved locator.
                     reader.hasLoadedLastPosition = false;
@@ -13531,6 +16839,7 @@ window.loadEBook = ({
                     && globalThis.__manabiInitialRestoreRenderReadyGate?.active === true
                 ) {
                     const settled = reader.settleInitialDisplayFromVisibleContent?.('loadEBook.initialRestoreDeferredTerminal');
+                    finishInitialRestoreRenderReadyGateWithTerminalResult('loadEBook.initialRestoreDeferredTerminal');
                     reader.hasLoadedLastPosition = false;
                     reader.completeLastPositionLoadAttempt('loadEBook.initialRestoreDeferredTerminal');
                     reader.finishRestoreLoading(settled, 'loadEBook.initialRestoreDeferredTerminal');
@@ -13563,10 +16872,9 @@ window.loadEBook = ({
                         bookDir: globalThis.reader?.bookDir || null,
                         isRTL: !!globalThis.reader?.isRTL,
                     }) ?? null;
-                    reader.reconcileOpeningPaint();
                     window.webkit.messageHandlers.ebookViewerLoaded.postMessage({
                         topWindowURL: window.top.location.href,
-                        isLoading: document.body?.classList?.contains('loading') === true,
+                        pageTurnStyles: reader.view?.renderer?.supportedPageTurnStyles ?? ['instant'],
                         probe,
                         initialRestoreResult,
                         initialRestoreHandled: initialRestoreResult?.restoreSatisfied ?? false,
@@ -13721,6 +17029,14 @@ window.loadLastPosition = async ({
             reason: 'missing-reader',
         };
     }
+    // An empty native follow-up has no authority to supersede navigation,
+    // replay a receipt after relocation, or re-enable saves after failure.
+    if (fractionalCompletion == null && !(typeof cfi === 'string' && cfi.trim())
+        && (globalThis.__manabiInitialRestoreHandled
+            || globalThis.__manabiInitialRestoreResult?.terminalState === 'failed'
+            || lastPositionRestoreCoordinator.current?.context?.reader === restoreReader)) {
+        return;
+    }
     const restoreOwner = lastPositionRestoreCoordinator.begin({
         reader: restoreReader,
         loadToken: restoreLoadToken,
@@ -13773,7 +17089,8 @@ window.loadLastPosition = async ({
             incomingFractionValue: fractionalCompletion ?? null,
             incomingCFILength: typeof cfi === 'string' ? cfi.length : 0,
         });
-        fractionalCompletion = coerceRestoreFraction(fractionalCompletion);
+        const locator = resolveBookRestoreLocator(restoreReader.view, { cfi, fractionalCompletion });
+        fractionalCompletion = locator.fraction;
         globalThis.__manabiRequestedRestoreFraction = Number.isFinite(fractionalCompletion)
             ? Math.max(0, Math.min(1, fractionalCompletion))
             : null;
@@ -13822,7 +17139,7 @@ window.loadLastPosition = async ({
             await waitForFrames(2);
         };
         const hasFractionalCompletion = Number.isFinite(fractionalCompletion) && fractionalCompletion >= 0;
-        const locator = resolveBookRestoreLocator(restoreReader.view, { cfi, fractionalCompletion });
+        if (locator.invalid) throw new Error('Invalid saved EPUB position');
         let restoreUsesFraction = locator.usesFraction;
         const restoreStateHasUsableLocation = (state) => {
             if (!state) return false;
@@ -14007,46 +17324,20 @@ window.loadLastPosition = async ({
             || hasFractionalCompletion
             || hasPreciseCFI
             || Number.isInteger(spineOnlyRestoreSectionIndex);
-        globalThis.__manabiRestoreDebugLog?.('ebook.loadLastPosition.initialRestoreStaleCheck', {
-            hasInitialRestoreHandled: !!initialRestoreHandled,
-            hasExplicitRestoreTarget,
-            willConsiderStaleNativeCall: !!initialRestoreHandled && !hasExplicitRestoreTarget,
-            restoreLocatorKind,
-            hasReaderContent: !!document.querySelector?.('foliate-view'),
-        });
-        if (
-            initialRestoreHandled
-            && !hasExplicitRestoreTarget
-            && document.querySelector?.('foliate-view')
-            && finalizeInitialRestoreHandledWithoutNativeRestore('loadLastPosition.initialRestoreStaleNativeCall', restoreReader)
-        ) {
-            shouldKeepRestoreSaveGuard = true;
-            globalThis.__manabiRestoreDebugLog?.('ebook.loadLastPosition.return', {
-                path: 'initialRestoreStaleNativeCall',
-                restoreLocatorKind,
-                handledSectionIndex: initialRestoreHandled.sectionIndex ?? null,
-                handledFraction: Number.isFinite(initialRestoreHandled.fractionalCompletion) ? safeRound(initialRestoreHandled.fractionalCompletion, 6) : null,
-            });
-            return;
-        }
-        const initialRestoreCfiMatches = typeof cfi === 'string'
-            && cfi.length > 0
-            && initialRestoreHandled?.cfi === cfi;
+        // A fraction-only request has no CFI. Match its original anchor,
+        // then verify the current page, whose completion is its trailing edge.
+        const requestedCFI = typeof cfi === 'string' ? cfi : '';
+        const initialRestoreCfiMatches = (requestedCFI.length > 0 || restoreUsesFraction)
+            && initialRestoreHandled?.cfi === requestedCFI;
         const initialRestoreFractionMatches = !restoreUsesFraction
-            || (
-                Number.isFinite(initialRestoreHandled?.fractionalCompletion)
-                && Math.abs(initialRestoreHandled.fractionalCompletion - fractionalCompletion) <= 0.003
-            );
+            || (hasFractionalCompletion && initialRestoreHandled?.requestedFraction === fractionalCompletion);
         const initialState = initialRestoreHandled
             ? captureRestoreState('initial-restore-already-handled', {
                 sectionIndex: initialRestoreHandled.sectionIndex ?? null,
             })
             : null;
         const initialRestoreCurrentFractionMatches = !restoreUsesFraction
-            || (
-                typeof initialState?.currentFraction === 'number'
-                && Math.abs(initialState.currentFraction - fractionalCompletion) <= 0.003
-            );
+            || (!!initialState?.detail && restoreStateFractionSatisfied(initialState));
         const initialRestoreHandledFractionDelta = hasFractionalCompletion && Number.isFinite(initialRestoreHandled?.fractionalCompletion)
             ? Math.abs(initialRestoreHandled.fractionalCompletion - fractionalCompletion)
             : null;
@@ -14069,6 +17360,7 @@ window.loadLastPosition = async ({
         });
         if (
             initialRestoreHandled
+            && restoreReader.hasLoadedLastPosition
             && !restoreReader.bookEndcap?.visible
             && initialRestoreHandled.usedFraction === restoreUsesFraction
             && handledRestoreByLocation.get(initialState?.detail) === initialRestoreHandled
@@ -14108,7 +17400,10 @@ window.loadLastPosition = async ({
                 rendererTotal: syntheticRestoreLocator.rendererTotal,
                 fraction: hasFractionalCompletion ? fractionalCompletion : null,
             }, () => navigateWithFallback(
-                () => restoreSyntheticPosition(restoreReader.view.renderer, syntheticRestoreLocator)
+                () => restoreReader.view.renderer.goTo?.({
+                    index: syntheticRestoreLocator.sectionIndex,
+                    localPage: syntheticRestoreLocator.localSectionIndex,
+                })
             ), {
                 throwOnError: false,
             });
@@ -14290,14 +17585,15 @@ window.loadLastPosition = async ({
             'done',
             { requireFractionSatisfied: restoreUsesFraction },
         );
-        if (Number.isInteger(spineOnlyRestoreSectionIndex) && !restoreUsesFraction
-            && doneState.sectionIndex !== spineOnlyRestoreSectionIndex) {
-            throw new Error('The requested EPUB section was not displayed');
-        }
         const doneHasUsableLocation = restoreStateHasUsableLocation(doneState);
         const doneFractionSatisfied = restoreStateFractionSatisfied(doneState);
         assertCurrentRestore('publish-done-state');
-        restoreReader.hasLoadedLastPosition = !hasExplicitRestoreTarget || doneHasUsableLocation;
+        // A renderer can accept navigation yet settle on an unrelated page.
+        // Keep that fallback readable without allowing it to replace the bookmark.
+        if (hasExplicitRestoreTarget && (!doneHasUsableLocation || !doneFractionSatisfied)) {
+            throw new Error('Restore did not reach the requested position');
+        }
+        restoreReader.hasLoadedLastPosition = true;
         const doneVisibleSettleResult = restoreReader.settleInitialDisplayFromVisibleContent?.('loadLastPosition.done.visibleContent');
         assertCurrentRestore('publish-done-visible-settle');
         if (
@@ -14311,15 +17607,10 @@ window.loadLastPosition = async ({
         if (restoreReader.hasLoadedLastPosition) {
             restoreReader.refreshNativeMarkReadState?.('load-last-position-done');
         }
-        const restoredExplicitPosition = doneHasUsableLocation && doneFractionSatisfied && (
-            !!syntheticRestoreLocator
-            || Number.isInteger(spineOnlyRestoreSectionIndex)
-            || hasPreciseCFI
-            || hasFractionalCompletion
-        );
-        if (restoredExplicitPosition) {
+        if (hasExplicitRestoreTarget) {
             recordHandledRestore(doneState.detail, {
                 usedFraction: restoreUsesFraction,
+                requestedFraction: fractionalCompletion,
                 cfi: typeof cfi === 'string' ? cfi : '',
                 fractionalCompletion: typeof doneState.currentFraction === 'number'
                     ? doneState.currentFraction
@@ -14331,11 +17622,9 @@ window.loadLastPosition = async ({
                 handledAtMs: Date.now(),
                 source: 'loadLastPosition',
             });
-        }
-        if (hasExplicitRestoreTarget) {
             manabiPublishInitialRestoreResult(manabiCreateInitialRestoreResult({
                 requestID: null,
-                terminalState: restoredExplicitPosition ? 'satisfied' : 'failed',
+                terminalState: 'satisfied',
                 requestedLocator: locator.kind,
                 resolvedLocator: restoreLocatorKind,
                 requestedFraction: Number.isFinite(fractionalCompletion) ? fractionalCompletion : null,
@@ -14344,12 +17633,8 @@ window.loadLastPosition = async ({
                     fraction: typeof doneState.currentFraction === 'number' ? doneState.currentFraction : null,
                     sectionIndex: doneState.sectionIndex ?? null,
                 },
-                handledFractionalCompletion: restoredExplicitPosition
-                    ? (typeof doneState.currentFraction === 'number'
-                        ? doneState.currentFraction
-                        : (Number.isFinite(fractionalCompletion) ? fractionalCompletion : null))
-                    : null,
-                navigationOk: restoredExplicitPosition,
+                handledFractionalCompletion: doneState.currentFraction ?? fractionalCompletion,
+                navigationOk: true,
                 error: null,
                 reason: 'loadLastPosition',
             }));
@@ -14365,7 +17650,7 @@ window.loadLastPosition = async ({
             hasLoadedLastPosition: restoreReader?.hasLoadedLastPosition === true,
             locationUsable: doneHasUsableLocation,
             fractionSatisfied: doneFractionSatisfied,
-            updatedInitialRestoreHandled: restoredExplicitPosition,
+            updatedInitialRestoreHandled: hasExplicitRestoreTarget,
             suppressNextSave: globalThis.__manabiSuppressNextRestoreRelocateSave === true,
             requireUserInputBeforeSave: globalThis.__manabiRequireUserInputBeforePositionSave === true,
         });
@@ -14414,9 +17699,10 @@ window.loadLastPosition = async ({
                 restoreReader.completeLastPositionLoad('load-last-position-finally');
             }
             if (isCurrentRestore()) {
-                restoreReader?.setLoadingIndicator?.(false, 'loadLastPosition.finally', {
-                    terminal: restoreReader?.hasLoadedLastPosition !== true,
-                });
+                const loadLastPositionOptions = restoreReader?.hasLoadedLastPosition === true
+                    ? undefined
+                    : { terminal: true };
+                restoreReader?.setLoadingIndicator?.(false, 'loadLastPosition.finally', loadLastPositionOptions);
             }
             if (isCurrentRestore() && restoreReader?.hasLoadedLastPosition === true) {
                 restoreReader.refreshNativeMarkReadState?.('load-last-position-finally');
@@ -14508,18 +17794,9 @@ window.manabiGoToReaderHref = async (href) => {
 }
 
 const readerProgressScrubDocuments = new WeakMap();
-const nativeProgressScrub = createReaderProgressScrubController({
-    getReader: () => globalThis.reader,
-    navigate: (view, fraction, relocationID, isCurrent, signal) => runWithNavigationIntent({
-        source: 'scrub-release', target: 'view.goToFraction', fraction,
-    }, () => isCurrent() && view.goToFraction(fraction, { relocationID, signal, requireNavigationReceipt: true })),
-    onRelease: cancel => markRestorePositionSaveUserInput(
-        cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit'
-    ),
-});
-window.manabiRetireReaderProgressScrub = ownerIDs => nativeProgressScrub.retire(ownerIDs);
 
-// Preserve numeric strings without treating missing input as a jump to zero.
+// Preserve numeric strings, but don't let Number(null) or Number('')
+// turn missing input into a jump to the start of the book.
 function readerJumpNumber(value) {
     if (typeof value === 'string' && value.trim()) value = Number(value);
     return Number.isFinite(value) ? value : null;
@@ -14532,13 +17809,8 @@ const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
     return document?.reader === reader && document.view === reader?.view;
 };
 
-window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null, nativeOwnerID = null) => {
+window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null) => {
     if (readerJumpNumber(fraction) == null) return false;
-    if (nativeOwnerID != null) {
-        if (!nativeProgressScrub.schedule(ownerID, nativeOwnerID, fraction)) return false;
-        markRestorePositionSaveUserInput('bridge.scheduleReaderFractionGoTo');
-        return true;
-    }
     const reader = globalThis.reader;
     const session = reader?.navHUD?.scrubSession ?? null;
     if (!reader || (session?.ownerID ?? null) !== ownerID) return false;
@@ -14561,12 +17833,7 @@ window.manabiCancelScheduledReaderFractionGoTo = (ownerID = null) => {
     return true;
 }
 
-window.manabiBeginReaderProgressScrub = (ownerID = null, nativeOwnerID = null) => {
-    if (nativeOwnerID != null) {
-        if (!nativeProgressScrub.begin(ownerID, nativeOwnerID)) return false;
-        markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
-        return true;
-    }
+window.manabiBeginReaderProgressScrub = (ownerID = null) => {
     const reader = globalThis.reader;
     const navHUD = reader?.navHUD;
     const currentSession = navHUD?.scrubSession ?? null;
@@ -14595,16 +17862,7 @@ window.manabiBeginReaderProgressScrub = (ownerID = null, nativeOwnerID = null) =
     return true;
 }
 
-window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null, nativeOwnerID = null) => {
-    if (nativeOwnerID != null) {
-        try {
-            const value = readerJumpNumber(fraction);
-            return await nativeProgressScrub.end(ownerID, nativeOwnerID, value, cancel || value == null);
-        } catch (error) {
-            console.error(error);
-            return false;
-        }
-    }
+window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null) => {
     const scrubReader = globalThis.reader;
     const navHUD = scrubReader?.navHUD;
     const session = navHUD?.scrubSession ?? null;
@@ -14734,14 +17992,13 @@ window.manabi_applyMarkSectionAsReadResult = (result) => {
     return globalThis.reader?.applyMarkSectionAsReadResult?.(result) ?? false;
 }
 
-announceEbookViewerInitialized(window)
+installEbookViewerInitialization(window);
 
 // The host replies to this reader's request ID; another reader cannot consume it.
 window.manabi_bookActionDidComplete = (requestID, result) =>
     globalThis.reader?.bookActionBridge?.acknowledge(requestID, result) ?? false;
-
-window.manabi_setBookEndcapBusy = (busy, message = null) =>
-    globalThis.reader?.bookEndcap?.setExternalBusy(busy, message) ?? false;
+window.manabi_setBookEndcapBusy = (busy, message, contextID, locationRevision) =>
+    globalThis.reader?.bookReadingRuntime?.setEndcapBusy(busy, message, contextID, locationRevision) ?? false;
 
 window.manabi_bookAccountPresentationDidChange = stamp =>
     globalThis.reader?.bookReadingRuntime?.accountDidChange(stamp) ?? false;

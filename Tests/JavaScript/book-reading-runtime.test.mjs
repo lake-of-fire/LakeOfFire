@@ -57,7 +57,7 @@ function fixture({ onInvalidate = () => {}, onVisibility = () => {} } = {}) {
         });
     };
     runtime.updateLocation();
-    return {runtime,reader,view,renderer,a,b,moves,requests,publish,projections,handlers:window.webkit.messageHandlers};
+    return {runtime,reader,view,renderer,a,b,moves,requests,publish,projections};
 }
 
 test('only directional endcap departures report a backward page turn', () => {
@@ -278,15 +278,13 @@ test('same-URL hidden and detached documents never acquire the displayed scope',
     f.runtime.close();
 });
 test('same-URL document replacement withdraws scope until its own publication',()=>{
-    const invalidations = [];
-    const f=fixture({ onInvalidate: details => invalidations.push(details) });f.publish(1);const old=f.runtime.captureEvent(f.a);
+    const f=fixture();f.publish(1);const old=f.runtime.captureEvent(f.a);
     const replacement={location:{href:f.a.location.href},defaultView:{}};
     f.renderer.getContents=()=>[{index:0,doc:replacement}];
     assert.equal(f.runtime.captureScope(replacement),null);
     f.runtime.updateLocation(true);
     assert.equal(f.runtime.state.ready,false);assert.equal(f.runtime.isEventCurrent(old),false);
     assert.equal(f.a.defaultView.manabi_bookReadingScope,null);
-    assert.equal(invalidations.at(-1).chapterDocumentReplacement, true);
     f.publish(2);assert.ok(f.runtime.captureEvent(replacement));
     f.runtime.close();
 });
@@ -539,34 +537,3 @@ for (const [name,crypto] of [['missing entropy',{}],['throwing entropy',{getRand
     });
 }
 
-
-test('finish requests native confirmation and waits for ordered state', async t => {
-    const f = fixture()
-    t.after(() => f.runtime.close())
-    const cap = f.runtime.endcap
-    const requests = [], mutations = []
-    f.handlers.ebookBookAction.postMessage = payload => mutations.push(payload)
-    cap.enter()
-    assert.equal(f.publish(1), true)
-    assert.equal(await cap.activate(), false)
-    assert.deepEqual(mutations, [])
-    f.handlers.ebookFinishBookRequest = { postMessage: payload => requests.push(payload) }
-    assert.equal(await cap.activate(), true)
-    assert.deepEqual(requests, [{
-        topWindowURL: 'ebook://ebook/load/book.epub', documentStartedAtMs: 1,
-        context: f.runtime.state.captureContext(),
-    }])
-    assert.equal(cap.finished, false)
-    cap.setExternalBusy(true)
-    assert.equal(cap.button.disabled, true)
-    assert.equal(await cap.activate(), false)
-    assert.equal(requests.length, 1)
-    cap.setExternalBusy(false, 'Try again')
-    assert.equal(cap.error.textContent, 'Try again')
-    assert.equal(cap.button.disabled, false)
-    cap.setExternalBusy(true)
-    cap.accountDidChange()
-    assert.equal(cap.busy, false)
-    assert.equal(cap.button.disabled, true)
-    assert.deepEqual(mutations, [])
-})

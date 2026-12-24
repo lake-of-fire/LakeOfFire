@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { BookEndcap, createBookActionBridge, endcapNavigationResult } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-endcap.js'
 import { pageTurnMovementDisposition } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
@@ -53,7 +54,8 @@ test('Finished appears only after acknowledgement and never calls mark-all',asyn
     assert.equal(await cap.activate(),false)
     assert.deepEqual(calls,['finishBook'])
     cap.setFinished(true);pending.resolve({ok:true,committed:true,finished:true});assert.equal(await first,true)
-    assert.equal(cap.heading.textContent,'Finished');assert.equal(cap.button.textContent,'Start Book Over')
+    assert.equal(cap.heading.textContent,'You finished!');assert.equal(cap.button.textContent,'Start Book Over')
+    assert.equal(cap.description.hidden,false)
 })
 test('failure does not finish or navigate and a new explicit retry can succeed',async()=>{
     let calls=0;const {cap}=fixture(async()=>{if(!calls++)throw Error('journal failure');return{ok:true,finished:true}})
@@ -124,4 +126,46 @@ test('account replacement retires old busy and recovery effects before its promi
     assert.equal(cap.error.hidden,true);assert.equal(cap.button.textContent,'Finish Book')
     fresh.resolve({ok:true,committed:true});assert.equal(await second,true)
     assert.equal(cap.busy,false);cap.destroy()
+})
+
+test('ebook-viewer.html loads book-endcap.css via viewer-assets absolute path',()=>{
+    const viewerHtml = readFileSync(new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.html', import.meta.url), 'utf8')
+    const endcapCss = readFileSync(new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-endcap.css', import.meta.url), 'utf8')
+    assert.match(viewerHtml, /<link\s+rel="stylesheet"\s+href="\/load\/viewer-assets\/foliate-js\/book-endcap\.css"\s*\/?>/)
+    assert.doesNotMatch(viewerHtml, /<(?:link|script)\b[^>]+(?:href|src)="\.\/[^"]+"/)
+    assert.match(endcapCss, /\.manabi-book-endcap\s+h1:focus\s*\{\s*outline:\s*none;\s*\}/)
+    assert.match(endcapCss, /direction:\s*ltr(?:\s*!important)?;/)
+    assert.match(endcapCss, /background-color:\s*var\(--theme-button-face-color/)
+    assert.match(endcapCss, /font:\s*-apple-system-body;/)
+    assert.doesNotMatch(viewerHtml, /<div id="loading-indicator"[^>]*>[\s\S]*?<div class="ispinner">/)
+})
+
+test('BookEndcap hides subtitle before finish, shows it after finish, and supports confirmationPresented/externalBusy',async()=>{
+    const {cap}=fixture(async()=>({ok:true,confirmationPresented:true}))
+    cap.enter()
+    assert.equal(cap.heading.textContent,'End of Book')
+    assert.equal(cap.description.hidden,true)
+    assert.equal(await cap.activate(),true)
+    assert.equal(cap.busy,false)
+    assert.equal(cap.error.hidden,true)
+    cap.setExternalBusy(true)
+    assert.equal(cap.busy,true)
+    assert.equal(cap.button.disabled,true)
+    cap.setExternalBusy(false)
+    assert.equal(cap.busy,false)
+    cap.setFinished(true)
+    assert.equal(cap.heading.textContent,'You finished!')
+    assert.equal(cap.description.hidden,false)
+    cap.destroy()
+})
+
+test('BookEndcap isolates LTR direction and publishes finished state attribute',()=>{
+    const {cap}=fixture()
+    assert.equal(cap.element.getAttribute('dir'),'ltr')
+    assert.equal(cap.element.getAttribute('lang'),'en')
+    cap.enter()
+    assert.equal(cap.element.getAttribute('data-finished'),'false')
+    cap.setFinished(true)
+    assert.equal(cap.element.getAttribute('data-finished'),'true')
+    cap.destroy()
 })

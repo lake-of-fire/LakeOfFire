@@ -132,6 +132,12 @@ fileprivate struct BookButtonStyle: ButtonStyle {
     }
 }
 
+struct BookDownloadIdentity: Equatable {
+    let url: URL?
+    let name: String
+    let mediaType: String?
+}
+
 struct BookGridCell: View {
     let imageURL: URL?
     let title: String
@@ -141,13 +147,10 @@ struct BookGridCell: View {
     let downloadMediaType: String?
     var onSelected: ((Bool) -> Void)? = nil
     
-    @State private var prepared: (identity: BookDownloadIdentity, value: Downloadable)?
+    @State private var downloadable: Downloadable?
     //    @StateObject private var viewModel = ReaderContentCellViewModel<C>()
     
-    init(
-        imageURL: URL?, title: String, author: String?, publicationDate: Date?, downloadURL: URL?,
-        downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil
-    ) {
+    init(imageURL: URL?, title: String, author: String?, publicationDate: Date?, downloadURL: URL?, downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil) {
         self.imageURL = imageURL
         self.title = title
         self.author = author
@@ -160,22 +163,21 @@ struct BookGridCell: View {
     var body: some View {
         let download = BookDownloadIdentity(url: downloadURL, name: title, mediaType: downloadMediaType)
         VStack(alignment: .leading, spacing: 0) {
-            if let prepared, prepared.identity == download {
-                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate, onSelected: onSelected, downloadable: prepared.value)
-                    .id(download)
+            if let downloadable = downloadable {
+                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate, onSelected: onSelected, downloadable: downloadable)
             } else {
                 BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate, onSelected: onSelected)
             }
         }
         .task(id: download) { @MainActor in
             guard !Task.isCancelled else { return }
-            prepared = nil
+            downloadable = nil
             guard let url = download.url else { return }
             let result = try? await ReaderFileManager.shared.downloadable(
                 url: url, name: download.name, mediaType: download.mediaType
             )
-            guard !Task.isCancelled, let result else { return }
-            prepared = (download, result)
+            guard !Task.isCancelled else { return }
+            downloadable = result
         }
     }
 }

@@ -17,6 +17,31 @@ import UIKit
 #endif
 
 
+internal let readerContentTitleUpdateJavaScript = """
+(function() {
+  const el = document.getElementById('reader-title');
+  const body = document.body;
+  // Article metadata may be shortened or stale. Native article headings own
+  // their ruby, lookup IDs and sidecar identity, even before observer adoption.
+  const hasNativeReaderTitle = body?.classList.contains('readability-mode') === true
+    && el != null
+    && el.dataset.mnbTitleGeneratedByObserver !== 'true'
+    && el.querySelector('m-c, [data-mnb-display-token="1"]') !== null;
+  if (el && (!hasNativeReaderTitle || isSnippet)) {
+    // Snippets can be renamed. Ignore ruby only for the equality check so a
+    // redundant refresh preserves the live markup and its lookup identities.
+    const plainTitle = el.cloneNode(true);
+    plainTitle.querySelectorAll('rt, rp, rtc').forEach(node => node.remove());
+    if (plainTitle.textContent !== title) {
+      el.textContent = title;
+    }
+  }
+  if (body) {
+    body.classList.toggle(bodyClassName, !!hideReaderTitle);
+  }
+})();
+"""
+
 #if os(iOS)
 private func currentWindowTopSafeAreaInset() -> CGFloat {
     UIApplication.shared.connectedScenes
@@ -178,8 +203,10 @@ private extension View {
 
 
 
-typealias ReaderSettingsJavaScriptEvaluator = @MainActor (_ js: String, _ duplicateInMultiTargetFrames: Bool) async throws -> Void
+typealias ReaderSettingsJavaScriptEvaluator = (_ js: String, _ duplicateInMultiTargetFrames: Bool) async throws -> Void
 
+private var ebookChromeInsetRevision: Int = 0
+private var lastSyncedEbookChromeInsets: (pageURL: URL, top: CGFloat, toolbarBottom: CGFloat, bottom: CGFloat)?
 
 @MainActor
 func readerPaginationTrackingSettingsKey(
@@ -217,10 +244,6 @@ func applyAdaptiveReaderWidth(
                 let changed = false;
                 if (style && style.getPropertyValue('--mnb-reader-max-width-override') !== value) {
                     style.setProperty('--mnb-reader-max-width-override', value);
-                    delete document.body.dataset.mnbMessageHandlerSettingsApplicationSignature
-                    delete document.body.dataset.mnbMessageHandlerSettingsSignature
-                    delete document.body.dataset.mnbReaderFontSizeSignature
-                    delete globalThis.__manabiReaderFontSizeSyncSignature
                     changed = true;
                 }
                 mark('finish', `reason=\(reason) maxWidth=\(maxWidthOverride) changed=${changed}`);
@@ -233,6 +256,8 @@ func applyAdaptiveReaderWidth(
         if requestGeometryBake {
             await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluateJavaScript)
         }
+    } catch is CancellationError {
+        return
     } catch {
         print("Adaptive reader width update failed: \(error)")
     }
@@ -287,7 +312,7 @@ func requestReaderTypographyPaginationRefresh(
     do {
         try await evaluateJavaScript(
             """
-            (async function() {
+            return await (async function() {
                 const renderer = globalThis.reader?.view?.renderer;
                 if (renderer?.renderIfTypographyChanged) {
                     return await renderer.renderIfTypographyChanged('\(reason)');
@@ -327,56 +352,48 @@ func applyReaderFontSize(
                     try { console.timeStamp?.(label); } catch (_) {}
                 };
                 mark('start', 'reason=\(reason) size=\(size)');
-                // Compare with CSSOM's spelling, including fractional sizes.
-                const fontSizeProbe = document.createElement('span').style
-                fontSizeProbe.fontSize = '\(size)px'
-                const fontSize = fontSizeProbe.fontSize
-                if (!fontSize) { return { appliedCount: 0, fontSize } }
-                globalThis.manabiReaderFontSizeCSS = fontSize;
-                if (globalThis.__manabiReaderFontSizeApplierInstalled === true
-                    && typeof globalThis.manabiApplyReaderFontSizeToEbookDocuments === 'function') {
-                    const result = globalThis.manabiApplyReaderFontSizeToEbookDocuments('lake-reader-font-size', document, \(size));
-                    const appliedCount = result?.appliedCount ?? 0;
-                    mark('finish', `reason=\(reason) size=\(size) appliedCount=${appliedCount}`);
-                    return { appliedCount, fontSize };
-                }
+                const fontSizePx = \(size);
+                const fontSize = `${fontSizePx}px`;
                 const applyFontSize = (doc) => {
                     const body = doc?.body;
                     if (!body) { return false; }
                     if (body.style.fontSize === fontSize) { return false; }
                     body.style.fontSize = fontSize;
-                    delete body.dataset.mnbMessageHandlerSettingsApplicationSignature
-                    delete body.dataset.mnbMessageHandlerSettingsSignature
-                    delete body.dataset.mnbReaderFontSizeSignature
-                    if (doc.defaultView) {
-                        delete doc.defaultView.__manabiReaderFontSizeSyncSignature
-                    }
                     return true;
                 };
-                globalThis.manabiApplyReaderFontSizeToEbookDocuments = (reason = 'manual', explicitDoc = null) => {
-                    let appliedCount = 0;
-                    const docs = [];
-                    if (explicitDoc) { docs.push(explicitDoc); }
-                    try {
-                        const contents = globalThis.reader?.view?.renderer?.getContents?.() || [];
-                        for (const content of contents) {
-                            const doc = content?.doc ?? content?.document ?? null;
-                            if (doc && !docs.includes(doc)) { docs.push(doc); }
+                globalThis.__manabiReaderFontSizePx = fontSizePx;
+                globalThis.manabiReaderFontSizeCSS = fontSize;
+                const hasInstalledApplier = globalThis.__manabiReaderFontSizeApplierInstalled === true
+                    && typeof globalThis.manabiApplyReaderFontSizeToEbookDocuments === 'function';
+                if (!hasInstalledApplier) {
+                    globalThis.manabiApplyReaderFontSizeToEbookDocuments = (reason = 'manual', explicitDoc = null) => {
+                        let appliedCount = 0;
+                        const docs = [];
+                        if (explicitDoc) { docs.push(explicitDoc); }
+                        try {
+                            const contents = globalThis.reader?.view?.renderer?.getContents?.() || [];
+                            for (const content of contents) {
+                                const doc = content?.doc ?? content?.document ?? null;
+                                if (doc && !docs.includes(doc)) { docs.push(doc); }
+                            }
+                        } catch (_) {}
+                        for (const doc of docs) {
+                            if (applyFontSize(doc)) { appliedCount += 1; }
                         }
+                        return { reason, appliedCount, fontSize };
+                    };
+                }
+                let appliedCount = 0;
+                if (hasInstalledApplier) {
+                    try {
+                        appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments('lake-reader-font-size', document, fontSizePx)?.appliedCount ?? 0;
                     } catch (_) {}
-                    for (const doc of docs) {
-                        if (applyFontSize(doc)) { appliedCount += 1; }
-                    }
-                    if (appliedCount > 0) {
-                        // A forwarded change also makes the host's aggregate font cache stale.
-                        delete globalThis.__manabiReaderFontSizeSyncSignature
-                    }
-                    return { reason, appliedCount, fontSize };
-                };
-                let appliedCount = applyFontSize(document) ? 1 : 0;
-                try {
-                    appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments?.('lake-reader-font-size')?.appliedCount ?? 0;
-                } catch (_) {}
+                } else {
+                    appliedCount = applyFontSize(document) ? 1 : 0;
+                    try {
+                        appliedCount += globalThis.manabiApplyReaderFontSizeToEbookDocuments?.('lake-reader-font-size')?.appliedCount ?? 0;
+                    } catch (_) {}
+                }
                 mark('finish', `reason=\(reason) size=\(size) appliedCount=${appliedCount}`);
                 return { appliedCount, fontSize };
             })();
@@ -395,6 +412,8 @@ func applyReaderFontSize(
         )
         await requestReaderTypographyPaginationRefresh(reason: reason, evaluateJavaScript: evaluateJavaScript)
         await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluateJavaScript)
+    } catch is CancellationError {
+        return
     } catch {
         print("Font size update failed: \(error)")
     }
@@ -444,10 +463,6 @@ public enum ReaderThemeJavaScript {
                     body.style?.setProperty?.('color-scheme', __colorScheme);
                     changed = true;
                 }
-                if (changed) {
-                    delete body.dataset.mnbMessageHandlerSettingsApplicationSignature
-                    delete body.dataset.mnbMessageHandlerSettingsSignature
-                }
                 return changed;
             };
             globalThis.manabiReaderColorScheme = __colorScheme;
@@ -473,6 +488,9 @@ public enum ReaderThemeJavaScript {
             };
             let appliedCount = __applyTheme(document) ? 1 : 0;
             appliedCount += globalThis.manabiApplyReaderThemeToEbookDocuments(__reason)?.appliedCount ?? 0;
+            if (appliedCount > 0) {
+                try { globalThis.manabiInvalidateEBookSlideSnapshots?.(`theme:${__reason}`, true); } catch (_) {}
+            }
             return {
                 colorScheme: __colorScheme,
                 lightModeTheme: __lightModeTheme,
@@ -513,6 +531,8 @@ func applyReaderTheme(
             """,
             true
         )
+    } catch is CancellationError {
+        return
     } catch {
         print("Reader theme update failed: \(error)")
     }
@@ -578,21 +598,38 @@ private func ebookToolbarBottomOffset(
 }
 
 @MainActor
-@discardableResult
 func syncEbookViewerChromeInsets(
-    key: ReaderEBookChromeInsetSynchronization.Key,
-    synchronization: ReaderEBookChromeInsetSynchronization,
-    isCurrent: @escaping ReaderEBookChromeInsetSynchronization.Check,
-    evaluateJavaScript: @MainActor (_ script: String, _ continueWhile: @escaping ReaderEBookChromeInsetSynchronization.Check) async throws -> Void
-) async -> Bool {
-    guard key.pageURL.isEBookURL else { return false }
-    let obscuredTopInset = key.top
-    let toolbarBottomOffset = key.toolbarBottom
-    let obscuredBottomInset = key.bottom
+    pageURL: URL,
+    obscuredTopInset: CGFloat,
+    toolbarBottomOffset: CGFloat,
+    obscuredBottomInset: CGFloat,
+    hasAsyncCaller: Bool,
+    evaluateJavaScript: ReaderSettingsJavaScriptEvaluator
+) async {
+    guard pageURL.isEBookURL else { return }
+    guard hasAsyncCaller else { return }
+    ebookChromeInsetRevision += 1
+    let revision = ebookChromeInsetRevision
+    let obscuredTopInset = max(0, obscuredTopInset)
+    let toolbarBottomOffset = max(0, toolbarBottomOffset)
+    let obscuredBottomInset = max(0, obscuredBottomInset)
+    if let lastSyncedEbookChromeInsets,
+       lastSyncedEbookChromeInsets.pageURL == pageURL,
+       lastSyncedEbookChromeInsets.top == obscuredTopInset,
+       lastSyncedEbookChromeInsets.toolbarBottom == toolbarBottomOffset,
+       lastSyncedEbookChromeInsets.bottom == obscuredBottomInset {
+        return
+    }
+    lastSyncedEbookChromeInsets = (
+        pageURL: pageURL,
+        top: obscuredTopInset,
+        toolbarBottom: toolbarBottomOffset,
+        bottom: obscuredBottomInset
+    )
     let obscuredTopInsetCSS = "\(obscuredTopInset)px"
     let toolbarBottomOffsetCSS = "\(toolbarBottomOffset)px"
     let obscuredBottomInsetCSS = "\(obscuredBottomInset)px"
-    return await synchronization.deliver(key: key, isCurrent: isCurrent) { revision, current in
+    do {
         try await evaluateJavaScript(
             """
             (function() {
@@ -637,8 +674,9 @@ func syncEbookViewerChromeInsets(
             //# sourceURL=lake-reader-chrome-insets-sync.js
 
             """,
-            current
+            true
         )
+    } catch {
     }
 }
 
@@ -656,14 +694,9 @@ fileprivate struct ThemeModifier: ViewModifier {
         readerFontSize ?? Double(defaultFontSize)
     }
 
-    private struct PresentationTaskID: Equatable {
-        let pageURL: URL
-        let binding: WebViewScriptCaller.JavaScriptBindingToken?
-        let settings: String
-    }
-
-    private var initialReaderPresentationSettingsTaskID: PresentationTaskID {
-        let settings = [
+    private var initialReaderPresentationSettingsTaskID: String {
+        [
+            readerViewModel.state.pageURL.absoluteString,
             String(readerViewModel.state.hasReaderRenderReady),
             String(scriptCaller.hasAsyncCaller),
             String(resolvedReaderFontSize),
@@ -671,104 +704,153 @@ fileprivate struct ThemeModifier: ViewModifier {
             lightModeTheme.rawValue,
             darkModeTheme.rawValue,
         ].joined(separator: "|")
-        return PresentationTaskID(
-            pageURL: readerViewModel.state.pageURL,
-            binding: scriptCaller.currentJavaScriptBindingToken,
-            settings: settings
-        )
     }
 
-    // User changes also apply to EPUBs. Only the initial presentation pass
-    // belongs exclusively to ordinary articles.
-    @MainActor
-    private func evaluator(for taskID: PresentationTaskID) -> ReaderSettingsJavaScriptEvaluator? {
-        guard !Task.isCancelled, taskID.pageURL.absoluteString != "about:blank",
-              readerViewModel.state.pageURL == taskID.pageURL,
-              let binding = taskID.binding, scriptCaller.currentJavaScriptBindingToken == binding else { return nil }
-        return { js, duplicateInMultiTargetFrames in
-            guard !Task.isCancelled, readerViewModel.state.pageURL == taskID.pageURL,
-                  scriptCaller.currentJavaScriptBindingToken == binding else { return }
+    private var isCurrentPageEBook: Bool {
+        readerViewModel.state.pageURL.scheme == "ebook"
+    }
+
+    private var isCurrentPageAboutBlank: Bool {
+        let url = readerViewModel.state.pageURL
+        return url.scheme?.caseInsensitiveCompare("about") == .orderedSame
+            && url.host == nil
+            && url.path.caseInsensitiveCompare("blank") == .orderedSame
+    }
+
+    private func applyFontSize(_ size: Double, reason: String) async {
+        await applyReaderFontSize(
+            size,
+            readerFontSize: size,
+            lightModeTheme: lightModeTheme,
+            darkModeTheme: darkModeTheme,
+            reason: reason,
+            hasAsyncCaller: scriptCaller.hasAsyncCaller
+        ) { js, duplicateInMultiTargetFrames in
             _ = try await scriptCaller.evaluateJavaScript(
-                js, duplicateInMultiTargetFrames: duplicateInMultiTargetFrames, requiring: binding
+                js,
+                duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
             )
         }
     }
 
     @MainActor
-    private func applyTheme(
-        for taskID: PresentationTaskID,
-        reason: String,
-        refreshGeometry: Bool = false
-    ) async {
-        guard let evaluate = evaluator(for: taskID) else { return }
+    private func applyTheme(reason: String) async {
         await applyReaderTheme(
             colorScheme: colorScheme,
             lightModeTheme: lightModeTheme,
             darkModeTheme: darkModeTheme,
             reason: reason,
-            hasAsyncCaller: scriptCaller.hasAsyncCaller,
-            evaluateJavaScript: evaluate
-        )
-        if refreshGeometry {
-            await requestReaderTrackingSectionGeometryBake(reason: reason, evaluateJavaScript: evaluate)
+            hasAsyncCaller: scriptCaller.hasAsyncCaller
+        ) { js, duplicateInMultiTargetFrames in
+            _ = try await scriptCaller.evaluateJavaScript(
+                js,
+                duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+            )
         }
     }
 
     func body(content: Content) -> some View {
-        let taskID = initialReaderPresentationSettingsTaskID
-        return content
-            .onChange(of: lightModeTheme) { _ in
+        content
+            .onChange(of: lightModeTheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
-                    await applyTheme(for: taskID, reason: "light-theme-change", refreshGeometry: true)
+                    await applyReaderTheme(
+                        colorScheme: colorScheme,
+                        lightModeTheme: newValue,
+                        darkModeTheme: darkModeTheme,
+                        reason: "light-theme-change",
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller
+                    ) { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
+                    await requestReaderTrackingSectionGeometryBake(reason: "light-theme-change") { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
                 }
             }
-            .onChange(of: darkModeTheme) { _ in
+            .onChange(of: darkModeTheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
-                    await applyTheme(for: taskID, reason: "dark-theme-change", refreshGeometry: true)
+                    await applyReaderTheme(
+                        colorScheme: colorScheme,
+                        lightModeTheme: lightModeTheme,
+                        darkModeTheme: newValue,
+                        reason: "dark-theme-change",
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller
+                    ) { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
+                    await requestReaderTrackingSectionGeometryBake(reason: "dark-theme-change") { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
                 }
             }
-            .onChange(of: colorScheme) { _ in
+            .onChange(of: colorScheme) { newValue in
+                guard !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
-                    await applyTheme(for: taskID, reason: "color-scheme-change")
+                    await applyReaderTheme(
+                        colorScheme: newValue,
+                        lightModeTheme: lightModeTheme,
+                        darkModeTheme: darkModeTheme,
+                        reason: "color-scheme-change",
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller
+                    ) { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
                 }
             }
             .onChange(of: scenePhase) { scenePhase in
-                guard scenePhase == .active else { return }
+                guard scenePhase == .active, !isCurrentPageAboutBlank else { return }
                 Task { @MainActor in
-                    await applyTheme(for: taskID, reason: "scene-active")
+                    await applyTheme(reason: "scene-active")
                 }
             }
-            .task(id: taskID) { @MainActor in
-                guard taskID.pageURL.scheme != "ebook", let evaluate = evaluator(for: taskID) else { return }
+            .task(id: initialReaderPresentationSettingsTaskID) { @MainActor in
+                guard !isCurrentPageEBook, !isCurrentPageAboutBlank else { return }
                 await applyInitialReaderPresentationSettings(
                     readerFontSize: resolvedReaderFontSize,
                     colorScheme: colorScheme,
                     lightModeTheme: lightModeTheme,
                     darkModeTheme: darkModeTheme,
-                    hasAsyncCaller: scriptCaller.hasAsyncCaller,
-                    evaluateJavaScript: evaluate
-                )
+                    hasAsyncCaller: scriptCaller.hasAsyncCaller
+                ) { js, duplicateInMultiTargetFrames in
+                    _ = try await scriptCaller.evaluateJavaScript(
+                        js,
+                        duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                    )
+                }
             }
             .onChange(of: readerFontSize) { newValue in
-                let size = newValue ?? resolvedReaderFontSize
+                guard !isCurrentPageAboutBlank else { return }
+                let newValue = newValue ?? resolvedReaderFontSize
                 Task { @MainActor in
-                    guard let evaluate = evaluator(for: taskID) else { return }
                     await applyAdaptiveReaderWidth(
-                        readerFontSize: size,
+                        readerFontSize: newValue,
                         reason: "reader-width-change",
                         requestGeometryBake: false,
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller,
-                        evaluateJavaScript: evaluate
-                    )
-                    await applyReaderFontSize(
-                        size,
-                        readerFontSize: size,
-                        lightModeTheme: lightModeTheme,
-                        darkModeTheme: darkModeTheme,
-                        reason: "font-size-change",
-                        hasAsyncCaller: scriptCaller.hasAsyncCaller,
-                        evaluateJavaScript: evaluate
-                    )
+                        hasAsyncCaller: scriptCaller.hasAsyncCaller
+                    ) { js, duplicateInMultiTargetFrames in
+                        _ = try await scriptCaller.evaluateJavaScript(
+                            js,
+                            duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                        )
+                    }
+                    await applyFontSize(newValue, reason: "font-size-change")
                 }
             }
     }
@@ -844,6 +926,7 @@ fileprivate struct ReaderStateChangeModifier: ViewModifier {
 fileprivate struct ReaderHeaderMediaSyncID: Equatable {
     let readerPageURL: URL
     let contentCompoundKey: String?
+    let hasAuthoredVoiceAudio: Bool
     let hasPlayableVoiceAudio: Bool
     let hasRecordedAudio: Bool
     let hasPreparedAITTS: Bool
@@ -904,10 +987,12 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
     }
 
     private var readerHeaderMediaSyncID: ReaderHeaderMediaSyncID {
-        ReaderHeaderMediaSyncID(
+        let content = readerContent.validCachedContent
+        return ReaderHeaderMediaSyncID(
             readerPageURL: readerContent.pageURL,
-            contentCompoundKey: readerContent.validCachedContent?.compoundKey,
-            hasPlayableVoiceAudio: !(readerContent.validCachedContent?.playableVoiceAudioURLs.isEmpty ?? true),
+            contentCompoundKey: content?.compoundKey,
+            hasAuthoredVoiceAudio: content?.hasAuthoredVoiceAudio ?? false,
+            hasPlayableVoiceAudio: content?.hasAudio ?? false,
             hasRecordedAudio: readerMediaPlayerViewModel.hasRecordedAudio,
             hasPreparedAITTS: readerMediaPlayerViewModel.hasPreparedAITTS,
             isPlaying: readerMediaPlayerViewModel.isPlaying,
@@ -925,19 +1010,21 @@ fileprivate struct ReaderMediaPlayerViewModifier: ViewModifier {
         }
         let isPlaying = readerMediaPlayerViewModel.isPlaying
         let webViewPageURL = readerViewModel.state.pageURL
-        let contentURL = readerContent.validCachedContent?.url ?? readerContent.pageURL
+        let content = readerContent.validCachedContent
+        let contentURL = content?.url ?? readerContent.pageURL
         let contentCanonicalURL = contentURL.canonicalReaderContentURLForHotfix()
         let renderedCanonicalURL = readerModeViewModel.lastRenderedURL?.canonicalReaderContentURLForHotfix()
-        let isReaderModeContent = (readerContent.validCachedContent?.isReaderModeByDefault ?? false)
+        let isReaderModeContent = (content?.isReaderModeByDefault ?? false)
             || readerModeViewModel.isReaderMode
             || readerModeViewModel.pendingReaderModeURL != nil
             || renderedCanonicalURL == contentCanonicalURL
         let availability = ReaderAudioAvailabilitySnapshot(
-            contentURL: readerContent.validCachedContent?.url,
+            contentURL: content?.url,
             pageURL: webViewPageURL,
             isReaderModeContent: isReaderModeContent,
-            recordedAudioURLs: readerContent.validCachedContent?.playableVoiceAudioURLs ?? [],
-            hasLoadedRecordedMedia: readerMediaPlayerViewModel.hasRecordedAudio
+            recordedAudioURLs: content?.hasAuthoredVoiceAudio == true
+                ? content?.playableVoiceAudioURLs ?? []
+                : readerMediaPlayerViewModel.audioURLs
         )
         let hasRecordedAudio = availability.hasRecordedAudio
         let ttsAvailable = availability.canReadAloud
@@ -1073,13 +1160,6 @@ enum ReaderContentSelectionOpenAction: Equatable {
     }
 }
 
-/// Distinguishes a refusal from a request accepted by the navigator (including
-/// queueing before native attachment), even if later synchronously superseded.
-public enum ReaderContentLoadResult: Equatable, Sendable {
-    case suppressed
-    case issued(WebViewNavigator.NavigationDispatchReceipt)
-}
-
 public extension WebViewNavigator {
     @MainActor
     func openReaderContentSelection(
@@ -1088,10 +1168,6 @@ public extension WebViewNavigator {
         readerModeViewModel: ReaderModeViewModel?,
         source: String = "WebViewNavigator.openReaderContentSelection"
     ) async throws {
-        try Task.checkCancellation()
-        // Choosing an already-mounted item is still a newer user intent and
-        // must retire any earlier resolver that has not dispatched yet.
-        beginNavigationIntent()
         switch ReaderContentSelectionOpenAction.resolve(
             contentURL: content.url,
             currentPageURL: currentPageURL
@@ -1116,41 +1192,12 @@ public extension WebViewNavigator {
         readerFileManager: ReaderFileManager = ReaderFileManager.shared,
         readerModeViewModel: ReaderModeViewModel?,
         shouldLoad: @MainActor () -> Bool = { true },
-        willDispatchLoad: @MainActor () -> Void = {}
-    ) async throws {
-        _ = try await loadResolvedContent(
-            content: content, readerModeViewModel: readerModeViewModel, shouldLoad: shouldLoad,
-            willDispatchLoad: willDispatchLoad,
-            resolveURL: {
-                try await ReaderContentLoader.load(content: content, readerFileManager: readerFileManager)
-            }
-        )
-    }
-
-    /// The callback runs synchronously after navigator request acceptance, with no
-    /// intervening await. A caller revealing another surface must first verify
-    /// the receipt is still current and its own account/source admission holds.
-    /// This overload's shouldLoad is a pure permission predicate and may run
-    /// again after synchronous publications. The legacy overload retains its
-    /// single accepted-hint callback, which may dismiss its own presentation.
-    @MainActor
-    func load(
-        content: any ReaderContentProtocol,
-        readerFileManager: ReaderFileManager = ReaderFileManager.shared,
-        readerModeViewModel: ReaderModeViewModel?,
-        shouldLoad: @MainActor () -> Bool = { true },
         willDispatchLoad: @MainActor () -> Void = {},
-        forceReload: Bool = false,
-        continuing recoveryIntent: NavigationIntent? = nil,
-        didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void
-    ) async throws -> ReaderContentLoadResult {
+        didDispatchLoad: @MainActor () -> Void = {}
+    ) async throws {
         try await loadResolvedContent(
-            content: content, readerModeViewModel: readerModeViewModel,
-            shouldLoad: shouldLoad, willDispatchLoad: willDispatchLoad,
-            forceReload: forceReload,
-            continuing: recoveryIntent,
-            revalidateAdmissionBeforeDispatch: true,
-            didDispatchLoad: didDispatchLoad,
+            content: content, readerModeViewModel: readerModeViewModel, shouldLoad: shouldLoad,
+            willDispatchLoad: willDispatchLoad, didDispatchLoad: didDispatchLoad,
             resolveURL: {
                 try await ReaderContentLoader.load(content: content, readerFileManager: readerFileManager)
             }
@@ -1165,41 +1212,22 @@ public extension WebViewNavigator {
         readerModeViewModel: ReaderModeViewModel?,
         shouldLoad: @MainActor () -> Bool,
         willDispatchLoad: @MainActor () -> Void = {},
-        forceReload: Bool = false,
-        continuing recoveryIntent: NavigationIntent? = nil,
-        revalidateAdmissionBeforeDispatch: Bool = false,
-        didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void = { _ in },
+        didDispatchLoad: @MainActor () -> Void = {},
         resolveURL: @MainActor () async throws -> URL?
-    ) async throws -> ReaderContentLoadResult {
-        try Task.checkCancellation()
-        // Reserve before resolving, so a newer unresolved same-URL selection
-        // supersedes this intent without relying on changes to a URL tuple.
-        // Recovery continues the lost document's intent. Reserving a new one
-        // would revoke its own admission and displace newer user navigation.
-        let intent = recoveryIntent ?? beginNavigationIntent()
-        guard isCurrent(intent) else { return .suppressed }
+    ) async throws {
+        guard !Task.isCancelled else { return }
         let beginSnapshot = debugLoadSnapshot
-        let resolvedURL: URL?
-        do {
-            resolvedURL = try await resolveURL()
-        } catch {
-            // A typed caller must not present a retired resolver's failure as
-            // a retry error for the newer navigation. Legacy errors propagate.
-            if revalidateAdmissionBeforeDispatch && !isCurrent(intent) { return .suppressed }
-            throw error
-        }
-        if let url = resolvedURL {
-            try Task.checkCancellation()
+        if let url = try await resolveURL() {
             // Callers refreshing an existing document can lose ownership while
             // native content is being resolved. Check before any UI mutation.
-            guard isCurrent(intent), shouldLoad(), isCurrent(intent) else { return .suppressed }
+            guard !Task.isCancelled, shouldLoad(), !Task.isCancelled else { return }
             let loadSnapshot = debugLoadSnapshot
             if loadSnapshot.lastRequestURL == url.absoluteString
                 || loadSnapshot.lastDataLoadBaseURL == url.absoluteString
                 || loadSnapshot.lastHTMLBaseURL == url.absoluteString
                 || loadSnapshot.currentWebViewURL == url.absoluteString {
-                if loadSnapshot.isLoading && !forceReload {
-                    return .suppressed
+                if loadSnapshot.isLoading {
+                    return
                 }
             }
             let navigatorMovedSinceBegin =
@@ -1213,37 +1241,19 @@ public extension WebViewNavigator {
                 || loadSnapshot.lastDataLoadBaseURL == url.absoluteString
                 || loadSnapshot.lastHTMLBaseURL == url.absoluteString
             if navigatorMovedSinceBegin && !targetStillCurrent {
-                return .suppressed
+                return
             }
             // No presentation effect may precede the stale-navigation check.
-            if let readerModeViewModel,
-               url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
-                readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
-            }
-            // Legacy shouldLoad callbacks can issue an accepted navigation hint
-            // that deliberately removes their own source presentation. Invoke
-            // that effectful callback exactly once. The typed API opts into a
-            // pure permission check again at each synchronous publication seam.
-            guard isCurrent(intent) else { return .suppressed }
-            if revalidateAdmissionBeforeDispatch {
-                try Task.checkCancellation()
-                guard shouldLoad(), isCurrent(intent) else { return .suppressed }
+            if let readerModeViewModel {
+                if url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
+                    readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
+                }
+                readerModeViewModel.onWillLoadReaderContentURL?(url)
             }
             willDispatchLoad()
-            guard isCurrent(intent) else { return .suppressed }
-            if revalidateAdmissionBeforeDispatch {
-                try Task.checkCancellation()
-                guard shouldLoad(), isCurrent(intent) else { return .suppressed }
-            }
-            switch dispatch(URLRequest(url: url), for: intent) {
-            case .refused:
-                return .suppressed
-            case .issued(let receipt):
-                didDispatchLoad(receipt)
-                return .issued(receipt)
-            }
+            load(URLRequest(url: url))
+            didDispatchLoad()
         } else {
-            return .suppressed
         }
     }
 }
@@ -1281,9 +1291,6 @@ public struct Reader: View {
     @AppStorage("darkModeTheme") private var darkModeTheme: DarkModeTheme = .black
     @AppStorage("readerFontSize") private var readerFontSize: Double?
     
-    @StateObject private var ebookChromeInsetSynchronization = ReaderEBookChromeInsetSynchronization()
-    @StateObject private var titleSynchronization = ReaderTitleSynchronization()
-    @State private var titleProjectionEventRevision: UInt64 = 0
     @State private var obscuredInsets: EdgeInsets? = nil
     @State private var obscuredGeometryWasLandscapePhone = false
     
@@ -1402,32 +1409,16 @@ public struct Reader: View {
             obscuredBottomInset: toolbarReferenceBottomInset,
             additionalBottomSafeAreaInset: additionalBottomInset
         )
-        let titleSnapshot = readerContent.captureTitleSnapshot()
-        let titleTaskID = ReaderTitleSynchronizationTaskID(
-            source: titleSnapshot?.identity, binding: scriptCaller.currentJavaScriptBindingToken,
-            nativePageURL: readerContent.pageURL, renderedURL: readerViewModel.state.pageURL,
-            renderReady: readerViewModel.state.hasReaderRenderReady,
-            provisionallyNavigating: readerContent.isReaderProvisionallyNavigating
-                || readerViewModel.state.isProvisionallyNavigating,
-            eventRevision: titleProjectionEventRevision)
-        let insetNativePageURL = readerContent.pageURL
-        let insetBinding = scriptCaller.currentJavaScriptBindingToken
-        let insetRenderedURL = readerViewModel.state.pageURL
-        let insetCachedContentURL = readerContent.cachedContentURL
-        let chromeInsetKey = insetBinding.map {
-            ReaderEBookChromeInsetSynchronization.Key(
-                pageURL: pageURL, renderedURL: insetRenderedURL,
-                cachedContentURL: insetCachedContentURL, binding: $0,
-                top: max(0, effectiveTopInset), toolbarBottom: max(0, effectiveToolbarBottomOffset),
-                bottom: max(0, effectiveBottomInset), resyncID: readerViewModel.ebookChromeInsetsResyncID)
-        }
-        let chromeInsetsTaskID = ReaderEBookChromeInsetsTaskID(
-            key: chromeInsetKey, nativePageURL: insetNativePageURL,
-            additionalLeadingInset: additionalLeadingInset,
-            hasAsyncCaller: scriptCaller.hasAsyncCaller,
-            renderReady: readerViewModel.state.hasReaderRenderReady,
-            provisionallyNavigating: readerViewModel.state.isProvisionallyNavigating
-                || readerContent.isReaderProvisionallyNavigating)
+        let chromeInsetsTaskID = [
+            pageURL.absoluteString,
+            "\(effectiveTopInset)",
+            "\(additionalLeadingInset)",
+            "\(effectiveBottomInset)",
+            "\(effectiveToolbarBottomOffset)",
+            "\(scriptCaller.hasAsyncCaller)",
+            "\(readerViewModel.state.hasReaderRenderReady)",
+            "\(readerViewModel.ebookChromeInsetsResyncID)",
+        ].joined(separator: "|")
         //            VStack(spacing: 0) {
         ReaderWebView(
             persistentWebViewID: persistentWebViewID,
@@ -1454,7 +1445,7 @@ public struct Reader: View {
         )
 #if os(iOS)
         .readerStatusBarFadeForCurrentDevice(
-            top: effectiveSampledTopInset,//    + 8 + 2)
+            top: pageURL.isEBookURL ? 0 : effectiveSampledTopInset,//    + 8 + 2)
             backgroundColor: statusBarFadeBackgroundColor
         )
 #endif
@@ -1463,14 +1454,15 @@ public struct Reader: View {
             GeometryReader { geometry in
                 WithPerceptionTracking {
 #if os(iOS)
-                    let isLandscapePhone = UIDevice.current.userInterfaceIdiom == .phone && geometry.size.width > geometry.size.height
-                    let windowInset = currentWindowTopSafeAreaInset()
+                    let isLandscapePhone = UIDevice.current.userInterfaceIdiom == .phone
+                        && geometry.size.width > geometry.size.height
 #else
                     let isLandscapePhone = false
-                    let windowInset: CGFloat = 0
 #endif
-                    let obscuredGeometry = ReaderObscuredGeometry(safeAreaInsets: geometry.safeAreaInsets, isLandscapePhone: isLandscapePhone)
-                    let geometrySafeAreaInsets = geometry.safeAreaInsets
+                    let obscuredGeometry = ReaderObscuredGeometry(
+                        safeAreaInsets: geometry.safeAreaInsets,
+                        isLandscapePhone: isLandscapePhone
+                    )
                     let currentPageURL = pageURL
                     let currentObscuredInsets = obscuredInsets
                     let currentHideNavigationDueToScroll = hideNavigationDueToScroll
@@ -1485,30 +1477,36 @@ public struct Reader: View {
                         .accessibilityIdentifier("ReaderWebView.Surface")
 #endif
                         .onAppear {
+                            let safeAreaInsets = obscuredGeometry.safeAreaInsets
                             var sampledInsets = EdgeInsets(
-                                top: max(0, geometrySafeAreaInsets.top),
-                                leading: max(0, geometrySafeAreaInsets.leading),
-                                bottom: max(0, geometrySafeAreaInsets.bottom),
-                                trailing: max(0, geometrySafeAreaInsets.trailing)
+                                top: max(0, safeAreaInsets.top),
+                                leading: max(0, safeAreaInsets.leading),
+                                bottom: max(0, safeAreaInsets.bottom),
+                                trailing: max(0, safeAreaInsets.trailing)
                             )
                             if currentPageURL.isEBookURL {
+#if os(iOS)
+                                let windowTopSafeAreaInset = currentWindowTopSafeAreaInset()
+#else
+                                let windowTopSafeAreaInset: CGFloat = 0
+#endif
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: currentObscuredInsets?.top,
-                                    isLandscapePhone: isLandscapePhone,
+                                    isLandscapePhone: obscuredGeometry.isLandscapePhone,
                                     wasLandscapePhone: obscuredGeometryWasLandscapePhone,
                                     preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
-                                    windowTopSafeAreaInset: windowInset
+                                    windowTopSafeAreaInset: windowTopSafeAreaInset
                                 )
                             } else if explicitTopInset > 0,
                                       sampledInsets.top > explicitTopInset {
                                 sampledInsets.top = explicitTopInset
                             }
-                            obscuredGeometryWasLandscapePhone = isLandscapePhone
+                            obscuredGeometryWasLandscapePhone = obscuredGeometry.isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
-                        .onChange(of: obscuredGeometry) { sample in
-                            let safeAreaInsets = sample.safeAreaInsets
+                        .onChange(of: obscuredGeometry) { obscuredGeometry in
+                            let safeAreaInsets = obscuredGeometry.safeAreaInsets
                             var sampledInsets = EdgeInsets(
                                 top: max(0, safeAreaInsets.top),
                                 leading: max(0, safeAreaInsets.leading),
@@ -1517,13 +1515,18 @@ public struct Reader: View {
                             )
                             let previousInsets = obscuredInsets
                             if currentPageURL.isEBookURL {
+#if os(iOS)
+                                let windowTopSafeAreaInset = currentWindowTopSafeAreaInset()
+#else
+                                let windowTopSafeAreaInset: CGFloat = 0
+#endif
                                 sampledInsets.top = EBookViewportStabilityCoordinator.acceptedSampledTopInset(
                                     current: sampledInsets.top,
                                     previous: previousInsets?.top,
-                                    isLandscapePhone: isLandscapePhone,
+                                    isLandscapePhone: obscuredGeometry.isLandscapePhone,
                                     wasLandscapePhone: obscuredGeometryWasLandscapePhone,
                                     preservesPreviousWhenDecreasing: currentHideNavigationDueToScroll,
-                                    windowTopSafeAreaInset: windowInset
+                                    windowTopSafeAreaInset: windowTopSafeAreaInset
                                 )
                             } else {
                                 if explicitTopInset > 0,
@@ -1536,7 +1539,7 @@ public struct Reader: View {
                                     sampledInsets.top = previousInsets.top
                                 }
                             }
-                            obscuredGeometryWasLandscapePhone = isLandscapePhone
+                            obscuredGeometryWasLandscapePhone = obscuredGeometry.isLandscapePhone
                             obscuredInsets = sampledInsets
                         }
                 }
@@ -1563,64 +1566,48 @@ public struct Reader: View {
         ))
         .modifier(PageMetadataModifier())
         .modifier(ReaderMediaPlayerViewModifier())
-        .task(id: chromeInsetsTaskID) { @MainActor in
+        .task(id: chromeInsetsTaskID) {
+            guard pageURL.isEBookURL else { return }
             guard !Task.isCancelled else { return }
-            guard let key = chromeInsetsTaskID.key, key.pageURL.isEBookURL,
-                  chromeInsetsTaskID.hasAsyncCaller, !chromeInsetsTaskID.provisionallyNavigating else {
-                ebookChromeInsetSynchronization.retire()
-                return
-            }
-            let caller = scriptCaller
-            let content = readerContent
-            let viewModel = readerViewModel
             await syncEbookViewerChromeInsets(
-                key: key, synchronization: ebookChromeInsetSynchronization,
-                isCurrent: {
-                    caller.currentJavaScriptBindingToken == key.binding
-                        && content.pageURL == chromeInsetsTaskID.nativePageURL
-                        && content.cachedContentURL == key.cachedContentURL
-                        && viewModel.state.pageURL == key.renderedURL
-                        && !content.isReaderProvisionallyNavigating
-                        && !viewModel.state.isProvisionallyNavigating
+                pageURL: pageURL,
+                obscuredTopInset: effectiveTopInset,
+                toolbarBottomOffset: effectiveToolbarBottomOffset,
+                obscuredBottomInset: effectiveBottomInset,
+                hasAsyncCaller: scriptCaller.hasAsyncCaller
+            ) { js, duplicateInMultiTargetFrames in
+                _ = try await scriptCaller.evaluateJavaScript(
+                    js,
+                    duplicateInMultiTargetFrames: duplicateInMultiTargetFrames
+                )
+            }
+        }
+        .onReceive(readerContent.contentTitleSubject.receive(on: RunLoop.main)) { _ in
+            Task { @MainActor in
+                guard scriptCaller.hasAsyncCaller else { return }
+                let rawTitle = readerContent.contentTitle
+                let needsClipboardIndicator = readerContent.content?.needsClipboardIndicator ?? false
+                let displayTitle = ReaderContentLoader.resolvedDisplayTitle(
+                    rawTitle,
+                    needsClipboardIndicator: needsClipboardIndicator
+                )
+                let hideRedundantSnippetTitle =
+                    readerContent.content?.url.isSnippetURL == true &&
+                    readerContent.snippetTitleIsGeneratedFromPrefix
+                do {
+                    try await scriptCaller.evaluateJavaScript(
+                        readerContentTitleUpdateJavaScript,
+                        arguments: [
+                            "title": displayTitle,
+                            "isSnippet": readerContent.content?.url.isSnippetURL == true,
+                            "bodyClassName": ReaderContentLoader.snippetReaderTitleSuppressionBodyClass,
+                            "hideReaderTitle": hideRedundantSnippetTitle,
+                        ],
+                        duplicateInMultiTargetFrames: true
+                    )
+                } catch {
                 }
-            ) { js, current in
-                _ = try await caller.evaluateJavaScriptInMultiTargetFrames(
-                    js, propagatesFrameErrors: true, continueWhile: current)
             }
         }
-        .onDisappear { ebookChromeInsetSynchronization.retire() }
-        .onReceive(readerContent.titleSnapshotSubject) { _ in
-            // The typed producer invalidates the value projection. Capture the
-            // current source in body before scheduling, rather than reading a
-            // mutable title from inside an unretained delayed task.
-            titleProjectionEventRevision &+= 1
-        }
-        .task(id: titleTaskID) { @MainActor in
-            guard !Task.isCancelled else { return }
-            guard let snapshot = titleSnapshot, let binding = titleTaskID.binding,
-                  titleTaskID.renderedURL.matchesReaderURL(snapshot.contentURL),
-                  !titleTaskID.provisionallyNavigating else {
-                titleSynchronization.retire()
-                return
-            }
-            let caller = scriptCaller
-            let content = readerContent
-            let viewModel = readerViewModel
-            await titleSynchronization.deliver(snapshot: snapshot, binding: binding,
-                renderReady: titleTaskID.renderReady,
-                isCurrent: {
-                    caller.currentJavaScriptBindingToken == binding
-                        && content.pageURL == titleTaskID.nativePageURL
-                        && viewModel.state.pageURL == titleTaskID.renderedURL
-                        && !content.isReaderProvisionallyNavigating
-                        && !viewModel.state.isProvisionallyNavigating
-                }
-            ) { script, arguments, current in
-                _ = try await caller.evaluateJavaScriptInMultiTargetFrames(
-                    script, arguments: arguments, propagatesFrameErrors: true, continueWhile: current)
-            }
-        }
-        .onDisappear { titleSynchronization.retire() }
-
     }
 }

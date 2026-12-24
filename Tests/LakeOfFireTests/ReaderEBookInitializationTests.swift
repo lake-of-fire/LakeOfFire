@@ -1,6 +1,5 @@
 import Foundation
 import XCTest
-import WebKit
 @testable import LakeOfFireReader
 
 @MainActor
@@ -52,12 +51,11 @@ final class ReaderEBookInitializationTests: XCTestCase {
         var observed = [Binding]()
         var inject: ((Stage) throws -> Void)?
         var pause: (Stage, InitializationPause)?
+        var failureAfterPause: Stage?
         var prepared: String? = "native-session"
         var fraction: Double? = 0
         var publication: (String?, Double?)?
         var completions = [Result<Void, any Error>]()
-        var isCurrentAttempt: () -> Bool = { true }
-        var failureAfterPause: Stage?
 
         private func record(_ stage: Stage, _ binding: Binding) throws {
             effects.append(stage)
@@ -69,11 +67,14 @@ final class ReaderEBookInitializationTests: XCTestCase {
             try record(stage, binding)
             if let (pausedStage, gate) = pause, stage == pausedStage {
                 await gate.wait()
-                if failureAfterPause == stage { throw InjectedError.failed }
+                if stage == failureAfterPause { throw InjectedError.failed }
             }
         }
 
-        func run(receipt: Binding? = .original) async throws {
+        func run(
+            receipt: Binding? = .original,
+            isCurrentAttempt: () -> Bool = { true }
+        ) async throws {
             try await ReaderEBookInitialization.perform(
                 receiptBinding: receipt,
                 currentBinding: { self.current },
@@ -92,7 +93,7 @@ final class ReaderEBookInitializationTests: XCTestCase {
                     try await self.recordAsync(.publish, $0)
                     self.publication = ($1, $2)
                 },
-                didFinish: { _, result in self.completions.append(result) }
+                didFinish: { _, outcome in self.completions.append(outcome) }
             )
         }
     }
@@ -197,8 +198,9 @@ final class ReaderEBookInitializationTests: XCTestCase {
             XCTAssertNil(probe.publication)
             if failure == .restore || failure == .publish {
                 XCTAssertEqual(probe.completions.count, 1)
-                guard case let .failure(error)? = probe.completions.first, error is InjectedError else {
-                    XCTFail("Expected the prepared opening to receive its original failure")
+                guard case let .failure(error)? = probe.completions.first,
+                      error is InjectedError else {
+                    XCTFail("Current restore or publish failure must reach the native host")
                     continue
                 }
             } else {
@@ -207,66 +209,35 @@ final class ReaderEBookInitializationTests: XCTestCase {
         }
     }
 
-    func testOnlyInvitedDocumentCanStartAndDuplicateReceiptsCannotRestartIt() throws {
-        let attempts = ReaderEBookInitialization.Attempts<Binding>()
-        let original = try XCTUnwrap(attempts.invite(binding: .original))
-        XCTAssertEqual(attempts.invite(binding: .original), original)
-        XCTAssertNil(attempts.accept(binding: .otherWindow, hostID: original))
-        let replacement = try XCTUnwrap(attempts.invite(binding: .replacement))
-        XCTAssertNotEqual(original, replacement)
-        XCTAssertNil(attempts.accept(binding: .original, hostID: original))
-        XCTAssertNil(attempts.accept(binding: .replacement, hostID: original))
-        let attempt = try XCTUnwrap(attempts.accept(binding: .replacement, hostID: replacement))
-        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
-        XCTAssertNil(attempts.invite(binding: .replacement))
-        attempts.finish(attempt, succeeded: true)
-        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
-        attempts.invalidate()
-        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
-        XCTAssertNotEqual(attempts.invite(binding: .replacement), replacement)
-    }
-
-    func testRetriesRespectActiveCompletedFailedAndInvalidatedBindings() throws {
-        let attempts = ReaderEBookInitialization.Attempts<Binding>()
-        let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
-        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
-        attempts.finish(first, succeeded: false)
-        let retry = try XCTUnwrap(attempts.begin(binding: .original, isRetry: true))
-        attempts.finish(retry, succeeded: true)
-        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
-        let replacement = try XCTUnwrap(attempts.begin(binding: .replacement, isRetry: true))
-        attempts.invalidate()
-        XCTAssertFalse(attempts.isCurrent(replacement))
-        XCTAssertNotNil(attempts.begin(binding: .replacement, isRetry: true))
-    }
-
-    func testSameBindingReopenRetiresSuspendedRendererSuccessAndFailure() async throws {
-        for fails in [false, true] {
-            let attempts = ReaderEBookInitialization.Attempts<Binding>()
-            let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
-            let probe = Probe(), gate = InitializationPause()
-            probe.isCurrentAttempt = { attempts.isCurrent(first) }
-            probe.pause = (.publish, gate)
-            if fails { probe.failureAfterPause = .publish }
-            let task = Task { @MainActor in
-                defer { attempts.finish(first, succeeded: false) }
-                do {
-                    try await probe.run()
-                    XCTFail("Superseded renderer reported success")
-                } catch is CancellationError {
-                } catch {
-                    XCTFail("Superseded renderer reported failure: \(error)")
-                }
+    func testSupersededSameBindingPublishCannotReportFailure() async throws {
+        let attempts = ReaderEBookInitialization.Attempts()
+        let original = attempts.begin()
+        let oldProbe = Probe(), gate = InitializationPause()
+        oldProbe.pause = (.publish, gate)
+        // A failure can follow suspension even when the upstream evaluation
+        // returns and still has the exact same WebKit binding.
+        let old = Task { @MainActor in
+            do {
+                try await oldProbe.run(isCurrentAttempt: { attempts.isCurrent(original) })
+                XCTFail("An obsolete receipt completed")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("Unexpected result: \(error)")
             }
-            await gate.waitUntilReached()
-            XCTAssertTrue(probe.completions.isEmpty)
-            let replacement = attempts.begin(binding: .original, isRetry: false)
-            gate.resume()
-            await task.value
-            XCTAssertTrue(probe.completions.isEmpty)
-            XCTAssertTrue(attempts.isCurrent(try XCTUnwrap(replacement)))
-            XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
+            attempts.finish(original)
         }
+        await gate.waitUntilReached()
+        oldProbe.failureAfterPause = .publish
+        let replacement = attempts.begin()
+        gate.resume()
+        await old.value
+        XCTAssertTrue(attempts.isCurrent(replacement))
+        XCTAssertTrue(oldProbe.completions.isEmpty)
+
+        let newProbe = Probe()
+        try await newProbe.run(isCurrentAttempt: { attempts.isCurrent(replacement) })
+        XCTAssertEqual(newProbe.completions.count, 1)
+        try newProbe.completions.first?.get()
     }
 
     func testNoPreparerStillRequiresExactBindingAndAllowsNoSavedState() async throws {
@@ -350,61 +321,5 @@ final class ReaderEBookInitializationTests: XCTestCase {
         XCTAssertEqual(fresh.observed, Array(repeating: .replacement, count: 5))
         XCTAssertEqual(fresh.publication?.1, 0.75)
         XCTAssertNil(stale.publication)
-    }
-}
-
-// Both the package and the app-hosted target provide a platform-specific
-// mount fixture. Keep the renderer contract identical in both test hosts.
-extension EBookRenderReadyNativeIntegrationTests {
-    @MainActor
-    func testInitializationAwaitsTheRequestedRendererAndRejectsSupersededLoads() async throws {
-        let loaded = expectation(description: "EPUB viewer loaded")
-        let fixture = Fixture(loaded: loaded, pending: loaded, ready: loaded)
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(fixture, forURLScheme: "ebook")
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = fixture
-        let closeHost = try Self.mountWebView(webView)
-        defer {
-            webView.stopLoading()
-            webView.navigationDelegate = nil
-            closeHost()
-        }
-        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/fixture.epub"))
-        webView.load(URLRequest(url: url))
-        await fulfillment(of: [loaded], timeout: 10)
-
-        // Exercise the production host script with an asynchronous renderer.
-        // Even a same-package reopen can supersede the original load.
-        _ = try await webView.evaluateJavaScript("""
-            window.loadEBook = async ({url, packageSessionID, initialRestore}) => {
-                window.manabiLoadEBookReady = false;
-                window.manabiLoadEBookToken = 1;
-                await new Promise(resolve => setTimeout(resolve, 0));
-                const mode = initialRestore.mode;
-                if (mode === 'replaced') window.manabiLoadEBookToken++;
-                window.manabiLoadEBookURL = mode === 'otherBook' ? url + '.other' : url;
-                window.manabiLoadEBookPackageSessionID = mode === 'otherLease' ? null : packageSessionID;
-                window.manabiLoadEBookReady = mode !== 'unready';
-                return {superseded: mode === 'superseded'};
-            };
-            true;
-            """)
-        for mode in ["ready", "replaced", "otherBook", "otherLease", "unready", "superseded"] {
-            let ready = try await webView.callAsyncJavaScript(
-                ReaderEBookInitialization.loadViewerScript,
-                arguments: [
-                    "url": url.absoluteString,
-                    "packageSessionID": UUID().uuidString.lowercased(),
-                    "layoutMode": "paginated",
-                    "initialRestore": ["mode": mode],
-                    "readerPresentationState": [String: String](),
-                ],
-                in: nil,
-                contentWorld: .page
-            )
-            XCTAssertEqual(ready as? Bool, mode == "ready", mode)
-        }
     }
 }

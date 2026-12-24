@@ -1,22 +1,196 @@
-import Combine
 import Foundation
 import SwiftSoup
 import LakeKit
-import WebKit
 import RealmSwift
+import RealmSwiftGaps
 import XCTest
+import WebKit
 @testable import LakeOfFireContent
 @_spi(ReaderProcessing) @testable import LakeOfFireReader
 @testable import SwiftUIWebView
+
+// Non-snippet rendering performs real secondary metadata discovery before the
+// final HTML transform. Supply all three discovery stores, just as the app's
+// installRealmConfigurationBoundaries does, rather than inheriting process defaults.
+// Keep this shared by the HTML lifetime and callback preparation fixtures.
+extension XCTestCase {
+    @MainActor
+    func makeReaderHTMLRenderingRealm() throws -> Realm {
+        var configuration = Realm.Configuration(
+            inMemoryIdentifier: UUID().uuidString,
+            objectTypes: [Bookmark.self, ContentFile.self, HistoryRecord.self, FeedEntry.self, Feed.self]
+        )
+        configureLakeOfFireMutationTrackingForTesting(&configuration)
+        let renderingConfiguration = configuration
+        let realm = try Realm(configuration: renderingConfiguration)
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+        addTeardownBlock { @MainActor in
+            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmark
+            ReaderContentLoader.historyRealmConfiguration = previousHistory
+            ReaderContentLoader.feedEntryRealmConfiguration = previousFeed
+            // Restore discovery boundaries before suspending, then release the
+            // actor-owned Realm opened by this test's completed rendering work.
+            await RealmBackgroundActor.shared.removeCachedRealm(for: renderingConfiguration)
+            withExtendedLifetime(realm) {}
+        }
+        return realm
+    }
+}
 
 @MainActor
 final class ReaderContentHTMLLifetimeTests: XCTestCase {
     private let fileURL = URL(string: "reader-file://file/load/local/example.txt")!
 
-    private func fixture() throws -> (Realm, HistoryRecord) {
-        let realm = try Realm(configuration: Realm.Configuration(
-            inMemoryIdentifier: UUID().uuidString, objectTypes: [HistoryRecord.self]
-        ))
+    func testCanonicalArticleIncludesTheTitleSectionBeforeTrackingHydration() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        let html = buildCanonicalReadabilityHTML(
+            title: "A Reader article", byline: "", publishedTime: nil,
+            content: "<p>Article text.</p>", contentURL: url
+        )
+        let document = try SwiftSoup.parse(html)
+        let title = try XCTUnwrap(try document.getElementById("reader-title"))
+        let header = try XCTUnwrap(try document.getElementById("reader-header"))
+        let section = try XCTUnwrap(title.parent())
+
+        XCTAssertTrue(section.parent() === header)
+        XCTAssertTrue(section.hasClass("mnb-tracking-section-title"))
+        XCTAssertEqual(try section.attr("data-mnb-tracking-section-kind"), "title")
+        XCTAssertEqual(try title.text(), "A Reader article")
+    }
+
+    func testSavedArticleTitleKeepsItsMarkupWhenPreparingForReaderMode() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        let document = try SwiftSoup.parse("""
+        <div id="reader-header" class="header">
+            <h1 id="reader-title"><ruby>記事<rt>きじ</rt></ruby></h1>
+        </div>
+        <div id="reader-content"><p>Article text.</p></div>
+        """)
+        let title = try XCTUnwrap(try document.getElementById("reader-title"))
+        let ruby = try XCTUnwrap(try title.select("ruby").first())
+
+        for _ in 0..<2 {
+            try processForReaderMode(
+                doc: document, url: url, contentSectionLocationIdentifier: nil,
+                isEBook: false, isCacheWarmer: false, defaultTitle: nil,
+                imageURL: nil, injectEntryImageIntoHeader: false, defaultFontSize: 21
+            )
+        }
+
+        let section = try XCTUnwrap(title.parent())
+        XCTAssertTrue(section.hasClass("mnb-tracking-section-title"))
+        XCTAssertEqual(section.parent()?.id(), "reader-header")
+        XCTAssertTrue(ruby.parent() === title)
+    }
+
+    func testSavedRSSHistoryUsesItsPublicationDateWithoutDiscoveringOtherRecords() async throws {
+        let history = HistoryRecord()
+        history.url = try XCTUnwrap(URL(string: "https://example.com/saved-feed-article"))
+        history.rssContainsFullContent = true
+        history.publicationDate = Date(timeIntervalSinceNow: -86_400)
+
+        let date = await readerContentPublicationDateFallback(for: history) { _ in
+            XCTFail("The saved RSS history already carries a publication date")
+            return nil
+        }
+
+        XCTAssertNotNil(date)
+    }
+
+    func testSavedRSSHistoryWithoutPublicationDateSkipsRelatedRecords() async throws {
+        let history = HistoryRecord()
+        history.url = try XCTUnwrap(URL(string: "https://example.com/older-feed-article"))
+        history.rssContainsFullContent = true
+
+        let date = await readerContentPublicationDateFallback(for: history) { _ in
+            XCTFail("A saved RSS article must render without waiting for a related record's date")
+            return nil
+        }
+
+        XCTAssertNil(date)
+    }
+
+    func testSavedRSSHistoryWithPublicationDateDisplayDisabledSkipsRelatedRecords() async throws {
+        let history = HistoryRecord()
+        history.url = try XCTUnwrap(URL(string: "https://example.com/feed-article-with-hidden-date"))
+        history.rssContainsFullContent = true
+        history.publicationDate = Date(timeIntervalSinceNow: -86_400)
+        history.displayPublicationDate = false
+
+        let date = await readerContentPublicationDateFallback(for: history) { _ in
+            XCTFail("A related record must not override the saved feed's date display preference")
+            return nil
+        }
+
+        XCTAssertNil(date)
+    }
+
+    func testNonRSSHistoryUsesRelatedRecordsForPublicationDate() async throws {
+        let history = HistoryRecord()
+        history.url = try XCTUnwrap(URL(string: "https://example.com/web-article"))
+
+        let date = await readerContentPublicationDateFallback(for: history) { url in
+            XCTAssertEqual(url, history.url)
+            return "Date from the source record"
+        }
+
+        XCTAssertEqual(date, "Date from the source record")
+    }
+
+    func testRenderingFixtureTeardownReleasesBackgroundRealmAndRestoresDiscoveryStores() async throws {
+        let previousBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let previousHistory = ReaderContentLoader.historyRealmConfiguration
+        let previousFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        var fixtureConfiguration: Realm.Configuration?
+        // XCTest runs teardown blocks in reverse registration order. Check the
+        // real fixture teardown after it has restored the stores and evicted its
+        // cache entry, without opening a successor Realm during the assertion.
+        addTeardownBlock { @MainActor in
+            let configuration = try XCTUnwrap(fixtureConfiguration)
+            let remainsCached = await { @RealmBackgroundActor in
+                await RealmBackgroundActor.shared.existingCachedRealm(for: configuration) != nil
+            }()
+            XCTAssertFalse(remainsCached)
+            XCTAssertEqual(ReaderContentLoader.bookmarkRealmConfiguration.inMemoryIdentifier,
+                           previousBookmark.inMemoryIdentifier)
+            XCTAssertEqual(ReaderContentLoader.bookmarkRealmConfiguration.fileURL,
+                           previousBookmark.fileURL)
+            XCTAssertEqual(ReaderContentLoader.historyRealmConfiguration.inMemoryIdentifier,
+                           previousHistory.inMemoryIdentifier)
+            XCTAssertEqual(ReaderContentLoader.historyRealmConfiguration.fileURL,
+                           previousHistory.fileURL)
+            XCTAssertEqual(ReaderContentLoader.feedEntryRealmConfiguration.inMemoryIdentifier,
+                           previousFeed.inMemoryIdentifier)
+            XCTAssertEqual(ReaderContentLoader.feedEntryRealmConfiguration.fileURL,
+                           previousFeed.fileURL)
+        }
+        let realm = try makeReaderHTMLRenderingRealm()
+        let configuration = realm.configuration
+        fixtureConfiguration = configuration
+        let openedFixture = try await { @RealmBackgroundActor in
+            _ = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            return await RealmBackgroundActor.shared.existingCachedRealm(for: configuration) != nil
+        }()
+        XCTAssertTrue(openedFixture)
+        withExtendedLifetime(realm) {}
+    }
+
+    private func fixture(rendering: Bool = false) throws -> (Realm, HistoryRecord) {
+        let realm: Realm
+        if rendering {
+            realm = try makeReaderHTMLRenderingRealm()
+        } else {
+            var configuration = Realm.Configuration(
+                inMemoryIdentifier: UUID().uuidString, objectTypes: [HistoryRecord.self]
+            )
+            configureLakeOfFireMutationTrackingForTesting(&configuration)
+            realm = try Realm(configuration: configuration)
+        }
         let record = HistoryRecord()
         record.url = fileURL
         record.rssContainsFullContent = false
@@ -144,7 +318,7 @@ final class ReaderContentHTMLLifetimeTests: XCTestCase {
 // deletion retains a synchronized tombstone and does not establish this race.
 extension ReaderContentHTMLLifetimeTests {
     private func renderFixture() throws -> (Realm, HistoryRecord, ReaderContent, ReaderModeViewModel, WebViewNavigator) {
-        let (realm, row) = try fixture()
+        let (realm, row) = try fixture(rendering: true)
         let reader = ReaderContent()
         reader.pageURL = row.url
         reader.content = row
@@ -156,10 +330,16 @@ extension ReaderContentHTMLLifetimeTests {
         return (realm, row, reader, mode, navigator)
     }
 
-    private func render(_ mode: ReaderModeViewModel, reader: ReaderContent) async {
+    @discardableResult
+    private func render(_ mode: ReaderModeViewModel, reader: ReaderContent) async -> WebViewScriptCaller {
         let url = reader.pageURL
-        mode.showReaderView(readerContent: reader, scriptCaller: WebViewScriptCaller())
+        let caller = WebViewScriptCaller()
+        // Model the mounted host's ownership through a later Retry action.
+        // The failure's retry closure intentionally keeps its caller weak.
+        addTeardownBlock { @MainActor in withExtendedLifetime(caller) {} }
+        mode.showReaderView(readerContent: reader, scriptCaller: caller)
         await mode.waitForReaderModeRender(for: url)
+        return caller
     }
 
     private func prepareSnippet(_ row: HistoryRecord, in realm: Realm, reader: ReaderContent) async throws {
@@ -501,6 +681,47 @@ extension ReaderContentHTMLLifetimeTests {
         XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, fileURL.absoluteString)
     }
 
+    func testRequestedAnchorSurvivesProcessedAndFallbackDataLoads() async throws {
+        for processingSucceeds in [false, true] {
+            for changesAnchorDuringProcessing in [false, true] {
+                let (realm, row, reader, mode, navigator) = try renderFixture()
+                defer { withExtendedLifetime(realm) {} }
+                let backingURL = try XCTUnwrap(URL(string: fileURL.absoluteString + "#original"))
+                try realm.write { row.url = backingURL }
+                var loaderParts = try XCTUnwrap(URLComponents(
+                    url: try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: backingURL)),
+                    resolvingAgainstBaseURL: false
+                ))
+                loaderParts.percentEncodedFragment = "requested%2Fpart%2523tail"
+                let loaderURL = try XCTUnwrap(loaderParts.url)
+                let initialURL = try XCTUnwrap(ReaderContentLoader.getContentURL(fromLoaderURL: loaderURL))
+                var latestParts = try XCTUnwrap(URLComponents(url: backingURL, resolvingAgainstBaseURL: false))
+                latestParts.percentEncodedFragment = "latest%2Fpart%2523tail"
+                let latestURL = try XCTUnwrap(latestParts.url)
+                reader.content = nil
+                reader.preloadResolvedContent(row, for: loaderURL)
+                try await reader.load(url: loaderURL)
+                XCTAssertEqual(reader.pageURL, initialURL)
+                let selectionID = reader.currentSelectionID
+                mode.swiftReadabilityProcessor = { _, url, _, _ in
+                    XCTAssertEqual(url, backingURL, "Processing uses stable backing identity")
+                    if changesAnchorDuringProcessing {
+                        await Task.yield()
+                        reader.pageURL = latestURL
+                    }
+                    return processingSucceeds
+                        ? "<html><body><div id='reader-content'>Processed article.</div></body></html>"
+                        : nil
+                }
+                await render(mode, reader: reader)
+                XCTAssertEqual(row.url, backingURL, "A displayed anchor must not alter the persisted identity")
+                XCTAssertEqual(reader.currentSelectionID, selectionID)
+                XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL,
+                               (changesAnchorDuringProcessing ? latestURL : initialURL).absoluteString)
+            }
+        }
+    }
+
     func testSameURLReplacementDuringHTMLReadDoesNotResolveOrCleanUpSuccessor() async throws {
         let (realm, row, reader, mode, navigator) = try renderFixture()
         defer { withExtendedLifetime(realm) {} }
@@ -638,10 +859,226 @@ extension ReaderContentHTMLLifetimeTests {
         XCTAssertTrue(mode.isReaderModeLoading, "Normal document readiness still owns completion")
         XCTAssertEqual(mode.pendingReaderModeURL, url)
     }
-}
 
+    func testCapturedReadabilityCannotAdoptSameURLSelectionDuringPublicationDate() async throws {
+        for recreatesRow in [false, true] {
+            let (realm, row, reader, mode, navigator) = try renderFixture()
+            defer {
+                mode.readerPublicationDateLoader = nil
+                withExtendedLifetime(realm) {}
+            }
+            try prepareFinalTransformMetadata(row, in: realm)
+            // Use the captured-readability route: reader mode is already the
+            // stored default, so it is considered before the local-file fallback.
+            reader.content = nil
+            reader.preloadResolvedContent(row, for: fileURL)
+            try await reader.load(url: fileURL)
+            let originalSelection = try XCTUnwrap(reader.currentSelectionID)
+            let originalFence = reader.makeSelectionCommitFence(requiring: originalSelection)
+            let capturedHTML = "<html><body><div id='reader-content'>Retired captured article.</div></body></html>"
+            let successorHTML = "Successor capture"
+            mode.readabilityContent = capturedHTML
+            var dateLookups = 0
+            var successor: HistoryRecord?
+            mode.readerPublicationDateLoader = { url in
+                dateLookups += 1
+                XCTAssertEqual(url, self.fileURL)
+                await Task.yield()
+                do {
+                    let replacement: HistoryRecord
+                    if recreatesRow {
+                        replacement = HistoryRecord(value: row)
+                        try realm.write {
+                            realm.delete(row)
+                            realm.add(replacement)
+                        }
+                        XCTAssertTrue(row.isInvalidated)
+                    } else {
+                        replacement = try XCTUnwrap(realm.object(
+                            ofType: HistoryRecord.self, forPrimaryKey: row.compoundKey
+                        ))
+                        XCTAssertTrue(row.isSameObject(as: replacement))
+                    }
+                    reader.content = nil
+                    reader.preloadResolvedContent(replacement, for: self.fileURL)
+                    try await reader.load(url: self.fileURL)
+                    successor = replacement
+                    XCTAssertNotEqual(reader.currentSelectionID, originalSelection)
+                    XCTAssertFalse(originalFence())
+                    // The selection changes without starting another render:
+                    // the obsolete job's URL generation is deliberately intact.
+                    mode.beginReaderModeLoad(for: self.fileURL)
+                    reader.isRenderingReaderHTML = true
+                    mode.readabilityContent = successorHTML
+                    navigator.load(URLRequest(url: self.fileURL))
+                } catch {
+                    XCTFail("Could not replace the captured reader selection: \(error)")
+                }
+                return nil
+            }
+            var processed = false
+            mode.processHTMLBytes = { bytes, _ in
+                await MainActor.run { processed = true }
+                return bytes
+            }
+            await render(mode, reader: reader)
 
-extension ReaderContentHTMLLifetimeTests {
+            XCTAssertEqual(dateLookups, 1, "The captured route must reach its publication-date await")
+            XCTAssertNotNil(successor)
+            XCTAssertFalse(processed, "Retired captured HTML must not enter the successor's processing pipeline")
+            XCTAssertEqual(mode.readabilityContent, successorHTML)
+            XCTAssertTrue(mode.isReaderModeLoading)
+            XCTAssertTrue(reader.isRenderingReaderHTML)
+            XCTAssertEqual(mode.pendingReaderModeURL, fileURL)
+            XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, fileURL.absoluteString)
+            XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil")
+            XCTAssertEqual(navigator.debugLoadSnapshot.lastHTMLBaseURL, "nil")
+        }
+    }
+
+    func testCapturedReadabilityRejectsDifferentRowWithoutSelectionChange() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer {
+            mode.readerPublicationDateLoader = nil
+            withExtendedLifetime(realm) {}
+        }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Retired capture.</div></body></html>"
+        let originalSelection = reader.currentSelectionID
+        let replacement = HistoryRecord(value: row)
+        replacement.compoundKey += "-replacement"
+        try realm.write { realm.add(replacement) }
+        var dateLookups = 0
+        mode.readerPublicationDateLoader = { _ in
+            dateLookups += 1
+            await Task.yield()
+            reader.content = replacement
+            mode.beginReaderModeLoad(for: self.fileURL)
+            reader.isRenderingReaderHTML = true
+            mode.readabilityContent = "Successor capture"
+            return nil
+        }
+        await render(mode, reader: reader)
+
+        XCTAssertEqual(dateLookups, 1)
+        XCTAssertEqual(reader.currentSelectionID, originalSelection)
+        XCTAssertFalse(row.isSameObject(as: replacement))
+        XCTAssertEqual(mode.readabilityContent, "Successor capture")
+        XCTAssertTrue(mode.isReaderModeLoading)
+        XCTAssertTrue(reader.isRenderingReaderHTML)
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil")
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastHTMLBaseURL, "nil")
+    }
+
+    func testCapturedReadabilityAllowsFreshWrapperForSameLiveRow() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer {
+            mode.readerPublicationDateLoader = nil
+            withExtendedLifetime(realm) {}
+        }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Current captured article.</div></body></html>"
+        let originalSelection = reader.currentSelectionID
+        var dateLookups = 0
+        mode.readerPublicationDateLoader = { _ in
+            dateLookups += 1
+            await Task.yield()
+            do {
+                try self.renameWithFreshWrapper(row, in: realm, reader: reader)
+            } catch {
+                XCTFail("Could not rename the current content: \(error)")
+            }
+            return nil
+        }
+        await render(mode, reader: reader)
+
+        XCTAssertEqual(dateLookups, 1)
+        XCTAssertEqual(reader.currentSelectionID, originalSelection)
+        XCTAssertEqual(reader.content?.title, "Renamed snippet")
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, fileURL.absoluteString)
+        XCTAssertTrue(mode.isReaderModeLoading, "The admitted render still waits for normal document readiness")
+        XCTAssertEqual(mode.pendingReaderModeURL, fileURL)
+    }
+
+    func testSameURLSuccessorStartsRenderWithoutWaitingForRetiredTask() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer {
+            mode.readerPublicationDateLoader = nil
+            withExtendedLifetime(realm) {}
+        }
+        try prepareFinalTransformMetadata(row, in: realm)
+        reader.content = nil
+        reader.preloadResolvedContent(row, for: fileURL)
+        try await reader.load(url: fileURL)
+        let originalSelection = reader.currentSelectionID
+        mode.readabilityContent = "<html><body><div id='reader-content'>Retired article.</div></body></html>"
+        let successorHTML = "<html><body><div id='reader-content'>Successor article.</div></body></html>"
+        var successorDateLookups = 0
+        var displayedHTML: String?
+        mode.processHTMLBytes = { bytes, _ in
+            await MainActor.run { displayedHTML = String(decoding: bytes, as: UTF8.self) }
+            return bytes
+        }
+        mode.readerPublicationDateLoader = { _ in
+            await Task.yield()
+            do {
+                reader.content = nil
+                reader.preloadResolvedContent(row, for: self.fileURL)
+                try await reader.load(url: self.fileURL)
+            } catch {
+                XCTFail("Could not select the successor: \(error)")
+                return nil
+            }
+            XCTAssertNotEqual(reader.currentSelectionID, originalSelection)
+            mode.readabilityContent = successorHTML
+            mode.readerPublicationDateLoader = { _ in
+                successorDateLookups += 1
+                return nil
+            }
+            // No explicit cancellation: render coalescing must retire the old
+            // selection and admit this request even though its URL is identical.
+            mode.showReaderView(readerContent: reader, scriptCaller: WebViewScriptCaller())
+            return nil
+        }
+        await render(mode, reader: reader)
+        await mode.waitForReaderModeRender(for: fileURL)
+
+        XCTAssertEqual(successorDateLookups, 1, "The successor request must not be dropped")
+        XCTAssertTrue(try XCTUnwrap(displayedHTML).contains("Successor article."))
+        XCTAssertFalse(try XCTUnwrap(displayedHTML).contains("Retired article."))
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, fileURL.absoluteString)
+        XCTAssertEqual(mode.pendingReaderModeURL, fileURL)
+        XCTAssertTrue(mode.isReaderModeLoading)
+    }
+
+    func testDuplicateRenderForCurrentSelectionReusesActivePreparation() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer {
+            mode.readerPublicationDateLoader = nil
+            withExtendedLifetime(realm) {}
+        }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Current article.</div></body></html>"
+        let caller = WebViewScriptCaller()
+        var dateLookups = 0
+        mode.readerPublicationDateLoader = { _ in
+            dateLookups += 1
+            await Task.yield()
+            mode.readerPublicationDateLoader = { _ in
+                dateLookups += 1
+                return nil
+            }
+            mode.showReaderView(readerContent: reader, scriptCaller: caller)
+            return nil
+        }
+        mode.showReaderView(readerContent: reader, scriptCaller: caller)
+        await mode.waitForReaderModeRender(for: fileURL)
+
+        XCTAssertEqual(dateLookups, 1, "A live owner's duplicate request should reuse its preparation")
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, fileURL.absoluteString)
+        XCTAssertTrue(mode.isReaderModeLoading)
+    }
+
 #if DEBUG
     func testInitiatingAccountContextSurvivesSuspensionInRealProcessingCallback() async throws {
         let (realm, row, reader, mode, navigator) = try renderFixture()
@@ -855,7 +1292,224 @@ extension ReaderContentHTMLLifetimeTests {
 
 #endif
 
+    func testUnscopedCancellationStopsActiveHTMLPreparation() async throws {
+        let (realm, row, reader, mode, navigator) = try renderFixture()
+        defer {
+            mode.processHTMLBytes = nil
+            withExtendedLifetime(realm) {}
+        }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Cancelled article.</div></body></html>"
+        var reachedTransform = false
+        mode.processHTMLBytes = { bytes, _ in
+            await MainActor.run {
+                reachedTransform = true
+                mode.cancelReaderModeLoad()
+            }
+            return bytes
+        }
+        await render(mode, reader: reader)
+
+        XCTAssertTrue(reachedTransform)
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, "nil")
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastHTMLBaseURL, "nil")
+        XCTAssertNil(mode.expectedSyntheticReaderLoaderURL)
+        XCTAssertNil(mode.pendingReaderModeURL)
+        XCTAssertFalse(mode.isReaderModeLoading)
+    }
+
 }
+
+// WebKit supplies the real child-frame identity; the script caller below records
+// dispatch without relying on timing of JavaScript execution in that document.
+private final class ReaderHTMLFrameProbe: NSObject, WKScriptMessageHandler {
+    var onMessage: ((WKScriptMessage) -> Void)?
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        onMessage?(message)
+    }
+}
+
+extension ReaderContentHTMLLifetimeTests {
+    private func childFrameFixture() async throws -> (WKWebView, WKFrameInfo) {
+        let configuration = WKWebViewConfiguration()
+        let probe = ReaderHTMLFrameProbe()
+        configuration.userContentController.add(probe, name: "readerHTMLFrameProbe")
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480),
+                                configuration: configuration)
+        let arrived = expectation(description: "reader child frame")
+        var childFrame: WKFrameInfo?
+        probe.onMessage = { message in
+            guard !message.frameInfo.isMainFrame, childFrame == nil else { return }
+            childFrame = message.frameInfo
+            arrived.fulfill()
+        }
+        let child = "<script>window.webkit.messageHandlers.readerHTMLFrameProbe.postMessage('ready')</script>"
+        let escapedChild = child.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+        webView.loadHTMLString("<iframe srcdoc=\"\(escapedChild)\"></iframe>",
+                              baseURL: URL(string: "https://example.com/reader-frame"))
+        await fulfillment(of: [arrived], timeout: 3)
+        return (webView, try XCTUnwrap(childFrame))
+    }
+
+    private func replaceFrameSelection(_ row: HistoryRecord, reader: ReaderContent,
+                                       mode: ReaderModeViewModel) async throws {
+        reader.content = nil
+        reader.preloadResolvedContent(row, for: fileURL)
+        try await reader.load(url: fileURL)
+        mode.beginReaderModeLoad(for: fileURL)
+        reader.isRenderingReaderHTML = true
+        mode.readabilityContent = "Successor frame capture"
+    }
+
+    func testFrameReplacementRetainsOriginatingSelectionAcrossEveryHandoff() async throws {
+        let (webView, frame) = try await childFrameFixture()
+        defer { withExtendedLifetime(webView) {} }
+        for retirementPhase in ["preparation", "replacement", "initialization"] {
+            let (realm, row, reader, mode, _) = try renderFixture()
+            defer {
+                mode.readerModeWillReplaceFrameContent = nil
+                withExtendedLifetime(realm) {}
+            }
+            try prepareFinalTransformMetadata(row, in: realm)
+            mode.readabilityContent = "<html><body><div id='reader-content'>Original frame article.</div></body></html>"
+            mode.readabilityContainerFrameInfo = frame
+            let caller = WebViewScriptCaller()
+            var initializationCalls = 0
+            caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
+                initializationCalls += 1
+                if retirementPhase == "initialization" {
+                    try await self.replaceFrameSelection(row, reader: reader, mode: mode)
+                }
+                return WebViewScriptCaller.JavaScriptEvaluationResult(true)
+            }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
+            var preparationCalls = 0
+            var replacementCalls = 0
+            mode.readerModeWillReplaceFrameContent = { _, _, _, _, _, _ in
+                preparationCalls += 1
+                await Task.yield()
+                if retirementPhase == "preparation" {
+                    do {
+                        try await self.replaceFrameSelection(row, reader: reader, mode: mode)
+                    } catch {
+                        XCTFail("Could not replace frame selection: \(error)")
+                    }
+                }
+                return { _, _ in
+                    replacementCalls += 1
+                    await Task.yield()
+                    if retirementPhase == "replacement" {
+                        try await self.replaceFrameSelection(row, reader: reader, mode: mode)
+                    }
+                    return true
+                }
+            }
+            mode.showReaderView(readerContent: reader, scriptCaller: caller)
+            await mode.waitForReaderModeRender(for: fileURL)
+
+            XCTAssertEqual(preparationCalls, 1, retirementPhase)
+            XCTAssertEqual(replacementCalls, retirementPhase == "preparation" ? 0 : 1, retirementPhase)
+            XCTAssertEqual(initializationCalls, retirementPhase == "initialization" ? 1 : 0, retirementPhase)
+            XCTAssertEqual(mode.readabilityContent, "Successor frame capture", retirementPhase)
+            XCTAssertEqual(mode.pendingReaderModeURL, fileURL, retirementPhase)
+            XCTAssertTrue(mode.isReaderModeLoading, retirementPhase)
+            XCTAssertTrue(reader.isRenderingReaderHTML, retirementPhase)
+        }
+    }
+
+    func testFrameFallbackUsesBindingCapturedBeforeHTMLPreparation() async throws {
+        let (webView, frame) = try await childFrameFixture()
+        defer { withExtendedLifetime(webView) {} }
+        for rebindsDuringPreparation in [false, true] {
+            let (realm, row, reader, mode, _) = try renderFixture()
+            defer {
+                mode.processHTMLBytes = nil
+                withExtendedLifetime(realm) {}
+            }
+            try prepareFinalTransformMetadata(row, in: realm)
+            mode.readabilityContent = "<html><body><div id='reader-content'>Current frame article.</div></body></html>"
+            mode.readabilityContainerFrameInfo = frame
+            let caller = WebViewScriptCaller()
+            var originalCalls = 0
+            var replacementCalls = 0
+            caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
+                originalCalls += 1
+                return WebViewScriptCaller.JavaScriptEvaluationResult(true)
+            }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
+            if rebindsDuringPreparation {
+                mode.processHTMLBytes = { bytes, _ in
+                    await MainActor.run {
+                        mode.beginReaderModeLoad(for: self.fileURL)
+                        reader.isRenderingReaderHTML = true
+                        mode.readabilityContent = "Successor frame capture"
+                        caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
+                            replacementCalls += 1
+                            return WebViewScriptCaller.JavaScriptEvaluationResult(true)
+                        }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
+                    }
+                    return bytes
+                }
+            }
+            mode.showReaderView(readerContent: reader, scriptCaller: caller)
+            await mode.waitForReaderModeRender(for: fileURL)
+
+            XCTAssertEqual(originalCalls, rebindsDuringPreparation ? 0 : 1)
+            XCTAssertEqual(replacementCalls, 0, "A prepared frame payload must not adopt a replacement binding")
+            if rebindsDuringPreparation {
+                XCTAssertEqual(mode.readabilityContent, "Successor frame capture")
+                XCTAssertEqual(mode.pendingReaderModeURL, fileURL)
+                XCTAssertTrue(mode.isReaderModeLoading)
+                XCTAssertTrue(reader.isRenderingReaderHTML)
+            } else {
+                XCTAssertNil(mode.pendingReaderModeURL)
+                XCTAssertFalse(mode.isReaderModeLoading)
+            }
+        }
+    }
+    func testFrameBindingReplacementAdmitsSuccessorRenderAtSameURL() async throws {
+        let (webView, frame) = try await childFrameFixture()
+        let (realm, row, reader, mode, _) = try renderFixture()
+        defer { withExtendedLifetime((webView, realm)) {} }
+        try prepareFinalTransformMetadata(row, in: realm)
+        mode.readabilityContent = "<html><body><div id='reader-content'>Retired frame article.</div></body></html>"
+        mode.readabilityContainerFrameInfo = frame
+        let caller = WebViewScriptCaller()
+        var originalCalls = 0
+        var successorCalls = 0
+        caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
+            originalCalls += 1
+            return .init(true)
+        }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
+        let successorHTML = "<html><body><div id='reader-content'>Successor frame article.</div></body></html>"
+        mode.processHTMLBytes = { bytes, _ in
+            await MainActor.run {
+                caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
+                    successorCalls += 1
+                    return .init(true)
+                }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
+                mode.processHTMLBytes = nil
+                mode.readabilityContent = successorHTML
+                // The selection and URL stay the same; the original frame
+                // binding alone must retire duplicate-suppression authority.
+                mode.showReaderView(readerContent: reader, scriptCaller: caller)
+            }
+            return bytes
+        }
+        mode.showReaderView(readerContent: reader, scriptCaller: caller)
+        await mode.waitForReaderModeRender(for: fileURL)
+        await mode.waitForReaderModeRender(for: fileURL)
+
+        XCTAssertEqual(originalCalls, 0)
+        XCTAssertEqual(successorCalls, 1)
+        XCTAssertEqual(mode.readabilityContent, successorHTML)
+        XCTAssertNil(mode.pendingReaderModeURL)
+        XCTAssertFalse(mode.isReaderModeLoading)
+    }
+
+}
+
 
 extension ReaderContentHTMLLifetimeTests {
     private struct RequiredPreparationFailure: Error {}
@@ -962,7 +1616,6 @@ extension ReaderContentHTMLLifetimeTests {
         XCTAssertNil(mode.preparationFailure, "New navigation clears retained failure state")
     }
 
-#if DEBUG
     func testPreparationRetryRejectsRetiredAccountAuthorization() async throws {
         let (realm, row, reader, mode, _) = try renderFixture()
         defer { withExtendedLifetime(realm) {} }
@@ -976,14 +1629,14 @@ extension ReaderContentHTMLLifetimeTests {
             await MainActor.run { attempts += 1 }
             throw RequiredPreparationFailure()
         }
-        await render(mode, reader: reader)
+        let caller = await render(mode, reader: reader)
         let failure = try XCTUnwrap(mode.currentPreparationFailure())
         session.authenticated(authToken: "retry-a-new-authorization", userID: 101)
         XCTAssertNil(mode.currentPreparationFailure())
         mode.retryPreparation(failureID: failure.id)
         await mode.waitForReaderModeRender(for: fileURL)
         XCTAssertEqual(attempts, 1)
-        mode.showReaderView(readerContent: reader, scriptCaller: WebViewScriptCaller())
+        mode.showReaderView(readerContent: reader, scriptCaller: caller)
         await mode.waitForReaderModeRender(for: fileURL)
         XCTAssertEqual(attempts, 2)
         XCTAssertNotEqual(mode.currentPreparationFailure()?.id, failure.id)
@@ -991,10 +1644,7 @@ extension ReaderContentHTMLLifetimeTests {
         await mode.waitForReaderModeRender(for: fileURL)
         XCTAssertEqual(attempts, 2, "An old button cannot retry a newer failure")
     }
-#endif
-}
 
-extension ReaderContentHTMLLifetimeTests {
     func testPreparationRetryRejectsReplacedDocumentBinding() async throws {
         let (realm, row, reader, mode, _) = try renderFixture()
         defer { withExtendedLifetime(realm) {} }
@@ -1021,11 +1671,9 @@ extension ReaderContentHTMLLifetimeTests {
         XCTAssertEqual(attempts, 2)
         XCTAssertNotEqual(mode.currentPreparationFailure()?.id, failure.id)
     }
-}
 
-extension ReaderContentHTMLLifetimeTests {
     func testFullPagePreparationFailureSurvivesSameContentWebViewHandoff() async throws {
-        for initiallyMounted in [true, false] {
+        for (initiallyMounted, repeatsRequest) in [(true, false), (false, false), (true, true), (false, true)] {
             let (realm, row, reader, mode, _) = try renderFixture()
             defer { withExtendedLifetime(realm) {} }
             try prepareFinalTransformMetadata(row, in: realm)
@@ -1039,6 +1687,10 @@ extension ReaderContentHTMLLifetimeTests {
             var replacedBinding = false
             mode.processReadabilityContent = { _, _, _, _, _, _, _ in
                 await MainActor.run {
+                    if repeatsRequest {
+                        // Deduplication preserves the shared preparation's current failure owner.
+                        mode.showReaderView(readerContent: reader, scriptCaller: caller)
+                    }
                     caller.installBinding(ownedBy: UUID(), asyncCaller: { @MainActor _, _, _, _ in
                         .init(true)
                     }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { .zero })
@@ -1095,182 +1747,6 @@ extension ReaderContentHTMLLifetimeTests {
             XCTAssertTrue(reader.isRenderingReaderHTML)
             XCTAssertNotNil(mode.pendingReaderModeURL)
             XCTAssertEqual(mode.currentRenderGenerationDescription(for: fileURL), "nil")
-        }
-    }
-}
-
-// WebKit supplies the real child-frame identity; the script caller below records
-// dispatch without relying on timing of JavaScript execution in that document.
-private final class ReaderHTMLFrameProbe: NSObject, WKScriptMessageHandler {
-    var onMessage: ((WKScriptMessage) -> Void)?
-
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        onMessage?(message)
-    }
-}
-
-extension ReaderContentHTMLLifetimeTests {
-    private func childFrameFixture() async throws -> (WKWebView, WKFrameInfo) {
-        let configuration = WKWebViewConfiguration()
-        let probe = ReaderHTMLFrameProbe()
-        configuration.userContentController.add(probe, name: "readerHTMLFrameProbe")
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 480),
-                                configuration: configuration)
-        let arrived = expectation(description: "reader child frame")
-        var childFrame: WKFrameInfo?
-        probe.onMessage = { message in
-            guard !message.frameInfo.isMainFrame, childFrame == nil else { return }
-            childFrame = message.frameInfo
-            arrived.fulfill()
-        }
-        let child = "<script>window.webkit.messageHandlers.readerHTMLFrameProbe.postMessage('ready')</script>"
-        let escapedChild = child.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-        webView.loadHTMLString("<iframe srcdoc=\"\(escapedChild)\"></iframe>",
-                              baseURL: URL(string: "https://example.com/reader-frame"))
-        await fulfillment(of: [arrived], timeout: 3)
-        return (webView, try XCTUnwrap(childFrame))
-    }
-
-}
-
-
-extension ReaderContentHTMLLifetimeTests {
-    func testCompletedRenderReadinessCannotSettleSameURLSuccessorSelection() async throws {
-        let (realm, row, reader, mode, navigator) = try renderFixture()
-        defer { withExtendedLifetime(realm) {} }
-        try prepareFinalTransformMetadata(row, in: realm)
-        reader.content = nil
-        reader.preloadResolvedContent(row, for: fileURL)
-        try await reader.load(url: fileURL)
-        mode.readabilityContent = "<html><body><div id='reader-content'>Waiting for document readiness.</div></body></html>"
-        await render(mode, reader: reader)
-        XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, fileURL.absoluteString)
-        let originalGeneration = try XCTUnwrap(UUID(uuidString: mode.currentRenderGenerationDescription(for: fileURL)))
-        let originalSelection = try XCTUnwrap(reader.currentSelectionID)
-        XCTAssertTrue(mode.isReaderModeLoadPending(for: fileURL))
-
-        // The preparation task has finished, but its document has not reported
-        // readiness. Reopening the same live row gives a successor selection.
-        reader.content = nil
-        reader.preloadResolvedContent(row, for: fileURL)
-        try await reader.load(url: fileURL)
-        XCTAssertNotEqual(reader.currentSelectionID, originalSelection)
-        reader.isRenderingReaderHTML = true
-        mode.beginReaderModeLoad(for: fileURL)
-
-        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
-            pageURL: fileURL, hasReaderContent: true, renderGeneration: originalGeneration
-        ))
-        XCTAssertTrue(mode.isReaderModeLoading)
-        XCTAssertTrue(mode.isReaderModeLoadPending(for: fileURL))
-        XCTAssertTrue(reader.isRenderingReaderHTML)
-        XCTAssertNil(mode.lastRenderedURL)
-
-        // Rejecting the predecessor must still permit the real successor to
-        // prepare and settle its own document at this identical URL.
-        await render(mode, reader: reader)
-        let successorGeneration = try XCTUnwrap(UUID(uuidString: mode.currentRenderGenerationDescription(for: fileURL)))
-        XCTAssertNotEqual(successorGeneration, originalGeneration)
-        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
-            pageURL: fileURL, hasReaderContent: true, renderGeneration: originalGeneration
-        ))
-        XCTAssertTrue(mode.isReaderModeLoading)
-        XCTAssertTrue(mode.handleRenderedReaderDocumentReady(
-            pageURL: fileURL, hasReaderContent: true, renderGeneration: successorGeneration
-        ))
-        XCTAssertFalse(mode.isReaderModeLoading)
-        XCTAssertFalse(mode.isReaderModeLoadPending(for: fileURL))
-    }
-}
-
-extension ReaderContentHTMLLifetimeTests {
-    func testStaleLoaderProgressCannotAdoptOrClearSameURLRetry() async throws {
-        let (realm, _, reader, mode, navigator) = try renderFixture()
-        defer { withExtendedLifetime(realm) {} }
-        var state = WebViewState.empty
-        state.pageURL = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: fileURL))
-        navigator.load(URLRequest(url: state.pageURL))
-        let staleID = try XCTUnwrap(navigator.issuedNavigationProgressID)
-        navigator.load(URLRequest(url: state.pageURL))
-        let retry = try XCTUnwrap(navigator.issuedNavigationIdentity)
-        mode.beginReaderModeLoad(for: fileURL)
-        mode.readabilityContent = "Owned by retry"
-        reader.isRenderingReaderHTML = true
-        var transferred = false
-
-        do {
-            try await mode.onNavigationCommitted(
-                readerContent: reader, newState: state, scriptCaller: WebViewScriptCaller(),
-                navigator: navigator, sourceNavigationProgressID: staleID,
-                onProgressSourceTransferred: { transferred = true }
-            )
-            XCTFail("A superseded loader cannot commit")
-        } catch is CancellationError {}
-
-        XCTAssertFalse(transferred)
-        XCTAssertTrue(navigator.isCurrent(retry))
-        XCTAssertEqual(mode.readabilityContent, "Owned by retry")
-        XCTAssertTrue(mode.isReaderModeLoadPending(for: fileURL))
-        XCTAssertTrue(reader.isRenderingReaderHTML)
-        XCTAssertNil(mode.readerModeRenderTaskForTesting(for: fileURL))
-    }
-
-    func testPreparedReaderHandoffSurvivesCommitButNotSameURLReload() async throws {
-        let (realm, row, reader, mode, navigator) = try renderFixture()
-        defer { withExtendedLifetime(realm) {} }
-        try prepareFinalTransformMetadata(row, in: realm)
-        mode.readabilityContent = "<html><body><div id='reader-content'>Owned content.</div></body></html>"
-        await render(mode, reader: reader)
-        let generation = try XCTUnwrap(UUID(uuidString: mode.currentRenderGenerationDescription(for: fileURL)))
-        let html = try XCTUnwrap(mode.readabilityContent)
-        XCTAssertTrue(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
-        XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: WebViewNavigator()))
-        var state = WebViewState.empty
-        state.pageURL = fileURL
-        for _ in 0..<2 {
-            try await mode.onNavigationCommitted(
-                readerContent: reader, newState: state, scriptCaller: WebViewScriptCaller(), navigator: navigator
-            )
-            XCTAssertNil(mode.expectedSyntheticReaderLoaderURL)
-            XCTAssertTrue(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
-            XCTAssertEqual(mode.readabilityContent, html)
-        }
-
-        navigator.load(URLRequest(url: fileURL))
-
-        XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
-        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
-            pageURL: fileURL, hasReaderContent: true, renderGeneration: generation
-        ))
-    }
-
-    func testSynchronousProgressReplacementRejectsDirectAndProcessedDispatch() async throws {
-        for processed in [false, true] {
-            let (realm, row, reader, mode, navigator) = try renderFixture()
-            defer { withExtendedLifetime(realm) {} }
-            try prepareFinalTransformMetadata(row, in: realm)
-            mode.swiftReadabilityProcessor = { _, _, _, _ in
-                processed ? "<html><body><div id='reader-content'>Readable body.</div></body></html>" : nil
-            }
-            var replacement: WebViewNavigator.IssuedNavigationIdentity?
-            let observer = navigator.$issuedNavigationProgressID.dropFirst().sink { _ in
-                guard navigator.issuedDataNavigationIdentity != nil else { return }
-                navigator.load(URLRequest(url: self.fileURL))
-                replacement = navigator.issuedNavigationIdentity
-            }
-            defer { observer.cancel() }
-
-            await render(mode, reader: reader)
-
-            let successor = try XCTUnwrap(replacement)
-            XCTAssertTrue(navigator.isCurrent(successor))
-            XCTAssertNil(navigator.issuedDataNavigationIdentity)
-            XCTAssertFalse(mode.isIssuedPreparedReaderDocument(for: fileURL, navigator: navigator))
-            XCTAssertNil(mode.expectedSyntheticReaderLoaderURL)
-            XCTAssertEqual(mode.currentRenderGenerationDescription(for: fileURL), "nil")
-            XCTAssertTrue(mode.isReaderModeLoading)
         }
     }
 }

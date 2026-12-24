@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import LakeOfFireReader
 
@@ -108,6 +109,7 @@ final class ReaderHTTPErrorRecoveryPolicyTests: XCTestCase {
         )
         XCTAssertTrue(update.didChange)
     }
+
     func testEBookViewportStabilityCoordinatorStabilizesLandscapeChromeTogglesAndPortraitRotation() {
         // Steady-state landscape phone resists chrome hide/show reflow.
         XCTAssertEqual(
@@ -260,6 +262,48 @@ final class ReaderHTTPErrorRecoveryPolicyTests: XCTestCase {
                 windowTopSafeAreaInset: 0
             ),
             44
+        )
+    }
+
+    func testLoadingOverlayHideDelayRespectsImmediateHideAndMinimumVisibleDuration() {
+        let minVisible: UInt64 = 250_000_000
+        let debounce: UInt64 = 45_000_000
+
+        XCTAssertEqual(
+            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
+                elapsedNanoseconds: 400_000_000,
+                minimumVisibleNanoseconds: minVisible,
+                hideDebounceNanoseconds: debounce,
+                hidesImmediately: true
+            ),
+            0
+        )
+        XCTAssertEqual(
+            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
+                elapsedNanoseconds: 400_000_000,
+                minimumVisibleNanoseconds: minVisible,
+                hideDebounceNanoseconds: debounce,
+                hidesImmediately: false
+            ),
+            debounce
+        )
+        XCTAssertEqual(
+            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
+                elapsedNanoseconds: 100_000_000,
+                minimumVisibleNanoseconds: minVisible,
+                hideDebounceNanoseconds: debounce,
+                hidesImmediately: true
+            ),
+            150_000_000
+        )
+        XCTAssertEqual(
+            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
+                elapsedNanoseconds: 220_000_000,
+                minimumVisibleNanoseconds: minVisible,
+                hideDebounceNanoseconds: debounce,
+                hidesImmediately: false
+            ),
+            debounce
         )
     }
 }

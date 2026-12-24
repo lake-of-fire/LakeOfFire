@@ -13,6 +13,8 @@ const dirtyState = () => ({
     __manabiPendingContentDocumentBlankNavigationEcho: { x: 1, y: 2 },
     __manabiObservedBookWritingDirection: 'vertical',
     __manabiObservedBookWritingMode: 'vertical-rl',
+    __manabiSuppressSidePaginationUntilMs: 500,
+    __manabiLastSideButtonTouchSuppressed: { side: 'right', timestamp: 450 },
     __manabiLastSideButtonTouchActivation: { side: 'left', timestamp: 400 },
     __manabiNavVisibilitySequence: 9,
     unrelated: 'retained',
@@ -31,8 +33,10 @@ test('clears reader-owned transients without rewinding publication sequence', ()
     assert.equal(state.__manabiPendingContentDocumentBlankNavigationEcho, null)
     assert.equal(state.__manabiObservedBookWritingDirection, null)
     assert.equal(state.__manabiObservedBookWritingMode, null)
+    assert.equal(state.__manabiSuppressSidePaginationUntilMs, 0)
+    assert.equal(state.__manabiLastSideButtonTouchSuppressed, null)
+    assert.equal(state.__manabiLastSideButtonTouchActivation, null)
     assert.equal(state.__manabiNavVisibilitySequence, 9)
-    assert.deepEqual(state.__manabiLastSideButtonTouchActivation, { side: 'left', timestamp: 400 })
     assert.equal(state.unrelated, 'retained')
 })
 

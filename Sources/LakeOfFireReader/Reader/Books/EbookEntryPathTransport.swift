@@ -194,14 +194,21 @@ func ebookPathBackedEntryRequest(from url: URL, mainDocumentURL: URL?) -> EbookP
           generationID.hasPrefix("g1-"), generationDigest.utf8.count == 64,
           generationDigest.allSatisfy({ $0.isASCII && ($0.isNumber || ("a"..."f").contains($0)) }),
           let subpath = decodedEbookEntrySubpath(fromPercentEncodedPath: rawSubpath),
-          let mainDocumentURL, let owner = ebookDirectSectionRequest(from: mainDocumentURL),
-          owner.sourceURL.absoluteString.utf8.elementsEqual(sourceURL.absoluteString.utf8),
-          owner.packageSessionID == sessionID else { return nil }
+          let mainDocumentURL else { return nil }
     // The owner parser validates canonical spelling. Legacy path routes cannot
     // strip the session from a bound document, even with a valid generation.
     if let sessionID {
         guard sessionID.utf8.count == 36, let uuid = UUID(uuidString: sessionID),
               sessionID.utf8.elementsEqual(uuid.uuidString.lowercased().utf8) else { return nil }
+    }
+    if let owner = ebookDirectSectionRequest(from: mainDocumentURL) {
+        guard owner.sourceURL.absoluteString.utf8.elementsEqual(sourceURL.absoluteString.utf8),
+              owner.packageSessionID == sessionID else { return nil }
+    } else {
+        // Slide preview iframes use document.open() inside the viewer shell,
+        // so WebKit attributes their subresource requests to the viewer's own
+        // main document URL (sourceURL) rather than /processed-section.
+        guard mainDocumentURL.absoluteString.utf8.elementsEqual(sourceURL.absoluteString.utf8) else { return nil }
     }
     return .init(sourceURL: sourceURL, generationID: generationID, subpath: subpath,
                  packageSessionID: sessionID)

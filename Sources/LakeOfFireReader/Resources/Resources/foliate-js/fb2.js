@@ -71,8 +71,9 @@ const BODY = {
 
 const getImageSrc = el => {
     const href = el.getAttributeNS(NS.XLINK, 'href')
+    if (!href) return null
     const [, id] = href.split('#')
-    const bin = el.getRootNode().getElementById(id)
+    const bin = id ? el.getRootNode?.()?.getElementById?.(id) : null
     return bin
         ? `data:${bin.getAttribute('content-type')};base64,${bin.textContent}`
         : href
@@ -85,14 +86,18 @@ class FB2Converter {
     }
     image(node) {
         const el = this.doc.createElement('img')
-        el.alt = node.getAttribute('alt')
-        el.title = node.getAttribute('title')
-        el.setAttribute('src', getImageSrc(node))
+        const alt = node.getAttribute('alt')
+        const title = node.getAttribute('title')
+        const src = getImageSrc(node)
+        if (alt != null) el.alt = alt
+        if (title != null) el.title = title
+        if (src != null) el.setAttribute('src', src)
         return el
     }
     anchor(node) {
         const el = this.convert(node, { 'a': ['a', STYLE] })
-        el.setAttribute('href', node.getAttributeNS(NS.XLINK, 'href'))
+        const href = node.getAttributeNS(NS.XLINK, 'href')
+        if (href != null) el.setAttribute('href', href)
         if (node.getAttribute('type') === 'note')
             el.setAttributeNS(NS.EPUB, 'epub:type', 'noteref')
         return el
@@ -131,8 +136,10 @@ class FB2Converter {
         el.classList.add(node.nodeName)
 
         // copy attributes
-        if (Array.isArray(opts)) for (const attr of opts)
-            el.setAttribute(attr, node.getAttribute(attr))
+        if (Array.isArray(opts)) for (const attr of opts) {
+            const val = node.getAttribute(attr)
+            if (val != null) el.setAttribute(attr, val)
+        }
 
         // process child elements recursively
         const childDef = opts === 'self' ? def : Array.isArray(opts) ? null : opts
@@ -259,7 +266,7 @@ export const makeFB2 = async (blob) => {
     }
     if ($('coverpage image')) {
         const src = getImageSrc($('coverpage image'))
-        book.getCover = () => fetch(src).then(res => res.blob())
+        book.getCover = src ? () => fetch(src).then(res => res.blob()) : () => null
     } else book.getCover = () => null
 
     // get convert each body
@@ -330,12 +337,26 @@ export const makeFB2 = async (blob) => {
     }).filter(item => item)
 
     book.resolveHref = href => {
+        if (!href || typeof href !== 'string') return null
         const [a, b] = href.split('#')
-        return a
+        if (a) {
+            if (!/^\d+$/.test(a)) return null
+            const index = Number(a)
+            if (!Number.isInteger(index) || index < 0 || index >= book.sections.length) {
+                return null
+            }
             // the link is from the TOC
-            ? { index: Number(a), anchor: doc => doc.querySelector(`[${dataID}="${b}"]`) }
-            // link from within the page
-            : { index: idMap.get(b), anchor: doc => doc.getElementById(b) }
+            return {
+                index,
+                anchor: b != null && b !== ''
+                    ? doc => doc.querySelector(`[${dataID}="${b}"]`)
+                    : null,
+            }
+        }
+        // link from within the page
+        return idMap.has(b)
+            ? { index: idMap.get(b), anchor: doc => doc.getElementById(b) }
+            : null
     }
     book.splitTOCHref = href => href?.split('#')?.map(x => Number(x)) ?? []
     book.getTOCFragment = (doc, id) => doc.querySelector(`[${dataID}="${id}"]`)

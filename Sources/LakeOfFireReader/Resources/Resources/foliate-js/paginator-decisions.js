@@ -339,3 +339,94 @@ export const computeColumnPageCount = ({
     }
     return rawPageCount
 }
+
+export const MANABI_EXPANDED_SIZE_CACHE_STORAGE_KEY = 'manabi.paginator.expandedSizeCache.v1'
+export const MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES = 64
+
+export const expandedSizeCacheKey = (doc, layout, vertical, rtl) => {
+    try {
+        const fingerprint = doc?.body?.dataset?.mnbNativeContentFingerprint || ''
+        const rawHref = doc?.location?.href || ''
+        if (!fingerprint || !rawHref) return null
+        const parsed = new URL(rawHref)
+        const subpath = parsed.searchParams.get('subpath') || ''
+        if (!subpath) return null
+        const sourceURL = parsed.searchParams.get('sourceURL') || parsed.pathname || ''
+        const body = doc?.body
+        const presentationRevision = body?.dataset?.mnbPresentationRevision || ''
+        const fontFamily = (vertical
+            ? body?.style?.getPropertyValue('--mnb-content-vertical-font')
+            : body?.style?.getPropertyValue('--mnb-content-font')) || ''
+        const fontSize = body?.style?.fontSize || ''
+        const fontWeight = body?.style?.fontWeight || ''
+        const furigana = body?.dataset?.mnbFuriganaEnabled || ''
+        const romaji = body?.dataset?.mnbRomajiModeEnabled || ''
+        const fontInjected = doc?.documentElement?.dataset?.mnbFontInjected || ''
+        const fontsStatus = doc?.fonts?.status || ''
+        return [
+            sourceURL,
+            subpath,
+            fingerprint,
+            vertical ? 1 : 0,
+            rtl ? 1 : 0,
+            Math.round(Number(layout?.width) || 0),
+            Math.round(Number(layout?.height) || 0),
+            Math.round(Number(layout?.columnWidth) || 0),
+            Math.round(Number(layout?.gap) || 0),
+            Number(layout?.divisor) || 0,
+            presentationRevision,
+            fontSize,
+            fontFamily,
+            fontWeight,
+            furigana,
+            romaji,
+            fontInjected,
+            fontsStatus,
+        ].join('|')
+    } catch (_error) {
+        return null
+    }
+}
+
+export const readCachedExpandedSize = (key, minSize, expectedSide, storage = globalThis.localStorage) => {
+    if (!key) return null
+    try {
+        if (!storage) return null
+        const raw = storage.getItem(MANABI_EXPANDED_SIZE_CACHE_STORAGE_KEY)
+        if (!raw) return null
+        const map = JSON.parse(raw)
+        const entry = map && typeof map === 'object' ? map[key] : null
+        if (!entry || entry.s !== expectedSide) return null
+        const value = Number(entry.v)
+        if (!Number.isFinite(value) || value < minSize || value > minSize * 5000) return null
+        return value
+    } catch (_error) {
+        return null
+    }
+}
+
+const CSS_PX_VALUE_RE = /^-?\d+(?:\.\d+)?px$/
+
+export const cssPixelValuesMatch = (current, next, epsilon = 0.01) => {
+    if (current === next) return true
+    if (typeof current !== 'string' || typeof next !== 'string') return false
+    if (!CSS_PX_VALUE_RE.test(current) || !CSS_PX_VALUE_RE.test(next)) return false
+    return Math.abs(Number.parseFloat(current) - Number.parseFloat(next)) <= epsilon
+}
+
+export const writeCachedExpandedSize = (key, expandedSize, side, storage = globalThis.localStorage) => {
+    if (!key || !Number.isFinite(expandedSize) || expandedSize <= 0) return
+    try {
+        if (!storage) return
+        const raw = storage.getItem(MANABI_EXPANDED_SIZE_CACHE_STORAGE_KEY)
+        const map = (raw ? JSON.parse(raw) : null) || {}
+        if (typeof map !== 'object' || Array.isArray(map)) return
+        delete map[key]
+        map[key] = { v: Number(expandedSize.toFixed(4)), s: side }
+        const keys = Object.keys(map)
+        while (keys.length > MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES) {
+            delete map[keys.shift()]
+        }
+        storage.setItem(MANABI_EXPANDED_SIZE_CACHE_STORAGE_KEY, JSON.stringify(map))
+    } catch (_error) {}
+}

@@ -4,6 +4,95 @@ import { search } from '../../Sources/LakeOfFireReader/Resources/Resources/folia
 
 const matches = (parts, query, options = {}) => Array.from(search(parts, query, options))
 
+for (const [locales, text, query, start, end] of [
+    ['da', 'blåbær', 'aa', 2, 3],
+    ['da', 'blaabaer', 'å', 2, 4],
+    ['da', '😀blåbær', 'aa', 4, 5],
+    ['nb', 'blåbær', 'aa', 2, 3],
+    ['nb', 'blaabaer', 'å', 2, 4],
+    ['de-u-co-phonebk', 'schön', 'oe', 3, 4],
+    ['de-u-co-phonebk', 'schoen', 'ö', 3, 5],
+    ['de-u-co-phonebk', 'über', 'ue', 0, 1],
+    ['de-u-co-phonebk', 'ueber', 'ü', 0, 2],
+    ['de-u-co-phonebk', 'hätte', 'ae', 1, 2],
+    ['de-u-co-phonebk', 'haette', 'ä', 1, 3],
+    ['de-u-co-phonebk', '😀schön', 'oe', 5, 6],
+    ['de-u-co-phonebk', 'Äbc', 'Ae', 0, 1],
+    ['de-u-co-phonebk', 'Aebc', 'Ä', 0, 2],
+    ['de-u-co-phonebk', 'Öl', 'Oe', 0, 1],
+    ['de-u-co-phonebk', 'Oel', 'Ö', 0, 2],
+    ['de-u-co-phonebk', 'Über', 'Ue', 0, 1],
+    ['de-u-co-phonebk', 'Ueber', 'Ü', 0, 2],
+]) {
+    for (const sensitivity of ['base', 'case']) {
+        test('locale expansion substring preserves its span: ' + locales + '/' + sensitivity + ' ' + text + '/' + query, () => {
+            assert.equal(new Intl.Collator(locales, { sensitivity }).compare(text.slice(start, end), query), 0)
+            const results = matches([text], query, { locales, sensitivity })
+            assert.deepEqual(results.map(({ range }) => range), [
+                { startIndex: 0, startOffset: start, endIndex: 0, endOffset: end },
+            ])
+            assert.equal(results[0].excerpt.match, text.slice(start, end))
+        })
+    }
+}
+
+for (const [parts, query, locales, expected] of [
+    [['😀bl', 'a', '\u030A', 'bær'], 'aa', 'da',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+    [['😀bl', 'a', 'a', 'bær'], 'a\u030A', 'da',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+    [['😀sch', 'o', '\u0308', 'n'], 'oe', 'de-u-co-phonebk',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+    [['😀sch', 'o', 'e', 'n'], 'o\u0308', 'de-u-co-phonebk',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+]) {
+    test('locale expansion keeps split graphemes and UTF-16 offsets: ' + parts.join('') + '/' + query, () => {
+        assert.deepEqual(matches(parts, query, { locales, sensitivity: 'base' }).map(({ range }) => range), [expected])
+    })
+}
+
+test('locale expansion candidates remain ordered and unique with whole-word candidates', () => {
+    const options = { locales: 'da', sensitivity: 'base' }
+    assert.deepEqual(matches(['xåx å aa'], 'aa', options).map(({ range }) => range), [
+        { startIndex: 0, startOffset: 1, endIndex: 0, endOffset: 2 },
+        { startIndex: 0, startOffset: 4, endIndex: 0, endOffset: 5 },
+        { startIndex: 0, startOffset: 6, endIndex: 0, endOffset: 8 },
+    ])
+    assert.deepEqual(matches(['xåx å aa'], 'aa', { ...options, granularity: 'word' }).map(({ range }) => range), [
+        { startIndex: 0, startOffset: 4, endIndex: 0, endOffset: 5 },
+        { startIndex: 0, startOffset: 6, endIndex: 0, endOffset: 8 },
+    ])
+})
+
+test('Danish accent collation still admits its ring expansion', () => {
+    const options = { locales: 'da', sensitivity: 'accent' }
+    assert.equal(new Intl.Collator(options.locales, options).compare('å', 'aa'), 0)
+    assert.deepEqual(matches(['blåbær'], 'aa', options).map(({ range }) => range), [
+        { startIndex: 0, startOffset: 2, endIndex: 0, endOffset: 3 },
+    ])
+})
+
+for (const [text, query, locales, sensitivity] of [
+    ['xåx', 'a', 'da', 'base'],
+    ['xäx', 'a', 'de-u-co-phonebk', 'base'],
+    ['xäx', 'e', 'de-u-co-phonebk', 'base'],
+    ['xöx', 'o', 'de-u-co-phonebk', 'base'],
+    ['xüx', 'u', 'de-u-co-phonebk', 'base'],
+    ['xåx', 'aa', 'en', 'base'],
+    ['xäx', 'ae', 'de', 'base'],
+    ['xåx', 'aa', 'nb', 'accent'],
+    ['xäx', 'ae', 'de-u-co-phonebk', 'accent'],
+    ['xÅx', 'aa', 'da', 'case'],
+    ['xÄx', 'ae', 'de-u-co-phonebk', 'case'],
+    ['xÄx', 'AE', 'de-u-co-phonebk', 'case'],
+    ['xåx', 'aa', 'da', 'variant'],
+]) {
+    test('locale expansion retains partial, locale, case and accent rejection: ' + locales + '/' + sensitivity + ' ' + text + '/' + query, () => {
+        assert.notEqual(new Intl.Collator(locales, { sensitivity }).compare(text.slice(1, -1), query), 0)
+        assert.deepEqual(matches([text], query, { locales, sensitivity }), [])
+    })
+}
+
 test('search keeps the full excerpt when a match spans several text nodes', () => {
     assert.deepEqual(matches(['前文猫', 'と', '犬後文'], '猫と犬'), [{
         range: { startIndex: 0, startOffset: 2, endIndex: 2, endOffset: 1 },
@@ -221,83 +310,6 @@ test('complete-word expansion candidates retain accent sensitivity', () => {
     assert.equal(matches(['cœur'],'coeur',options).length, equal ? 1 : 0)
 })
 
-for (const [locales, text, query, startOffset, endOffset, sensitivity = 'base'] of [
-    ['da', 'blåbær', 'aa', 2, 3],
-    ['da', 'blaabaer', 'å', 2, 4],
-    ['da', 'blåbær', 'aa', 2, 3, 'accent'],
-    ['nb', 'blåbær', 'aa', 2, 3],
-    ['nb', 'blaabaer', 'å', 2, 4],
-    ['de-u-co-phonebk', 'schön', 'oe', 3, 4],
-    ['de-u-co-phonebk', 'schoen', 'ö', 3, 5],
-    ['de-u-co-phonebk', 'über', 'ue', 0, 1],
-    ['de-u-co-phonebk', 'haette', 'ä', 1, 3],
-    ['de-u-co-phonebk', 'Äbc', 'Ae', 0, 1, 'case'],
-    ['de-u-co-phonebk', 'Aebc', 'Ä', 0, 2, 'case'],
-    ['en', 'cælum', 'ae', 1, 2],
-    ['en', 'caelum', 'æ', 1, 3],
-    ['fr', '😀cœur', 'oe', 3, 4],
-    ['fr', '😀coeur', 'œ', 3, 5],
-]) {
-    test(`substring expansion preserves original text and offsets: ${locales}/${sensitivity} ${text} / ${query}`, () => {
-        const options = { locales, sensitivity }
-        const original = text.slice(startOffset, endOffset)
-        assert.equal(new Intl.Collator(locales, options).compare(original, query), 0)
-        const results = matches([text], query, options)
-        assert.deepEqual(results.map(({ range }) => range), [
-            { startIndex: 0, startOffset, endIndex: 0, endOffset },
-        ])
-        assert.equal(results[0].excerpt.match, original)
-    })
-}
-
-for (const [locales, parts, query, original] of [
-    ['da', ['😀bl', 'a', '\u030A', 'bær'], 'aa', 'a\u030A'],
-    ['de-u-co-phonebk', ['😀sch', 'o', 'e', 'n'], 'o\u0308', 'oe'],
-    ['fr', ['😀c', 'o', 'e', 'ur'], 'œ', 'oe'],
-]) {
-    test(`substring expansion crosses text-node boundaries: ${locales} ${parts.join('')} / ${query}`, () => {
-        const results = matches(parts, query, { locales })
-        assert.deepEqual(results.map(({ range }) => range), [
-            { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 },
-        ])
-        assert.equal(results[0].excerpt.match, original)
-    })
-}
-
-for (const [locales, text, query] of [
-    ['da', 'xåx å aa', 'aa'],
-    ['en', 'xæx æ ae', 'ae'],
-]) {
-    test(`substring and whole-word expansion candidates remain ordered and unique: ${locales} ${query}`, () => {
-        const expected = [
-            { startIndex: 0, startOffset: 1, endIndex: 0, endOffset: 2 },
-            { startIndex: 0, startOffset: 4, endIndex: 0, endOffset: 5 },
-            { startIndex: 0, startOffset: 6, endIndex: 0, endOffset: 8 },
-        ]
-        assert.deepEqual(matches([text], query, { locales }).map(({ range }) => range), expected)
-        assert.deepEqual(
-            matches([text], query, { locales, granularity: 'word' }).map(({ range }) => range),
-            expected.slice(1)
-        )
-    })
-}
-
-for (const [locales, letter, query, sensitivity = 'base'] of [
-    ['en', 'å', 'aa'],
-    ['de', 'ä', 'ae'],
-    ['de-u-co-phonebk', 'Ä', 'AE', 'case'],
-    ['da', 'å', 'a'],
-    ['en', 'æ', 'a'],
-    ['fr', 'œ', 'e'],
-    ['en', 'Æ', 'ae', 'case'],
-    ['fr', 'Œ', 'oe', 'case'],
-]) {
-    test(`substring expansion rejects nonequivalent spellings: ${locales}/${sensitivity} ${letter} / ${query}`, () => {
-        assert.notEqual(new Intl.Collator(locales, { sensitivity }).compare(letter, query), 0)
-        assert.deepEqual(matches([`x${letter}x`], query, { locales, sensitivity }), [])
-    })
-}
-
 
 for (const [parts, query, expected] of [
     [['e', '\u0301', '猫'], 'é', { startIndex:0, startOffset:0, endIndex:1, endOffset:1 }],
@@ -321,6 +333,100 @@ test('variant search retains independent overlapping spans through omitted forma
 for (const [text, query] of [['Cat', 'cat'], ['é', 'e'], ['É', 'é'], ['cafe\u0301', 'cafe']]) {
     test(`variant search preserves case and diacritic distinctions: ${text} / ${query}`, () => {
         assert.deepEqual(matches([text], query, {locales:'fr', sensitivity:'variant'}), [])
+    })
+}
+
+for (const [text, query, locale, start, end] of [
+    ['xœx', 'oe', 'fr', 1, 2],
+    ['xoex', 'œ', 'fr', 1, 3],
+    ['xæx', 'ae', 'en', 1, 2],
+    ['xaex', 'æ', 'en', 1, 3],
+    ['xœx', 'oex', 'fr', 1, 3],
+    ['xoex', 'œx', 'fr', 1, 4],
+    ['xæx', 'aex', 'en', 1, 3],
+    ['xaex', 'æx', 'en', 1, 4],
+    ['😀xœx', 'oe', 'fr', 3, 4],
+    ['😀xaex', 'æ', 'en', 3, 5],
+    ['xǽx', 'ae', 'en', 1, 2],
+]) {
+    for (const sensitivity of ['base', 'case']) {
+        test(sensitivity + ' search discovers partial ligature expansions: ' + text + ' / ' + query, () => {
+            assert.equal(new Intl.Collator(locale, { sensitivity }).compare(text.slice(start, end), query), 0)
+            const results = matches([text], query, { locales: locale, sensitivity })
+            assert.deepEqual(results.map(({ range }) => range),
+                [{ startIndex: 0, startOffset: start, endIndex: 0, endOffset: end }])
+            assert.equal(results[0].excerpt.match, text.slice(start, end))
+        })
+    }
+}
+
+for (const [parts, query, locale, expected] of [
+    [['😀x', 'œ', 'x'], 'oe', 'fr',
+        { startIndex: 1, startOffset: 0, endIndex: 1, endOffset: 1 }],
+    [['😀x', 'o', 'e', 'x'], 'œ', 'fr',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+    [['x', 'æ', 'x'], 'ae', 'en',
+        { startIndex: 1, startOffset: 0, endIndex: 1, endOffset: 1 }],
+    [['x', 'a', 'e', 'x'], 'æ', 'en',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+    [['x', 'œ', '\u0301', 'x'], 'oe', 'fr',
+        { startIndex: 1, startOffset: 0, endIndex: 2, endOffset: 1 }],
+]) {
+    test('ligature substring ranges preserve inline-node and grapheme spans: ' + parts.join('') + ' / ' + query, () => {
+        assert.deepEqual(matches(parts, query, { locales: locale, sensitivity: 'base' }).map(({ range }) => range),
+            [expected])
+    })
+}
+
+test('ligature candidates stay ordered and unique alongside complete-word candidates', () => {
+    const results = matches(['xœx œ oe'], 'oe', { locales: 'fr', sensitivity: 'base' })
+    assert.deepEqual(results.map(({ range }) => range), [
+        { startIndex: 0, startOffset: 1, endIndex: 0, endOffset: 2 },
+        { startIndex: 0, startOffset: 4, endIndex: 0, endOffset: 5 },
+        { startIndex: 0, startOffset: 6, endIndex: 0, endOffset: 8 },
+    ])
+    assert.deepEqual(results.map(({ excerpt }) => excerpt.match), ['œ', 'œ', 'oe'])
+})
+
+for (const [text, query, locale] of [
+    ['xœx', 'oe', 'fr'], ['xoex', 'œ', 'fr'],
+    ['xæx', 'ae', 'en'], ['xaex', 'æ', 'en'],
+]) {
+    test('whole-word boundaries reject partial ligature candidates: ' + text + ' / ' + query, () => {
+        assert.deepEqual(matches([text], query,
+            { locales: locale, sensitivity: 'base', granularity: 'word' }), [])
+    })
+    test('whole-word search retains a complete ligature match: ' + text + ' / ' + query, () => {
+        const word = text.slice(1, -1)
+        assert.deepEqual(matches([word], query,
+            { locales: locale, sensitivity: 'base', granularity: 'word' }).map(({ range }) => range),
+            [{ startIndex: 0, startOffset: 0, endIndex: 0, endOffset: word.length }])
+    })
+}
+
+for (const [text, query] of [
+    ['xœx', 'o'], ['xœx', 'e'], ['xœex', 'ee'],
+    ['xæx', 'a'], ['xæx', 'e'], ['xæax', 'ea'],
+]) {
+    test('a partial expanded ligature cannot supply a substring match: ' + text + ' / ' + query, () => {
+        assert.deepEqual(matches([text], query, { locales: 'en', sensitivity: 'base' }), [])
+    })
+}
+
+for (const [text, query, locales, sensitivity] of [
+    ['xæx', 'ae', 'da', 'base'],
+    ['xaex', 'æ', 'da', 'base'],
+    ['xœx', 'oe', 'fr', 'accent'],
+    ['xæx', 'ae', 'en', 'accent'],
+    ['xŒx', 'oe', 'fr', 'case'],
+    ['xÆx', 'ae', 'en', 'case'],
+    ['xœx', 'OE', 'fr', 'variant'],
+    ['xæx', 'ae', 'en', 'variant'],
+    ['xœx', 'óe', 'fr', 'accent'],
+]) {
+    test('ligature candidates retain locale, case and accent distinctions: ' + text + ' / ' + query + ' (' + locales + '/' + sensitivity + ')', () => {
+        assert.notEqual(new Intl.Collator(locales, { sensitivity }).compare(text.slice(1, -1), query), 0)
+        assert.deepEqual(matches([text], query, { locales, sensitivity }), [])
     })
 }
 

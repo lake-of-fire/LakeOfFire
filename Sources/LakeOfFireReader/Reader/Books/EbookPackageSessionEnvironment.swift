@@ -11,7 +11,6 @@ private struct ReaderEBookPackageSessionsKey: EnvironmentKey {
 /// authority.
 public struct ReaderEBookPreparedOpen: Sendable, Equatable {
     public let packageSessionID: String?
-
     private let onInitializationFinished: (@MainActor @Sendable (Result<Void, any Error>) -> Void)?
 
     public init(
@@ -28,7 +27,8 @@ public struct ReaderEBookPreparedOpen: Sendable, Equatable {
         self.onInitializationFinished = onInitializationFinished
     }
 
-    /// Report only the current document's terminal restore or renderer result.
+    /// Report the terminal renderer/restore outcome after validating the
+    /// caller’s current WebView binding and initialization receipt.
     @MainActor
     public func finishInitialization(_ outcome: Result<Void, any Error>) {
         onInitializationFinished?(outcome)

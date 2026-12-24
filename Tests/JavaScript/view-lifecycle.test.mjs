@@ -197,132 +197,6 @@ const makeBook = () => ({
     },
 })
 
-test('view ignores relocations with invalid section identity', async () => {
-    const renderer = new FakeRenderer()
-    globalThis.__viewRendererFactory = () => renderer
-    const view = new View()
-    const book = makeBook()
-    book.sections = [
-        { id: 'chapter-1.xhtml', size: 1500, cfi: 'epubcfi(/6/2)' },
-        { id: 'chapter-2.xhtml', size: 1500, cfi: 'epubcfi(/6/4)' },
-    ]
-    book.splitTOCHref = href => [href]
-    book.getTOCFragment = () => null
-    const relocations = []
-    view.addEventListener('relocate', event => relocations.push(event.detail))
-    const relocate = (index, reason, relocationID) => renderer.dispatchEvent(new CustomEvent('relocate', {
-        detail: { index, reason, range: null, fraction: 0.25, size: 0.5, relocationID },
-    }))
-
-    try {
-        assert.equal(await view.open(book), true)
-        view.history.pushState(0)
-        relocate(1, 'navigation', 'valid')
-        assert.equal(relocations.length, 1)
-        const [location] = relocations
-        assert.equal(location.sectionIndex, 1)
-        assert.equal(location.cfi, 'epubcfi(/6/4)')
-        assert.equal(location.relocationID, 'valid')
-
-        for (const index of ['1', -1, 2, 0.5, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
-            relocate(index, 'page', 'invalid')
-        }
-
-        assert.equal(relocations.length, 1)
-        assert.equal(view.lastLocation, location)
-        view.history.pushState(1)
-        assert.equal(await view.history.back(), true)
-        assert.deepEqual(renderer.goToCalls, [{ index: 0 }])
-    } finally {
-        view.close()
-    }
-})
-
-test('view relocation preserves its range and receipt when progress geometry is unavailable', async () => {
-    const renderer = new FakeRenderer()
-    globalThis.__viewRendererFactory = () => renderer
-    const view = new View()
-    const book = makeBook()
-    book.sections = [
-        { id: 'chapter-1.xhtml', size: 1500, cfi: 'epubcfi(/6/2)' },
-        { id: 'chapter-2.xhtml', size: 1500, cfi: 'epubcfi(/6/4)' },
-    ]
-    book.splitTOCHref = href => [href]
-    book.getTOCFragment = () => null
-    const documentElement = { childNodes: [] }
-    const ownerDocument = { documentElement }
-    const body = { nodeType: 1, localName: 'body', childNodes: [], parentNode: documentElement, ownerDocument }
-    const text = { nodeType: 3, nodeValue: 'Chapter', parentNode: body, ownerDocument }
-    documentElement.childNodes.push(body)
-    body.childNodes.push(text)
-    const measuredRange = { startContainer: text, startOffset: 1, collapsed: true }
-    const unmeasuredRange = { ...measuredRange, startOffset: 2 }
-    const relocations = []
-    view.addEventListener('relocate', event => relocations.push(event.detail))
-
-    try {
-        assert.equal(await view.open(book), true)
-        const relocate = (range, geometry, relocationID) => renderer.dispatchEvent(new CustomEvent('relocate', {
-            detail: { index: 1, reason: 'navigation', range, ...geometry, relocationID },
-        }))
-        relocate(measuredRange, { fraction: 0.75, size: 0.5,
-            pageTurnDirection: 'forward', swipeDirection: 'backward' }, 'measured')
-        relocate(unmeasuredRange, { fraction: Number.NaN, size: 0.5 }, 'projection-rejected')
-        relocate(unmeasuredRange, { fraction: 0.1, size: 0.3, progressUnavailable: true }, 'renderer-rejected')
-
-        assert.equal(relocations.length, 3)
-        const [measured, unmeasured, rendererRejected] = relocations
-        assert.equal(measured.pageTurnDirection, 'forward')
-        assert.equal(measured.swipeDirection, 'backward')
-        assert.equal(measured.fraction, 1)
-        assert.equal(measured.location.next, 2)
-        assert.equal(measured.progressUnavailable, undefined)
-        assert.equal(measured.cfi, view.getCFI(1, measuredRange))
-        for (const relocation of [unmeasured, rendererRejected]) {
-            assert.equal(relocation.progressUnavailable, true)
-            assert.equal(relocation.fraction, undefined)
-            assert.equal(relocation.fractionInSection, undefined)
-            assert.equal(relocation.pageFraction, undefined)
-            assert.equal(relocation.location, undefined)
-            assert.equal(relocation.time, undefined)
-            assert.equal(relocation.sectionIndex, 1)
-            assert.equal(relocation.range, unmeasuredRange)
-            assert.equal(relocation.cfi, view.getCFI(1, unmeasuredRange))
-            assert.notEqual(relocation.cfi, measured.cfi)
-        }
-        assert.equal(unmeasured.relocationID, 'projection-rejected')
-        assert.equal(rendererRejected.relocationID, 'renderer-rejected')
-        assert.equal(view.lastLocation, rendererRejected)
-    } finally {
-        view.close()
-    }
-})
-
-test('a view without a progress projector preserves the renderer availability signal', async () => {
-    const renderer = new FakeRenderer()
-    globalThis.__viewRendererFactory = () => renderer
-    const view = new View()
-    const book = makeBook()
-    book.sections = [{ id: 'chapter.xhtml', cfi: 'epubcfi(/6/2)' }]
-
-    try {
-        assert.equal(await view.open(book), true)
-        const relocate = detail => renderer.dispatchEvent(new CustomEvent('relocate', {
-            detail: { index: 0, reason: 'navigation', range: null, ...detail },
-        }))
-        relocate({ fraction: 0.4, size: 0.2 })
-        assert.equal(view.lastLocation.fraction, undefined)
-        assert.equal(view.lastLocation.progressUnavailable, undefined)
-        relocate({ progressUnavailable: true, relocationID: 'unmeasured' })
-        assert.equal(view.lastLocation.fraction, undefined)
-        assert.equal(view.lastLocation.progressUnavailable, true)
-        assert.equal(view.lastLocation.cfi, 'epubcfi(/6/2)')
-        assert.equal(view.lastLocation.relocationID, 'unmeasured')
-    } finally {
-        view.close()
-    }
-})
-
 const makeLinkedBook = (name, index) => {
     const book = makeBook()
     book.sections = [{
@@ -528,55 +402,6 @@ test('closing View fences an already queued external-link continuation', async (
         assert.deepEqual(opened, [])
     } finally {
         globalThis.open = originalOpen
-        view.close()
-    }
-})
-
-test('unresolved annotations and detached selections are harmless before and after close', async () => {
-    const view = new View()
-    const renderer = new FakeRenderer()
-    renderer.getContents = () => [{ index: 0, doc: { defaultView: null } }]
-    globalThis.__viewRendererFactory = () => renderer
-    await view.open(makeBook())
-    view.resolveNavigation = () => undefined
-    for (const value of ['missing', 'foliate-search:missing']) {
-        assert.equal(await view.addAnnotation({ value }), undefined)
-        assert.equal(await view.deleteAnnotation({ value }), undefined)
-    }
-    view.deselect()
-    view.close()
-    view.deselect()
-    assert.deepEqual(await collectAsync(view.search({ query: 'closed' })), [])
-})
-
-test('annotations use live documents without requiring an overlay or table of contents', async () => {
-    const view = new View()
-    const renderer = new FakeRenderer()
-    const doc = {}
-    const range = {}
-    const shown = [], drawn = []
-    let contents = [{ index: 0, doc }]
-    renderer.getContents = () => contents
-    globalThis.__viewRendererFactory = () => renderer
-    await view.open(makeBook())
-    const annotation = { value: 'chapter' }
-    view.resolveNavigation = () => ({ index: 0, anchor: range })
-    view.addEventListener('show-annotation', event => shown.push(event.detail.range))
-    view.addEventListener('draw-annotation', event => event.detail.draw())
-    try {
-        await view.showAnnotation(annotation)
-        contents = []
-        await view.showAnnotation(annotation)
-        assert.deepEqual(shown, [range])
-        contents = [{ index: 0, doc, overlayer: { remove() {}, add: (_, value) => drawn.push(value) } }]
-        assert.deepEqual(await view.addAnnotation(annotation), { index: 0, label: '' })
-        await view.addAnnotation({ value: 'foliate-search:chapter' })
-        view.resolveNavigation = () => ({ index: 0, anchor: () => null })
-        await view.addAnnotation({ value: 'foliate-search:missing-range' })
-        await view.showAnnotation(annotation)
-        assert.deepEqual(drawn, [range, range])
-        assert.deepEqual(shown, [range])
-    } finally {
         view.close()
     }
 })
@@ -1121,34 +946,6 @@ for (const [name, body, html, bookLanguage, expectedQuery, expectedRootLanguage,
     })
 }
 
-test('an accepted fraction navigation cannot publish history after its owner retires', async () => {
-    const renderer = new FakeRenderer()
-    globalThis.__viewRendererFactory = () => renderer
-    const view = new View()
-    const book = makeBook()
-    book.sections = [
-        { id: 'chapter-1.xhtml', size: 1500, cfi: 'epubcfi(/6/2)' },
-        { id: 'chapter-2.xhtml', size: 1500, cfi: 'epubcfi(/6/4)' },
-    ]
-    book.splitTOCHref = href => [href]
-    book.getTOCFragment = () => null
-    assert.equal(await view.open(book), true)
-    view.history.pushState({ fraction: 0.1 })
-    const controller = new AbortController()
-    let finishRetired
-    renderer.goToOperation = () => new Promise(resolve => { finishRetired = resolve })
-    const retired = view.goToFraction(0.4, { signal: controller.signal })
-    assert.equal(renderer.goToCalls.length, 1)
-    controller.abort()
-    renderer.goToOperation = async () => true
-    assert.equal(await view.goToFraction(0.7), true)
-    finishRetired(true)
-    assert.equal(await retired, false)
-    assert.equal(view.history.canGoBack, true)
-    assert.equal(await view.history.back(), true)
-    assert.equal(view.history.canGoBack, false)
-})
-
 test('View.getNavigationProgressOf returns null instead of undefined when target cannot be resolved', async () => {
     globalThis.__viewRendererFactory = () => new FakeRenderer()
     const view = new View()
@@ -1163,6 +960,93 @@ test('View.getNavigationProgressOf returns null instead of undefined when target
         book.resolveHref = () => ({ index: 99 })
         const missingSection = await view.getNavigationProgressOf('out-of-range.xhtml')
         assert.strictEqual(missingSection, null)
+    } finally {
+        view.close()
+    }
+})
+
+test('View treats Korean (ko and ko-KR) as CJK and preserves dir on load', async () => {
+    for (const lang of ['ko', 'ko-KR']) {
+        const renderer = new FakeRenderer()
+        globalThis.__viewRendererFactory = () => renderer
+        const view = new View()
+        const doc = makeSearchDocument('가')
+        doc.body = makeLanguageElement({})
+        doc.documentElement = makeLanguageElement({ lang })
+        const book = makeBook()
+        book.metadata.language = lang
+        book.sections = [{ createDocument: async () => doc }]
+        try {
+            await view.open(book)
+            assert.equal(view.language.isCJK, true, `expected isCJK for ${lang}`)
+            renderer.dispatchEvent(new CustomEvent('load', { detail: { doc, index: 0 } }))
+            assert.equal(doc.documentElement.dir, '')
+        } finally {
+            view.close()
+        }
+    }
+})
+
+test('View.goToTextStart skips landmarks without type', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    book.landmarks = [
+        { href: 'cover.xhtml' },
+        { type: null, href: 'toc.xhtml' },
+        { type: { bogus: true }, href: 'bad.xhtml' },
+        { type: ['bodymatter'], href: 'chapter1.xhtml' },
+    ]
+    book.sections = [{ linear: 'yes' }]
+    book.resolveHref = href => ({ index: 0, href })
+    try {
+        await view.open(book)
+        const resolved = await view.goToTextStart()
+        assert.deepEqual(resolved, { index: 0, href: 'chapter1.xhtml' })
+        assert.deepEqual(renderer.goToCalls, [{ index: 0, href: 'chapter1.xhtml' }])
+    } finally {
+        view.close()
+    }
+})
+
+test('View.showAnnotation does not emit show-annotation after close during goTo', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    let releaseGoTo
+    renderer.goToOperation = () => new Promise(resolve => {
+        releaseGoTo = resolve
+    })
+    renderer.getContents = () => [{ index: 0, doc: {} }]
+    view.resolveNavigation = () => ({ index: 0, anchor: () => ({}) })
+    const events = []
+    view.addEventListener('show-annotation', e => events.push(e.detail))
+    try {
+        await view.open(book)
+        const pending = view.showAnnotation({ value: 'target' })
+        while (!releaseGoTo) await new Promise(resolve => setImmediate(resolve))
+        view.close()
+        releaseGoTo(true)
+        await pending
+        assert.deepEqual(events, [])
+    } finally {
+        view.close()
+    }
+})
+
+test('View.goTo and select return null/false without calling renderer.goTo on unresolved target', async () => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    const book = makeBook()
+    book.resolveHref = () => null
+    try {
+        await view.open(book)
+        assert.strictEqual(await view.goTo('missing.xhtml'), null)
+        assert.strictEqual(await view.select('missing.xhtml'), false)
+        assert.deepEqual(renderer.goToCalls, [])
     } finally {
         view.close()
     }

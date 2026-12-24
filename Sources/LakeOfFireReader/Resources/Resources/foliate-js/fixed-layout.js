@@ -162,27 +162,22 @@ export class FixedLayout extends HTMLElement {
         return transaction
     }
     async #runNavigation(operation, options = {}) {
-        const { signal } = options
-        if (signal?.aborted) return fixedLayoutNonOwningResult('fixedLayoutNavigationSuperseded')
         const transaction = this.#beginNavigation(options)
         if (!transaction) {
             return fixedLayoutNonOwningResult('rendererNavigationInFlight', {
                 superseded: false,
             })
         }
-        const cancel = () => this.#cancelNavigation(transaction, 'fixedLayoutNavigationSuperseded')
-        signal?.addEventListener('abort', cancel, { once: true })
-        if (signal?.aborted) cancel()
         try {
             return await operation(transaction)
         } finally {
-            signal?.removeEventListener('abort', cancel)
             this.#finishNavigation(transaction)
         }
     }
     get navigationInFlight() {
         return this.#navigationTransaction !== null
     }
+    get supportedPageTurnStyles() { return ['instant'] }
     #finishNavigation(transaction) {
         transaction?.cancellationListeners?.clear?.()
         if (this.#navigationTransaction === transaction) {
@@ -637,7 +632,7 @@ export class FixedLayout extends HTMLElement {
         }, [{}]).filter(spread => spread.center || spread.left || spread.right)
     }
     get index() {
-        const spread = this.#spreads?.[this.#index]
+        const spread = this.#spreads[this.#index]
         if (!spread) return -1
         const section = spread.center ?? (this.#side === 'left'
             ? spread.left ?? spread.right : spread.right ?? spread.left)
@@ -664,8 +659,7 @@ export class FixedLayout extends HTMLElement {
         }
         const container = this.#activeContainer
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
-        // Relocation listeners may have closed the book or replaced the spread.
-        if (!this.#destroyed && this.#activeContainer === container && this.index === detail.index) {
+        if (this.#activeContainer === container && this.index === detail.index && !this.#destroyed) {
             this.dispatchEvent(new CustomEvent('didDisplay'))
         }
     }
@@ -799,8 +793,7 @@ export class FixedLayout extends HTMLElement {
             return fixedLayoutNonOwningResult(transaction.reason ?? 'fixedLayoutNavigationSuperseded')
         }
         if (
-            !transaction.cancelled
-            && this.#activeContainer === committedContainer
+            this.#activeContainer === committedContainer
             && this.index === committedSectionIndex
         ) {
             this.#reportLocation(reason, transaction.relocationID)

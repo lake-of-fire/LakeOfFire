@@ -5,12 +5,20 @@ import WebKit
 struct ReaderUnhandledTapUserScript {
     let userScript: WebViewUserScript
     
-    init() {
+    init(observesTouchScrollEnd: Bool? = nil) {
 #if os(iOS)
         let requiresUserScrollIntent = true
+        let supportsTouchScrollEnd: Bool
+        if #available(iOS 26.2, *) {
+            supportsTouchScrollEnd = true
+        } else {
+            supportsTouchScrollEnd = false
+        }
 #else
         let requiresUserScrollIntent = false
+        let supportsTouchScrollEnd = false
 #endif
+        let observesTouchScrollEnd = observesTouchScrollEnd ?? supportsTouchScrollEnd
         let contents = """
 (function() {
     const handlerName = 'swiftUIWebViewUnhandledTap';
@@ -167,148 +175,100 @@ struct ReaderUnhandledTapUserScript {
         activePointers.delete(event.pointerId);
     }
 
-    let accumulatedScroll = { value: 0 }
-    let lastPostedScrollHidden = { value: null }
-    const requiresUserScrollIntent = \(requiresUserScrollIntent ? "true" : "false")
-    let scrollNavigationEnabled = !requiresUserScrollIntent
-    let lastTrustedScrollInputAt = -Infinity
-    let lastScrollInputType = null
-    let scrollDocument = null
-    const scrollInputEvents = ['touchmove', 'wheel', 'keydown']
-    const SCROLL_THRESHOLD = 24
-    const USER_SCROLL_INTENT_LIFETIME_MS = 1500
-    let bottomRevealAwaitingDeparture = false
-    let observedBottomDeparture = false
-
-    function readScrollGeometry() {
-        // Use the native coordinator's resolver so initial/restored geometry and
-        // DOM arrival/departure agree about vertical writing and page overrides.
-        const semantics = \(WebViewNavigationScrollSemantics.javaScript)
-        const horizontal = semantics.axis === 'horizontal'
-        const root = document.scrollingElement || document.documentElement
-        const viewport = horizontal
-            ? root?.clientWidth || window.innerWidth
-            : root?.clientHeight || window.innerHeight
-        const extent = (horizontal ? root?.scrollWidth : root?.scrollHeight) || 0
-        const maximum = Math.max(0, extent - viewport)
-        const forwardSign = horizontal ? semantics.horizontalForwardSign : 1
-        // CSSOM's horizontal viewport origin is zero: vertical-rl advances
-        // toward negative scrollX, while vertical-lr advances toward positive X.
-        const offset = horizontal ? (window.scrollX || 0) * forwardSign : window.scrollY || 0
-        return {
-            axis: semantics.axis,
-            forwardSign,
-            viewport,
-            extent,
-            maximum,
-            position: Math.min(maximum, Math.max(0, offset)),
-            crossPosition: horizontal ? window.scrollY || 0 : window.scrollX || 0
-        }
+    let lastScrollPosition = { x: window.scrollX || 0, y: window.scrollY || 0 };
+    let accumulatedScroll = { value: 0 };
+    let lastPostedScrollHidden = { value: null };
+    const requiresUserScrollIntent = \(requiresUserScrollIntent ? "true" : "false");
+    let scrollNavigationEnabled = !requiresUserScrollIntent;
+    let lastTrustedScrollInputAt = { value: 0 };
+    const scrollInputEvents = ['touchmove', 'wheel', 'keydown'];
+    const SCROLL_THRESHOLD = 24;
+    const USER_SCROLL_INTENT_LIFETIME_MS = 1500;
+    let lastTrustedScrollInputType = null;
+    let lastPostWasTouchDownwardHide = false;
+    const observesTouchScrollEnd = \(observesTouchScrollEnd ? "true" : "false") && window === window.top;
+    let pendingTouchDownwardHide = false;
+    let bottomRevealAwaitingDeparture = false;
+    let observedBottomDeparture = false;
+    function documentScrollHeight() {
+        return (document.scrollingElement || document.documentElement)?.scrollHeight || 0;
     }
-
-    let lastScrollGeometry = readScrollGeometry()
-
-    function syncScrollDocument() {
-        const sender = \(WebViewNavigationScrollSemantics.scrollDocumentJavaScript)
-        if (typeof sender !== 'string' || sender.length === 0) return false
-        if (scrollDocument !== sender) {
-            scrollDocument = sender
-            lastScrollGeometry = readScrollGeometry()
-            lastScrollInputType = null
-            lastTrustedScrollInputAt = -Infinity
-            scrollNavigationEnabled = !requiresUserScrollIntent
-            bottomRevealAwaitingDeparture = false
-            observedBottomDeparture = false
-            accumulatedScroll.value = 0
-            lastPostedScrollHidden.value = null
-        }
-        return true
+    function maximumScrollY() {
+        return Math.max(0, documentScrollHeight() - window.innerHeight);
     }
-
-    function isRootScrollInput(event) {
-        const root = document.scrollingElement || document.documentElement
-        const scrollPath = typeof event.composedPath === 'function'
-            ? event.composedPath() : [event.target]
-        for (const node of scrollPath) {
-            if (node === root || node === document) return true
-            if (!(node instanceof Element)) continue
-            if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') return false
-            const style = getComputedStyle(node)
-            const scrollable = overflow => /^(auto|scroll|overlay)$/.test(overflow)
-            if ((scrollable(style.overflowY) && node.scrollHeight > node.clientHeight + 1)
-                || (scrollable(style.overflowX) && node.scrollWidth > node.clientWidth + 1)) {
-                return false
-            }
-        }
-        return true
-    }
-
+    let lastMaximumScrollY = maximumScrollY();
+    let lastViewportHeight = window.innerHeight;
+    let lastDocumentScrollHeight = documentScrollHeight();
     function isScrollInput(event) {
-        if (event.isTrusted !== true || event.defaultPrevented) return false
+        if (event.isTrusted !== true || event.defaultPrevented) return false;
         switch (event.type) {
         case 'touchmove':
-            return event.touches?.length === 1
+            return event.touches?.length === 1;
         case 'wheel':
-            return !event.ctrlKey && (Math.abs(event.deltaY || 0) > 0
-                || (readScrollGeometry().axis === 'horizontal' && Math.abs(event.deltaX || 0) > 0))
+            return !event.ctrlKey && Math.abs(event.deltaY) > 0;
         case 'keydown':
-            return !elementLooksInteractive(event.target)
-                && (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
-                    || (readScrollGeometry().axis === 'horizontal'
-                        && ['ArrowLeft', 'ArrowRight'].includes(event.key)))
+            return ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)
+                && !elementLooksInteractive(event.target);
         default:
-            return false
+            return false;
         }
     }
 
     function enableScrollNavigation(event) {
-        if (!syncScrollDocument() || !isScrollInput(event)) return
-        if (!isRootScrollInput(event)) {
-            lastScrollInputType = null
-            lastTrustedScrollInputAt = -Infinity
-            accumulatedScroll.value = 0
-            observedBottomDeparture = false
-            return
+        if (!isScrollInput(event)) return;
+        lastTrustedScrollInputAt.value = Date.now();
+        lastTrustedScrollInputType = event.type === 'touchmove' ? 'touch'
+            : event.type === 'wheel' ? 'wheel' : 'keyboard';
+        if (lastTrustedScrollInputType !== 'touch') {
+            pendingTouchDownwardHide = false;
         }
-        const inputType = event.type === 'touchmove' ? 'touch' : event.type
-        // A native reader can ignore the live touch hide. Do not deduplicate
-        // the next wheel or keyboard hide against that ignored request.
-        if (lastScrollInputType === 'touch' && inputType !== 'touch' && lastPostedScrollHidden.value === true) {
-            lastPostedScrollHidden.value = null
+        if (lastPostWasTouchDownwardHide && lastTrustedScrollInputType !== 'touch') {
+            // A native host may ignore the touch hint and keep its sheet open.
+            // A following wheel or key scroll gets its own visibility decision.
+            lastPostedScrollHidden.value = null;
+            lastPostWasTouchDownwardHide = false;
         }
-        lastScrollInputType = inputType
-        lastTrustedScrollInputAt = Date.now()
         if (!scrollNavigationEnabled) {
-            scrollNavigationEnabled = true
-            lastScrollGeometry = readScrollGeometry()
-            accumulatedScroll.value = 0
+            scrollNavigationEnabled = true;
+            lastScrollPosition.x = window.scrollX || 0;
+            lastScrollPosition.y = window.scrollY || 0;
+            lastMaximumScrollY = maximumScrollY();
+            lastViewportHeight = window.innerHeight;
+            lastDocumentScrollHeight = documentScrollHeight();
+            accumulatedScroll.value = 0;
         }
     }
 
     function postHideNavigationForScroll(hidden, reason) {
-        const bottomArrival = reason === 'documentScrollBottom'
-        const observedDeparture = reason === 'documentScrollUpFromObservedBottom'
+        const bottomArrival = reason === 'documentScrollBottom';
+        const observedDeparture = reason === 'documentScrollUpFromObservedBottom';
         const bottomDeparture = observedDeparture
-            || (reason === 'documentScrollUp' && bottomRevealAwaitingDeparture)
-        const visibilityHandler = window.webkit.messageHandlers.ebookNavigationVisibility
-        if (visibilityHandler && (bottomArrival || bottomDeparture)) {
+            || (reason === 'documentScrollUp' && bottomRevealAwaitingDeparture);
+        const touchDrivenDownwardHide = hidden && reason === 'documentScrollDown'
+            && requiresUserScrollIntent && lastTrustedScrollInputType === 'touch'
+            && lastPostedScrollHidden.value !== hidden;
+        const visibilityHandler = window.webkit.messageHandlers.ebookNavigationVisibility;
+        if (window === window.top && visibilityHandler
+            && (bottomArrival || bottomDeparture || touchDrivenDownwardHide)) {
             try {
                 visibilityHandler.postMessage({
                     hideNavigationDueToScroll: hidden,
                     reason,
                     source: 'nonEBookDocumentScroll',
-                    scrollDocument,
-                    direction: bottomDeparture ? 'backward' : 'forward'
-                })
-                bottomRevealAwaitingDeparture = bottomArrival
-                lastPostedScrollHidden.value = hidden
-                return
+                    direction: bottomDeparture ? 'backward' : 'forward',
+                    inputType: touchDrivenDownwardHide ? 'touch' : null
+                });
+                bottomRevealAwaitingDeparture = bottomArrival;
+                lastPostedScrollHidden.value = hidden;
+                lastPostWasTouchDownwardHide = touchDrivenDownwardHide;
+                return;
             } catch (_error) {}
         }
         if (lastPostedScrollHidden.value === hidden) {
-            return
+            return;
         }
-        lastPostedScrollHidden.value = hidden
+        lastPostedScrollHidden.value = hidden;
+        lastPostWasTouchDownwardHide = false;
         try {
             window.webkit.messageHandlers[handlerName].postMessage({
                 frame: window === window.top ? 'top' : 'child',
@@ -317,106 +277,133 @@ struct ReaderUnhandledTapUserScript {
                 clientX: null,
                 clientY: null,
                 hideNavigationDueToScroll: hidden,
-                scrollDocument,
-                inputType: lastScrollInputType,
-                axis: lastScrollGeometry.axis,
-                reason: observedDeparture ? 'documentScrollUp' : reason
-            })
+                reason: observedDeparture ? 'documentScrollUp' : reason,
+                inputType: lastTrustedScrollInputType
+            });
         } catch (_error) {}
     }
 
-    function handleDocumentScroll(event) {
-        const root = document.scrollingElement || document.documentElement
-        if (event.target !== document && event.target !== root && event.target !== window) return
-        if (!syncScrollDocument()) return
-        const geometry = readScrollGeometry()
-        const semanticsChanged = geometry.axis !== lastScrollGeometry.axis
-            || geometry.forwardSign !== lastScrollGeometry.forwardSign
-        const rangeChanged = semanticsChanged
-            || Math.abs(geometry.maximum - lastScrollGeometry.maximum) > 0.5
-            || Math.abs(geometry.viewport - lastScrollGeometry.viewport) > 0.5
-            || Math.abs(geometry.extent - lastScrollGeometry.extent) > 0.5
-        const previousPosition = Math.min(geometry.maximum, lastScrollGeometry.position)
-        const delta = geometry.position - previousPosition
-        const crossDelta = geometry.crossPosition - lastScrollGeometry.crossPosition
-        lastScrollGeometry = geometry
+    function handleDocumentScroll() {
+        const currentX = window.scrollX || 0;
+        const maximumY = maximumScrollY();
+        const viewportHeight = window.innerHeight;
+        const scrollHeight = documentScrollHeight();
+        const rangeChanged = Math.abs(maximumY - lastMaximumScrollY) > 0.5
+            || Math.abs(viewportHeight - lastViewportHeight) > 0.5
+            || Math.abs(scrollHeight - lastDocumentScrollHeight) > 0.5;
+        const currentY = Math.min(maximumY, Math.max(0, window.scrollY || 0));
+        const previousY = Math.min(maximumY, Math.max(0, lastScrollPosition.y));
+        const dx = currentX - lastScrollPosition.x;
+        const dy = currentY - previousY;
+        lastScrollPosition.x = currentX;
+        lastScrollPosition.y = currentY;
+        lastMaximumScrollY = maximumY;
+        lastViewportHeight = viewportHeight;
+        lastDocumentScrollHeight = scrollHeight;
         if (rangeChanged) {
-            if (semanticsChanged) bottomRevealAwaitingDeparture = false
-            observedBottomDeparture = false
-            accumulatedScroll.value = 0
-            return
+            pendingTouchDownwardHide = false;
+            observedBottomDeparture = false;
+            accumulatedScroll.value = 0;
+            return;
         }
         if (!scrollNavigationEnabled) {
-            accumulatedScroll.value = 0
-            return
+            accumulatedScroll.value = 0;
+            return;
         }
-        const hasUserScrollIntent =
-            Date.now() - lastTrustedScrollInputAt <= USER_SCROLL_INTENT_LIFETIME_MS
-        if (!hasUserScrollIntent) {
-            if (Math.abs(delta) >= 0.5) bottomRevealAwaitingDeparture = false
-            observedBottomDeparture = false
-            if (requiresUserScrollIntent) {
-                accumulatedScroll.value = 0
-                return
-            }
+        if (requiresUserScrollIntent
+            && Date.now() - lastTrustedScrollInputAt.value > USER_SCROLL_INTENT_LIFETIME_MS) {
+            observedBottomDeparture = false;
+            accumulatedScroll.value = 0;
+            return;
         }
-        if (Math.abs(crossDelta) > Math.abs(delta)) {
-            return
+        if (Math.abs(dx) > Math.abs(dy)) {
+            return;
         }
 
-        const bottomThreshold = Math.max(0, geometry.maximum - 2)
-        const crossedOutOfBottom = geometry.maximum > 0 && previousPosition >= bottomThreshold
-            && geometry.position < bottomThreshold && delta < -0.5
-        if (hasUserScrollIntent && geometry.maximum > 0 && previousPosition < bottomThreshold
-            && geometry.position >= bottomThreshold && delta > 0) {
-            observedBottomDeparture = false
-            postHideNavigationForScroll(false, 'documentScrollBottom')
-            accumulatedScroll.value = 0
-            return
+        const bottomThreshold = Math.max(0, maximumY - 2);
+        const crossedOutOfBottom = maximumY > 0 && previousY >= bottomThreshold
+            && currentY < bottomThreshold && dy < -0.5;
+        if (maximumY > 0 && previousY < bottomThreshold
+            && currentY >= bottomThreshold && dy > 0) {
+            pendingTouchDownwardHide = false;
+            observedBottomDeparture = false;
+            postHideNavigationForScroll(false, 'documentScrollBottom');
+            accumulatedScroll.value = 0;
+            return;
         }
-        if (hasUserScrollIntent && bottomRevealAwaitingDeparture && delta < -0.5) {
-            accumulatedScroll.value += delta
+        if (bottomRevealAwaitingDeparture && dy < -0.5) {
+            accumulatedScroll.value += dy;
             if (crossedOutOfBottom || accumulatedScroll.value < -SCROLL_THRESHOLD) {
-                postHideNavigationForScroll(false, 'documentScrollUp')
-                accumulatedScroll.value = 0
+                pendingTouchDownwardHide = false;
+                postHideNavigationForScroll(false, 'documentScrollUp');
+                accumulatedScroll.value = 0;
             }
-            return
+            return;
         }
-        if (hasUserScrollIntent && crossedOutOfBottom && requiresUserScrollIntent) {
+        if (crossedOutOfBottom && requiresUserScrollIntent) {
             // Native media reconciliation can promote a restored bottom
             // position without a WebKit bottom-arrival message.
-            observedBottomDeparture = true
+            observedBottomDeparture = true;
         }
+        const delta = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
         if (Math.abs(delta) < 0.5) {
-            return
+            return;
         }
-        accumulatedScroll.value += delta
+        accumulatedScroll.value += delta;
         if (accumulatedScroll.value > SCROLL_THRESHOLD) {
-            // A real forward reading gesture leaves the bottom-reveal
-            // interval. The next backward gesture is an ordinary visibility
+            // A real downward reading gesture leaves the bottom-reveal
+            // interval. The next upward gesture is an ordinary visibility
             // change, even when a layout resize rebased the scroll range.
-            bottomRevealAwaitingDeparture = false
-            observedBottomDeparture = false
-            postHideNavigationForScroll(true, 'documentScrollDown')
-            accumulatedScroll.value = 0
+            bottomRevealAwaitingDeparture = false;
+            observedBottomDeparture = false;
+            if (observesTouchScrollEnd && lastTrustedScrollInputType === 'touch') {
+                pendingTouchDownwardHide = true;
+            }
+            // Hosts that do not opt in still use the ordinary live hide hint.
+            postHideNavigationForScroll(true, 'documentScrollDown');
+            accumulatedScroll.value = 0;
         } else if (accumulatedScroll.value < -SCROLL_THRESHOLD) {
+            pendingTouchDownwardHide = false;
             const reason = observedBottomDeparture
-                ? 'documentScrollUpFromObservedBottom' : 'documentScrollUp'
-            observedBottomDeparture = false
-            postHideNavigationForScroll(false, reason)
-            accumulatedScroll.value = 0
+                ? 'documentScrollUpFromObservedBottom' : 'documentScrollUp';
+            observedBottomDeparture = false;
+            postHideNavigationForScroll(false, reason);
+            accumulatedScroll.value = 0;
         }
+    }
+
+    function resetPendingTouchHide(event) {
+        if (event.isTrusted) {
+            pendingTouchDownwardHide = false;
+        }
+    }
+
+    function handleDocumentScrollEnd(event) {
+        if (event.target !== document || !event.isTrusted || !pendingTouchDownwardHide) return;
+        pendingTouchDownwardHide = false;
+        const maximumY = maximumScrollY();
+        if (maximumY <= 2 || (window.scrollY || 0) >= maximumY - 2) return;
+        window.webkit.messageHandlers.ebookNavigationVisibility?.postMessage({
+            hideNavigationDueToScroll: true,
+            reason: 'documentTouchScrollSettled',
+            source: 'nonEBookDocumentScroll',
+            direction: 'forward',
+            inputType: 'touch'
+        });
+    }
+
+    if (observesTouchScrollEnd) {
+        window.addEventListener('touchstart', resetPendingTouchHide, { passive: true });
+        window.addEventListener('scrollend', handleDocumentScrollEnd, { capture: true, passive: true });
     }
 
     window.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
     window.addEventListener('pointermove', handlePointerMove, { capture: true, passive: true });
     window.addEventListener('pointerup', handlePointerUp, { capture: true, passive: true });
     window.addEventListener('pointercancel', handlePointerCancel, { capture: true, passive: true });
-    // Child frames retain blank-tap detection, but do not own Reader scrolling.
-    if (window !== window.top) return;
     for (const type of scrollInputEvents) {
         // Bubble after target handlers so canceled input is excluded.
-        window.addEventListener(type, enableScrollNavigation, { passive: true })
+        window.addEventListener(type, enableScrollNavigation, { passive: true });
     }
     window.addEventListener('scroll', handleDocumentScroll, { capture: true, passive: true });
 })();

@@ -16,10 +16,10 @@ public final class ReaderEBookServingPackage: Sendable {
     public let sourceURL: URL
     public let fingerprint: ReaderEBookPackageFingerprint
     public let entries: [ReaderPackageEntryMetadata]
+    public let preloadedBootstrapTexts: [String: String]
     private let snapshot: ReaderEBookPackageSnapshot
     private let source: ReaderPackageEntrySource
     private let resources: [Data: ReaderEBookPackageFingerprint.Resource]
-    private let stylesheetPaths: Set<Data>
     fileprivate let fontObfuscation: ReaderEBookFontObfuscation
 
     public init(sourceURL: URL, snapshot: ReaderEBookPackageSnapshot,
@@ -47,29 +47,46 @@ public final class ReaderEBookServingPackage: Sendable {
                   return UInt64(entry.size) == resource.byteCount
               }) else { throw ReaderEBookServingError.mismatchedResource }
         try snapshot.validateObservation(snapshot.observationToken)
-        let readEntry: (String) throws -> Data = { path in
-            try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
+        let bootstrapMaxBytes = 512 * 1024
+        var cachedBootstrapBytes = [String: Data]()
+        let readCachedEntry: (String) throws -> Data = { path in
+            if let cached = cachedBootstrapBytes[path] {
+                return cached
+            }
+            let data = try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
+            if data.count <= bootstrapMaxBytes {
+                switch path {
+                case "META-INF/container.xml", selectedPath, "META-INF/encryption.xml":
+                    cachedBootstrapBytes[path] = data
+                default:
+                    break
+                }
+            }
+            return data
         }
-        // The selected OPF is already fingerprinted. Parse its authentic bytes
-        // once for MIME information and, when present, font identifiers.
-        guard let selectedResource = resources[Data(selectedPath.utf8)] else {
-            throw ReaderEBookServingError.mismatchedResource
-        }
-        let selectedPackageDocument: ReaderEBookPackageXML.Node?
-        if selectedResource.byteCount <= UInt64(ReaderEBookPackageXML.maximumDocumentBytes) {
-            selectedPackageDocument = try ReaderEBookPackageXML.document(readEntry(selectedPath))
-        } else {
-            selectedPackageDocument = nil
-        }
-        try Task.checkCancellation()
-        let stylesheetPaths = ReaderEBookStylesheetManifest.localPaths(
-            in: selectedPackageDocument,
-            packageDocumentPath: selectedPath
-        )
         let fontObfuscation = try ReaderEBookFontObfuscation.prepare(
             entries: entries, packageDocumentPath: selectedPath,
-            selectedPackageDocument: { selectedPackageDocument }, readEntry: readEntry
+            readEntry: readCachedEntry
         )
+        var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
+        var seenBootstrap = Set<String>()
+        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert($0).inserted }
+        var preloadedBootstrapTexts = [String: String]()
+        for subpath in bootstrapCandidates {
+            guard let resource = resources[Data(subpath.utf8)],
+                  resource.byteCount <= UInt64(bootstrapMaxBytes) else {
+                continue
+            }
+            if let data = try? readCachedEntry(subpath),
+               data.count <= bootstrapMaxBytes {
+                // Match TextDecoder('utf-8') default behavior (strip UTF-8 BOM) so DOMParser
+                // does not reject XML declarations preceded by U+FEFF.
+                let textData = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
+                if let utf8Text = String(data: textData, encoding: .utf8) {
+                    preloadedBootstrapTexts[subpath] = utf8Text
+                }
+            }
+        }
         try snapshot.validateObservation(snapshot.observationToken)
         self.fontObfuscation = fontObfuscation
         self.sourceURL = sourceURL
@@ -78,7 +95,7 @@ public final class ReaderEBookServingPackage: Sendable {
         self.source = source
         self.entries = entries
         self.resources = resources
-        self.stylesheetPaths = stylesheetPaths
+        self.preloadedBootstrapTexts = preloadedBootstrapTexts
     }
 
     /// Stable content observation for binding enrollment, unlike a session's
@@ -94,7 +111,7 @@ public final class ReaderEBookServingPackage: Sendable {
         try snapshot.validateObservation(snapshot.observationToken)
     }
 
-    fileprivate func readEntry(subpath: String) throws -> Data {
+    public func readEntry(subpath: String) throws -> Data {
         try Self.readVerifiedEntry(subpath: subpath, snapshot: snapshot, source: source, resources: resources)
     }
 
@@ -114,18 +131,12 @@ public final class ReaderEBookServingPackage: Sendable {
         return bytes
     }
 
-    fileprivate func metadata(
-        subpath: String, data: Data, nativeResource: Bool
-    ) throws -> ReaderPackageEntryResponseMetadata {
+    fileprivate func metadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
         try validate()
-        let key = Data(subpath.utf8)
-        guard resources[key] != nil else {
+        guard resources[Data(subpath.utf8)] != nil else {
             throw ReaderPackageEntrySourceError.entryNotFound
         }
-        let metadata = try source.mimeType(subpath: subpath, data: data)
-        guard nativeResource, metadata.mimeType == "application/octet-stream",
-              stylesheetPaths.contains(key) else { return metadata }
-        return ReaderPackageEntrySource.textResponseMetadata(mimeType: "text/css", data: data)
+        return try source.mimeType(subpath: subpath, data: data)
     }
 }
 
@@ -138,6 +149,9 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     public let package: ReaderEBookServingPackage
     private let lock = NSLock()
     private var revoked = false
+    private var rawEntryCache = [String: Data]()
+    private static let rawEntryCacheLimit = 2
+    private static let rawEntryCacheMaxBytes = 512 * 1024
 
     fileprivate init(package: ReaderEBookServingPackage) {
         id = UUID().uuidString.lowercased()
@@ -147,7 +161,16 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     }
 
     fileprivate func revoke() {
-        lock.lock(); revoked = true; lock.unlock()
+        lock.lock()
+        revoked = true
+        rawEntryCache.removeAll()
+        lock.unlock()
+    }
+
+    internal var cachedEntryCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return rawEntryCache.count
     }
 
     public func validate() throws {
@@ -165,6 +188,34 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
         return data
     }
 
+    /// Reads an entry with a tiny bounded cache (up to 2 entries, <=512KB each)
+    /// so cold-open prewarm, native bootstrap, and `/processed-section` inflate
+    /// the initial EPUB chapter from the ZIP only once.
+    public func readCachedEntry(subpath: String, maxCachedBytes: Int = 512 * 1024) throws -> Data {
+        try validate()
+        lock.lock()
+        let cached = rawEntryCache[subpath]
+        lock.unlock()
+        if let cached {
+            try validate()
+            return cached
+        }
+        let data = try package.readEntry(subpath: subpath)
+        try validate()
+        let effectiveMax = min(maxCachedBytes, Self.rawEntryCacheMaxBytes)
+        if data.count <= effectiveMax {
+            lock.lock()
+            if !revoked {
+                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[subpath] == nil {
+                    rawEntryCache.removeAll(keepingCapacity: true)
+                }
+                rawEntryCache[subpath] = data
+            }
+            lock.unlock()
+        }
+        return data
+    }
+
     /// For direct native HTML/CSS resource loads only. Raw /entry consumers
     /// still own their JS decoder and must continue using readEntry.
     public func readNativeResource(subpath: String) throws -> Data {
@@ -176,19 +227,8 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     }
 
     public func metadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
-        try responseMetadata(subpath: subpath, data: data, nativeResource: false)
-    }
-
-    /// Native path-backed resource requests may use selected OPF declarations.
-    public func nativeResourceMetadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
-        try responseMetadata(subpath: subpath, data: data, nativeResource: true)
-    }
-
-    private func responseMetadata(
-        subpath: String, data: Data, nativeResource: Bool
-    ) throws -> ReaderPackageEntryResponseMetadata {
         try validate()
-        let metadata = try package.metadata(subpath: subpath, data: data, nativeResource: nativeResource)
+        let metadata = try package.metadata(subpath: subpath, data: data)
         try validate()
         return metadata
     }

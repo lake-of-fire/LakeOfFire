@@ -1,8 +1,8 @@
-import BigSyncKit
 import Foundation
 import WebKit
 import XCTest
 import RealmSwift
+import RealmSwiftGaps
 #if os(iOS)
 import UIKit
 #endif
@@ -231,8 +231,13 @@ final class LakeEBookRenderReadyNativeIntegrationTests: XCTestCase {
         var realmConfiguration = DefaultRealmConfiguration.configuration
         realmConfiguration.fileURL = nil
         realmConfiguration.inMemoryIdentifier = "svg-readiness-\(UUID().uuidString)"
-        BigSyncMutationTracking.install(configurations: [realmConfiguration],
-            excludedClassNames: (realmConfiguration.objectTypes ?? []).map { $0.className() })
+        configureLakeOfFireMutationTrackingForTesting(&realmConfiguration)
+        let capturedRealmConfiguration = realmConfiguration
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(
+                for: capturedRealmConfiguration
+            )
+        }
         let readerViewModel = ReaderViewModel(realmConfiguration: realmConfiguration, systemScripts: [])
         var descriptor = try XCTUnwrap(readerViewModel.allScripts.first {
             $0.source.contains("__manabiSVGImageReadiness")

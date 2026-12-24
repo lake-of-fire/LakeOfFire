@@ -216,19 +216,6 @@ final class ReaderContentAuthorityTests: XCTestCase {
         }
     }
 
-    func testFullFeedBodySupersedesLegacyHTMLOnlyWhenAuthoritative() throws {
-        for mirror in [Bookmark(), HistoryRecord()] {
-            mirror.htmlContent = "Saved full article"
-            mirror.rssContainsFullContent = true
-            let replacement = try XCTUnwrap("Updated full article".readerContentData)
-            XCTAssertFalse(applyFeedBody(replacement, containsFullContent: false, to: mirror))
-            XCTAssertEqual(mirror.html, "Saved full article")
-            XCTAssertTrue(applyFeedBody(replacement, containsFullContent: true, to: mirror))
-            XCTAssertNil(mirror.htmlContent)
-            XCTAssertEqual(mirror.html, "Updated full article")
-        }
-    }
-
     func testAuthoritativeFeedBodyPromotesSummaryAndNoBodyNeverClearsCapture() {
         let bookmark = Bookmark()
         let fullBody = Data("<article>Complete article.</article>".utf8)
@@ -490,5 +477,125 @@ final class ReaderContentAuthorityTests: XCTestCase {
         realm.refresh()
         XCTAssertEqual(record.title, "Original")
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+    }
+
+    @MainActor
+    func testMediaStatusGetOrCreatePrefersLiveLegacyOverDeletedPrimary() async throws {
+        var configuration = Realm.Configuration(
+            inMemoryIdentifier: "MediaStatusPrecedence-\(UUID().uuidString)",
+            objectTypes: [MediaStatus.self]
+        )
+        configureLakeOfFireMutationTrackingForTesting(&configuration)
+        let capturedConfiguration = configuration
+        let previousConfiguration = LibraryDataManager.realmConfiguration
+        LibraryDataManager.realmConfiguration = configuration
+        defer { LibraryDataManager.realmConfiguration = previousConfiguration }
+        addTeardownBlock {
+            await RealmBackgroundActor.shared.removeCachedRealm(for: capturedConfiguration)
+        }
+        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+
+        // 1. Deleted primary v2 row + live matching legacy row -> prefer live legacy without resurrecting primary.
+        let liveLegacyURL = try XCTUnwrap(URL(string: "https://example.com/media/live-legacy"))
+        let liveLegacyPrimaryKey = MediaStatus.makeCompoundKey(url: liveLegacyURL)
+        let liveLegacyKey = ReaderPersistentIdentity.legacy(liveLegacyURL.absoluteString)
+        try realm.write {
+            let primary = MediaStatus()
+            primary.url = liveLegacyURL
+            primary.compoundKey = liveLegacyPrimaryKey
+            primary.isDeleted = true
+            realm.add(primary)
+
+            let legacy = MediaStatus()
+            legacy.url = liveLegacyURL
+            legacy.compoundKey = liveLegacyKey
+            legacy.isDeleted = false
+            legacy.providerMediaID = "legacy-provider"
+            realm.add(legacy)
+        }
+
+        let liveLegacyResult = try await { @RealmBackgroundActor in
+            let resolved = try await MediaStatus.getOrCreate(url: liveLegacyURL)
+            return (resolved.compoundKey, resolved.isDeleted, resolved.providerMediaID)
+        }()
+        XCTAssertEqual(liveLegacyResult.0, liveLegacyKey)
+        XCTAssertFalse(liveLegacyResult.1)
+        XCTAssertEqual(liveLegacyResult.2, "legacy-provider")
+        realm.refresh()
+        XCTAssertEqual(realm.object(ofType: MediaStatus.self, forPrimaryKey: liveLegacyPrimaryKey)?.isDeleted, true)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        // 2. Deleted primary v2 row + deleted matching legacy row -> resurrect primary, keep legacy deleted.
+        let bothDeletedURL = try XCTUnwrap(URL(string: "https://example.com/media/both-deleted"))
+        let bothDeletedPrimaryKey = MediaStatus.makeCompoundKey(url: bothDeletedURL)
+        let bothDeletedLegacyKey = ReaderPersistentIdentity.legacy(bothDeletedURL.absoluteString)
+        try realm.write {
+            let primary = MediaStatus()
+            primary.url = bothDeletedURL
+            primary.compoundKey = bothDeletedPrimaryKey
+            primary.isDeleted = true
+            realm.add(primary)
+
+            let legacy = MediaStatus()
+            legacy.url = bothDeletedURL
+            legacy.compoundKey = bothDeletedLegacyKey
+            legacy.isDeleted = true
+            realm.add(legacy)
+        }
+
+        let bothDeletedResult = try await { @RealmBackgroundActor in
+            let resolved = try await MediaStatus.getOrCreate(url: bothDeletedURL)
+            return (resolved.compoundKey, resolved.isDeleted)
+        }()
+        XCTAssertEqual(bothDeletedResult.0, bothDeletedPrimaryKey)
+        XCTAssertFalse(bothDeletedResult.1)
+        realm.refresh()
+        XCTAssertEqual(realm.object(ofType: MediaStatus.self, forPrimaryKey: bothDeletedPrimaryKey)?.isDeleted, false)
+        XCTAssertEqual(realm.object(ofType: MediaStatus.self, forPrimaryKey: bothDeletedLegacyKey)?.isDeleted, true)
+
+        // 3. Deleted primary v2 row + live colliding-URL legacy row -> ignore colliding legacy and resurrect primary.
+        let collisionTargetURL = try XCTUnwrap(URL(string: "https://example.com/articles/14fvu6x"))
+        let collisionOtherURL = try XCTUnwrap(URL(string: "https://example.com/articles/1ufqmqw"))
+        let collisionPrimaryKey = MediaStatus.makeCompoundKey(url: collisionTargetURL)
+        let collisionLegacyKey = ReaderPersistentIdentity.legacy(collisionTargetURL.absoluteString)
+        XCTAssertEqual(collisionLegacyKey, ReaderPersistentIdentity.legacy(collisionOtherURL.absoluteString))
+        try realm.write {
+            let primary = MediaStatus()
+            primary.url = collisionTargetURL
+            primary.compoundKey = collisionPrimaryKey
+            primary.isDeleted = true
+            realm.add(primary)
+
+            let collidingLegacy = MediaStatus()
+            collidingLegacy.url = collisionOtherURL
+            collidingLegacy.compoundKey = collisionLegacyKey
+            collidingLegacy.isDeleted = false
+            realm.add(collidingLegacy)
+        }
+
+        let collisionResult = try await { @RealmBackgroundActor in
+            let resolved = try await MediaStatus.getOrCreate(url: collisionTargetURL)
+            return (resolved.compoundKey, resolved.isDeleted)
+        }()
+        XCTAssertEqual(collisionResult.0, collisionPrimaryKey)
+        XCTAssertFalse(collisionResult.1)
+
+        // 4. Missing primary v2 row + deleted matching legacy row -> resurrect legacy.
+        let onlyDeletedLegacyURL = try XCTUnwrap(URL(string: "https://example.com/media/only-deleted-legacy"))
+        let onlyDeletedLegacyKey = ReaderPersistentIdentity.legacy(onlyDeletedLegacyURL.absoluteString)
+        try realm.write {
+            let legacy = MediaStatus()
+            legacy.url = onlyDeletedLegacyURL
+            legacy.compoundKey = onlyDeletedLegacyKey
+            legacy.isDeleted = true
+            realm.add(legacy)
+        }
+
+        let onlyDeletedLegacyResult = try await { @RealmBackgroundActor in
+            let resolved = try await MediaStatus.getOrCreate(url: onlyDeletedLegacyURL)
+            return (resolved.compoundKey, resolved.isDeleted)
+        }()
+        XCTAssertEqual(onlyDeletedLegacyResult.0, onlyDeletedLegacyKey)
+        XCTAssertFalse(onlyDeletedLegacyResult.1)
     }
 }

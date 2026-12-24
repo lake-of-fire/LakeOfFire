@@ -166,7 +166,7 @@ const languageInfo = lang => {
     try {
         const canonical = Intl.getCanonicalLocales(lang)[0]
         const locale = new Intl.Locale(canonical)
-        const isCJK = ['zh', 'ja', 'kr'].includes(locale.language)
+        const isCJK = ['zh', 'ja', 'ko'].includes(locale.language)
         const direction = (locale.getTextInfo?.() ?? locale.textInfo)?.direction
         return { canonical, locale, isCJK, direction }
     } catch (e) {
@@ -188,6 +188,7 @@ export class View extends HTMLElement {
     #externalCleanups = []
     #documentScopes = new Map()
     isFixedLayout = false
+    navigateInternalLink = null
     lastLocation
     history = new History()
     async #runRendererNavigation(operation) {
@@ -200,10 +201,9 @@ export class View extends HTMLElement {
                 this.renderer === renderer && this.#openGeneration === openGeneration,
         })
     }
-    async #navigateAndPush(operation, state, signal) {
-        if (signal?.aborted) return false
+    async #navigateAndPush(operation, state) {
         const result = await this.#runRendererNavigation(operation)
-        if (signal?.aborted || !rendererNavigationAccepted(result)) return false
+        if (!rendererNavigationAccepted(result)) return false
         this.history.pushState(state)
         return true
     }
@@ -365,6 +365,10 @@ export class View extends HTMLElement {
             this.renderer = renderer
             renderer.setAttribute('exportparts', 'head,foot') //,filter')
             this.#listenToRenderer(renderer, 'load', e => this.#onLoad(e.detail))
+            this.#listenToRenderer(renderer, 'pageturnpreviewload', e => {
+                this.#applyDocumentLanguage(e.detail.doc)
+                this.#emit('pageturnpreviewload', e.detail)
+            })
             this.#listenToRenderer(renderer, 'document-committed', e =>
                 this.#emit('document-committed', e.detail))
             this.#listenToRenderer(renderer, 'document-unload', e => {
@@ -438,6 +442,7 @@ export class View extends HTMLElement {
         }
         this.language = null
         this.isFixedLayout = false
+        this.navigateInternalLink = null
         this.#sectionProgress = null
         this.#tocProgress = null
         this.#pageProgress = null
@@ -447,10 +452,47 @@ export class View extends HTMLElement {
         this.lastLocation = null
         this.history.clear()
     }
+    refreshNavigationProgress() {
+        const book = this.book
+        if (!book?.splitTOCHref || !book?.getTOCFragment || !Array.isArray(book.sections)) return
+        const ids = book.sections.map(s => s.id)
+        const splitHref = book.splitTOCHref.bind(book)
+        const getFragment = book.getTOCFragment.bind(book)
+        this.#tocProgress = new TOCProgress({
+            toc: book.toc ?? [], ids, splitHref, getFragment })
+        this.#pageProgress = new TOCProgress({
+            toc: book.pageList ?? [], ids, splitHref, getFragment })
+        const location = this.lastLocation
+        if (Number.isInteger(location?.index)) {
+            // The restore receipt is keyed by the relocation object. Loading
+            // chapter labels does not move the reader to another location.
+            Object.assign(location, {
+                tocItem: this.#tocProgress.getProgress(location.index, location.range),
+                pageItem: this.#pageProgress.getProgress(location.index, location.range),
+            })
+        }
+    }
     async goToTextStart() {
-        return await this.goTo(this.book.landmarks
-                               ?.find(m => m.type.includes('bodymatter') || m.type.includes('text'))
-                               ?.href ?? this.book.sections.findIndex(s => s.linear !== 'no'))
+        const openGeneration = this.#openGeneration
+        const book = this.book
+        if (!book) return null
+        const findTextStartHref = landmarks => landmarks
+            ?.find(m => (typeof m.type === 'string' || Array.isArray(m.type))
+                && (m.type.includes('bodymatter') || m.type.includes('text')))
+            ?.href
+        let href = findTextStartHref(book.landmarks)
+        if (!href && book.ensureNavigationLoaded) {
+            try {
+                await book.ensureNavigationLoaded()
+            } catch (error) {
+                if (openGeneration !== this.#openGeneration || this.book !== book) return null
+                throw error
+            }
+            if (openGeneration !== this.#openGeneration || this.book !== book) return null
+            this.refreshNavigationProgress()
+            href = findTextStartHref(book.landmarks)
+        }
+        return await this.goTo(href ?? book.sections.findIndex(s => s.linear !== 'no'))
     }
     async init({ lastLocation, showTextStart }) {
         const resolved = lastLocation ? this.resolveNavigation(lastLocation) : null
@@ -475,22 +517,23 @@ export class View extends HTMLElement {
         index,
         fraction,
         size,
-        progressUnavailable,
         pageTurnDirection,
-        swipeDirection,
         relocationID,
+        pageNumber,
+        pageCount,
+        scrolled,
+        maxScrollFraction,
     }) {
-        if (!Number.isInteger(index) || index < 0 || index >= (this.book?.sections?.length ?? 0)) return
-        const progress = progressUnavailable === true
-            ? null
-            : this.#sectionProgress?.getProgress(index, fraction, size, this.renderer.visibleEndIndex)
+        const progress = this.#sectionProgress?.getProgress(
+            index, fraction, size, this.renderer.visibleEndIndex) ?? {}
         const tocItem = this.#tocProgress?.getProgress(index, range)
         const pageItem = this.#pageProgress?.getProgress(index, range)
         const cfi = this.getCFI(index, range)
         this.lastLocation = {
-            ...(progress === null
-                ? { progressUnavailable: true }
-                : { ...progress, fractionInSection: fraction, pageFraction: size }),
+            ...progress,
+            fractionInSection: fraction,
+            pageFraction: size,
+            maxScrollFraction,
             index,
             sectionIndex: index,
             tocItem,
@@ -499,14 +542,16 @@ export class View extends HTMLElement {
             range,
             reason,
             pageTurnDirection,
-            swipeDirection,
             relocationID,
+            pageNumber,
+            pageCount,
+            scrolled,
         }
         if (reason === 'snap' || reason === 'page' || reason === 'scroll')
             this.history.replaceState(cfi)
             this.#emit('relocate', this.lastLocation)
             }
-    #onLoad({ doc, location, index }) {
+    #applyDocumentLanguage(doc) {
         const declaredLanguage = getDocumentLanguage(doc)
         const language = languageInfo(declaredLanguage ?? this.language?.canonical)
         // A package fallback cannot overwrite a chapter declaration, including
@@ -515,6 +560,9 @@ export class View extends HTMLElement {
             doc.documentElement.lang = language.canonical
         if (!language.isCJK && language.direction)
             doc.documentElement.dir ||= language.direction
+    }
+    #onLoad({ doc, location, index }) {
+        this.#applyDocumentLanguage(doc)
 
         this.#handleLinks(doc, index)
         this.#emit('load', { doc, location, index })
@@ -541,13 +589,17 @@ export class View extends HTMLElement {
                         ? globalThis.open(href, '_blank')
                         : null)
                     .catch(e => console.error(e))
-                    else Promise.resolve(this.#emit('link', { a, href }, true))
-                        .then(async x => this.#isDocumentScopeCurrent(scope) && x
-                            ? await this.goTo(href)
-                            : null)
-                        .catch(e => console.error(e))
-                        }, false)
-            }
+                else Promise.resolve(this.#emit('link', { a, href }, true))
+                    .then(allowed => {
+                        const isCurrent = () => this.#isDocumentScopeCurrent(scope)
+                        if (!allowed || !isCurrent()) return
+                        return this.navigateInternalLink
+                            ? this.navigateInternalLink(href, isCurrent)
+                            : this.goTo(href)
+                    })
+                    .catch(e => console.error(e))
+            }, false)
+    }
     async addAnnotation(
         annotation,
         remove,
@@ -561,28 +613,36 @@ export class View extends HTMLElement {
             && (!operationIsCurrent || operationIsCurrent())
         if (!isCurrent()) return
         const { value } = annotation
-        const search = value.startsWith(SEARCH_PREFIX)
-        const resolved = await this.resolveNavigation(search ? value.slice(SEARCH_PREFIX.length) : value)
+        if (value.startsWith(SEARCH_PREFIX)) {
+            const cfi = value.replace(SEARCH_PREFIX, '')
+            const resolved = await this.resolveNavigation(cfi)
+            if (!isCurrent() || !resolved) return
+            const { index, anchor } = resolved
+            const obj = this.#getOverlayer(index)
+            if (obj) {
+                const { overlayer, doc } = obj
+                if (remove) {
+                    overlayer.remove(value)
+                    return
+                }
+                const range = doc && typeof anchor === 'function' ? anchor(doc) : anchor
+                if (range) overlayer.add(value, range, Overlayer.outline)
+            }
+            return
+        }
+        const resolved = await this.resolveNavigation(value)
         if (!isCurrent() || !resolved) return
         const { index, anchor } = resolved
-        const entry = this.#getOverlayer(index)
-        if (entry) {
-            const { overlayer, doc } = entry
-            if (remove || !search) overlayer.remove(value)
-            if (!remove && doc) {
-                const range = typeof anchor === 'function' ? anchor(doc) : anchor
-                if (!isCurrent()) return
-                if (range && search) overlayer.add(value, range, Overlayer.outline)
-                else if (range) {
-                    const draw = (func, opts) => {
-                        if (isCurrent() && this.#getOverlayer(index)?.overlayer === overlayer)
-                            overlayer.add(value, range, func, opts)
-                    }
-                    this.#emit('draw-annotation', { draw, annotation, doc, range })
-                }
+        const obj = this.#getOverlayer(index)
+        if (obj) {
+            const { overlayer, doc } = obj
+            overlayer.remove(value)
+            if (!remove) {
+                const range = doc && typeof anchor === 'function' ? anchor(doc) : anchor
+                const draw = (func, opts) => overlayer.add(value, range, func, opts)
+                this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
-        if (search) return
         const label = this.#tocProgress?.getProgress(index)?.label ?? ''
         return { index, label }
     }
@@ -591,7 +651,7 @@ export class View extends HTMLElement {
     }
     #getOverlayer(index) {
         return this.renderer?.getContents?.()
-            ?.find(x => x.index === index && x.overlayer)
+        ?.find(x => x.index === index && x.overlayer)
     }
     #createOverlayer({ doc, index }) {
         const scope = this.#documentScope(doc)
@@ -613,17 +673,19 @@ export class View extends HTMLElement {
             return overlayer
             }
     async showAnnotation(annotation) {
+        const openGeneration = this.#openGeneration
         const { value } = annotation
-        const generation = this.#openGeneration
         const resolved = await this.goTo(value)
-        if (!resolved || generation !== this.#openGeneration) return
-        const { index, anchor } = resolved
-        const entry = this.#getOverlayer(index)
-            ?? this.renderer?.getContents?.()?.find(item => item.index === index)
-        if (!entry?.doc) return
-        const range = typeof anchor === 'function' ? anchor(entry.doc) : anchor
-        if (range && generation === this.#openGeneration)
+        if (this.#openGeneration !== openGeneration) return
+        if (resolved) {
+            const { index, anchor } = resolved
+            const entry = this.#getOverlayer(index)
+                ?? this.renderer?.getContents?.()?.find(x => x.index === index)
+            const doc = entry?.doc
+            if (!doc) return
+            const range = typeof anchor === 'function' ? anchor(doc) : anchor
             this.#emit('show-annotation', { value, range })
+        }
     }
     getCFI(index, range) {
         const baseCFI = this.book?.sections?.[index]?.cfi ?? CFI.fake.fromIndex(index)
@@ -661,6 +723,7 @@ export class View extends HTMLElement {
     async goTo(target, options = {}) {
         //        this.#emit('is-loading', true)
         const resolved = this.resolveNavigation(target)
+        if (!resolved) return null
         try {
             const accepted = await this.#navigateAndPush(
                 renderer => renderer.goTo(resolved, options),
@@ -680,13 +743,13 @@ export class View extends HTMLElement {
         const [index, anchor] = this.#sectionProgress.getSection(frac)
         return await this.#navigateAndPush(
             renderer => renderer.goTo({ index, anchor }, options),
-            { fraction: frac },
-            options.signal
+            { fraction: frac }
         )
     }
     async select(target, options = {}) {
         try {
             const obj = await this.resolveNavigation(target)
+            if (!obj) return false
             return await this.#navigateAndPush(
                 renderer => renderer.goTo({ ...obj, select: true }, options),
                 target
@@ -699,7 +762,7 @@ export class View extends HTMLElement {
     deselect() {
         for (const { doc } of this.renderer?.getContents?.() ?? [])
             doc?.defaultView?.getSelection?.()?.removeAllRanges()
-    }
+            }
     async #resolveTargetDocumentRange(target) {
         const resolved = await this.resolveNavigation(target)
         if (!resolved) return null
@@ -787,7 +850,7 @@ export class View extends HTMLElement {
             : await this.next(undefined, options)
     }
     #isSearchCurrent(owner) {
-        return !!owner.book?.sections && owner.generation === this.#searchGeneration
+        return owner.generation === this.#searchGeneration
             && owner.openGeneration === this.#openGeneration
             && owner.book === this.book
             && owner.renderer === this.renderer

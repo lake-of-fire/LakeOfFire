@@ -8,6 +8,9 @@ const readerTransientDefaults = Object.freeze({
     __manabiPendingContentDocumentBlankNavigationEcho: null,
     __manabiObservedBookWritingDirection: null,
     __manabiObservedBookWritingMode: null,
+    __manabiSuppressSidePaginationUntilMs: 0,
+    __manabiLastSideButtonTouchSuppressed: null,
+    __manabiLastSideButtonTouchActivation: null,
 })
 
 export const resetReaderTransientState = (

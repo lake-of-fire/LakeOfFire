@@ -11,8 +11,8 @@ function fixture(){
        readSegmentIdentifiers:[...new Set([...p.readSegmentIdentifiers,...reader.optimisticReadSegmentIdentifiers])],
        sentenceIdentifiersRead:[...new Set([...p.sentenceIdentifiersRead,...reader.optimisticSentenceIdentifiersRead])]};})});
  state.relocate({sectionURL:'chapter'});
- const publish=(revision,ids,chapterReadStatuses)=>{state.refresh();return state.apply(requests.at(-1).requestID,{ok:true,
-    state:{revision,scope,chapterReadStatuses,articleProgressID:'book',articleEpochID:'E1',finished:false,bookReadPresence:'present',chapterReadPresence:'present',
+ const publish=(revision,ids)=>{state.refresh();return state.apply(requests.at(-1).requestID,{ok:true,
+    state:{revision,scope,articleProgressID:'book',articleEpochID:'E1',finished:false,bookReadPresence:'present',chapterReadPresence:'present',
        readSegmentIdentifiers:ids,sentenceIdentifiersRead:[]},
     context:{contextID:'context',scope,articleProgressID:'book',articleEpochID:'E1',sectionLocation:'chapter',isEndPage:false}});};
  return {state,reader,publish};
@@ -31,18 +31,25 @@ test('native-retained coverage survives authoritative overlay retirement',()=>{
  const f=fixture();f.publish(5,['retained']);
  assert.deepEqual(f.reader.articleReadingProgress.readSegmentIdentifiers,['retained']);f.state.close();
 });
-
-test('chapter menu receives only the accepted projection and loses it when location changes', () => {
-    const f = fixture()
-    const key = 'a'.repeat(64)
-    f.publish(2, [], { [key]: 'inProgress' })
-    assert.equal(f.state.chapterReadStatuses?.[key], 'inProgress')
-    const copy = f.state.chapterReadStatuses
-    copy[key] = 'read'
-    assert.equal(f.state.chapterReadStatuses[key], 'inProgress')
-    assert.equal(f.publish(1, [], { [key]: 'read' }), false)
-    assert.equal(f.state.chapterReadStatuses[key], 'inProgress')
-    f.state.relocate({ sectionURL: 'other' })
-    assert.equal(f.state.chapterReadStatuses, null)
-    f.state.close()
-})
+test('projection forwards page unmark ownership and per-chapter TOC statuses',()=>{
+ const f=fixture();
+ const requests=[];
+ const scope={articleProgressID:'book',articleEpochID:'E1',chapterKey:'a'.repeat(64),chapterEpochID:null};
+ const reader={articleReadingProgress:{readSegmentIdentifiers:[],sentenceIdentifiersRead:[]},
+    optimisticReadSegmentIdentifiers:new Set(),optimisticSentenceIdentifiersRead:new Set()};
+ applyBookReadingProjection(reader,{
+    readSegmentIdentifiers:['seg-1'],
+    sentenceIdentifiersRead:['sen-1'],
+    ownedManualSegmentIDs:['seg-1'],
+    ownedManualSentenceIDs:['sen-1'],
+    manualSupportRevision:'rev-42',
+    manualOverlayUnmarkEnabled:true,
+    chapterReadStatusesByLocation:{'OPS/ch1.xhtml':'read','OPS/ch2.xhtml':'inProgress'},
+    finished:false,
+ },p=>{reader.articleReadingProgress=p;});
+ assert.deepEqual(reader.articleReadingProgress.ownedManualSegmentIDs,['seg-1']);
+ assert.equal(reader.articleReadingProgress.manualSupportRevision,'rev-42');
+ assert.equal(reader.articleReadingProgress.manualOverlayUnmarkEnabled,true);
+ assert.deepEqual(reader.articleReadingProgress.chapterReadStatusesByLocation,{'OPS/ch1.xhtml':'read','OPS/ch2.xhtml':'inProgress'});
+ f.state.close();
+});

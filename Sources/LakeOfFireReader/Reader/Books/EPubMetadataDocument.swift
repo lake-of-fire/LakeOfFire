@@ -165,9 +165,9 @@ enum EPubMetadataDocument {
             var value = ""
         }
         var titles: [(id: String?, value: String)] = []
-        private var mainTitleIDs = Set<Data>()
+        private var mainTitleIDs = Set<String>()
         var preferredTitle: String? {
-            titles.first(where: { $0.id.map { mainTitleIDs.contains(Data($0.utf8)) } == true })?.value
+            titles.first(where: { $0.id.map(mainTitleIDs.contains) == true })?.value
                 ?? titles.first?.value
         }
         var authors: [String] = []
@@ -191,12 +191,8 @@ enum EPubMetadataDocument {
             }
             if matches(["package", "metadata", "meta"], namespace: opfNamespace),
                attributes["property"] == "title-type",
-               let refines = attributes["refines"], refines.hasPrefix("#"),
-               let titleID = String(refines.dropFirst()).removingPercentEncoding,
-               !titleID.isEmpty {
-                // refines is a URL reference; XML parsing does not decode its
-                // fragment. Decode once and retain the XML ID's exact spelling.
-                capture = Capture(name: "title-type", depth: stack.count, id: titleID)
+               let refines = attributes["refines"], refines.hasPrefix("#"), refines.count > 1 {
+                capture = Capture(name: "title-type", depth: stack.count, id: String(refines.dropFirst()))
             }
             if matches(["package", "metadata", "meta"], namespace: opfNamespace),
                attributes["name"]?.lowercased() == "cover", coverID == nil {
@@ -221,7 +217,7 @@ enum EPubMetadataDocument {
                 switch capture.name {
                 case "title": titles.append((capture.id, value))
                 case "title-type":
-                    if value == "main", let id = capture.id { mainTitleIDs.insert(Data(id.utf8)) }
+                    if value == "main", let id = capture.id { mainTitleIDs.insert(id) }
                 case "creator": authors.append(value)
                 case "date": if date == nil { date = parseDate(value) }
                 default: break
@@ -236,10 +232,53 @@ enum EPubMetadataDocument {
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             if let date = formatter.date(from: value) { return date }
             formatter.formatOptions = [.withFullDate]
-            guard let date = formatter.date(from: value), formatter.string(from: date) == value else {
+            if let date = formatter.date(from: value), formatter.string(from: date) == value {
+                return date
+            }
+            return parsePartialDate(value)
+        }
+
+        private func parsePartialDate(_ value: String) -> Date? {
+            let bytes = Array(value.utf8)
+            func parseDigits(_ range: Range<Int>) -> Int? {
+                var result = 0
+                for index in range {
+                    let byte = bytes[index]
+                    guard byte >= 0x30 && byte <= 0x39 else { return nil }
+                    result = result * 10 + Int(byte - 0x30)
+                }
+                return result
+            }
+            let year: Int
+            let month: Int
+            if bytes.count == 4 {
+                guard let parsedYear = parseDigits(0..<4), (1...9999).contains(parsedYear) else {
+                    return nil
+                }
+                year = parsedYear
+                month = 1
+            } else if bytes.count == 7, bytes[4] == 0x2D {
+                guard let parsedYear = parseDigits(0..<4), (1...9999).contains(parsedYear),
+                      let parsedMonth = parseDigits(5..<7), (1...12).contains(parsedMonth) else {
+                    return nil
+                }
+                year = parsedYear
+                month = parsedMonth
+            } else {
                 return nil
             }
-            return date
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            return calendar.date(from: DateComponents(
+                calendar: calendar,
+                timeZone: calendar.timeZone,
+                year: year,
+                month: month,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0
+            ))
         }
     }
 }

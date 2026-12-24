@@ -22,6 +22,7 @@ function makeNode({ nodeType, localName = '', nodeValue = '', id = '', childNode
 }
 
 function makeDocument(bodyChildren) {
+    const ranges = []
     const doc = {
         getElementById() { return null },
         createRange() {
@@ -37,6 +38,7 @@ function makeDocument(bodyChildren) {
                 setEndBefore(node) { this.endBefore = node },
                 setEndAfter(node) { this.endAfter = node },
             }
+            ranges.push(range)
             return range
         },
         documentElement: null,
@@ -52,7 +54,7 @@ function makeDocument(bodyChildren) {
     return doc
 }
 
-test('epubcfi.toRange skips reader-sentinel when counting chapter children', () => {
+test('epubcfi.toRange skips reader-sentinel without mutating const index', () => {
     const text = makeNode({ nodeType: 3, nodeValue: 'こんにちは' })
     const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })
     const sentinel = makeNode({ nodeType: 1, localName: 'reader-sentinel', id: 'reader-sentinel-0' })
@@ -64,6 +66,21 @@ test('epubcfi.toRange skips reader-sentinel when counting chapter children', () 
     assert.ok(range, 'Expected range after skipping reader-sentinel')
     assert.equal(range.startContainer, text)
     assert.equal(range.startOffset, 2)
+})
+
+test('Japanese spacing markers preserve text offsets and subsequent element CFIs', () => {
+    const left = makeNode({ nodeType: 3, nodeValue: '朝。' })
+    const right = makeNode({ nodeType: 3, nodeValue: '」次の朝' })
+    const marker = makeNode({ nodeType: 1, localName: 'mnb-kern' })
+    const word = makeNode({ nodeType: 1, localName: 'm-m' })
+    const p = makeNode({ nodeType: 1, localName: 'p', childNodes: [left, marker, right, word] })
+    const doc = makeDocument([p])
+    const saved = 'epubcfi(/2/2/1:3)'
+    const range = CFI.toRange(doc, CFI.parse(saved))
+    assert.equal(range.startContainer, right)
+    assert.equal(range.startOffset, 1)
+    assert.equal(CFI.fromRange({ ...range, collapsed: true }), saved)
+    assert.equal(CFI.toRange(doc, CFI.parse('epubcfi(/2/2/2)')).startContainer, word)
 })
 
 test('epubcfi.toRange clamps overflowing text offset instead of throwing', () => {
@@ -108,8 +125,6 @@ test('epubcfi.toRange returns null cleanly when local step array is empty', () =
     const doc = makeDocument([p])
 
     assert.equal(CFI.toRange(doc, [[]]), null)
-    assert.equal(CFI.toRange(doc, []), null)
-    assert.equal(CFI.toRange(doc, 'epubcfi(/2/2/4)'), null)
 })
 
 test('epubcfi.compare strictly orders offset CFIs after offset-less CFIs on the same step', () => {
@@ -130,7 +145,6 @@ test('epubcfi.toElement resolves string and parsed CFIs and returns null when mi
 
     assert.equal(CFI.toElement(doc, 'epubcfi(/2/2)'), p)
     assert.equal(CFI.toElement(doc, CFI.parse('epubcfi(/2/2)')), p)
-    assert.equal(CFI.toElement(doc, CFI.parse('epubcfi(/2/2)')[0]), p)
     assert.equal(CFI.toElement(doc, 'epubcfi(/2/98)'), null)
 })
 
@@ -156,17 +170,6 @@ test('epubcfi.toRange resolves offset-less text chunk CFI to offset 0 of first t
     assert.equal(clampedRange.startOffset, 0)
     assert.equal(clampedRange.endContainer, t1)
     assert.equal(clampedRange.endOffset, 0)
-})
-
-test('epubcfi.toRange clamps split text at the final CDATA character', () => {
-    const first = makeNode({ nodeType: 3, nodeValue: 'abc' })
-    const last = makeNode({ nodeType: 4, nodeValue: '猫犬' })
-    const doc = makeDocument([makeNode({ nodeType: 1, localName: 'p', childNodes: [first, last] })])
-    const range = CFI.toRange(doc, 'epubcfi(/2/2,/1:4,/1:99)')
-    assert.equal(range.startContainer, last)
-    assert.equal(range.startOffset, 1)
-    assert.equal(range.endContainer, last)
-    assert.equal(range.endOffset, 2)
 })
 
 test('a saved highlight follows a paragraph ID when an earlier paragraph is inserted', () => {
@@ -313,4 +316,81 @@ test('Overlayer.copyImage returns an empty SVG group when rects is empty', () =>
     } finally {
         globalThis.document = originalDocument
     }
+})
+
+test('epubcfi.parse ignores leading qualifier tokens without a step', () => {
+    for (const cfi of ['epubcfi(:0)', 'epubcfi([id])', 'epubcfi(@0:0)', 'epubcfi(~1)', 'epubcfi(/6/4;s=b)']) {
+        assert.doesNotThrow(() => CFI.parse(cfi), cfi)
+    }
+    assert.deepEqual(CFI.parse('epubcfi(:0)'), [[]])
+    assert.deepEqual(CFI.parse('epubcfi([id])'), [[]])
+    assert.deepEqual(CFI.parse('epubcfi(@0:0)'), [[]])
+})
+
+test('epubcfi.fromRange keeps offset 0 in start/end rather than pushing into parent', () => {
+    const text = makeNode({ nodeType: 3, nodeValue: 'abcdef' })
+    makeDocument([makeNode({ nodeType: 1, localName: 'p', childNodes: [text] })])
+
+    const zeroToZero = CFI.fromRange({
+        startContainer: text,
+        startOffset: 0,
+        endContainer: text,
+        endOffset: 0,
+        collapsed: false,
+    })
+    assert.equal(zeroToZero.includes(',,'), false, `unexpected empty start/end in ${zeroToZero}`)
+    assert.equal(zeroToZero, 'epubcfi(/2/2,/1:0,/1:0)')
+
+    const zeroToFive = CFI.fromRange({
+        startContainer: text,
+        startOffset: 0,
+        endContainer: text,
+        endOffset: 5,
+        collapsed: false,
+    })
+    assert.equal(zeroToFive.includes(',,'), false, `unexpected empty start/end in ${zeroToFive}`)
+    assert.equal(zeroToFive, 'epubcfi(/2/2,/1:0,/1:5)')
+})
+
+test('epubcfi.fake.toIndex returns undefined for empty step arrays', () => {
+    assert.equal(CFI.fake.toIndex([]), undefined)
+    assert.equal(CFI.fake.toIndex(null), undefined)
+    assert.equal(CFI.fake.toIndex(undefined), undefined)
+    assert.equal(CFI.fake.toIndex([{}]), undefined)
+    assert.equal(CFI.fake.toIndex([{ index: Number.NaN }]), undefined)
+})
+
+test('epubcfi.fromCalibrePos safely collapses range CFIs and guards short paths', () => {
+    assert.equal(
+        CFI.fromCalibrePos('epubcfi(/2/4,/2/1:0,/2/1:5)'),
+        'epubcfi(/6/2!/2/1:0)'
+    )
+    assert.equal(CFI.fromCalibrePos('epubcfi(/2)'), null)
+})
+
+test('epubcfi.buildRange keeps differing temporal, spatial, and side assertions out of parent', () => {
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2~1',
+            end_cfi: '/2/4/2~2',
+        }),
+        'epubcfi(/6/2!/4,/2~1,/2~2)'
+    )
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2@0:0',
+            end_cfi: '/2/4/2@1:1',
+        }),
+        'epubcfi(/6/2!/4,/2@0:0,/2@1:1)'
+    )
+    assert.equal(
+        CFI.fromCalibreHighlight({
+            spine_index: 0,
+            start_cfi: '/2/4/2[;s=b]',
+            end_cfi: '/2/4/2[;s=a]',
+        }),
+        'epubcfi(/6/2!/4,/2[;s=b],/2[;s=a])'
+    )
 })

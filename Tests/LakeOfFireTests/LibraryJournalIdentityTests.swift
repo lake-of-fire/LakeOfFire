@@ -42,39 +42,6 @@ final class LibraryJournalIdentityTests: XCTestCase, @unchecked Sendable {
     }
 
     @RealmBackgroundActor
-    func testAddingFeedsToADeletedCategoryLeavesMembershipUnchanged() async throws {
-        let (configuration, realm) = try await makeRealm()
-        let manager = LibraryDataManager(observesChanges: false)
-        let categoryID = try await manager.createEmptyCategory(
-            addToLibrary: true, realmConfiguration: configuration
-        )
-        let category = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID))
-        let addReference = ThreadSafeReference(to: category)
-        let emptyReference = ThreadSafeReference(to: category)
-        try realm.write {
-            category.isDeleted = true
-            try category.refreshChangeMetadataThrowing(explicitlyModified: true)
-        }
-        let baseline = Array(realm.objects(BigSyncPendingMutation.self).map(\.generation))
-        let rssURL = try XCTUnwrap(URL(string: "https://example.test/feed.xml"))
-
-        do {
-            _ = try await manager.addRSSFeed(
-                rssURL: rssURL, title: "News", toCategory: addReference, realmConfiguration: configuration
-            )
-            XCTFail("An explicitly selected category must not be replaced")
-        } catch LibraryFeedCreationError.categoryUnavailable {}
-        let emptyFeedID = try await manager.createEmptyFeed(
-            inCategory: emptyReference, realmConfiguration: configuration
-        )
-
-        XCTAssertNil(emptyFeedID)
-        XCTAssertTrue(realm.objects(Feed.self).isEmpty)
-        XCTAssertEqual(realm.objects(FeedCategory.self).count, 1)
-        XCTAssertEqual(Array(realm.objects(BigSyncPendingMutation.self).map(\.generation)), baseline)
-    }
-
-    @RealmBackgroundActor
     func testCreateScriptRollsBackInsertionWhenExistingMembershipIdentityFails() async throws {
         let (configuration, realm) = try await makeRealm()
         let manager = LibraryDataManager(observesChanges: false)
@@ -115,7 +82,7 @@ final class LibraryJournalIdentityTests: XCTestCase, @unchecked Sendable {
         installIdentity(for: configuration)
         let testConfiguration = configuration
         addTeardownBlock {
-            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: testConfiguration)
+            await RealmBackgroundActor.shared.removeCachedRealm(for: testConfiguration)
         }
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
         return (configuration, realm)

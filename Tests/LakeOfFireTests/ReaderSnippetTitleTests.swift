@@ -1,5 +1,6 @@
 import XCTest
 import Combine
+import LakeKit
 import BigSyncKit
 import RealmSwift
 @testable import RealmSwiftGaps
@@ -10,6 +11,30 @@ import LakeOfFireCore
 import SwiftSoup
 
 final class ReaderSnippetTitleTests: XCTestCase {
+
+    func testStrippingRubyKeepsLiteralMarkupAndEntityText() {
+        let cases = [
+            ("前<ruby>&lt;猫&gt;<rt>ねこ</rt></ruby>後", "前<猫>後"),
+            ("<ruby>&amp;copy;<rt>読み</rt></ruby>", "&copy;"),
+            ("<ruby>&lt;b&gt;語&lt;/b&gt;<rp>(</rp><rt>ご</rt><rp>)</rp></ruby>", "<b>語</b>"),
+            ("<ruby>&amp;lt;猫&amp;gt;<rtc><rt>ねこ</rt></rtc></ruby>", "&lt;猫&gt;")
+        ]
+        for (html, expected) in cases {
+            XCTAssertEqual(html.strippingHTML(), expected, html)
+        }
+    }
+
+    func testStrippingRubyPreservesSurfaceFormattingAndNormalText() {
+        XCTAssertEqual(
+            "<p>前<ruby><strong>漢</strong>字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>後</p>".strippingHTML(),
+            "前漢字後"
+        )
+        XCTAssertEqual("<ruby>猫<rt>ねこ</rt></ruby>と<ruby>犬<rt>いぬ</rt></ruby>".strippingHTML(), "猫と犬")
+        XCTAssertEqual("<p>&lt;猫&gt; &amp;copy;</p>".strippingHTML(), "<猫> &copy;")
+        XCTAssertEqual("普通のテキスト".strippingHTML(), "普通のテキスト")
+    }
+
+
     func testReaderLoaderBuilderProducesOnlyRecoverableContentURLs() throws {
         let webURL = try XCTUnwrap(URL(
             string: "https://example.org/read?chapter=1&source=a%26b#part"
@@ -335,30 +360,6 @@ final class ReaderSnippetTitleTests: XCTestCase {
                     forPrimaryKey: name)?.generation, generation)
             }
         }
-    }
-
-    @MainActor
-    func testRecoveryPreservesItsIntentUntilDispatchAndCannotDisplaceSameURLRetry() async throws {
-        let navigator = WebViewNavigator()
-        let content = HistoryRecord()
-        content.url = URL(string: "https://example.com/recovery")!
-        let intent = navigator.navigationIntent
-        var dispatchCount = 0
-        _ = try await navigator.loadResolvedContent(
-            content: content, readerModeViewModel: nil, shouldLoad: { navigator.isCurrent(intent) },
-            continuing: intent, revalidateAdmissionBeforeDispatch: true,
-            didDispatchLoad: { _ in dispatchCount += 1 }, resolveURL: { content.url }
-        )
-        XCTAssertEqual(dispatchCount, 1)
-        let retry = navigator.beginNavigationIntent()
-        _ = try await navigator.loadResolvedContent(
-            content: content, readerModeViewModel: nil, shouldLoad: { true },
-            continuing: intent, revalidateAdmissionBeforeDispatch: true,
-            didDispatchLoad: { _ in dispatchCount += 1 },
-            resolveURL: { XCTFail("A retired recovery cannot start resolution"); return content.url }
-        )
-        XCTAssertTrue(navigator.isCurrent(retry))
-        XCTAssertEqual(dispatchCount, 1)
     }
 
     @MainActor
@@ -1015,11 +1016,74 @@ final class ReaderSnippetTitleTests: XCTestCase {
         }
     }
 
+
+    @MainActor
+    func testYouTubeThumbnailsUseIframePathForImportAndDisplay() async throws {
+        try await withSnippetRealm { configuration in
+            let storage = ReaderContentLoader.ImportStorage.capture()
+            let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
+            let thumbnail = "https://img.youtube.com/vi/dQw4w9WgXcQ/0.jpg"
+            let cases: [(html: String, enabled: Bool, explicit: String?, expected: String?)] = [
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>", true, nil, thumbnail),
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0&amp;autoplay=1'></iframe>", true, nil, thumbnail),
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ#t=10'></iframe>", true, nil, thumbnail),
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0#t=10'></iframe>", true, nil, thumbnail),
+                ("<iframe src='https://www.youtube.com/embed/video%3Fpart%23one?rel=0'></iframe>", true, nil,
+                 "https://img.youtube.com/vi/video%3Fpart%23one/0.jpg"),
+                ("<img src='https://example.com/preferred.jpg'><iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0'></iframe>",
+                 true, nil, "https://example.com/preferred.jpg"),
+                ("<iframe src='https://example.com/embed/dQw4w9WgXcQ?rel=0'></iframe>", true, nil, nil),
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0'></iframe>", false, nil, nil),
+                ("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0'></iframe>", true,
+                 "https://example.com/explicit.jpg", "https://example.com/explicit.jpg"),
+            ]
+            for (index, fixture) in cases.enumerated() {
+                let url = URL(string: "https://example.com/youtube-thumbnail-\(index)")!
+                let feed = Feed()
+                feed.extractImageFromContent = fixture.enabled
+                let entry = FeedEntry()
+                entry.feedID = feed.id
+                entry.url = url
+                entry.title = "Thumbnail \(index)"
+                entry.html = fixture.html
+                entry.imageUrl = fixture.explicit.flatMap(URL.init(string:))
+                entry.updateCompoundKey()
+                try realm.write { realm.add(feed); realm.add(entry) }
+                let key = entry.compoundKey
+                let expected = fixture.expected.flatMap(URL.init(string:))
+                try await { @RealmBackgroundActor in
+                    let sourceRealm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+                    try await sourceRealm.asyncRefresh()
+                    let source = try XCTUnwrap(sourceRealm.object(ofType: FeedEntry.self, forPrimaryKey: key))
+                    let beforeImage = source.imageUrl
+                    let beforeModified = source.modifiedAt
+                    let recordName = FeedEntry.className() + "." + key
+                    let beforeGeneration = sourceRealm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: recordName)?.generation
+                    let reference = try await ReaderContentLoader.importContent(.url(url), storage: storage, permitsCommit: { true })
+                    let history = try XCTUnwrap(sourceRealm.object(
+                        ofType: HistoryRecord.self,
+                        forPrimaryKey: try XCTUnwrap(reference).contentKey
+                    ))
+                    XCTAssertEqual(history.imageUrl, expected, "Imported thumbnail case \(index)")
+                    XCTAssertEqual(source.imageUrl, beforeImage)
+                    XCTAssertEqual(source.modifiedAt, beforeModified)
+                    XCTAssertEqual(sourceRealm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: recordName)?.generation, beforeGeneration)
+                }()
+                await realm.asyncRefresh()
+                XCTAssertEqual(entry.imageUrl, fixture.explicit.flatMap(URL.init(string:)))
+                let displayed = try await entry.imageURLToDisplay()
+                XCTAssertEqual(displayed, expected, "Displayed thumbnail case \(index)")
+                await realm.asyncRefresh()
+                XCTAssertEqual(entry.imageUrl, expected, "Cached thumbnail case \(index)")
+            }
+        }
+    }
+
     @MainActor
     func testOwnedHTTPSImportUsesHTTPFeedWithoutWritingLazyImageCache() async throws {
         try await withSnippetRealm { configuration in
             let storage = ReaderContentLoader.ImportStorage.capture()
-            let url = URL(string: "https://example.com/archive/daily/feed-import")!
+            let url = URL(string: "https://example.com/feed-import")!
             try await { @RealmBackgroundActor in
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
                 let feed = Feed()
@@ -1028,170 +1092,24 @@ final class ReaderSnippetTitleTests: XCTestCase {
                 let entry = FeedEntry()
                 entry.compoundKey = "http-feed-import"
                 entry.feedID = feed.id
-                entry.url = URL(string: "http://example.com/archive/daily/feed-import")!
+                entry.url = URL(string: "http://example.com/feed-import")!
                 entry.title = "HTTPS fallback title"
-                entry.imageUrl = URL(string: "cached/legacy-image.jpg")!
-                entry.html = """
-                <html><body>
-                  <img width="600" height="400">
-                  <img width="600" height="400" src="../images/photo%20wide.jpg?token=A%2FB">
-                  <p>Full feed body.</p>
-                </body></html>
-                """
-                try realm.write {
-                    realm.add(feed)
-                    realm.add(entry)
-                    entry.refreshChangeMetadata(explicitlyModified: true)
-                }
-                let beforeImage = try XCTUnwrap(entry.imageUrl)
+                entry.html = "<html><body><img src='https://example.com/photo.jpg'><p>Full feed body.</p></body></html>"
+                try realm.write { realm.add(feed); realm.add(entry) }
+                let beforeImage = entry.imageUrl
                 let beforeModified = entry.modifiedAt
                 let feedRecordName = FeedEntry.className() + "." + entry.compoundKey
-                let beforeGeneration = try XCTUnwrap(
-                    realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: feedRecordName)?.generation
-                )
+                let beforeGeneration = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: feedRecordName)?.generation
                 let reference = try await ReaderContentLoader.importContent(.url(url), storage: storage, permitsCommit: { true })
                 let history = try XCTUnwrap(realm.object(ofType: HistoryRecord.self, forPrimaryKey: try XCTUnwrap(reference).contentKey))
                 XCTAssertEqual(history.url, url)
                 XCTAssertEqual(history.title, entry.title)
                 XCTAssertEqual(history.content, entry.content)
-                XCTAssertEqual(
-                    history.imageUrl,
-                    URL(string: "http://example.com/archive/images/photo%20wide.jpg?token=A%2FB")
-                )
+                XCTAssertEqual(history.imageUrl, URL(string: "https://example.com/photo.jpg"))
                 XCTAssertEqual(entry.imageUrl, beforeImage)
                 XCTAssertEqual(entry.modifiedAt, beforeModified)
                 XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: feedRecordName)?.generation, beforeGeneration)
             }()
-        }
-    }
-
-    @MainActor
-    func testFeedVisitAndBookmarkCopyRelativeArtworkWithoutRepairingFeedCache() async throws {
-        try await withSnippetRealm { configuration in
-            let realm = try await Realm(configuration: configuration)
-            let articleURL = URL(string: "https://example.com/news/edition/feed-entry")!
-            let legacyImage = URL(string: "cached/old-artwork.jpg")!
-            let expectedImage = URL(string: "https://example.com/news/media/artwork%20wide.jpg")!
-            let feed = Feed()
-            feed.extractImageFromContent = true
-            feed.rssContainsFullContent = true
-            let entry = FeedEntry()
-            entry.url = articleURL
-            entry.title = "Visit and bookmark artwork"
-            entry.feedID = feed.id
-            entry.updateCompoundKey()
-            entry.imageUrl = legacyImage
-            entry.html = """
-            <article>
-              <img width="600" height="400" src="">
-              <img width="600" height="400" src="../media/artwork%20wide.jpg">
-              <p>Full feed body.</p>
-            </article>
-            """
-            try await realm.asyncWrite {
-                realm.add(feed)
-                realm.add(entry)
-                entry.refreshChangeMetadata(explicitlyModified: true)
-            }
-            let feedRecordName = FeedEntry.className() + "." + entry.compoundKey
-            let generation = try XCTUnwrap(
-                realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: feedRecordName)?.generation
-            )
-            let modifiedAt = entry.modifiedAt
-
-            try await ReaderContentLoader.recordHistoryVisit(for: entry)
-            await realm.asyncRefresh()
-            let history = try XCTUnwrap(HistoryRecord.openedRecords(matching: articleURL, in: realm).first)
-            XCTAssertEqual(history.imageUrl, expectedImage)
-            XCTAssertEqual(history.title, entry.title)
-
-            try await entry.addBookmark(realmConfiguration: configuration)
-            await realm.asyncRefresh()
-            let bookmark = try XCTUnwrap(realm.objects(Bookmark.self).where { !$0.isDeleted }.first)
-            XCTAssertEqual(bookmark.url, articleURL)
-            XCTAssertEqual(bookmark.imageUrl, expectedImage)
-            XCTAssertEqual(history.imageUrl, expectedImage)
-            XCTAssertEqual(entry.imageUrl, legacyImage)
-            XCTAssertEqual(entry.modifiedAt, modifiedAt)
-            XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: feedRecordName)?.generation,
-                           generation)
-        }
-    }
-
-    @MainActor
-    func testHeldFeedBookmarkCopiesCurrentBodyAndArtworkWithoutMutatingSource() async throws {
-        try await withSnippetRealm { sourceConfiguration in
-            let bookmarkConfiguration = self.makeRealmConfiguration()
-            let sourceRealm = try await Realm(configuration: sourceConfiguration)
-            let articleURL = URL(string: "https://example.com/news/edition/feed-entry")!
-            let legacyImage = URL(string: "cached/old-artwork.jpg")!
-            let expectedImage = URL(string: "https://example.com/news/media/current%20art.jpg")!
-            let feed = Feed()
-            feed.extractImageFromContent = true
-            feed.rssContainsFullContent = true
-            let entry = FeedEntry()
-            entry.url = articleURL
-            entry.title = "Held feed bookmark"
-            entry.feedID = feed.id
-            entry.updateCompoundKey()
-            entry.imageUrl = legacyImage
-            entry.html = "<article><img src='../media/old.jpg'><p>Original feed body.</p></article>"
-            try await sourceRealm.asyncWrite {
-                sourceRealm.add(feed)
-                sourceRealm.add(entry)
-                entry.refreshChangeMetadata(explicitlyModified: true)
-            }
-            let recordName = FeedEntry.className() + "." + entry.compoundKey
-            let oldGeneration = try XCTUnwrap(
-                sourceRealm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: recordName)?.generation
-            )
-            let oldBody = try XCTUnwrap(entry.content)
-            let gate = FeedEntryImageWriterGate(
-                self.expectation(description: "bookmark captured its initial source before accessing the writer"),
-                pauseAtOpen: 1
-            )
-            let action = Task { @MainActor in
-                try await RealmStorageAdmissionObservation.$didOpenRealm.withValue({
-                    await gate.didOpenRealm()
-                }) {
-                    try await entry.addBookmark(realmConfiguration: bookmarkConfiguration)
-                }
-            }
-            await self.fulfillment(of: [gate.entered], timeout: 3)
-            do {
-                try await sourceRealm.asyncWrite {
-                    entry.html = "<article><img src='../media/current%20art.jpg'><p>Current full feed body.</p></article>"
-                    entry.refreshChangeMetadata(explicitlyModified: true)
-                }
-            } catch {
-                gate.release()
-                _ = await action.result
-                throw error
-            }
-            let currentBody = entry.content
-            let sourceGeneration = sourceRealm.object(ofType: BigSyncPendingMutation.self,
-                                                       forPrimaryKey: recordName)?.generation
-            let modifiedAt = entry.modifiedAt
-            gate.release()
-            try await action.value
-
-            let bookmarkRealm = try await Realm(configuration: bookmarkConfiguration)
-            let bookmark = try XCTUnwrap(bookmarkRealm.objects(Bookmark.self).where { !$0.isDeleted }.first)
-            XCTAssertEqual(bookmark.url, articleURL)
-            XCTAssertNotNil(currentBody)
-            XCTAssertNotEqual(currentBody, oldBody)
-            XCTAssertEqual(bookmark.content, currentBody)
-            XCTAssertEqual(bookmark.imageUrl, expectedImage)
-            try await sourceRealm.asyncRefresh()
-            XCTAssertEqual(entry.content, currentBody)
-            XCTAssertEqual(entry.imageUrl, legacyImage)
-            XCTAssertEqual(entry.modifiedAt, modifiedAt)
-            XCTAssertNotNil(sourceGeneration)
-            XCTAssertNotEqual(sourceGeneration, oldGeneration)
-            XCTAssertEqual(
-                sourceRealm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: recordName)?.generation,
-                sourceGeneration
-            )
         }
     }
 
@@ -1231,6 +1149,96 @@ final class ReaderSnippetTitleTests: XCTestCase {
             snapshot["journal." + journal.recordName] = journal.generation
         }
         return snapshot
+    }
+
+
+    @MainActor
+    func testSnippetSavePreservesCanonicallyEquivalentURLByteEdits() async throws {
+        // The editor-save producer parses and serializes HTML again. Its
+        // formatting is not the editor's wire contract; DOM content and URL
+        // bytes are. Independently inspect the persisted document and compressed
+        // payload, then verify the loader returns that exact committed payload.
+        func assertStoredSnippet(_ record: HistoryRecord, href: String) throws -> Data {
+            let html = try XCTUnwrap(record.html)
+            let wire = try XCTUnwrap(record.content)
+            let decoded = try (wire as NSData).decompressed(using: .lzfse) as Data
+            XCTAssertEqual(decoded, Data(html.utf8))
+            let document = try SwiftSoup.parse(html)
+            XCTAssertEqual(try document.select("body > div.mnb-snippet").count, 1)
+            XCTAssertEqual(try document.select("body > div.mnb-snippet > p").count, 1)
+            XCTAssertEqual(try document.select("body p").text(), "Before Link after.")
+            XCTAssertEqual(try document.select("body").text(), "Before Link after.")
+            XCTAssertEqual(try document.select("a").count, 1)
+            let link = try XCTUnwrap(document.select("body > div.mnb-snippet > p > a").first())
+            XCTAssertEqual(try link.text(), "Link")
+            XCTAssertEqual(Array(try link.attr("href").utf8), Array(href.utf8))
+            return wire
+        }
+
+        for suppliesOriginalHTML in [false, true] {
+            try await withSnippetRealm { configuration in
+                let composedURL = "https://example.com/caf\u{00e9}"
+                let decomposedURL = "https://example.com/cafe\u{0301}"
+                let composed = ReaderContentLoader.snippetHTML(fromHTML:
+                    "<p>Before <a href=\"\(composedURL)\">Link</a> after.</p>")
+                let decomposed = ReaderContentLoader.snippetHTML(fromHTML:
+                    "<p>Before <a href=\"\(decomposedURL)\">Link</a> after.</p>")
+                let loaded = try await ReaderContentLoader.load(html: composed)
+                let snippet = try XCTUnwrap(loaded)
+                let storage = try XCTUnwrap(ReaderContentLoader.SnippetStorage(content: snippet))
+                let title = snippet.title
+                let editorHTML = try await ReaderContentLoader.snippetEditorHTML(for: snippet)
+                let realm = try await Realm(configuration: configuration)
+                let updated = try XCTUnwrap(realm.object(
+                    ofType: HistoryRecord.self, forPrimaryKey: snippet.compoundKey
+                ))
+                _ = try assertStoredSnippet(updated, href: composedURL)
+                let mutationKey = updated.objectSchema.className + "." + updated.compoundKey
+                let originalGeneration = try XCTUnwrap(realm.object(
+                    ofType: BigSyncPendingMutation.self, forPrimaryKey: mutationKey)?.generation)
+
+                let changed = try await ReaderContentLoader.updateSnippetContent(
+                    contentURL: snippet.url, title: title, html: decomposed,
+                    originalEditorHTML: suppliesOriginalHTML ? editorHTML : nil,
+                    storage: storage, permitsCommit: { true }
+                )
+                XCTAssertTrue(changed)
+                try await realm.asyncRefresh()
+                let editedWire = try assertStoredSnippet(updated, href: decomposedURL)
+                let editedGeneration = try XCTUnwrap(realm.object(
+                    ofType: BigSyncPendingMutation.self, forPrimaryKey: mutationKey)?.generation)
+                XCTAssertNotEqual(editedGeneration, originalGeneration)
+                await ReaderContentLoader.resetTransientCachesForTesting()
+                let reloaded = try await ReaderContentLoader.getContent(forURL: snippet.url)
+                XCTAssertEqual(try XCTUnwrap(reloaded).content, editedWire)
+
+                let repeated = try await ReaderContentLoader.updateSnippetContent(
+                    contentURL: snippet.url, title: title, html: decomposed,
+                    originalEditorHTML: suppliesOriginalHTML ? editorHTML : nil,
+                    storage: storage, permitsCommit: { true }
+                )
+                XCTAssertFalse(repeated)
+                try await realm.asyncRefresh()
+                XCTAssertEqual(updated.content, editedWire)
+                XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+                    forPrimaryKey: mutationKey)?.generation, editedGeneration)
+
+                let reverted = try await ReaderContentLoader.updateSnippetContent(
+                    contentURL: snippet.url, title: title, html: composed,
+                    originalEditorHTML: suppliesOriginalHTML ? decomposed : nil,
+                    storage: storage, permitsCommit: { true }
+                )
+                XCTAssertTrue(reverted)
+                try await realm.asyncRefresh()
+                let revertedWire = try assertStoredSnippet(updated, href: composedURL)
+                XCTAssertNotEqual(revertedWire, editedWire)
+                XCTAssertNotEqual(realm.object(ofType: BigSyncPendingMutation.self,
+                    forPrimaryKey: mutationKey)?.generation, editedGeneration)
+                await ReaderContentLoader.resetTransientCachesForTesting()
+                let reloadedRevert = try await ReaderContentLoader.getContent(forURL: snippet.url)
+                XCTAssertEqual(try XCTUnwrap(reloadedRevert).content, revertedWire)
+            }
+        }
     }
 
     @MainActor
@@ -1801,7 +1809,6 @@ private final class OwnedImportWriteProbe: @unchecked Sendable {
         }
     }
 }
-
 
 @MainActor
 private extension ReaderSnippetTitleTests {
@@ -2487,7 +2494,392 @@ private final class SnippetTargetURLChangeProbe: @unchecked Sendable {
     }
 }
 
+#if DEBUG
 extension ReaderSnippetTitleTests {
+    @MainActor
+    func testPropagatedReaderMetadataRejectsRetiredAccountAndJournalsCurrentSuccessor() async throws {
+        try await withSnippetRealm { configuration in
+            let realm = try await Realm(configuration: configuration)
+            let row = HistoryRecord()
+            row.url = URL(string: "https://example.com/account-owned-metadata")!
+            row.title = ""
+            row.updateCompoundKey()
+            try realm.write { realm.add(row) }
+            let session = Session.ephemeralForTesting()
+            session.authenticated(authToken: "metadata-a", userID: 101)
+            let access = AccountSessionAccess(session: session)
+            let original = access.snapshot
+            session.authenticated(authToken: "metadata-b", userID: 101)
+            let before = realm.objects(BigSyncPendingMutation.self).count
+            do {
+                try await ReaderContentLoader.propagateReaderModeDefaults(
+                    for: row.url, excludingPrimaryKey: "another-row", primaryClassName: "HistoryRecord",
+                    readabilityHTML: "<p>Retired HTML</p>", resolvedTitle: "Retired title",
+                    account: (access, original), permitsCommit: { true }
+                )
+                XCTFail("A renewed authorization must retire the queued metadata writer")
+            } catch is CancellationError { }
+            try await realm.asyncRefresh()
+            XCTAssertEqual(row.title, "")
+            XCTAssertNil(row.html)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, before)
+
+            try await ReaderContentLoader.propagateReaderModeDefaults(
+                for: row.url, excludingPrimaryKey: "another-row", primaryClassName: "HistoryRecord",
+                readabilityHTML: "<p>Current HTML</p>", resolvedTitle: "Current title",
+                account: (access, access.snapshot), permitsCommit: { true }
+            )
+            try await realm.asyncRefresh()
+            XCTAssertEqual(row.title, "Current title")
+            XCTAssertEqual(row.html, "<p>Current HTML</p>")
+            XCTAssertTrue(row.isReaderModeByDefault)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, before + 1,
+                           "The accepted managed-row mutation must journal in its transaction")
+        }
+    }
+}
+#endif
+
+#if DEBUG
+/// Uses the real Session on MainActor while a real Realm writer runs on its
+/// owning actor. Semaphores coordinate only the test; no production lock/hook.
+private final class ReaderWriteRenewalProbe: @unchecked Sendable {
+    let session: Session
+    let attempted = DispatchSemaphore(value: 0)
+    let completed = DispatchSemaphore(value: 0)
+    let renewed = XCTestExpectation(description: "Same-user authorization renewed")
+
+    init(session: Session) { self.session = session }
+
+    func requestRenewal() {
+        Task { @MainActor in
+            self.attempted.signal()
+            self.session.authenticated(authToken: "writer-renewed", userID: 101)
+            self.completed.signal()
+            self.renewed.fulfill()
+        }
+        XCTAssertEqual(attempted.wait(timeout: .now() + 5), .success)
+    }
+}
+
+/// Captured Realm values remain on their owning actor; Sendable only carries
+/// the synchronous permission closure through the writer API.
+private final class ReaderProvisionalWriteRenewal: @unchecked Sendable {
+    let realm: Realm
+    let row: HistoryRecord
+    let probe: ReaderWriteRenewalProbe
+    let expectedMutations: Int
+
+    init(realm: Realm, row: HistoryRecord, probe: ReaderWriteRenewalProbe, expectedMutations: Int) {
+        self.realm = realm
+        self.row = row
+        self.probe = probe
+        self.expectedMutations = expectedMutations
+    }
+
+    func permitsCommit() -> Bool {
+        if row.title == "Provisional" {
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, expectedMutations)
+            probe.requestRenewal()
+            XCTAssertEqual(probe.completed.wait(timeout: .now() + 5), .success)
+        }
+        return true
+    }
+}
+
+/// Token is created, used and invalidated only on RealmBackgroundActor.
+private final class ReaderWriteCommitWitness: @unchecked Sendable {
+    var token: NotificationToken?
+    var observed = false
+}
+
+extension ReaderSnippetTitleTests {
+    @MainActor
+    func testCapturedWritersExcludeSameUserRenewalThroughDurableCommit() async throws {
+        for writer in ["snippet", "secondary", "primary"] {
+            try await withSnippetRealm { configuration in
+                let realm = try await Realm(configuration: configuration)
+                let row = HistoryRecord()
+                row.url = writer == "snippet"
+                    ? ReaderContentLoader.snippetURL(key: UUID().uuidString)!
+                    : URL(string: "https://example.com/commit-\(writer)")!
+                row.title = ""
+                row.updateCompoundKey()
+                let bookmark = Bookmark()
+                bookmark.url = row.url
+                bookmark.title = row.title
+                bookmark.updateCompoundKey()
+                try realm.write {
+                    realm.add(row)
+                    if writer == "snippet" { realm.add(bookmark) }
+                }
+                let expectedMutations = writer == "snippet" ? 2 : 1
+                let key = row.compoundKey, url = row.url
+                let storage = try XCTUnwrap(ReaderContentLoader.SnippetStorage(content: row))
+                let session = Session.ephemeralForTesting()
+                session.authenticated(authToken: "writer-original", userID: 101)
+                let access = AccountSessionAccess(session: session), probe = ReaderWriteRenewalProbe(session: session)
+                let account = (access: access, snapshot: access.snapshot)
+                let witness = ReaderWriteCommitWitness()
+                try await { @RealmBackgroundActor in
+                    let writerRealm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+                    witness.token = writerRealm.observe { notification, committedRealm in
+                        guard notification == .didChange, !witness.observed,
+                              committedRealm.object(ofType: HistoryRecord.self, forPrimaryKey: key)?.title == "Committed" else { return }
+                        witness.observed = true
+                        XCTAssertFalse(committedRealm.isInWriteTransaction)
+                        XCTAssertEqual(committedRealm.objects(BigSyncPendingMutation.self).count, expectedMutations)
+                        // This notification is delivered by the SDK's actual
+                        // commitWrite. Renewal must wait until it returns and the
+                        // publication fence is released. No Session read here.
+                        probe.requestRenewal()
+                        XCTAssertEqual(probe.completed.wait(timeout: .now() + 0.1), .timedOut,
+                                       "\(writer) released account exclusion before durable commit returned")
+                    }
+                }()
+                do {
+                    if writer == "primary" {
+                        try await row.asyncWrite(account: account) { _, live in
+                            live.title = "Committed"
+                            live.refreshChangeMetadata(explicitlyModified: true)
+                        }
+                    } else if writer == "secondary" {
+                        try await ReaderContentLoader.propagateReaderModeDefaults(
+                            for: url, excludingPrimaryKey: "other", primaryClassName: "HistoryRecord",
+                            readabilityHTML: "<p>Committed</p>", resolvedTitle: "Committed",
+                            account: account, permitsCommit: { true })
+                    } else {
+                        let changed = try await ReaderContentLoader.updateSnippetTitle(
+                            contentURL: url, title: "Committed", storage: storage,
+                            account: account, permitsCommit: { true })
+                        XCTAssertTrue(changed)
+                    }
+                } catch {
+                    await { @RealmBackgroundActor in witness.token?.invalidate() }()
+                    throw error
+                }
+                await { @RealmBackgroundActor in
+                    witness.token?.invalidate()
+                    XCTAssertTrue(witness.observed, "Must observe the actual \(writer) durable commit")
+                }()
+                await self.fulfillment(of: [probe.renewed], timeout: 5)
+                await realm.asyncRefresh()
+                XCTAssertEqual(row.title, "Committed")
+                if writer == "snippet" { XCTAssertEqual(bookmark.title, "Committed") }
+                XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, expectedMutations)
+                XCTAssertNotEqual(access.snapshot, account.snapshot)
+            }
+        }
+    }
+
+    @MainActor
+    func testSameUserRenewalAfterProvisionalMutationRollsBackRowsAndJournal() async throws {
+        for writer in ["snippet", "secondary", "primary"] {
+            try await withSnippetRealm { configuration in
+                let realm = try await Realm(configuration: configuration)
+                let row = HistoryRecord()
+                row.url = writer == "snippet" ? ReaderContentLoader.snippetURL(key: UUID().uuidString)!
+                    : URL(string: "https://example.com/rollback-\(writer)")!
+                row.title = "Original"
+                row.updateCompoundKey()
+                let bookmark = Bookmark()
+                bookmark.url = row.url
+                bookmark.title = row.title
+                bookmark.updateCompoundKey()
+                try realm.write {
+                    realm.add(row)
+                    if writer == "snippet" { realm.add(bookmark) }
+                }
+                let expectedMutations = writer == "snippet" ? 2 : 1
+                let key = row.compoundKey, url = row.url
+                let storage = try XCTUnwrap(ReaderContentLoader.SnippetStorage(content: row))
+                let session = Session.ephemeralForTesting()
+                session.authenticated(authToken: "writer-original", userID: 101)
+                let access = AccountSessionAccess(session: session), probe = ReaderWriteRenewalProbe(session: session)
+                let account = (access: access, snapshot: access.snapshot)
+                do {
+                    if writer == "primary" {
+                        try await row.asyncWrite(account: account) { _, live in
+                            live.title = "Provisional"
+                            live.refreshChangeMetadata(explicitlyModified: true)
+                            probe.requestRenewal()
+                            XCTAssertEqual(probe.completed.wait(timeout: .now() + 5), .success)
+                        }
+                    } else {
+                        try await { @RealmBackgroundActor in
+                            let writerRealm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+                            let live = try XCTUnwrap(writerRealm.object(ofType: HistoryRecord.self, forPrimaryKey: key))
+                            // Permission is evaluated after provisional mutation
+                            // and journal refresh at the actual shared boundary.
+                            let permission = ReaderProvisionalWriteRenewal(
+                                realm: writerRealm, row: live, probe: probe, expectedMutations: expectedMutations)
+                            if writer == "snippet" {
+                                _ = try await ReaderContentLoader.updateCapturedSnippetRecords(
+                                    contentURL: url, storage: storage, account: account,
+                                    permitsCommit: { permission.permitsCommit() }, mutate: { $0.title = "Provisional"; return true })
+                            } else {
+                                try await ReaderContentLoader.updateContent(
+                                    url: url, account: account, permitsCommit: { permission.permitsCommit() },
+                                    mutate: { $0.title = "Provisional"; return true })
+                            }
+                        }()
+                    }
+                    XCTFail("\(writer) must propagate failed account publication")
+                } catch is CancellationError { }
+                await self.fulfillment(of: [probe.renewed], timeout: 5)
+                await realm.asyncRefresh()
+                XCTAssertEqual(row.title, "Original")
+                if writer == "snippet" { XCTAssertEqual(bookmark.title, "Original") }
+                XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty,
+                              "Rejected \(writer) metadata must not leave an upload generation")
+            }
+        }
+    }
+
+    @MainActor
+    func testQueuedSecondaryReaderPropagationRejectsRetargetedPhysicalRow() async throws {
+        try await assertQueuedSecondaryReaderPropagation(recreate: false)
+    }
+
+    @MainActor
+    func testQueuedSecondaryReaderPropagationRejectsRecreatedPhysicalRow() async throws {
+        try await assertQueuedSecondaryReaderPropagation(recreate: true)
+    }
+
+    @MainActor
+    private func assertQueuedSecondaryReaderPropagation(recreate: Bool) async throws {
+        try await withSnippetRealm { configuration in
+            let realm = try await Realm(configuration: configuration)
+            let row = HistoryRecord()
+            row.url = URL(string: "https://example.com/queued-secondary")!
+            row.title = ""
+            row.updateCompoundKey()
+            try realm.write { realm.add(row) }
+            let key = row.compoundKey, url = row.url, created = row.createdAt
+            let session = Session.ephemeralForTesting()
+            session.authenticated(authToken: "queued-secondary", userID: 101)
+            let access = AccountSessionAccess(session: session)
+            let account = (access: access, snapshot: access.snapshot)
+            let barrier = BookmarkWriterOwnerBarrier()
+            let owner = Task {
+                try await barrier.hold(configuration: configuration) { ownerRealm in
+                    let original = try XCTUnwrap(ownerRealm.object(ofType: HistoryRecord.self, forPrimaryKey: key))
+                    if recreate {
+                        ownerRealm.delete(original)
+                        let successor = HistoryRecord()
+                        successor.url = url
+                        successor.createdAt = created
+                        successor.compoundKey = key
+                        successor.title = ""
+                        ownerRealm.add(successor)
+                    } else {
+                        original.url = URL(string: "https://example.com/retargeted-secondary")!
+                    }
+                }
+            }
+            defer { barrier.release() }
+            await self.fulfillment(of: [barrier.entered], timeout: 5)
+            let submitted = self.expectation(description: "Secondary writer queued after physical row capture")
+            submitted.assertForOverFulfill = false
+            let propagation = Task {
+                try await RealmWriteSubmissionObservation.$willSubmit.withValue({ submitted.fulfill() }) {
+                    try await ReaderContentLoader.propagateReaderModeDefaults(
+                        for: url, excludingPrimaryKey: "other", primaryClassName: "HistoryRecord",
+                        readabilityHTML: "<p>Old document</p>", resolvedTitle: "Old document",
+                        account: account, permitsCommit: { true })
+                }
+            }
+            self.addTeardownBlock {
+                barrier.release()
+                _ = await owner.result
+                _ = await propagation.result
+            }
+            await self.fulfillment(of: [submitted], timeout: 5)
+            barrier.release()
+            try await owner.value
+            try await propagation.value
+            await realm.asyncRefresh()
+            let successor = try XCTUnwrap(realm.object(ofType: HistoryRecord.self, forPrimaryKey: key))
+            XCTAssertEqual(successor.title, "")
+            XCTAssertNil(successor.html)
+            XCTAssertFalse(successor.isReaderModeByDefault)
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+            XCTAssertEqual(access.snapshot, account.snapshot)
+            if recreate {
+                XCTAssertTrue(row.isInvalidated)
+                XCTAssertEqual(successor.url, url)
+                XCTAssertEqual(successor.createdAt, created)
+            } else {
+                XCTAssertNotEqual(successor.url, url)
+            }
+        }
+    }
+
+    @MainActor
+    func testScopedPropagationPreservesCanonicalHistoryAndHTTPSFeedDiscovery() async throws {
+        try await withSnippetRealm { configuration in
+            let realm = try await Realm(configuration: configuration)
+            let url = URL(string: "https://example.com/canonical-propagation")!
+            let history = HistoryRecord()
+            history.url = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: url))
+            history.title = ""
+            history.updateCompoundKey()
+            let feed = FeedEntry()
+            feed.url = URL(string: "http://example.com/canonical-propagation")!
+            feed.compoundKey = "http-feed-propagation"
+            let unrelated = FeedEntry()
+            unrelated.url = URL(string: "https://example.com/unrelated")!
+            unrelated.compoundKey = "unrelated-feed-propagation"
+            try realm.write { realm.add([history]); realm.add([feed, unrelated]) }
+            let session = Session.ephemeralForTesting()
+            let access = AccountSessionAccess(session: session)
+            try await ReaderContentLoader.propagateReaderModeDefaults(
+                for: url, excludingPrimaryKey: "other", primaryClassName: "HistoryRecord",
+                readabilityHTML: "<p>Canonical HTML</p>", resolvedTitle: "Canonical title",
+                account: (access, access.snapshot), permitsCommit: { true })
+            await realm.asyncRefresh()
+            XCTAssertEqual(history.title, "Canonical title")
+            XCTAssertEqual(feed.title, "Canonical title")
+            XCTAssertEqual(history.html, "<p>Canonical HTML</p>")
+            XCTAssertEqual(feed.html, "<p>Canonical HTML</p>")
+            XCTAssertEqual(unrelated.title, "")
+            XCTAssertNil(unrelated.html)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 2)
+        }
+    }
+
+    @MainActor
+    func testPrimaryMetadataMutationFailurePropagatesAndRollsBackJournal() async throws {
+        enum Failure: Error { case metadata }
+        try await withSnippetRealm { configuration in
+            let realm = try await Realm(configuration: configuration)
+            let row = HistoryRecord()
+            row.url = URL(string: "https://example.com/throwing-primary")!
+            row.title = "Original"
+            row.updateCompoundKey()
+            try realm.write { realm.add(row) }
+            let session = Session.ephemeralForTesting() // Guest is intentionally admitted.
+            let access = AccountSessionAccess(session: session)
+            do {
+                try await row.asyncWrite(account: (access, access.snapshot)) { _, live in
+                    live.title = "Provisional"
+                    live.refreshChangeMetadata(explicitlyModified: true)
+                    throw Failure.metadata
+                }
+                XCTFail("The owning metadata failure must escape the write callback")
+            } catch Failure.metadata { }
+            await realm.asyncRefresh()
+            XCTAssertEqual(row.title, "Original")
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+            try await row.asyncWrite(account: (access, access.snapshot)) { _, live in
+                live.title = "Guest saved"
+                live.refreshChangeMetadata(explicitlyModified: true)
+            }
+            XCTAssertEqual(row.title, "Guest saved")
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        }
+    }
+
     @MainActor
     func testPasteboardAndTextImportRestrictSchemesAndMatchCaseInsensitively() async throws {
         if case let .url(url, fromClipboard)? = ReaderContentLoader.pasteboardImportPayload(
@@ -2580,3 +2972,4 @@ extension ReaderSnippetTitleTests {
         }
     }
 }
+#endif

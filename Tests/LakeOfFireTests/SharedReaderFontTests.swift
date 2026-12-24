@@ -58,6 +58,28 @@ final class SharedReaderFontTests: XCTestCase {
         XCTAssertFalse(sharedReaderFontUsesLocalScheme(for: URL(string: "https://example.com/article")!))
     }
 
+    func testReaderLoaderSkipsFontWaitAndRenderedDocumentsKeepSetup() {
+        let loaderURL = URL(
+            string: "internal://local/load/reader?reader-url=https%3A%2F%2Fexample.com%2Farticle"
+        )!
+        XCTAssertFalse(
+            ReaderModeViewModel.shouldInjectSharedFontForCommittedNavigation(at: loaderURL),
+            "The loader shell has no article to receive font setup"
+        )
+        XCTAssertTrue(
+            ReaderModeViewModel.shouldInjectSharedFontForCommittedNavigation(
+                at: URL(string: "https://example.com/article")!
+            ),
+            "The rendered destination keeps its normal font setup"
+        )
+        XCTAssertTrue(
+            ReaderModeViewModel.shouldInjectSharedFontForCommittedNavigation(
+                at: URL(string: "reader-file://file/article.html")!
+            ),
+            "The rendered local document keeps its local-scheme font setup"
+        )
+    }
+
     func testSharedReaderFontInjectionModeUsesLocalSchemesAndBlobFallbackElsewhere() {
         XCTAssertEqual(
             sharedReaderFontInjectionMode(for: URL(string: "ebook:///book.epub")!),
@@ -205,16 +227,17 @@ final class SharedReaderFontTests: XCTestCase {
                     const read = (sel) => {
                         const el = document.querySelector(sel);
                         const cs = getComputedStyle(el);
-                        return cs.fontFamily;
+                        return { family: cs.fontFamily, weight: cs.fontWeight };
                     };
                     return {
-                        probe: read('#ui-probe'),
-                        body: read('body'),
-                        prose: read('#prose'),
-                        section: read('.manabi-book-endcap'),
-                        heading: read('.manabi-book-endcap h1'),
-                        description: read('.manabi-book-endcap-description'),
-                        button: read('.manabi-book-endcap button'),
+                        probe: read('#ui-probe').family,
+                        body: read('body').family,
+                        prose: read('#prose').family,
+                        section: read('.manabi-book-endcap').family,
+                        heading: read('.manabi-book-endcap h1').family,
+                        description: read('.manabi-book-endcap-description').family,
+                        button: read('.manabi-book-endcap button').family,
+                        buttonWeight: read('.manabi-book-endcap button').weight,
                     };
                 })()
                 """)
@@ -229,6 +252,7 @@ final class SharedReaderFontTests: XCTestCase {
         XCTAssertEqual(shell["heading"], uiFamily)
         XCTAssertEqual(shell["description"], uiFamily)
         XCTAssertEqual(shell["button"], uiFamily)
+        XCTAssertEqual(shell["buttonWeight"], "600")
         XCTAssertFalse(shell["heading", default: ""].contains("YuKyokasho"))
         XCTAssertFalse(shell["button", default: ""].contains("YuKyokasho"))
 
@@ -244,4 +268,5 @@ final class SharedReaderFontTests: XCTestCase {
         XCTAssertEqual(verticalChapter["heading"], verticalChapter["probe"])
         XCTAssertEqual(verticalChapter["button"], verticalChapter["probe"])
     }
+
 }

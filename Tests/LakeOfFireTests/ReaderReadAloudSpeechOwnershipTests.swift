@@ -1,158 +1,11 @@
 import AVFoundation
 import Combine
 import XCTest
-import SwiftUIWebView
-import LakeOfFireContent
 @testable import JapaneseLanguageTools
 @testable import LakeOfFireReader
 
 @MainActor
 final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
-
-    func testInternalRefreshPreservesSpeechButSameKeyReloadRetiresIt() async throws {
-        let model = makeModel(synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
-                              lease: SpeechOwnershipTestAudioSessionLease())
-        let entry = FeedEntry()
-        entry.url = URL(string: "https://example.com/article")!
-        try await model.onNavigationCommitted(content: entry, newState: .empty)
-        let original = model.currentContentLoadID
-        XCTAssertTrue(model.presentAITTS(utterances: utterances, autoplay: false))
-        model.recordLookupAITTSSuspension(wasPlaying: true)
-        let revision = model.playbackInteractionRevision
-        try await model.onNavigationCommitted(content: entry, newState: .empty, startsNewDocument: false)
-        XCTAssertEqual(model.currentContentLoadID, original)
-        XCTAssertEqual(model.playbackInteractionRevision, revision)
-        XCTAssertTrue(model.hasPreparedAITTS)
-        XCTAssertTrue(model.isMediaPlayerPresented)
-
-        try await model.onNavigationCommitted(content: entry, newState: .empty)
-        XCTAssertNotEqual(model.currentContentLoadID, original)
-        XCTAssertFalse(model.hasPreparedAITTS)
-        XCTAssertFalse(model.consumeLookupAITTSResumeRequest())
-        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: original)
-        XCTAssertFalse(model.hasStartedPlaybackForCurrentContent)
-        model.registerPlaybackStart(contentKey: entry.compoundKey, contentLoadID: model.currentContentLoadID)
-        XCTAssertTrue(model.hasStartedPlaybackForCurrentContent)
-    }
-
-    func testAutomaticRefreshBelongsToOneIssuedNavigationAndPlaybackLoad() throws {
-        let model = makeModel(synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
-                              lease: SpeechOwnershipTestAudioSessionLease())
-        model.registerPlaybackStart(contentKey: "article")
-        let navigator = WebViewNavigator()
-        let request = URLRequest(url: URL(string: "https://example.com/article")!)
-        navigator.load(request)
-        let intent = try XCTUnwrap(navigator.issuedNavigationIdentity)
-        model.retainPlaybackForAutomaticRefresh(
-            contentKey: "article", contentLoadID: model.currentContentLoadID,
-            intent: intent, contentIsCurrent: { true }
-        )
-        XCTAssertTrue(model.isAutomaticPlaybackRefresh(contentKey: "article", navigator: navigator))
-        navigator.load(request)
-        XCTAssertFalse(model.isAutomaticPlaybackRefresh(contentKey: "article", navigator: navigator))
-        model.recordLookupRecordedAudioSuspension(wasPlaying: true)
-        let preparation = try XCTUnwrap(model.beginReadAloudPreparation())
-        model.invalidatePlaybackForDocumentLoad()
-        XCTAssertFalse(model.isCurrentReadAloudPreparation(preparation))
-        XCTAssertFalse(model.consumeLookupRecordedAudioResumeRequest())
-    }
-
-    func testAIAudioInterruptionAdvancesInteractionRevisionOncePerBoundary() {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
-        let initialRevision = viewModel.ttsPlaybackInteractionRevision
-
-        viewModel.beginReadAloudAudioInterruption()
-        let beganRevision = viewModel.ttsPlaybackInteractionRevision
-        viewModel.beginReadAloudAudioInterruption()
-
-        XCTAssertEqual(beganRevision, initialRevision + 1)
-        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, beganRevision)
-
-        viewModel.endReadAloudAudioInterruption(permitsResume: false)
-        let endedRevision = viewModel.ttsPlaybackInteractionRevision
-        viewModel.endReadAloudAudioInterruption(permitsResume: true)
-
-        XCTAssertEqual(endedRevision, beganRevision + 1)
-        XCTAssertEqual(viewModel.ttsPlaybackInteractionRevision, endedRevision)
-        XCTAssertFalse(viewModel.isPlaying)
-    }
-
-    func testPausedSeekAndPlayPauseAdvanceInteractionRevisionWithinQueue() {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
-        let queueGeneration = viewModel.ttsQueueGeneration
-        let initialRevision = viewModel.ttsPlaybackInteractionRevision
-
-        viewModel.seekAITTS(toSentenceIdentifier: "admission-2", shouldPlay: false)
-        let firstSeekRevision = viewModel.ttsPlaybackInteractionRevision
-        viewModel.seekAITTS(toSentenceIdentifier: "admission-1", shouldPlay: false)
-        let returnedSeekRevision = viewModel.ttsPlaybackInteractionRevision
-        XCTAssertGreaterThan(firstSeekRevision, initialRevision)
-        XCTAssertGreaterThan(returnedSeekRevision, firstSeekRevision)
-        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
-
-        viewModel.playAITTS()
-        let playRevision = viewModel.ttsPlaybackInteractionRevision
-        viewModel.pauseAITTS()
-        let pauseRevision = viewModel.ttsPlaybackInteractionRevision
-
-        XCTAssertGreaterThan(playRevision, returnedSeekRevision)
-        XCTAssertGreaterThan(pauseRevision, playRevision)
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
-        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
-        XCTAssertFalse(viewModel.isPlaying)
-    }
-
-    func testAudioInterruptionRetiresPreparationBeforeReadAloudSourceSwitch() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        XCTAssertEqual(viewModel.playbackSource, .recordedAudio)
-        let retiredPreparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-
-        viewModel.beginReadAloudAudioInterruption()
-
-        XCTAssertFalse(viewModel.isPreparingReadAloud)
-        XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(retiredPreparation))
-        XCTAssertNil(viewModel.readAloudErrorMessage)
-        viewModel.endReadAloudAudioInterruption(permitsResume: true)
-        XCTAssertEqual(viewModel.playbackSource, .recordedAudio)
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertTrue(synthesizer.utterances.isEmpty)
-
-        let successor = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-        viewModel.failReadAloudPreparation(retiredPreparation, message: "Retired preparation failed")
-        XCTAssertTrue(viewModel.isCurrentReadAloudPreparation(successor))
-        XCTAssertNil(viewModel.readAloudErrorMessage)
-        viewModel.completeReadAloudPreparation(retiredPreparation)
-        XCTAssertTrue(viewModel.isCurrentReadAloudPreparation(successor))
-
-        viewModel.completeReadAloudPreparation(successor)
-        XCTAssertFalse(viewModel.isPreparingReadAloud)
-    }
-
-    func testAudioInterruptionPreservesExistingReadAloudPreparationFailure() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-        let message = "Prepared text unavailable"
-        viewModel.failReadAloudPreparation(preparation, message: message)
-
-        viewModel.beginReadAloudAudioInterruption()
-        viewModel.endReadAloudAudioInterruption(permitsResume: false)
-
-        XCTAssertEqual(viewModel.readAloudErrorMessage, message)
-        XCTAssertFalse(viewModel.isPreparingReadAloud)
-        XCTAssertFalse(viewModel.isPlaying)
-    }
 
     func testSpeechSynthesizerIsCreatedOnceAfterAudioSessionAdmission() {
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
@@ -253,7 +106,6 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let count = synthesizer.utterances.count
 
         viewModel.beginReadAloudAudioInterruption()
-        viewModel.beginReadAloudAudioInterruption()
         XCTAssertFalse(viewModel.isPlaying)
         XCTAssertTrue(synthesizer.isPaused)
         XCTAssertEqual(lease.releaseCount, 1)
@@ -265,98 +117,6 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         viewModel.endReadAloudAudioInterruption(permitsResume: true)
         XCTAssertEqual(synthesizer.continueCount, 1)
         XCTAssertEqual(synthesizer.utterances.count, count)
-    }
-
-    func testLookupSeekAndInterruptionResumeOnceAfterBothEnd() {
-        for lookupFirst in [true, false] {
-            for dismissFirst in [true, false] {
-                let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-                let lease = SpeechOwnershipTestAudioSessionLease()
-                let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-                defer { viewModel.clearAITTSPlaybackQueue() }
-                XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-                if !lookupFirst { viewModel.beginReadAloudAudioInterruption() }
-                viewModel.recordLookupAITTSSuspension(wasPlaying: viewModel.isPlaying)
-                viewModel.seekAITTS(toSentenceIdentifier: "admission-2", shouldPlay: false)
-                if lookupFirst { viewModel.beginReadAloudAudioInterruption() }
-
-                if dismissFirst {
-                    XCTAssertFalse(viewModel.consumeLookupAITTSResumeRequest())
-                    XCTAssertFalse(viewModel.isPlaying)
-                    viewModel.endReadAloudAudioInterruption(permitsResume: true)
-                } else {
-                    viewModel.endReadAloudAudioInterruption(permitsResume: true)
-                    XCTAssertFalse(viewModel.isPlaying)
-                    XCTAssertTrue(viewModel.consumeLookupAITTSResumeRequest())
-                    viewModel.playAITTS()
-                }
-
-                XCTAssertTrue(viewModel.isPlaying)
-                XCTAssertFalse(viewModel.consumeLookupAITTSResumeRequest())
-                XCTAssertEqual(synthesizer.utterances.count, 3)
-                XCTAssertEqual(synthesizer.utterances.last?.speechString, utterances[1].text)
-                XCTAssertEqual(lease.releaseCount, 1)
-            }
-        }
-    }
-
-    func testDeniedResumeOrNewPauseRevokesPendingLookupAndInterruption() {
-        for reason in ["denied", "pause", "background"] {
-            let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-            let lease = SpeechOwnershipTestAudioSessionLease()
-            let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-            defer { viewModel.clearAITTSPlaybackQueue() }
-            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-            viewModel.recordLookupAITTSSuspension(wasPlaying: viewModel.isPlaying)
-            viewModel.seekAITTS(toSentenceIdentifier: "admission-2", shouldPlay: false)
-            viewModel.beginReadAloudAudioInterruption()
-            if reason == "pause" { viewModel.pauseAITTS() }
-            if reason == "background" { viewModel.pauseReadAloudForBackgroundIfNeeded() }
-            viewModel.endReadAloudAudioInterruption(permitsResume: reason != "denied")
-
-            XCTAssertFalse(viewModel.consumeLookupAITTSResumeRequest(), reason)
-            XCTAssertFalse(viewModel.isPlaying, reason)
-            XCTAssertEqual(synthesizer.utterances.count, 2, reason)
-            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2", reason)
-        }
-    }
-
-    func testPausingInitialPreparationDoesNotPauseRecordedPlayback() throws {
-        let viewModel = makeModel(
-            synthesizer: SpeechOwnershipTestSpeechSynthesizer(), lease: SpeechOwnershipTestAudioSessionLease()
-        )
-        viewModel.isPlaying = true
-        for background in [false, true] {
-            let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-            if background {
-                viewModel.pauseReadAloudForBackgroundIfNeeded()
-            } else {
-                viewModel.pauseAITTS()
-            }
-            XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(preparation))
-            XCTAssertTrue(viewModel.isPlaying)
-            XCTAssertEqual(viewModel.playbackSource, .recordedAudio)
-        }
-    }
-
-    func testPauseWithdrawsBothPendingAndDispatchedChapterAdvance() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let terminal = try XCTUnwrap(synthesizer.utterances.last)
-        viewModel.speechSynthesizer(AVSpeechSynthesizer(), didFinish: terminal)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, viewModel.ttsQueueGeneration)
-        let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-
-        viewModel.pauseAITTS()
-
-        XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(preparation))
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertEqual(lease.releaseCount, 1)
     }
 
     func testClosingDuringAudioInterruptionDoesNotResumeHiddenPreparedQueue() {
@@ -423,7 +183,6 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         defer { viewModel.clearAITTSPlaybackQueue() }
         XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
         viewModel.beginReadAloudAudioInterruption()
-        XCTAssertNil(viewModel.beginReadAloudPreparation())
         viewModel.playAITTS()
         let count = synthesizer.utterances.count
         XCTAssertFalse(viewModel.isPlaying)
@@ -469,13 +228,29 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
     }
 
     func testTerminalFinishDuringSynchronousPausePreservesSavedCursorAndRebuilds() throws {
-        let (defaults, positionsKey, contentKey, storageKey) = makeSavedPositionFixture()
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = "speech-terminal-pause-\(UUID().uuidString)"
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        defer {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
 
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let lease = SpeechOwnershipTestAudioSessionLease()
         let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.registerPlaybackStart(contentKey: contentKey)
+        viewModel.beginPlaybackContentLoad(
+            contentKey: contentKey,
+            contentURL: URL(string: "https://example.com/speech")!
+        )
         XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
         let first = try XCTUnwrap(synthesizer.utterances.first)
         let terminal = try XCTUnwrap(synthesizer.utterances.last)
@@ -507,6 +282,57 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertFalse(rebuiltTerminal === terminal)
         XCTAssertEqual(rebuiltTerminal.speechString, utterances[1].text)
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
+    }
+
+    func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() {
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = "speech-restored-position-\(UUID().uuidString)"
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        defer {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
+        let viewModel = makeModel(
+            synthesizer: SpeechOwnershipTestSpeechSynthesizer(),
+            lease: SpeechOwnershipTestAudioSessionLease()
+        )
+        defer { viewModel.clearAITTSPlaybackQueue() }
+        viewModel.beginPlaybackContentLoad(
+            contentKey: contentKey,
+            contentURL: URL(string: "https://example.com/shortened-article")!
+        )
+
+        let original = utterances + [ReaderTTSUtterance(sentenceIdentifier: "admission-3", text: "三文目です。")]
+        XCTAssertTrue(viewModel.presentAITTS(utterances: original, autoplay: false))
+        viewModel.seekAITTS(toSentenceIdentifier: "admission-3", shouldPlay: false)
+        XCTAssertEqual(viewModel.ttsProgressValue, 2)
+        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2")
+
+        let cases: [(value: Any, expected: String)] = [
+            (1.75, "admission-2"),
+            (2.75, "admission-2"),
+            (true, "admission-1"),
+            (-1, "admission-1"),
+            ("1", "admission-1"),
+            (Double.nan, "admission-1"),
+            (Double.infinity, "admission-1"),
+            (Double.greatestFiniteMagnitude, "admission-1"),
+        ]
+        for (value, expected) in cases {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions[storageKey] = value
+            defaults.set(positions, forKey: positionsKey)
+            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
+            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, expected, "Saved position: \(value)")
+        }
     }
 
     func testResumeRechecksLeaseAfterSynchronousContinueAndRefill() {
@@ -852,28 +678,8 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(resumedLease.releaseCount, 1)
     }
 
-    func testRestoreRejectsNonFiniteOrOutOfRangeSavedPositions() {
-        let (defaults, positionsKey, contentKey, storageKey) = makeSavedPositionFixture()
-        let viewModel = makeModel(
-            synthesizer: SpeechOwnershipTestSpeechSynthesizer(), lease: SpeechOwnershipTestAudioSessionLease()
-        )
-        viewModel.registerPlaybackStart(contentKey: contentKey)
-        let invalidPositions: [Double] = [
-            .nan, .infinity, -.infinity, .greatestFiniteMagnitude, -1, Double(utterances.count)
-        ]
-        for position in invalidPositions {
-            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
-            positions[storageKey] = position
-            defaults.set(positions, forKey: positionsKey)
-            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: false))
-            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, utterances[0].sentenceIdentifier)
-            XCTAssertEqual(viewModel.ttsProgressValue, 0)
-            XCTAssertNil(defaults.dictionary(forKey: positionsKey)?[storageKey])
-        }
-    }
-
     func testIntermediateFinishRestoresNextSentenceBeforeDidStartAndRejectsObsoletePersistence() throws {
-        let defaults = UserDefaults.standard
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-finish-checkpoint-\(UUID().uuidString)"
         let storageKey = "\(contentKey)|article"
@@ -893,7 +699,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let lease = SpeechOwnershipTestAudioSessionLease()
         let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.registerPlaybackStart(contentKey: contentKey)
+        viewModel.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
         let queue = utterances + [
             ReaderTTSUtterance(sentenceIdentifier: "checkpoint-3", text: "三文目です。"),
             ReaderTTSUtterance(sentenceIdentifier: "checkpoint-4", text: "最後の文章です。"),
@@ -914,7 +720,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let restoredLease = SpeechOwnershipTestAudioSessionLease()
         let restored = makeModel(synthesizer: restoredSynthesizer, lease: restoredLease)
         defer { restored.clearAITTSPlaybackQueue() }
-        restored.registerPlaybackStart(contentKey: contentKey)
+        restored.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
         XCTAssertTrue(restored.presentAITTS(utterances: queue, autoplay: false))
         XCTAssertEqual(restored.ttsCurrentSentenceIdentifier, "admission-2")
         XCTAssertEqual(restored.ttsProgressValue, 1)
@@ -1021,50 +827,6 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertTrue(viewModel.hasPreparedAITTS)
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
         viewModel.clearAITTSPlaybackQueue()
-        XCTAssertEqual(lease.releaseCount, 1)
-    }
-
-    func testUnpausableSpeechReleasesLeaseAndRebuildsOnExplicitPlay() throws {
-        for queuedButIdle in [false, true] {
-            let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-            let lease = SpeechOwnershipTestAudioSessionLease()
-            let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-            defer { viewModel.clearAITTSPlaybackQueue() }
-            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-            let terminal = try XCTUnwrap(synthesizer.utterances.last)
-            if queuedButIdle { synthesizer.becomeIdle() }
-            synthesizer.refusesPause = true
-
-            viewModel.pauseAITTS()
-            viewModel.speechSynthesizer(AVSpeechSynthesizer(), didFinish: terminal)
-
-            XCTAssertFalse(viewModel.isPlaying)
-            XCTAssertFalse(synthesizer.isSpeaking)
-            XCTAssertEqual(lease.releaseCount, 1)
-            XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
-            viewModel.playAITTS()
-            XCTAssertTrue(viewModel.isPlaying)
-            XCTAssertEqual(synthesizer.utterances.dropFirst(2).map(\.speechString), utterances.map(\.text))
-        }
-    }
-
-    func testTerminalLeaseReleaseCannotCompleteAnImmediateReplay() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let terminal = try XCTUnwrap(synthesizer.utterances.last)
-        let completion = viewModel.ttsPlaybackCompletionGeneration
-        lease.onRelease = { viewModel.playAITTS() }
-
-        viewModel.speechSynthesizer(AVSpeechSynthesizer(), didFinish: terminal)
-
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
         XCTAssertEqual(lease.releaseCount, 1)
     }
 
@@ -1188,7 +950,20 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
     }
 
     func testDelayedFinishAfterRefusedResumeRebuildsFromRetainedCursor() throws {
-        let (defaults, positionsKey, contentKey, storageKey) = makeSavedPositionFixture()
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = "speech-refused-resume-\(UUID().uuidString)"
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        defer {
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
 
         let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
         let firstLease = SpeechOwnershipTestAudioSessionLease()
@@ -1203,7 +978,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
             }
         )
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.registerPlaybackStart(contentKey: contentKey)
+        viewModel.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
         let queue = windowedUtterances
         XCTAssertTrue(viewModel.presentAITTS(utterances: queue, autoplay: true))
         XCTAssertEqual(synthesizer.utterances.count, 8)
@@ -1452,339 +1227,6 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         }
     }
 
-    func testCompletionReceiptBelongsToQueueAndReplayPublishesAnotherCycleOnce() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let firstLease = SpeechOwnershipTestAudioSessionLease()
-        let replayLease = SpeechOwnershipTestAudioSessionLease()
-        var acquisitions = 0
-        let viewModel = ReaderMediaPlayerViewModel(
-            readAloudController: ReaderReadAloudController(synthesizer: synthesizer),
-            readAloudAudioSessionLeaseFactory: {
-                acquisitions += 1
-                return acquisitions == 1 ? firstLease : replayLease
-            })
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let queueGeneration = viewModel.ttsQueueGeneration
-        let completion = viewModel.ttsPlaybackCompletionGeneration
-        let first = try XCTUnwrap(synthesizer.utterances.first)
-        let terminal = try XCTUnwrap(synthesizer.utterances.last)
-        let callbackSource = AVSpeechSynthesizer()
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-
-        viewModel.speechSynthesizer(callbackSource, didFinish: first)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
-        viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, queueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 1)
-        XCTAssertEqual(firstLease.releaseCount, 1)
-        viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-        viewModel.speechSynthesizer(callbackSource, didCancel: terminal)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, queueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 1)
-
-        viewModel.playAITTS()
-        XCTAssertEqual(acquisitions, 2)
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration,
-                     "Replay retains queue identity but retires the previous cycle's receipt")
-        XCTAssertEqual(synthesizer.utterances.count, 4)
-        let replayFirst = synthesizer.utterances[2]
-        let replayTerminal = synthesizer.utterances[3]
-        XCTAssertFalse(replayFirst === first)
-        XCTAssertFalse(replayTerminal === terminal)
-        viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-        viewModel.speechSynthesizer(callbackSource, didCancel: first)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 1)
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertEqual(replayLease.releaseCount, 0)
-
-        viewModel.speechSynthesizer(callbackSource, didFinish: replayFirst)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        viewModel.speechSynthesizer(callbackSource, didFinish: replayTerminal)
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, queueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 2)
-        XCTAssertEqual(replayLease.releaseCount, 1)
-        viewModel.speechSynthesizer(callbackSource, didFinish: replayTerminal)
-        viewModel.speechSynthesizer(callbackSource, didCancel: replayTerminal)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 2)
-        XCTAssertEqual(firstLease.releaseCount, 1)
-        XCTAssertEqual(replayLease.releaseCount, 1)
-    }
-
-    func testPausedSeekRetiresHeldPreparationAndCompletionReceiptBeforeStopReentry() throws {
-        for completedBeforeSeek in [false, true] {
-            let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-            let firstLease = SpeechOwnershipTestAudioSessionLease()
-            let resumedLease = SpeechOwnershipTestAudioSessionLease()
-            var acquisitions = 0
-            let viewModel = ReaderMediaPlayerViewModel(
-                readAloudController: ReaderReadAloudController(synthesizer: synthesizer),
-                readAloudAudioSessionLeaseFactory: {
-                    acquisitions += 1
-                    return acquisitions == 1 ? firstLease : resumedLease
-                })
-            defer { viewModel.clearAITTSPlaybackQueue() }
-            XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-            let terminal = try XCTUnwrap(synthesizer.utterances.last)
-            let callbackSource = AVSpeechSynthesizer()
-            if completedBeforeSeek {
-                viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-                XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, viewModel.ttsQueueGeneration)
-            } else {
-                viewModel.pauseAITTS()
-                XCTAssertTrue(synthesizer.isPaused)
-            }
-            XCTAssertEqual(firstLease.releaseCount, 1)
-            let heldPreparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-            XCTAssertTrue(viewModel.isCurrentReadAloudPreparation(heldPreparation))
-            let queueGeneration = viewModel.ttsQueueGeneration
-            let completion = viewModel.ttsPlaybackCompletionGeneration
-            let queuedCount = synthesizer.utterances.count
-            var stopCallbacks = 0
-            synthesizer.onStop = { [weak viewModel] in
-                stopCallbacks += 1
-                guard let viewModel else { return }
-                XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(heldPreparation))
-                XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-                viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-                viewModel.completeReadAloudPreparation(heldPreparation)
-            }
-
-            viewModel.seekAITTS(toSentenceIdentifier: "admission-2", shouldPlay: false)
-
-            XCTAssertEqual(stopCallbacks, 1)
-            XCTAssertFalse(viewModel.isPlaying)
-            XCTAssertTrue(viewModel.hasPreparedAITTS)
-            XCTAssertFalse(viewModel.isPreparingReadAloud)
-            XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(heldPreparation))
-            XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-            XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
-            XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
-            XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2")
-            XCTAssertEqual(viewModel.ttsProgressValue, 1)
-            XCTAssertEqual(synthesizer.utterances.count, queuedCount)
-            XCTAssertEqual(acquisitions, 1)
-
-            let freshPreparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-            viewModel.completeReadAloudPreparation(heldPreparation)
-            viewModel.failReadAloudPreparation(heldPreparation, message: "retired continuation")
-            XCTAssertTrue(viewModel.isCurrentReadAloudPreparation(freshPreparation))
-            XCTAssertNil(viewModel.readAloudErrorMessage)
-            viewModel.cancelReadAloudPreparation()
-            viewModel.playAITTS()
-            XCTAssertEqual(acquisitions, 2)
-            XCTAssertTrue(viewModel.isPlaying)
-            XCTAssertEqual(synthesizer.utterances.count, queuedCount + 1)
-            let current = try XCTUnwrap(synthesizer.utterances.last)
-            XCTAssertFalse(current === terminal)
-            viewModel.speechSynthesizer(callbackSource, didFinish: current)
-            XCTAssertFalse(viewModel.isPlaying)
-            XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, queueGeneration)
-            XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 1)
-            XCTAssertEqual(firstLease.releaseCount, 1)
-            XCTAssertEqual(resumedLease.releaseCount, 1)
-        }
-    }
-
-    func testRouteDisconnectionRetiresPendingSpeechWithoutChangingRecordedPlayback() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        viewModel.isMediaPlayerPresented = true
-        viewModel.isPlaying = true
-        viewModel.recordLookupRecordedAudioSuspension(wasPlaying: true)
-        let queueGeneration = viewModel.ttsQueueGeneration
-        let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-
-        XCTAssertFalse(viewModel.isCurrentReadAloudPreparation(preparation))
-        XCTAssertEqual(viewModel.readAloudPreparationState, .idle)
-        XCTAssertEqual(viewModel.playbackSource, .recordedAudio)
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertTrue(viewModel.isMediaPlayerPresented)
-        XCTAssertTrue(viewModel.consumeLookupRecordedAudioResumeRequest())
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
-        XCTAssertFalse(viewModel.hasPreparedAITTS)
-        XCTAssertTrue(synthesizer.utterances.isEmpty)
-        XCTAssertEqual(lease.releaseCount, 0)
-
-        let replacement = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-        viewModel.completeReadAloudPreparation(preparation)
-        viewModel.failReadAloudPreparation(preparation, message: "Retired preparation")
-        XCTAssertTrue(viewModel.isCurrentReadAloudPreparation(replacement))
-        XCTAssertNil(viewModel.readAloudErrorMessage)
-    }
-
-    func testRouteDisconnectionStopsSpeechAndPreservesPreparationFailure() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let preparation = try XCTUnwrap(viewModel.beginReadAloudPreparation())
-        viewModel.failReadAloudPreparation(preparation, message: "Preparation failed")
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertFalse(synthesizer.isSpeaking)
-        XCTAssertFalse(synthesizer.isPaused)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertEqual(lease.releaseCount, 1)
-        XCTAssertEqual(viewModel.readAloudErrorMessage, "Preparation failed")
-    }
-
-    func testRouteDisconnectionRevokesSpeechResumeAfterLookupDismissal() {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let queueGeneration = viewModel.ttsQueueGeneration
-        viewModel.recordLookupAITTSSuspension(wasPlaying: viewModel.isPlaying)
-        viewModel.seekAITTS(toSentenceIdentifier: "admission-1", shouldPlay: false)
-        XCTAssertTrue(viewModel.shouldResumeAITTSAfterLookupDismissal)
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-
-        XCTAssertFalse(viewModel.consumeLookupAITTSResumeRequest())
-        XCTAssertFalse(viewModel.isAITTSSuspendedForLookup)
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertFalse(synthesizer.isSpeaking)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queueGeneration)
-    }
-
-    func testRouteDisconnectionRevokesSpeechResumeAfterInterruption() {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        viewModel.beginReadAloudAudioInterruption()
-        XCTAssertTrue(synthesizer.isPaused)
-        let utteranceCount = synthesizer.utterances.count
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-        viewModel.endReadAloudAudioInterruption(permitsResume: true)
-
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertEqual(synthesizer.continueCount, 0)
-        XCTAssertEqual(synthesizer.utterances.count, utteranceCount)
-        XCTAssertEqual(lease.releaseCount, 1)
-    }
-
-    func testRouteDisconnectionRetiresNativeCallbacksAndRetainsCurrentSentenceProgress() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let firstLease = SpeechOwnershipTestAudioSessionLease()
-        let replayLease = SpeechOwnershipTestAudioSessionLease()
-        var acquisitions = 0
-        let viewModel = ReaderMediaPlayerViewModel(
-            readAloudController: ReaderReadAloudController(synthesizer: synthesizer),
-            readAloudAudioSessionLeaseFactory: {
-                acquisitions += 1
-                return acquisitions == 1 ? firstLease : replayLease
-            })
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let terminal = try XCTUnwrap(synthesizer.utterances.last)
-        let callbackSource = AVSpeechSynthesizer()
-        viewModel.speechSynthesizer(callbackSource,
-            willSpeakRangeOfSpeechString: NSRange(location: 0, length: 1), utterance: terminal)
-        let progress = viewModel.ttsProgressValue
-        XCTAssertGreaterThan(progress, 1)
-        XCTAssertLessThan(progress, viewModel.ttsProgressUpperBound)
-        let queue = viewModel.ttsQueueGeneration
-        let completion = viewModel.ttsPlaybackCompletionGeneration
-        let utteranceCount = synthesizer.utterances.count
-        var stopCallbacks = 0
-        synthesizer.onStop = { [weak viewModel] in
-            stopCallbacks += 1
-            viewModel?.speechSynthesizer(callbackSource, didFinish: terminal)
-        }
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-        viewModel.speechSynthesizer(callbackSource, didStart: terminal)
-        viewModel.speechSynthesizer(callbackSource,
-            willSpeakRangeOfSpeechString: NSRange(location: 1, length: 1), utterance: terminal)
-        viewModel.speechSynthesizer(callbackSource, didFinish: terminal)
-
-        XCTAssertEqual(stopCallbacks, 1)
-        XCTAssertFalse(viewModel.isPlaying)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertEqual(viewModel.ttsProgressValue, progress)
-        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-2")
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queue)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertEqual(synthesizer.utterances.count, utteranceCount)
-        XCTAssertEqual(firstLease.releaseCount, 1)
-
-        viewModel.playAITTS()
-
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertEqual(acquisitions, 2)
-        XCTAssertEqual(synthesizer.utterances.count, utteranceCount + 1)
-        let replay = try XCTUnwrap(synthesizer.utterances.last)
-        XCTAssertFalse(replay === terminal)
-        XCTAssertEqual(replay.speechString, terminal.speechString)
-    }
-
-    func testRouteDisconnectionWithdrawsDeferredCompletionAndPreservesReplayFromBeginning() throws {
-        let synthesizer = SpeechOwnershipTestSpeechSynthesizer()
-        let lease = SpeechOwnershipTestAudioSessionLease()
-        let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
-        defer { viewModel.clearAITTSPlaybackQueue() }
-        XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
-        let terminal = try XCTUnwrap(synthesizer.utterances.last)
-        let queue = viewModel.ttsQueueGeneration
-        viewModel.speechSynthesizer(AVSpeechSynthesizer(), didFinish: terminal)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletedQueueGeneration, queue)
-        let completion = viewModel.ttsPlaybackCompletionGeneration
-        let utteranceCount = synthesizer.utterances.count
-
-        viewModel.pauseReadAloudForDisconnectedRoute()
-
-        XCTAssertNil(viewModel.ttsPlaybackCompletedQueueGeneration)
-        XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
-        XCTAssertEqual(viewModel.ttsQueueGeneration, queue)
-        XCTAssertEqual(viewModel.ttsProgressValue, viewModel.ttsProgressUpperBound)
-        XCTAssertTrue(viewModel.hasPreparedAITTS)
-        XCTAssertFalse(viewModel.isPlaying)
-
-        viewModel.playAITTS()
-
-        XCTAssertTrue(viewModel.isPlaying)
-        XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
-        XCTAssertEqual(synthesizer.utterances.dropFirst(utteranceCount).map(\.speechString), utterances.map(\.text))
-    }
-
-    private func makeSavedPositionFixture() -> (UserDefaults, String, String, String) {
-        let defaults = UserDefaults.standard
-        let positionsKey = "readerReadAloudPlaybackPositions"
-        let contentKey = "speech-position-\(UUID().uuidString)"
-        let storageKey = "\(contentKey)|article"
-        let hadPositions = defaults.object(forKey: positionsKey) != nil
-        addTeardownBlock {
-            let defaults = UserDefaults.standard
-            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
-            positions.removeValue(forKey: storageKey)
-            if positions.isEmpty && !hadPositions {
-                defaults.removeObject(forKey: positionsKey)
-            } else {
-                defaults.set(positions, forKey: positionsKey)
-            }
-        }
-        return (defaults, positionsKey, contentKey, storageKey)
-    }
-
     private func makeModel(
         synthesizer: SpeechOwnershipTestSpeechSynthesizer,
         lease: SpeechOwnershipTestAudioSessionLease
@@ -1828,7 +1270,6 @@ private final class SpeechOwnershipTestSpeechSynthesizer: ReaderSpeechSynthesizi
     private(set) var continueCount = 0
     var acceptsContinue = true
     var onStop: (() -> Void)?
-    var refusesPause = false
     var onPause: (() -> Void)?
     var onContinue: (() -> Void)?
     var onSpeak: (() -> Void)?
@@ -1858,7 +1299,7 @@ private final class SpeechOwnershipTestSpeechSynthesizer: ReaderSpeechSynthesizi
     }
 
     func pauseSpeaking(at boundary: AVSpeechBoundary) -> Bool {
-        guard isSpeaking, !refusesPause else { return false }
+        guard isSpeaking else { return false }
         isSpeaking = false
         isPaused = true
         let callback = onPause

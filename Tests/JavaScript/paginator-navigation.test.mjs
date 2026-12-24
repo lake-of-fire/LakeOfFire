@@ -2,23 +2,34 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 class FakeClassList {
-    add() {}
-    remove() {}
-    contains() { return false }
-    toggle() {}
+    constructor() { this.names = new Set() }
+    add(...names) { for (const name of names) this.names.add(name) }
+    remove(...names) { for (const name of names) this.names.delete(name) }
+    contains(name) { return this.names.has(name) }
+    toggle(name, force) {
+        const next = force === undefined ? !this.names.has(name) : !!force
+        if (next) this.names.add(name)
+        else this.names.delete(name)
+        return next
+    }
 }
 
 class FakeNode extends EventTarget {
     constructor() {
         super()
         this.listeners = new Map()
-        this.style = { setProperty() {} }
+        this.style = { setProperty() {}, removeProperty() {} }
         this.classList = new FakeClassList()
         this.children = []
         this.dataset = {}
         this.scrollLeft = 0
         this.scrollTop = 0
+        this.attributes = new Map()
     }
+    setAttribute(name, value) { this.attributes.set(name, String(value)) }
+    getAttribute(name) { return this.attributes.get(name) ?? null }
+    removeAttribute(name) { this.attributes.delete(name) }
+    cloneNode() { return new FakeNode() }
 
     addEventListener(type, listener, options) {
         super.addEventListener(type, listener, options)
@@ -147,7 +158,7 @@ const makeLayoutNode = () => {
     return node
 }
 
-const makeLayoutDocument = ({ contentRect = () => ({ width: 3200, height: 1000, left: 0, top: 0 }) } = {}) => {
+const makeLayoutDocument = () => {
     const doc = new EventTarget()
     doc.body = makeLayoutNode()
     doc.documentElement = makeLayoutNode()
@@ -160,18 +171,18 @@ const makeLayoutDocument = ({ contentRect = () => ({ width: 3200, height: 1000, 
     doc.defaultView = { getComputedStyle: globalThis.getComputedStyle }
     doc.createRange = () => ({
         selectNodeContents() {},
-        collapse() { this.collapsed = true },
-        cloneRange() { return this },
-        getBoundingClientRect: contentRect,
+        getBoundingClientRect: () => ({ width: 3200, height: 1000, left: 0, top: 0 }),
     })
     return doc
 }
 
 const {
     Paginator,
+    debounce,
     manabiAnimate,
     manabiCommitPaginatorDocumentState,
     manabiRunAnimationFrameOperation,
+    uncollapse,
 } = await import(
     '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/paginator.js'
 )
@@ -182,172 +193,6 @@ test('animation-frame operations reject instead of stranding their caller', asyn
         manabiRunAnimationFrameOperation(() => { throw failure }),
         failure
     )
-})
-
-const withProgressPaginator = async ({ doc, flow, nextDoc }, run) => {
-    const documents = [doc, nextDoc ?? doc]
-    let iframeIndex = 0
-    const originalCreateElement = document.createElement
-    const originalCreateRange = document.createRange
-    document.createRange = doc.createRange
-    document.createElement = name => {
-        const node = makeLayoutNode()
-        if (name === 'iframe') {
-            node.contentDocument = documents[Math.min(iframeIndex++, documents.length - 1)]
-            Object.defineProperty(node, 'src', {
-                set() { setImmediate(() => node.dispatchEvent(new Event('load'))) },
-            })
-        }
-        return node
-    }
-    const paginator = new Paginator()
-    if (flow) paginator.setAttribute('flow', flow)
-    const container = paginator.shadowRoot.nodes.get('container')
-    container.clientWidth = 800
-    container.clientHeight = 1000
-    const resizeObserver = resizeObservers.at(-1)
-    paginator.open({ dir: 'ltr', sections: [
-        { id: 'current.xhtml', linear: 'yes', load: async () => 'current-document', unload() {} },
-        ...(nextDoc ? [{ id: 'next.xhtml', linear: 'yes', load: async () => 'next-document', unload() {} }] : []),
-    ] })
-    try {
-        await run(paginator, container, resizeObserver)
-    } finally {
-        paginator.destroy()
-        document.createElement = originalCreateElement
-        document.createRange = originalCreateRange
-    }
-}
-
-test('paginator retains navigation receipts for empty columns and reports progress after measurement', { timeout: 5000 }, async () => {
-    let width = 0
-    const doc = makeLayoutDocument({ contentRect: () => ({ width, height: 1000, left: 0, top: 0 }) })
-    await withProgressPaginator({ doc }, async (paginator, container, resizeObserver) => {
-        const relocations = []
-        paginator.addEventListener('relocate', event => relocations.push(event.detail))
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'empty-column' }), true)
-        const initial = relocations.find(detail => detail.relocationID === 'empty-column')
-        assert.equal(initial?.index, 0)
-        assert.equal(initial.reason, 'navigation')
-        assert.equal(initial.progressUnavailable, true)
-        assert.equal('fraction' in initial, false)
-        assert.equal('size' in initial, false)
-
-        width = 500
-        const reanchored = new Promise(resolve => {
-            paginator.addEventListener('relocate', event => resolve(event.detail), { once: true })
-        })
-        container.clientWidth = 600
-        resizeObserver.callback([{ contentRect: { width: 600, height: 1000, top: 0, left: 0 } }])
-        const measured = await reanchored
-        assert.equal(measured.reason, 'anchor')
-        assert.equal(measured.index, 0)
-        assert.equal(measured.relocationID, undefined)
-        assert.equal(measured.progressUnavailable, undefined)
-        assert.equal(measured.fraction, 0)
-        assert.equal(measured.size, 1)
-    })
-})
-
-test('paginator preserves a measured image-only section as one logical page', { timeout: 5000 }, async () => {
-    const doc = makeLayoutDocument()
-    const image = makeLayoutNode()
-    const imageOnlyContent = {
-        textContent: '',
-        matches: () => false,
-        closest: () => null,
-        contains: node => node === image,
-        querySelectorAll: selector => selector.split(/, */).includes('img') ? [image] : [],
-    }
-    image.parentElement = imageOnlyContent
-    doc.getElementById = id => id === 'reader-content' ? imageOnlyContent : null
-    await withProgressPaginator({ doc }, async paginator => {
-        let location
-        paginator.addEventListener('relocate', ({ detail }) => {
-            if (detail.relocationID === 'image-only') location = detail
-        })
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'image-only' }), true)
-        assert.equal((await paginator.pageMetrics()).pages, 1)
-        assert.equal(location?.index, 0)
-        assert.equal(location.progressUnavailable, undefined)
-        assert.equal(location.fraction, 0)
-        assert.equal(location.size, 1)
-    })
-})
-
-test('the scroll echo of chapter navigation preserves the destination receipt', { timeout: 5000 }, async () => {
-    const doc = makeLayoutDocument()
-    doc.documentElement.getBoundingClientRect = () => ({ width: 800, height: 1600, left: 0, top: 0 })
-    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container) => {
-        const relocations = []
-        paginator.addEventListener('relocate', event => relocations.push(event.detail))
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        assert.equal(relocations.at(-1).reason, 'navigation')
-        const count = relocations.length
-        container.dispatchEvent(new Event('scroll'))
-        await new Promise(resolve => setImmediate(resolve))
-        assert.equal(relocations.length, count)
-        container.dispatchEvent(new Event('scroll'))
-        await new Promise(resolve => setTimeout(resolve, 500))
-        assert.equal(relocations.length, count)
-    })
-})
-
-test('a real scroll immediately after chapter navigation still publishes', { timeout: 5000 }, async () => {
-    const doc = makeLayoutDocument()
-    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container) => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const moved = new Promise(resolve => {
-            paginator.addEventListener('relocate', ({ detail }) => {
-                if (detail.reason === 'live-scroll') resolve(detail)
-            })
-        })
-        container.scrollTop = 400
-        container.dispatchEvent(new Event('scroll'))
-        assert.equal((await moved).fraction, 400 / container.clientHeight)
-    })
-})
-
-test('scrolled paginator keeps invalid measurements out of navigation and live progress', { timeout: 5000 }, async () => {
-    let height = NaN
-    const doc = makeLayoutDocument()
-    doc.documentElement.getBoundingClientRect = () => ({ width: 800, height, left: 0, top: 0 })
-    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container, resizeObserver) => {
-        const relocations = []
-        paginator.addEventListener('relocate', event => relocations.push(event.detail))
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }, { relocationID: 'unmeasured-scroll' }), true)
-        const expectUnavailable = detail => {
-            assert.equal(detail?.index, 0)
-            assert.equal(detail.progressUnavailable, true)
-            assert.equal('fraction' in detail, false)
-            assert.equal('size' in detail, false)
-        }
-        expectUnavailable(relocations.find(detail => detail.relocationID === 'unmeasured-scroll'))
-
-        const nextLiveScroll = () => new Promise(resolve => {
-            const handle = ({ detail }) => {
-                if (detail.reason !== 'live-scroll') return
-                paginator.removeEventListener('relocate', handle)
-                resolve(detail)
-            }
-            paginator.addEventListener('relocate', handle)
-            container.dispatchEvent(new Event('scroll'))
-        })
-        expectUnavailable(await nextLiveScroll())
-
-        height = 1000
-        const reanchored = new Promise(resolve => {
-            paginator.addEventListener('relocate', event => resolve(event.detail), { once: true })
-        })
-        container.clientHeight = 700
-        resizeObserver.callback([{ contentRect: { width: 800, height: 700, top: 0, left: 0 } }])
-        await reanchored
-        container.scrollTop = 250
-        const measured = await nextLiveScroll()
-        assert.equal(measured.index, 0)
-        assert.equal(measured.progressUnavailable, undefined)
-        assert.equal(measured.fraction, 0.25)
-    })
 })
 
 test('layout reanchoring during a suspended section load cannot borrow its relocation receipt', { timeout: 5000 }, async () => {
@@ -495,7 +340,7 @@ test('destroy releases the exact container scroll and resize lifecycle', () => {
 test('destroy and reopen own one exact host input lifecycle', () => {
     const paginator = new Paginator()
     const book = { dir: 'ltr', sections: [] }
-    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'load', 'wheel']
+    const inputTypes = ['touchstart', 'touchmove', 'touchend', 'load', 'wheel']
 
     paginator.open(book)
     for (const type of inputTypes) assert.equal(paginator.listenerCount(type), 1, type)
@@ -508,763 +353,92 @@ test('destroy and reopen own one exact host input lifecycle', () => {
     paginator.destroy()
 })
 
-const touchAt = (target, identifier, x) => ({
-    target, identifier, screenX: x, screenY: 10, clientX: x, clientY: 10,
-})
-
-const sendTouch = (surface, type, changedTouches, touches = changedTouches, time = null) => {
-    const event = new Event(type, { cancelable: true })
-    if (time != null) Object.defineProperty(event, 'timeStamp', { value: time })
-    Object.defineProperties(event, {
-        composedPath: { value: () => [changedTouches[0]?.target, surface].filter(Boolean) },
-        changedTouches: { value: changedTouches },
-        touches: { value: touches },
-    })
-    surface.dispatchEvent(event)
-    return event.defaultPrevented
-}
-
-const swipePage = (doc, forward = true) => {
-    const target = { ownerDocument: doc }
-    // WebKit can reuse an identifier after the corresponding touchend.
-    const start = touchAt(target, 1, 100)
-    const end = touchAt(target, 1, forward ? 30 : 170)
-    sendTouch(doc, 'touchstart', [start])
-    sendTouch(doc, 'touchmove', [end])
-    sendTouch(doc, 'touchmove', [end])
-    sendTouch(doc, 'touchend', [end], [])
-}
-
-const waitForTurn = async paginator => {
-    const deadline = performance.now() + 2000
-    do {
-        await new Promise(resolve => setTimeout(resolve, 1))
-        assert.ok(performance.now() < deadline, 'page turn did not settle')
-    } while (paginator.navigationInFlight)
-}
-
-const withSwipePages = async run => {
-    const doc = makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
-    await withProgressPaginator({ doc, nextDoc: makeLayoutDocument() }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const initial = await paginator.pageMetrics()
-        assert.equal(initial.page, 1)
-        assert.ok(initial.pages >= 7)
-        await run(paginator, doc, initial)
-    })
-}
-
-test('a missing saved range cannot commit a chapter start or a false restore receipt', async () => {
-    await withSwipePages(async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, localPage: 2 }), true)
-        const relocated = []
-        paginator.addEventListener('relocate', event => relocated.push(event.detail.relocationID))
-        for (const index of [0, 1]) {
-            const result = await paginator.goTo({ index, anchor: () => null },
-                { requireNavigationReceipt: true, relocationID: 'missing' })
-            assert.equal(result?.reason, 'rendererDestinationUnavailable')
-            assert.equal((await paginator.pageMetrics()).index, 0)
-            assert.equal((await paginator.pageMetrics()).page, 3)
-        }
-        assert.ok(!relocated.includes('missing'))
-        assert.equal(await paginator.goTo({ index: 0, anchor: () => 0 },
-            { requireNavigationReceipt: true, relocationID: 'origin' }), true)
-        assert.equal((await paginator.pageMetrics()).page, 1)
-    })
-})
-
-for (const eventType of ['visibilitychange', 'pagehide']) {
-    test(`host ${eventType} retires an unreleased drag without canceling a dispatched turn`, async () => {
-        const hostWindow = new EventTarget()
-        const oldWindow = document.defaultView
-        const oldHidden = document.hidden
-        document.defaultView = hostWindow
-        try {
-            await withSwipePages(async (paginator, doc) => {
-                const target = { ownerDocument: doc }
-                const start = touchAt(target, 1, 100)
-                const end = touchAt(target, 1, 30)
-                const hide = () => {
-                    if (eventType === 'visibilitychange') {
-                        document.hidden = true
-                        document.dispatchEvent(new Event(eventType))
-                        document.hidden = false
-                    } else hostWindow.dispatchEvent(new Event(eventType))
-                }
-                sendTouch(doc, 'touchstart', [start])
-                sendTouch(doc, 'touchmove', [end])
-                hide()
-                sendTouch(doc, 'touchend', [end], [])
-                await waitForTurn(paginator)
-                assert.equal((await paginator.pageMetrics()).page, 1)
-
-                swipePage(doc)
-                hide()
-                await waitForTurn(paginator)
-                assert.equal((await paginator.pageMetrics()).page, 2)
-            })
-        } finally {
-            document.defaultView = oldWindow
-            document.hidden = oldHidden
-        }
-    })
-}
-
-test('an admitted physical command retires only the drag it superseded', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        const target = { ownerDocument: doc }
-        const start = touchAt(target, 1, 100)
-        const end = touchAt(target, 1, 30)
-        sendTouch(doc, 'touchstart', [start])
-        sendTouch(doc, 'touchmove', [end])
-        assert.equal(await paginator.next(undefined, { navigationSource: 'keyboard' }), true)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-        sendTouch(doc, 'touchend', [end], [])
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 3)
-    })
-})
-
-test('a command that awaited metrics preserves a newer finger even when UIKit reuses its identifier', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        const target = { ownerDocument: doc }
-        const start = touchAt(target, 1, 100)
-        const end = touchAt(target, 1, 30)
-        sendTouch(doc, 'touchstart', [start])
-        const supersededTouch = paginator.pageTurnContact
-        sendTouch(doc, 'touchcancel', [start], [])
-        sendTouch(doc, 'touchstart', [start])
-        sendTouch(doc, 'touchmove', [end])
-        const current = paginator.pageTurnContact
-        assert.ok(current && current !== supersededTouch)
-        assert.equal(await paginator.next(undefined, { navigationSource: 'keyboard', supersededTouch }), true)
-        assert.equal(paginator.pageTurnContact, current)
-        sendTouch(doc, 'touchend', [end], [])
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 3)
-    })
-})
-
-test('distinct fast swipes advance once per contact without admitting a duplicate command', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-        assert.equal((await paginator.next()).reason, 'pageTurnDuplicateAfterSettle')
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 3)
-    })
-})
-
-for (const [scenario, directions, expected, commits] of [
-    ['forward burst', [true, true, true], 5, 2],
-    ['reversal', [true, true, false], 3, 2],
-    ['cancelled continuation', [true, false], 2, 1],
-    ['reverse past the base', [true, false, false], 1, 2],
-]) {
-    test('swipes during an uncommitted frame coalesce: ' + scenario, async () => {
-        await withSwipePages(async (paginator, doc) => {
-            let relocations = 0
-            paginator.addEventListener('relocate', ({ detail }) => {
-                if (detail.reason !== 'page' || ++relocations !== 1) return
-                for (const forward of directions) swipePage(doc, forward)
-            })
-            swipePage(doc)
-            await waitForTurn(paginator)
-            assert.equal((await paginator.pageMetrics()).page, expected)
-            assert.equal(relocations, commits)
+test('instant chapter wheel respects nested scrolling and retires its document listener', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const docs = [makeLayoutDocument(), makeLayoutDocument()]
+    const style = { writingMode: 'horizontal-tb', direction: 'ltr', display: 'block', overflowX: 'auto' }
+    const scrollBox = { nodeType: 1, ownerDocument: docs[0], scrollLeft: 50, scrollWidth: 300, clientWidth: 200 }
+    docs[0].defaultView.getComputedStyle = element => element === scrollBox ? style : globalThis.getComputedStyle(element)
+    document.createRange = docs[0].createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') Object.defineProperty(node, 'src', {
+            set(url) {
+                node.contentDocument = url === 'chapter-1' ? docs[1] : docs[0]
+                setImmediate(() => node.dispatchEvent(new Event('load')))
+            },
         })
-    })
-}
-
-for (const measured of [false, true]) {
-    for (const forward of [false, true]) {
-        test('same-page swipe only updates chrome for a real reversal, measured=' + measured + ', forward=' + forward, async () => {
-            await withSwipePages(async (paginator, doc) => {
-                await paginator.goTo({ index: 0, localPage: 2 })
-                const events = []
-                let relocations = 0
-                const reverse = () => { swipePage(doc, forward); swipePage(doc, !forward) }
-                paginator.addEventListener('samePageSwipe', event => events.push(event.detail.direction))
-                paginator.addEventListener('relocate', ({ detail }) => {
-                    if (detail.reason === 'page' && ++relocations === 1 && measured) reverse()
-                })
-                if (measured) swipePage(doc)
-                else reverse()
-                await waitForTurn(paginator)
-                assert.equal((await paginator.pageMetrics()).page, measured ? 4 : 3)
-                assert.equal(relocations, measured ? 1 : 0)
-                assert.deepEqual(events, [forward ? 'backward' : 'forward'])
-            })
-        })
+        return node
     }
-}
-
-for (const measured of [false, true]) {
-    for (const forward of [false, true]) {
-        test('partial reversal keeps the last swipe direction for chrome, measured=' + measured + ', forward=' + forward, async () => {
-            await withSwipePages(async (paginator, doc) => {
-                await paginator.goTo({ index: 0, localPage: 3 })
-                const burst = () => {
-                    swipePage(doc, forward)
-                    swipePage(doc, forward)
-                    swipePage(doc, !forward)
-                }
-                const moves = []
-                paginator.addEventListener('relocate', ({ detail }) => {
-                    if (detail.reason !== 'page') return
-                    moves.push([detail.pageTurnDirection, detail.swipeDirection])
-                    if (measured && moves.length === 1) burst()
-                })
-                if (measured) swipePage(doc, forward)
-                else burst()
-                await waitForTurn(paginator)
-                assert.equal((await paginator.pageMetrics()).page, 4 + (forward ? 1 : -1) * (measured ? 2 : 1))
-                assert.equal(moves.length, measured ? 2 : 1)
-                assert.deepEqual(moves.at(-1), forward ? ['forward', 'backward'] : ['backward', 'forward'])
-            })
-        })
-    }
-}
-
-for (const forward of [true, false]) {
-    test('reversing a pending chapter load retains the source and releases the late section, forward=' + forward,
-        { timeout: 5000 }, async () => {
-        const doc = makeLayoutDocument(), nextDoc = makeLayoutDocument()
-        await withProgressPaginator({ doc, nextDoc }, async paginator => {
-            const from = forward ? 0 : 1
-            assert.equal(await paginator.goTo({ index: from, anchor: forward ? 1 : 0 }), true)
-            const source = paginator.getContents()[0].doc
-            const destination = paginator.sections[1 - from]
-            let release, started, unloaded = 0
-            const loading = new Promise(resolve => { started = resolve })
-            const load = destination.load
-            destination.load = () => new Promise(resolve => { release = resolve; started() })
-            destination.unload = () => unloaded++
-            const events = [], commits = [], failures = []
-            paginator.addEventListener('samePageSwipe', e => events.push(e.detail.direction))
-            paginator.addEventListener('document-committed', e => commits.push(e.detail.index))
-            paginator.addEventListener('goToFailed', e => failures.push(e.detail.reason))
-            swipePage(source, forward)
-            await loading
-            swipePage(source, forward)
-            swipePage(source, !forward)
-            await waitForTurn(paginator)
-            assert.deepEqual(events, [forward ? 'backward' : 'forward'])
-            assert.deepEqual(failures, ['swipeReversed'])
-            assert.equal((await paginator.pageMetrics()).index, from)
-            assert.equal(paginator.getContents()[0].doc, source)
-            release('late-section')
-            await new Promise(resolve => setImmediate(resolve))
-            assert.equal(unloaded, 1)
-            assert.deepEqual(commits, [])
-            destination.load = load
-            swipePage(source, forward)
-            await waitForTurn(paginator)
-            assert.deepEqual(commits, [1 - from])
-        })
-    })
-}
-
-test('a projected crossing can reverse back into the source while the next chapter loads',
-    { timeout: 5000 }, async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        const destination = paginator.sections[1]
-        let release, started, unloaded = 0
-        const loading = new Promise(resolve => { started = resolve })
-        destination.load = () => new Promise(resolve => { release = resolve; started() })
-        destination.unload = () => unloaded++
-        const moves = []
-        paginator.addEventListener('relocate', ({ detail }) => {
-            moves.push([detail.pageTurnDirection, detail.swipeDirection])
-        })
-        for (let i = 0; i < initial.pages; i++) swipePage(doc)
-        await loading
-        swipePage(doc, false)
-        await waitForTurn(paginator)
-        const final = await paginator.pageMetrics()
-        assert.equal(final.index, 0)
-        assert.equal(final.page, initial.pages - 3)
-        assert.deepEqual(moves, [['forward', 'backward']])
-        release('late-section')
-        await new Promise(resolve => setImmediate(resolve))
-        assert.equal(unloaded, 1)
-    })
-})
-
-test('reversing an uncommitted chapter crossing discards overshoot at the measured edge', async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        paginator.addEventListener('relocate', () => {
-            for (let i = 0; i < initial.pages; i++) swipePage(doc)
-            swipePage(doc, false)
-        }, { once: true })
-        swipePage(doc)
-        await waitForTurn(paginator)
-        const final = await paginator.pageMetrics()
-        assert.equal(final.index, 0)
-        assert.equal(final.page, initial.pages - 3)
-    })
-})
-
-test('distinct contacts arriving before the first measurement wait for a bounded target', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        const relocations = []
-        paginator.addEventListener('relocate', ({ detail }) => relocations.push(detail.pageTurnDirection))
-        swipePage(doc)
-        swipePage(doc)
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 4)
-        assert.deepEqual(relocations, ['forward'])
-    })
-})
-
-test('unmeasured swipes discard overshoot before applying the reversal', async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        for (let i = 1; i < initial.pages - 3; i++) {
-            swipePage(doc)
-            await waitForTurn(paginator)
-        }
-        const relocations = []
-        paginator.addEventListener('relocate', ({ detail }) => relocations.push(detail.pageTurnDirection))
-        swipePage(doc)
-        swipePage(doc)
-        swipePage(doc, false)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, initial.pages - 3)
-        assert.deepEqual(relocations, [])
-        swipePage(doc)
-        swipePage(doc, false)
-        swipePage(doc, false)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, initial.pages - 4)
-        assert.deepEqual(relocations, ['backward'])
-    })
-})
-
-test('a layout change before the next commit discards the projected swipe destination', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        let relocations = 0
-        paginator.addEventListener('relocate', ({ detail }) => {
-            if (detail.reason !== 'page' || ++relocations !== 1) return
-            swipePage(doc)
-            swipePage(doc)
-            const metrics = paginator.pageMetrics.bind(paginator)
-            paginator.pageMetrics = async () => {
-                const measured = await metrics()
-                return { ...measured, size: measured.size + 30 }
-            }
-        })
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-        assert.equal(relocations, 1)
-    })
-})
-
-test('rapid RTL swipes use book direction, with no replay of a partial drag', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        paginator.bookDir = 'rtl'
-        const target = { ownerDocument: doc }
-        paginator.addEventListener('relocate', () => {
-            swipePage(doc, false)
-            sendTouch(doc, 'touchstart', [touchAt(target, 1, 100)])
-            sendTouch(doc, 'touchmove', [touchAt(target, 1, 120)])
-            sendTouch(doc, 'touchcancel', [touchAt(target, 1, 120)], [])
-        }, { once: true })
-        swipePage(doc, false)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 3)
-    })
-})
-
-test('a lookup-owned physical turn cannot acquire a queued touch continuation', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        paginator.addEventListener('relocate', () => {
-            swipePage(doc, false)
-            swipePage(doc, false)
-        }, { once: true })
-        assert.equal(await paginator.next(undefined, {
-            navigationSource: 'lookup',
-            ignoreIfPageTurnInFlight: true,
-            allowBookEndcap: false,
-        }), true)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-    })
-})
-
-for (const timing of ['before measurement', 'during relocation']) {
-    test('a rapid burst can enter the next chapter once ' + timing, async () => {
-        await withSwipePages(async (paginator, doc, initial) => {
-            const moves = []
-            const finish = () => {
-                for (let i = 0; i < initial.pages; i++) swipePage(doc)
-            }
-            paginator.addEventListener('relocate', ({ detail }) => {
-                moves.push(detail.index)
-                if (timing === 'during relocation' && moves.length === 1) finish()
-            })
-            swipePage(doc)
-            if (timing === 'before measurement') finish()
-            await waitForTurn(paginator)
-            const final = await paginator.pageMetrics()
-            assert.equal(final.index, 1)
-            assert.equal(final.page, 1)
-            assert.deepEqual(moves, timing === 'before measurement' ? [1] : [0, 1])
-        })
-    })
-}
-
-test('a burst ending exactly one contact beyond the edge crosses in RTL reading order', async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        paginator.bookDir = 'rtl'
-        for (let i = 1; i < initial.pages - 1; i++) swipePage(doc, false)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).index, 1)
-    })
-})
-
-test('a projected crossing loses admission when the chapter layout changes', async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        paginator.addEventListener('relocate', () => {
-            for (let i = 0; i < initial.pages; i++) swipePage(doc)
-            const measure = paginator.pageMetrics.bind(paginator)
-            paginator.pageMetrics = async () => ({ ...await measure(), size: initial.size + 30 })
-        }, { once: true })
-        swipePage(doc)
-        await waitForTurn(paginator)
-        const settled = await paginator.pageMetrics()
-        assert.equal(settled.index, 0)
-        assert.equal(settled.page, 2)
-    })
-})
-
-test('a burst cannot enter a synthetic endcap from an uncommitted page', async () => {
-    const doc = makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
-    await withProgressPaginator({ doc }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const initial = await paginator.pageMetrics()
-        let entered = 0
-        paginator.bookEndcap = { visible: false, enter() { entered++; return true } }
-        for (let i = 0; i < initial.pages; i++) swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, initial.pages - 2)
-        assert.equal(entered, 0)
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal(entered, 1)
-    })
-})
-
-test('a backwards burst stops on the last readable page of the preceding chapter', async () => {
-    const longPage = () => makeLayoutDocument({ contentRect: () => ({ width: 6400, height: 1000, left: 0, top: 0 }) })
-    const doc = longPage()
-    await withProgressPaginator({ doc, nextDoc: longPage() }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-        swipePage(doc, false)
-        swipePage(doc, false)
-        swipePage(doc, false)
-        await waitForTurn(paginator)
-        const final = await paginator.pageMetrics()
-        assert.equal(final.index, 0)
-        assert.equal(final.page, final.pages - 2)
-    })
-})
-
-test('a blocked first swipe does not consume a distinct reversal before measurement', async () => {
-    await withSwipePages(async (paginator, doc) => {
-        swipePage(doc, false)
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, 2)
-    })
-})
-
-test('a fresh swipe at the confirmed edge can enter the adjacent chapter once', async () => {
-    await withSwipePages(async (paginator, doc, initial) => {
-        paginator.addEventListener('relocate', () => {
-            for (let i = 2; i < initial.pages - 2; i++) swipePage(doc)
-        }, { once: true })
-        swipePage(doc)
-        await waitForTurn(paginator)
-        assert.equal((await paginator.pageMetrics()).page, initial.pages - 2)
-        swipePage(doc)
-        await waitForTurn(paginator)
-        const final = await paginator.pageMetrics()
-        assert.equal(final.index, 1)
-        assert.equal(final.page, 1)
-    })
-})
-
-for (const [scenario, dragX, releaseX, releaseTime, expected] of [
-    ['held 22 percent pull', 424, 424, 360, 1],
-    ['return to origin', 80, 600, 140, 1],
-    ['late reverse flick', 40, 160, 140, 1],
-    ['system cancellation', 80, 80, 140, 1],
-    ['held long turn', 80, 80, 360, 2],
-    ['quick flick', 424, 424, 95, 2],
-]) {
-    test('page drag waits for release: ' + scenario, async () => {
-        const previous = globalThis.webkit
-        const messages = []
-        globalThis.webkit = { messageHandlers: { ebookSlideController: { postMessage: v => messages.push(v) } } }
-        document.__swiftUIWebViewNavigationScrollDocument = 'owned'
-        try {
-            await withSwipePages(async (paginator, doc) => {
-                const target = { ownerDocument: doc }
-                const touch = x => [touchAt(target, 1, x)]
-                const moves = []
-                paginator.addEventListener('relocate', e => moves.push(e.detail.pageTurnDirection))
-                sendTouch(doc, 'touchstart', touch(600), undefined, 0)
-                sendTouch(doc, 'touchmove', touch(dragX), undefined, 70)
-                await waitForTurn(paginator)
-                assert.equal((await paginator.pageMetrics()).page, 1)
-                assert.deepEqual(moves, [])
-                sendTouch(doc, scenario === 'system cancellation' ? 'touchcancel' : 'touchend',
-                    touch(releaseX), [], releaseTime)
-                await waitForTurn(paginator)
-                for (let i = 0; i < 3; ++i) await new Promise(resolve => requestAnimationFrame(resolve))
-                assert.equal((await paginator.pageMetrics()).page, expected)
-                assert.deepEqual(moves, expected === 2 ? ['forward'] : [])
-                assert.deepEqual(messages.map(m => m.phase), expected === 2
-                    ? ['begin', 'drag', 'release', 'commit'] : ['begin', 'drag', 'cancel'])
-                assert.ok(messages.every(m => m.scrollDocument === 'owned' && m.id === messages[0].id))
-            })
-        } finally {
-            globalThis.webkit = previous
-            delete document.__swiftUIWebViewNavigationScrollDocument
-        }
-    })
-}
-
-for (const dir of ['ltr', 'rtl']) {
-    test('terminal slide resists only the bound edge in ' + dir, async () => {
-        await withSwipePages(async paginator => {
-            paginator.bookDir = dir
-            const pull = dir === 'rtl' ? -0.8 : 0.8
-            const offset = paginator.pageDragPresentationOffset(pull)
-            assert.equal(Math.sign(offset), Math.sign(pull))
-            assert.ok(Math.abs(offset) > 0 && Math.abs(offset) < 0.14)
-            assert.equal(paginator.pageDragPresentationOffset(-pull), -pull)
-            assert.equal(await paginator.next(), true)
-            assert.equal(paginator.pageDragPresentationOffset(pull), pull)
-        })
-    })
-}
-
-for (const interruption of ['cancel without changed touches', 'height-only resize', 'jump']) {
-    test('a stale release cannot move the chapter after ' + interruption, async () => {
-        const doc = makeLayoutDocument()
-        const target = { ownerDocument: doc }
-        await withProgressPaginator({ doc }, async (paginator, container) => {
-            assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-            const touch = x => [touchAt(target, 1, x)]
-            let turns = 0
-            paginator.next = async () => { turns += 1 }
-            sendTouch(doc, 'touchstart', touch(600))
-            sendTouch(doc, 'touchmove', touch(70))
-            if (interruption === 'jump') await paginator.goTo({ index: 0, anchor: 0 })
-            else if (interruption === 'height-only resize') container.clientHeight -= 60
-            else sendTouch(doc, 'touchcancel', [], [])
-            sendTouch(doc, 'touchend', touch(70), [])
-            assert.equal(turns, 0)
-            swipePage(doc)
-            assert.equal(turns, 1)
-        })
-    })
-}
-
-test('nested scrolling owns the entire contact even after reaching the edge', async () => {
-    const doc = makeLayoutDocument()
-    const box = { ownerDocument: doc, nodeType: 1, scrollLeft: 0, scrollWidth: 400, clientWidth: 200 }
-    doc.defaultView.getComputedStyle = element => element === box
-        ? { writingMode: 'horizontal-tb', direction: 'ltr', display: 'block', overflowX: 'auto' }
-        : globalThis.getComputedStyle(element)
-    await withProgressPaginator({ doc }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        let turns = 0
-        paginator.next = async () => { turns += 1 }
-        sendTouch(doc, 'touchstart', [touchAt(box, 1, 100)])
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 1, 50)]), false)
-        box.scrollLeft = 200
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 1, 10)]), false)
-        sendTouch(doc, 'touchend', [touchAt(box, 1, 10)], [])
-        assert.equal(turns, 0)
-        sendTouch(doc, 'touchstart', [touchAt(box, 2, 100)])
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(box, 2, 30)]), true)
-        assert.equal(turns, 0)
-        sendTouch(doc, 'touchend', [touchAt(box, 2, 30)], [])
-        assert.equal(turns, 1)
-    })
-})
-
-test('paginator swipe ignores another touch release and clears the owning chevron', async () => {
-    const doc = makeLayoutDocument()
-    const target = { ownerDocument: doc }
-    await withProgressPaginator({ doc }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const chevrons = []
-        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
-        let turns = 0
-        paginator.next = async () => { turns += 1 }
-        const start = touchAt(target, 1, 100)
-        const foreign = touchAt(target, 2, 40)
-
-        sendTouch(doc, 'touchstart', [start])
-        assert.equal(sendTouch(doc, 'touchmove', [foreign], [start]), false)
-        sendTouch(doc, 'touchend', [foreign], [start])
-        assert.equal(chevrons.length, 0)
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), true)
-        assert.equal(turns, 0)
-        sendTouch(doc, 'touchend', [touchAt(target, 1, 30)], [])
-        assert.equal(turns, 1)
-        assert.equal(chevrons.at(-1)?.rightOpacity, '')
-    })
-})
-
-test('paginator cancels a swipe when another surface gains a contact', async () => {
-    const doc = makeLayoutDocument()
-    const target = { ownerDocument: doc }
-    await withProgressPaginator({ doc }, async (paginator, container) => {
-        const hostTarget = {}
-        container.contains = node => node === hostTarget
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const chevrons = []
-        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
-        let turns = 0
-        paginator.next = async () => { turns += 1 }
-        const start = touchAt(target, 1, 100)
-        sendTouch(doc, 'touchstart', [start])
-        sendTouch(doc, 'touchmove', [touchAt(target, 1, 80)])
-        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 2, 100)])
-        assert.equal(chevrons.at(-1)?.rightOpacity, '')
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
-        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 2, 30)]), false)
-        assert.equal(turns, 0)
-        sendTouch(doc, 'touchend', [start], [])
-        sendTouch(paginator, 'touchend', [touchAt(hostTarget, 2, 30)], [])
-
-        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 3, 100)])
-        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 80)])
-        sendTouch(paginator, 'touchcancel', [touchAt(hostTarget, 3, 80)], [])
-        assert.equal(chevrons.at(-1)?.rightOpacity, '')
-        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 3, 30)]), false)
-        sendTouch(paginator, 'touchstart', [touchAt(hostTarget, 4, 100)])
-        assert.equal(sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 4, 30)]), true)
-        assert.equal(turns, 0)
-        sendTouch(paginator, 'touchend', [touchAt(hostTarget, 4, 30)], [])
-        assert.equal(turns, 1)
-    })
-})
-
-test('paginator leaves selection handle drags to the document', async () => {
-    const doc = makeLayoutDocument()
-    const target = { ownerDocument: doc }
-    await withProgressPaginator({ doc }, async paginator => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        doc.getSelection = () => ({
-            isCollapsed: false,
-            rangeCount: 1,
-            getRangeAt: () => ({
-                getBoundingClientRect: () => ({ left: 100, right: 180, top: 0, bottom: 20 }),
-            }),
-        })
-        let turns = 0
-        paginator.next = async () => { turns += 1 }
-        const touch = touchAt(target, 1, 100)
-        sendTouch(doc, 'touchstart', [touch])
-        assert.equal(sendTouch(doc, 'touchmove', [touchAt(target, 1, 30)]), false)
-        sendTouch(doc, 'touchcancel', [touch], [])
-        assert.equal(turns, 0)
-    })
-})
-
-test('paginator consumes a section chevron handoff only for the outgoing swipe', async () => {
-    const doc = makeLayoutDocument()
-    const nextDoc = makeLayoutDocument()
-    await withProgressPaginator({ doc, nextDoc }, async (paginator, container) => {
-        const hostTarget = {}
-        container.contains = node => node === hostTarget
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        const chevrons = []
-        paginator.addEventListener('sideNavChevronOpacity', ({ detail }) => chevrons.push(detail))
-        paginator.next = async () => {}
-        const outgoing = touchAt(hostTarget, 1, 100)
-        sendTouch(paginator, 'touchstart', [outgoing])
-        sendTouch(paginator, 'touchmove', [touchAt(hostTarget, 1, 30)])
-        assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
-        const beforeRelease = chevrons.length
-        sendTouch(paginator, 'touchend', [outgoing], [])
-        assert.equal(chevrons.length, beforeRelease)
-
-        const incoming = touchAt({ ownerDocument: nextDoc }, 2, 100)
-        sendTouch(nextDoc, 'touchstart', [incoming])
-        sendTouch(nextDoc, 'touchmove', [touchAt(incoming.target, 2, 80)])
-        assert.equal(chevrons.at(-1)?.rightOpacity > 0, true)
-        const beforeLateRelease = chevrons.length
-        sendTouch(doc, 'touchend', [touchAt({ ownerDocument: doc }, 2, 80)], [])
-        assert.equal(chevrons.length, beforeLateRelease)
-        sendTouch(nextDoc, 'touchcancel', [incoming], [])
-        assert.equal(chevrons.at(-1)?.rightOpacity, '')
-    })
-})
-
-test('live chapter wheel input respects authored scroll ranges and containment', async () => {
-    const doc = makeLayoutDocument()
-    const nextDoc = makeLayoutDocument()
-    const style = {
-        writingMode: 'vertical-rl', direction: 'ltr', display: 'block',
-        overflowX: 'auto', overflowY: 'auto',
-    }
-    const scrollBox = {
-        ownerDocument: doc, nodeType: 1,
-        scrollLeft: 0, scrollWidth: 400, clientWidth: 200,
-        scrollTop: 50, scrollHeight: 300, clientHeight: 200,
-    }
-    doc.defaultView.getComputedStyle = element =>
-        element === scrollBox ? style : globalThis.getComputedStyle(element)
-    const wheel = (deltaX, deltaY = 0) => {
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({ dir: 'ltr', sections: [0, 1].map(index => ({
+        id: `chapter-${index}`, linear: 'yes', load: async () => `chapter-${index}`, unload() {},
+    })) })
+    const wheel = () => {
         const event = new Event('wheel', { cancelable: true })
         Object.defineProperties(event, {
-            deltaX: { value: deltaX },
-            deltaY: { value: deltaY },
-            composedPath: { value: () => [scrollBox, doc.body, doc.documentElement, doc] },
+            deltaX: { value: -30 }, deltaY: { value: 0 }, deltaMode: { value: 0 },
+            composedPath: { value: () => [scrollBox, docs[0].body, docs[0].documentElement, docs[0]] },
         })
-        doc.dispatchEvent(event)
+        docs[0].dispatchEvent(event)
         return event.defaultPrevented
     }
-
-    await withProgressPaginator({ doc, nextDoc }, async paginator => {
+    try {
         assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
         let turns = 0
-        paginator.next = async () => { turns += 1 }
-        assert.equal(wheel(-30), false, 'vertical-rl block scroll has negative travel')
-        assert.equal(wheel(0, 30), false, 'vertical wheel travels on the authored inline axis')
-        style.writingMode = 'horizontal-tb'
-        style.display = 'flex'
-        style.flexDirection = 'row-reverse'
-        assert.equal(wheel(-30), false, 'reversed flex scroll also has negative travel')
-        scrollBox.scrollLeft = -200
+        paginator.next = async () => { turns += 1; return false }
+        assert.equal(wheel(), false, 'nested box owns its remaining scroll range')
+        scrollBox.scrollLeft = 0
         style.overscrollBehaviorX = 'contain'
-        assert.equal(wheel(-30), false, 'containment holds at the physical edge')
-        assert.equal(turns, 0)
+        assert.equal(wheel(), false, 'contained edge stays with nested box')
         style.overscrollBehaviorX = 'auto'
-        assert.equal(wheel(-30), true, 'an uncontained edge hands off to the paginator')
+        assert.equal(wheel(), true, 'uncontained edge pages the live chapter')
         assert.equal(turns, 1)
-
         assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
-        assert.equal(wheel(-30), false, 'a retired chapter cannot own wheel paging')
+        assert.equal(wheel(), false, 'old chapter no longer owns input')
         assert.equal(turns, 1)
-    })
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('instant wheel input cannot carry partial travel across a lookup', () => {
+    const previousBody = document.body
+    document.body = new FakeNode()
+    const paginator = new Paginator()
+    paginator.open({ dir: 'ltr', sections: [] })
+    const turns = []
+    paginator.next = async () => { turns.push('forward'); return true }
+    const wheel = deltaX => {
+        const event = new Event('wheel', { cancelable: true })
+        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
+        paginator.dispatchEvent(event)
+        return event.defaultPrevented
+    }
+    try {
+        assert.equal(wheel(-8), true)
+        document.body.dataset.mnbLookupPopoverPresented = 'true'
+        assert.equal(wheel(-25), false)
+        delete document.body.dataset.mnbLookupPopoverPresented
+        assert.equal(wheel(-6), true)
+        assert.deepEqual(turns, [])
+        // Native lookup can open and close between two wheel events.
+        paginator.cancelPageGesturesForLookup()
+        assert.equal(wheel(-8), true)
+        assert.deepEqual(turns, [])
+        assert.equal(wheel(-6), true)
+        assert.deepEqual(turns, ['forward'])
+    } finally {
+        document.body = previousBody
+        paginator.destroy()
+    }
 })
 
 test('wheel gestures accumulate, reset on reversal and clear partial feedback on inactivity', async () => {
@@ -1342,6 +516,10 @@ test('normalized wheel gestures can page again after a failed turn and quiet coo
     try {
         for (const dir of ['ltr', 'rtl']) {
             const paginator = new Paginator()
+            const container = paginator.shadowRoot.nodes.get('container')
+            container.clientWidth = 800
+            container.clientHeight = 1000
+            paginator.shadowRoot.nodes.get('top').clientHeight = 1000
             paginator.open({ dir, sections: [] })
             const turns = []
             let finishTurn
@@ -1404,6 +582,10 @@ test('normalized wheel gestures can page again after a failed turn and quiet coo
 
 test('destroy cancels the wheel cooldown owned by the outgoing lifecycle', async () => {
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({ dir: 'ltr', sections: [] })
     paginator.pageMetrics = () => { throw new Error('no metrics') }
 
@@ -1667,6 +849,10 @@ test('destroying a paginator promptly settles physical navigation suspended in s
 
 test('superseded direct navigation cannot resume mutation-capable scroll work', async () => {
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -1722,6 +908,10 @@ test('deferred past-content correction cannot observe a newer same-section navig
     }
 
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -1784,6 +974,10 @@ test('an admitted physical turn invalidates an older deferred past-content corre
     }
 
     const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
     paginator.open({
         dir: 'ltr',
         sections: [{
@@ -1832,24 +1026,128 @@ test('an admitted physical turn invalidates an older deferred past-content corre
     }
 })
 
-test('a rejected chapter load retires only its own dispatched navigation and propagates the error', async () => {
-    const paginator = new Paginator()
-    const failure = new Error('chapter unavailable')
-    paginator.sections = [{ id: 'broken.xhtml', linear: 'yes', load: async () => { throw failure }, unload() {} }]
-    const starts = [], failures = []
-    paginator.addEventListener('goTo', event => starts.push(event.detail))
-    paginator.addEventListener('goToFailed', event => failures.push(event.detail))
-    try {
-        assert.equal(await paginator.goTo({ index: -1 }), false)
-        assert.equal(failures.length, 0)
-        for (let attempt = 0; attempt < 2; attempt++) {
-            await assert.rejects(paginator.goTo({ index: 0 }), error => error === failure)
-            assert.equal(failures.length, attempt + 1)
-            assert.equal(failures[attempt].navigation, starts[attempt])
-            assert.equal(failures[attempt].reason, 'chapter unavailable')
-            assert.equal(paginator.navigationInFlight, false)
+test('cross-chapter slide peeks a spinner sheet without loading the neighbor chapter until commit', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const doc0 = makeLayoutDocument()
+    const doc1 = makeLayoutDocument()
+    doc1.location = { href: 'ebook://ebook/processed-section?subpath=chapter2.xhtml' }
+    let loadCount0 = 0
+    let loadCount1 = 0
+    const docs = [doc0, doc1]
+    document.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 1000, left: 0, top: 0 }),
+    })
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set(url) {
+                    node.contentDocument = url.includes('chapter2') ? docs[1] : docs[0]
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
         }
-        assert.notEqual(starts[0], starts[1])
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'rtl',
+        sections: [
+            {
+                id: 'title.xhtml',
+                linear: 'yes',
+                load: async () => { loadCount0 += 1; return 'ebook://ebook/processed-section?subpath=title.xhtml' },
+                unload() {},
+            },
+            {
+                id: 'chapter2.xhtml',
+                linear: 'yes',
+                load: async () => { loadCount1 += 1; return 'ebook://ebook/processed-section?subpath=chapter2.xhtml' },
+                unload() {},
+            },
+        ],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        assert.equal(loadCount0, 1)
+        assert.equal(loadCount1, 0)
+
+        // Synchronous preparation immediately produces the cross-chapter spinner sheet without touching sections[1].load().
+        const syncTurn = paginator.preparePageTurnSync(1)
+        assert.ok(syncTurn, 'Expected synchronous cross-chapter spinner sheet preparation')
+        assert.equal(syncTurn.isChapterLoading, true)
+        assert.equal(loadCount1, 0, 'Cross-chapter peek must not preload destination chapter')
+        assert.equal(paginator.pageTurnPreviewActive, true)
+        assert.equal(paginator.pageTurnPreviewCovering, false)
+        const spinnerSheet = paginator.shadowRoot.children.find(node =>
+            node.classList.contains('mnb-slide-chapter-loading')
+        )
+        assert.ok(spinnerSheet, 'Expected mnb-slide-chapter-loading sheet in shadow root')
+        assert.equal(
+            spinnerSheet.children.some(child => child.className === 'mnb-slide-chapter-spinner'),
+            true
+        )
+
+        // Cancelling the swipe cleans up without ever loading section 1.
+        syncTurn.update(0.4)
+        syncTurn.cancel()
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(loadCount1, 0)
+
+        // Committing covers #top with the spinner sheet, loads section 1, and removes the sheet after display.
+        const turn = await paginator.preparePageTurn(1)
+        assert.equal(turn.isChapterLoading, true)
+        assert.equal(loadCount1, 0)
+        let coveringDuringGoTo = false
+        paginator.addEventListener('goTo', () => {
+            coveringDuringGoTo = paginator.pageTurnPreviewCovering
+        }, { once: true })
+        const moved = await turn.commit({ allowBookEndcap: false })
+        assert.equal(moved, true)
+        assert.equal(coveringDuringGoTo, true, 'Spinner sheet should cover #top during cross-chapter goTo')
+        assert.equal(loadCount1, 1)
+        assert.equal(paginator.displayedIndex, 1)
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(paginator.pageTurnPreviewCovering, false)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('goTo emits goToFailed when section load rejects after dispatching goTo', async () => {
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'broken.xhtml',
+                linear: 'yes',
+                load: async () => { throw new Error('chapterLoadBoom') },
+                unload() {},
+            },
+        ],
+    })
+    const events = []
+    paginator.addEventListener('goTo', () => events.push('goTo'))
+    paginator.addEventListener('goToFailed', e => events.push(`goToFailed:${e.detail.reason}`))
+    try {
+        await assert.rejects(
+            paginator.goTo({ index: 0, anchor: 0 }),
+            /chapterLoadBoom/
+        )
+        assert.deepEqual(events, ['goTo', 'goToFailed:chapterLoadBoom'])
     } finally {
         paginator.destroy()
     }
@@ -1901,47 +1199,109 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
-test('committing a new chapter retires partial wheel input from the previous page', async t => {
-    const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+test('closing Read Aloud during page measurement cannot redirect a later reflow', async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     endcap.visible = false
-    const schedule = globalThis.setTimeout
-    const wheelTimer = {}
-    globalThis.setTimeout = (callback, delay, ...args) =>
-        delay === 150 ? wheelTimer : schedule(callback, delay, ...args)
-    t.after(() => { globalThis.setTimeout = schedule })
-
-    const turns = [], chevrons = []
-    paginator.next = async () => { turns.push('forward'); return false }
-    paginator.addEventListener('sideNavChevronOpacity', event => chevrons.push(event.detail))
-    const wheel = deltaX => {
-        const event = new Event('wheel', { cancelable: true })
-        Object.assign(event, { deltaX, deltaY: 0, deltaMode: 0 })
-        paginator.dispatchEvent(event)
+    const metrics = paginator.pageMetrics.bind(paginator)
+    let current = true
+    let reads = 0
+    const sentence = {
+        nodeType: 1,
+        getBoundingClientRect() {
+            reads++
+            return { left: 1600, right: 1620, top: 0, bottom: 30, width: 20, height: 30 }
+        },
     }
-
-    wheel(-8)
-    assert.equal(chevrons.at(-1).rightOpacity > 0, true)
-    assert.equal(await paginator.goTo({ index: 1, anchor: 0 }), true)
-    wheel(-5)
-    assert.deepEqual(turns, [], 'the destination cannot inherit the old gesture')
-    assert.equal(chevrons.at(-1).rightOpacity, 0)
-    wheel(-8)
-    assert.deepEqual(turns, ['forward'])
+    paginator.pageMetrics = async () => {
+        current = false
+        return metrics()
+    }
+    await assert.rejects(paginator.scrollToReadAloudSentence(sentence, () => {
+        if (!current) throw new DOMException('closed', 'AbortError')
+    }), { name: 'AbortError' })
+    paginator.pageMetrics = metrics
+    assert.equal(events.length, 0)
+    const initialReads = reads
+    assert.ok(initialReads > 0)
+    paginator.sizes = async () => ({ width: 600, height: 1000 })
+    await paginator.render()
+    assert.ok(events.length > 0, 'expected a reflow relocation')
+    assert.equal(reads, initialReads, 'reflow reused a cancelled sentence')
 })
 
-test('backward navigation leaves the endcap with a direction and keeps the displayed page', async t => {
+test('only a committed backward slide leaves the endcap with page-turn direction', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.publication = new FakeNode()
+    endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
     const departures = []
     endcap.onLeave = options => departures.push(options)
 
-    assert.deepEqual(await paginator.prev(undefined, { allowBookEndcap: false }), { authoritativeNoMove: true })
+    const cancelled = await paginator.preparePageTurn(-1)
+    assert.ok(cancelled)
+    assert.equal(cancelled.update(0.5), true)
+    cancelled.cancel()
     assert.equal(endcap.visible, true)
     assert.deepEqual(departures, [])
-    assert.deepEqual(await paginator.prev(), { authoritativeNoMove: true, endcapNavigation: true })
+
+    const committed = await paginator.preparePageTurn(-1)
+    assert.ok(committed)
+    assert.deepEqual(await committed.commit(), { authoritativeNoMove: true, endcapNavigation: true })
     assert.equal(endcap.visible, false)
     assert.deepEqual(departures, [{ pageTurnDirection: 'backward' }])
     assert.deepEqual(events, [['leave', 2]])
     assert.equal(paginator.displayedIndex, 2)
+})
+
+test('destroy retires the paginator even if its native slide bridge throws', async t => {
+    const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    const previousWindow = globalThis.window
+    t.after(() => { globalThis.window = previousWindow })
+    const messages = []
+    globalThis.window = { webkit: { messageHandlers: { ebookSlideController: {
+        postMessage(message) {
+            messages.push(message)
+            throw new Error('bridge detached')
+        },
+    } } } }
+
+    paginator.destroy()
+    assert.equal(paginator.displayedIndex, null)
+    assert.deepEqual(paginator.getContents(), [])
+    const afterDestroy = messages.length
+    assert.ok(afterDestroy > 0)
+
+    paginator.destroy()
+    assert.equal(messages.length, afterDestroy, 'repeat teardown cannot invalidate a later owner')
+})
+
+test('destroy settles any pending endcap handoff immediately without leaking a 500ms timer', async t => {
+    const { paginator, endcap } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.publication = new FakeNode()
+    endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
+    const bridgeMessages = []
+    const prevWindow = globalThis.window
+    t.after(() => { globalThis.window = prevWindow })
+    globalThis.window = {
+        webkit: {
+            messageHandlers: {
+                ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
+                ebookNativeMarkReadState: { postMessage() {} },
+            },
+        },
+    }
+
+    const turn = await paginator.preparePageTurn(-1)
+    assert.ok(turn)
+    assert.equal(turn.update(0.5), true)
+    await turn.commit()
+    assert.equal(bridgeMessages.filter(m => m.phase === 'settled').length, 0, 'handoff should wait until pageTrackingDidPublish or destroy')
+
+    paginator.destroy()
+    const settledBeforeInvalidate = bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled')
+    assert.equal(settledBeforeInvalidate.length, 1, 'destroy must release pending endcap handoff immediately')
+    // A late pageTrackingDidPublish after destroy must not emit a duplicate settle.
+    paginator.pageTrackingDidPublish(true)
+    assert.equal(bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled').length, 1)
 })
 
 test('rapid jumps wait for the original rollback even when the intermediate jump is cancelled', { timeout: 5000 }, async t => {
@@ -2098,6 +1458,878 @@ test('paginator rechecks ownership when leaving the endcap reenters navigation',
     assert.equal(result.reason, 'rendererNavigationSuperseded')
     assert.equal(await successor, true)
     assert.deepEqual(events, [['leave', 0], ['relocate', 1, 'user', false]])
+})
+
+test('beginSnapshotPeek and endSnapshotPeek silence scroll/relocate and restore exact offsets and chrome', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    const header = paginator.shadowRoot.nodes.get('header')
+    const footer = paginator.shadowRoot.nodes.get('footer')
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'multi.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=multi.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const settled = paginator.settledSlideMetricsSnapshot
+        assert.ok(settled, 'Expected settledSlideMetricsSnapshot after goTo')
+        assert.equal(settled.page, 1)
+        assert.ok(settled.pages >= 5, `Expected multi-page chapter (got ${settled.pages})`)
+        const originalScrollLeft = container.scrollLeft
+        container.style.scrollBehavior = 'smooth'
+        header.innerHTML = '<span>H1</span>'
+        header.style.visibility = 'hidden'
+        footer.innerHTML = '<span>F1</span>'
+        footer.style.visibility = 'visible'
+
+        let relocateCount = 0
+        paginator.addEventListener('relocate', () => { relocateCount += 1 })
+
+        // Sentinel indices (0 and pages - 1) must be rejected.
+        assert.equal(paginator.beginSnapshotPeek(0).ok, false)
+        assert.equal(paginator.beginSnapshotPeek(settled.pages - 1).ok, false)
+        assert.equal(paginator.snapshotPeekActive, false)
+
+        // Valid neighbor page (2) moves container silently without firing relocate.
+        const peek = paginator.beginSnapshotPeek(2)
+        assert.equal(peek.ok, true)
+        assert.equal(peek.page, 2)
+        assert.equal(paginator.snapshotPeekActive, true)
+        assert.equal(container.style.scrollBehavior, 'auto')
+        assert.equal(container.scrollLeft, 1600)
+        assert.equal(container.scrollTop, 0)
+        assert.equal(header.style.visibility, 'visible')
+        container.dispatchEvent(new Event('scroll'))
+        container.dispatchEvent(new Event('scrollend'))
+        assert.equal(relocateCount, 0)
+
+        // End peek keeping suppression armed until the 2-rAF fence finishes.
+        const restored = paginator.endSnapshotPeek({ keepSuppressedUntilCleared: true })
+        assert.equal(restored.ok, true)
+        assert.equal(restored.restored, true)
+        assert.equal(container.scrollLeft, originalScrollLeft)
+        assert.equal(container.style.scrollBehavior, 'smooth')
+        assert.equal(header.style.visibility, 'hidden')
+        assert.equal(footer.style.visibility, 'visible')
+        assert.equal(paginator.snapshotPeekActive, true)
+        container.dispatchEvent(new Event('scroll'))
+        assert.equal(relocateCount, 0)
+
+        paginator.finishSnapshotPeekSuppression()
+        assert.equal(paginator.snapshotPeekActive, false)
+
+        // When saved state is already cleared while suppression is still active, calling
+        // endSnapshotPeek({ keepSuppressedUntilCleared: false }) must clear snapshotPeekActive
+        // and dispatch snapshotpeekend.
+        let peekEndEvents = 0
+        paginator.addEventListener('snapshotpeekend', () => { peekEndEvents += 1 })
+        assert.equal(paginator.beginSnapshotPeek(2).ok, true)
+        assert.equal(paginator.endSnapshotPeek({ keepSuppressedUntilCleared: true }).restored, true)
+        assert.equal(paginator.snapshotPeekActive, true)
+        assert.equal(peekEndEvents, 0)
+        const cleared = paginator.endSnapshotPeek({ keepSuppressedUntilCleared: false })
+        assert.equal(cleared.ok, true)
+        assert.equal(cleared.restored, false)
+        assert.equal(paginator.snapshotPeekActive, false)
+        assert.equal(peekEndEvents, 1)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch update IPC, and commits via completeNativeSlideTurn', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const messages = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { messages.push(payload) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    // Simulate a huge 50,000-element chapter — native bridge must NOT reject it with instant fallback!
+    doc.getElementsByTagName = tag => (tag === '*' ? { length: 50_000 } : [])
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    container.scrollTop = 42 // verify orthogonal scroll axis gets zeroed on display/scroll
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'huge.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=huge.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(paginator.hasNativeSlideBridge, true)
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        assert.equal(container.scrollTop, 0, 'Expected orthogonal scrollTop to be zeroed in horizontal pagination')
+        const expectedTotalPages = paginator.settledSlideMetricsSnapshot.pages
+        assert.ok(expectedTotalPages >= 5, `Expected multi-page chapter (got ${expectedTotalPages})`)
+
+        const turn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn, 'Expected native turn preparation')
+        assert.equal(turn.nativeManaged, true)
+        assert.equal(turn.instant, undefined)
+        const beginMsg = messages.find(m => m.action === 'begin')
+        assert.ok(beginMsg, 'Expected single begin IPC message')
+        assert.equal(beginMsg.kind, 'sameSection')
+        assert.equal(beginMsg.page, 1)
+        assert.equal(beginMsg.targetPage, 2)
+        assert.equal(beginMsg.totalPages, expectedTotalPages)
+        assert.equal(beginMsg.isTouch, true)
+
+        // Touch drag updates must NOT post per-frame IPC messages.
+        const countBeforeTouchUpdates = messages.length
+        turn.update(0.25, { isTouch: true })
+        turn.update(0.55, { isTouch: true })
+        assert.equal(messages.length, countBeforeTouchUpdates)
+
+        // Non-touch (mouse/trackpad) updates still post update messages.
+        turn.update(0.65, { isTouch: false })
+        assert.equal(messages.at(-1)?.action, 'update')
+
+        // Complete via native callback; nativeSlideCommitActive must be true during relocate.
+        assert.equal(paginator.nativeSlideCommitActive, false)
+        let commitActiveDuringRelocate = false
+        paginator.addEventListener('relocate', () => {
+            commitActiveDuringRelocate = paginator.nativeSlideCommitActive
+        }, { once: true })
+        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true)
+        assert.equal(commitActiveDuringRelocate, true)
+        assert.equal(paginator.nativeSlideCommitActive, false)
+        assert.equal(outcome.ok, true)
+        assert.equal(outcome.committed, true)
+        assert.equal(outcome.moved, true)
+        assert.equal(paginator.settledSlideMetricsSnapshot?.page, 2)
+
+        // completeNativeSlideTurn with { clearDeferredSwipe: true } must clear deferred swipes
+        // queued during the async commit right before resolveFinish runs.
+        const turn2 = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn2)
+        const beginMsg2 = messages.filter(m => m.action === 'begin').at(-1)
+        const clearCalls = []
+        const originalClear = paginator.clearDeferredSlideSwipe.bind(paginator)
+        let clearCountWhenFinishResolved = 0
+        paginator.clearDeferredSlideSwipe = opts => {
+            clearCalls.push(opts)
+            originalClear(opts)
+        }
+        const finishPromise = turn2.awaitNativeFinish({ commit: true, velocity: 0, fromTouch: true }).then(() => {
+            clearCountWhenFinishResolved = clearCalls.length
+        })
+        const outcome2 = await paginator.completeNativeSlideTurn(beginMsg2.seq, true, { clearDeferredSwipe: true })
+        await finishPromise
+        assert.equal(outcome2.ok, true)
+        assert.equal(outcome2.moved, true)
+        assert.equal(clearCalls.length, 1)
+        assert.deepEqual(clearCalls[0], { suppressActivePointer: false })
+        assert.equal(clearCountWhenFinishResolved, 1)
+
+        // A later contact may be queued while the previous commit awaits layout.
+        const next = paginator.preparePageTurnSync(-1, { isTouch: true, progress: 0.05 })
+        assert.ok(next)
+        const seq = messages.filter(m => m.action === 'begin').at(-1).seq
+        const clearedThrough = 1_800_000_000_010
+        const keyed = await paginator.completeNativeSlideTurn(seq, true, {
+            clearDeferredSwipe: true, maxTouchStartEpochMs: clearedThrough,
+        })
+        assert.equal(keyed.moved, true)
+        assert.deepEqual(clearCalls.at(-1), { suppressActivePointer: false, maxTouchStartEpochMs: clearedThrough })
+        const chained = await paginator.commitNativeChainedTurn({
+            sectionIndex: 0, targetPage: 3, direction: 1, seq: -1, maxTouchStartEpochMs: clearedThrough,
+        })
+        assert.equal(chained.moved, true)
+        assert.equal(clearCalls.length, 3)
+        assert.deepEqual(clearCalls.at(-1), { suppressActivePointer: false, maxTouchStartEpochMs: clearedThrough })
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('completeNativeSlideTurn clears deferred swipe before rejecting when commitTurn throws', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const messages = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { messages.push(payload) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'ch1.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=ch1.xhtml',
+                unload() {},
+            },
+            {
+                id: 'ch2.xhtml',
+                linear: 'yes',
+                load: async () => { throw new Error('crossChapterLoadFailed') },
+                unload() {},
+            },
+        ],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        const turn = paginator.preparePageTurnSync(1, { isTouch: true, progress: 0.05 })
+        assert.ok(turn, 'Expected native cross-chapter turn preparation')
+        const beginMsg = messages.find(m => m.action === 'begin')
+        assert.equal(beginMsg?.kind, 'crossChapter')
+
+        const clearCalls = []
+        const originalClear = paginator.clearDeferredSlideSwipe.bind(paginator)
+        let clearCountWhenFinishRejected = 0
+        paginator.clearDeferredSlideSwipe = opts => {
+            clearCalls.push(opts)
+            originalClear(opts)
+        }
+        let caughtError = null
+        const finishPromise = turn.awaitNativeFinish({ commit: true, velocity: 0, fromTouch: true }).catch(err => {
+            clearCountWhenFinishRejected = clearCalls.length
+            caughtError = err
+        })
+
+        const outcome = await paginator.completeNativeSlideTurn(beginMsg.seq, true, {
+            clearDeferredSwipe: true, maxTouchStartEpochMs: 1010,
+        })
+        await finishPromise
+
+        assert.equal(outcome.ok, false)
+        assert.equal(outcome.committed, true)
+        assert.equal(outcome.moved, false)
+        assert.equal(outcome.error, 'crossChapterLoadFailed')
+        assert.equal(caughtError?.message, 'crossChapterLoadFailed')
+        assert.equal(clearCalls.length, 1)
+        assert.deepEqual(clearCalls[0], { suppressActivePointer: false, maxTouchStartEpochMs: 1010 })
+        assert.equal(clearCountWhenFinishRejected, 1)
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('preparePageTurn posts native begin before foregroundPageTurnActivity and cancels cleanly if invalidated', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalWebkit = globalThis.webkit
+    const originalWindowWebkit = globalThis.window?.webkit
+    const events = []
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: {
+                postMessage(payload) { events.push(`bridge:${payload.action}`) },
+            },
+        },
+    }
+    globalThis.webkit = mockWebkit
+    if (globalThis.window) globalThis.window.webkit = mockWebkit
+
+    const doc = makeLayoutDocument()
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 2400, height: 1000, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 800
+    container.clientHeight = 1000
+    paginator.shadowRoot.nodes.get('top').clientHeight = 1000
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'multi.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=multi.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
+        events.length = 0
+        paginator.addEventListener('foregroundPageTurnActivity', () => {
+            events.push('activity')
+            paginator.cancelPageTurn()
+        }, { once: true })
+        const turn = await paginator.preparePageTurn(1, { isTouch: true, progress: 0.05 })
+        assert.equal(turn, null)
+        assert.equal(paginator.pageTurnPreviewActive, false)
+        assert.equal(events[0], 'bridge:begin')
+        assert.equal(events[1], 'activity')
+        assert.ok(events.includes('bridge:cancel'))
+    } finally {
+        paginator.destroy()
+        globalThis.webkit = originalWebkit
+        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('keepClosingPair skips reader-sentinel and mnb-kern siblings in Manabi-processed chapters', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const makeEl = (tag, { attrs = {}, rect = { width: 20, height: 300, x: 0, y: 0 } } = {}) => {
+        const attrMap = new Map(Object.entries(attrs))
+        return {
+            localName: tag,
+            nodeType: 1,
+            children: [],
+            childNodes: [],
+            style: {},
+            dataset: {},
+            classList: new FakeClassList(),
+            previousElementSibling: null,
+            nextElementSibling: null,
+            get lastElementChild() { return this.children.at(-1) ?? null },
+            getAttribute: name => attrMap.get(name) ?? null,
+            setAttribute(name, value) { attrMap.set(name, String(value)) },
+            removeAttribute(name) { attrMap.delete(name) },
+            hasAttribute: name => attrMap.has(name),
+            getBoundingClientRect: () => rect,
+            matches(selector) {
+                if (selector === 'p:lang(ja):not([class], [style])') {
+                    return tag === 'p' && !attrMap.has('class') && !attrMap.has('style')
+                }
+                const parts = selector.split(',').map(s => s.trim())
+                return parts.some(part => part === tag)
+            },
+        }
+    }
+    const linkSiblings = children => {
+        for (let i = 0; i < children.length; i += 1) {
+            children[i].previousElementSibling = children[i - 1] ?? null
+            children[i].nextElementSibling = children[i + 1] ?? null
+        }
+    }
+
+    const p1 = makeEl('p', { rect: { width: 20, height: 24, x: 0, y: 0 } })
+    const p2 = makeEl('p', { rect: { width: 20, height: 24, x: 400, y: 0 } })
+    const kern = makeEl('mnb-kern')
+    const sentinelStart = makeEl('reader-sentinel', { attrs: { id: 'reader-sentinel-0' } })
+    const sentinelEnd = makeEl('reader-sentinel', { attrs: { id: 'reader-sentinel-1' } })
+    p1.getBoundingClientRect = () => (p1.hasAttribute('data-mnb-closing-pair')
+        ? { width: 20, height: 24, x: 400, y: 0 }
+        : { width: 20, height: 24, x: 0, y: 0 })
+
+    const children = [sentinelStart, p1, kern, p2, sentinelEnd]
+    linkSiblings(children)
+    const doc = makeLayoutDocument()
+    doc.body.textContent = '日本語の本文。'
+    doc.body.dataset.mnbForcedWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.children = children
+    Object.defineProperty(doc.body, 'lastElementChild', { get: () => doc.body.children.at(-1) ?? null })
+    doc.body.querySelector = sel => (sel === '[data-mnb-closing-pair]'
+        ? doc.body.children.find(c => c.hasAttribute('data-mnb-closing-pair')) ?? null
+        : null)
+    doc.defaultView.getComputedStyle = () => ({
+        display: 'block',
+        breakBefore: 'auto',
+        breakAfter: 'auto',
+        writingMode: 'horizontal-tb',
+        lineHeight: '24px',
+        direction: 'ltr',
+    })
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 800, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    container.getBoundingClientRect = () => ({ width: 400, height: 800, top: 0, left: 0 })
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [
+            {
+                id: 'closing.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=closing.xhtml',
+                unload() {},
+            },
+            {
+                id: 'closing-heading.xhtml',
+                linear: 'yes',
+                load: async () => 'ebook://ebook/processed-section?subpath=closing-heading.xhtml',
+                unload() {},
+            },
+        ],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(p1.hasAttribute('data-mnb-closing-pair'), true)
+
+        // A preceding heading separated by mnb-kern must still disqualify the pair.
+        const heading = makeEl('h2')
+        doc.body.children = [sentinelStart, heading, makeEl('mnb-kern'), p1, kern, p2, sentinelEnd]
+        linkSiblings(doc.body.children)
+        await paginator.goTo({ index: 1, anchor: 0, requireNavigationReceipt: true })
+        assert.equal(p1.hasAttribute('data-mnb-closing-pair'), false)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('setImageSize uses doc.defaultView.getComputedStyle and restores vertical block caps on displaced figures', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalGlobalGetComputedStyle = globalThis.getComputedStyle
+
+    const makeStyle = () => {
+        const props = new Map()
+        return {
+            maxHeight: '',
+            maxWidth: '',
+            getPropertyValue: name => props.get(name)?.value ?? '',
+            getPropertyPriority: name => props.get(name)?.priority ?? '',
+            setProperty(name, value, priority = '') { props.set(name, { value, priority }) },
+        }
+    }
+    const figureAttrs = new Map()
+    const img = {
+        localName: 'img',
+        nodeType: 1,
+        style: makeStyle(),
+        naturalWidth: 600,
+        naturalHeight: 400,
+        closest: sel => (sel === 'figure' ? figure : null),
+    }
+    const prose = {
+        localName: 'p',
+        nodeType: 1,
+        clientHeight: 700,
+        childNodes: [{ nodeType: 3, textContent: '日本語の本文が続きます。' }],
+        querySelector: () => null,
+        getClientRects: () => [{ top: 100 }],
+    }
+    const figure = {
+        localName: 'figure',
+        nodeType: 1,
+        childElementCount: 1,
+        childNodes: [img],
+        style: {},
+        nextElementSibling: prose,
+        getAttribute: name => figureAttrs.get(name) ?? null,
+        setAttribute(name, value) { figureAttrs.set(name, String(value)) },
+        removeAttribute(name) { figureAttrs.delete(name) },
+        hasAttribute: name => figureAttrs.has(name),
+        querySelector: () => null,
+        querySelectorAll: () => [img],
+        matches: () => false,
+        getBoundingClientRect: () => ({ top: 600 }),
+    }
+    img.parentElement = figure
+    globalThis.getComputedStyle = el => {
+        if (el === img || el === figure || el === prose) {
+            throw new Error('outer-window getComputedStyle must not be called on iframe elements')
+        }
+        return originalGlobalGetComputedStyle(el)
+    }
+
+    const doc = makeLayoutDocument()
+    doc.body.setAttribute('data-mnb-writing-direction', 'vertical')
+    doc.body.textContent = '日本語の本文が続きます。'
+    doc.body.dataset.mnbForcedWritingDirection = 'vertical'
+    doc.body.dataset.mnbFoliateWritingDirection = 'vertical'
+    doc.body.dataset.mnbFoliateWritingMode = 'vertical-rl'
+    doc.body.querySelectorAll = sel => {
+        if (sel === 'img, svg, video') return [img]
+        if (sel === 'figure[data-mnb-wrap-illustration]') return figure.hasAttribute('data-mnb-wrap-illustration') ? [figure] : []
+        return []
+    }
+    doc.createTreeWalker = () => {
+        let yielded = false
+        return {
+            nextNode() {
+                if (yielded) return null
+                yielded = true
+                return prose.childNodes[0]
+            },
+        }
+    }
+    doc.defaultView.CSS = { supports: () => true }
+    doc.defaultView.getComputedStyle = el => {
+        if (el === doc.documentElement || el === doc.body) {
+            return { writingMode: 'vertical-rl', direction: 'ltr' }
+        }
+        if (el === prose) {
+            return {
+                writingMode: 'vertical-rl', display: 'block', clear: 'none', float: 'none',
+                fontSize: '16px', letterSpacing: '0px', textIndent: '0px',
+                paddingTop: '0px', paddingBottom: '0px', lineHeight: '24px',
+            }
+        }
+        if (el === figure) {
+            return {
+                writingMode: 'vertical-rl', clear: 'none', float: 'none',
+                fontSize: '16px', marginLeft: '0px', marginRight: '0px',
+            }
+        }
+        return {
+            writingMode: 'vertical-rl', clear: 'none', float: 'none',
+            maxWidth: 'none', maxHeight: 'none',
+        }
+    }
+    doc.createRange = () => ({
+        selectNodeContents() {},
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'rtl',
+        sections: [{
+            id: 'vertical-fig.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=vertical-fig.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        assert.equal(figure.hasAttribute('data-mnb-wrap-illustration'), false)
+        assert.equal(img.style.maxHeight, '100%')
+        assert.equal(img.style.maxWidth, '200px')
+    } finally {
+        paginator.destroy()
+        globalThis.getComputedStyle = originalGlobalGetComputedStyle
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+    }
+})
+
+test('relocate resolves without hanging when document has zero reader-sentinel elements', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    globalThis.requestAnimationFrame = cb => {
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.setAttribute('flow', 'scrolled')
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'cover.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=cover.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        // First settled scroll clears #justAnchored; second settled scroll runs #afterScroll('scroll')
+        // -> #getVisibleRange() -> #getSentinelVisibilities() on a document with zero sentinels.
+        container.dispatchEvent(new Event('scroll'))
+        await new Promise(r => setTimeout(r, 500))
+        const relocatedPromise = new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(new Error('relocate hung with zero sentinels')), 1000)
+            paginator.addEventListener('relocate', () => {
+                clearTimeout(timeout)
+                resolve(true)
+            }, { once: true })
+        })
+        container.dispatchEvent(new Event('scroll'))
+        assert.equal(await relocatedPromise, true)
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
+})
+
+test('destroying paginator during pending iframe load settles goTo instead of hanging', async () => {
+    const originalCreateElement = document.createElement
+    let assignedIframe = null
+    document.createElement = name => {
+        const node = new FakeNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() { assignedIframe = node },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'pending.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=pending.xhtml',
+            unload() {},
+        }],
+    })
+    try {
+        const pendingGoTo = paginator.goTo({ index: 0, anchor: 0 })
+        await new Promise(r => setImmediate(r))
+        assert.ok(assignedIframe)
+        paginator.destroy()
+        const settled = await Promise.race([
+            pendingGoTo.then(() => 'resolved', () => 'rejected'),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('goTo hung after destroy during iframe load')), 500)),
+        ])
+        assert.ok(settled === 'resolved' || settled === 'rejected')
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+    }
+})
+
+test('concurrent paginator.render calls with different signatures serialize and end on the latest layout', async () => {
+    const originalCreateElement = document.createElement
+    const originalCreateRange = document.createRange
+    const originalRAF = globalThis.requestAnimationFrame
+
+    globalThis.requestAnimationFrame = cb => {
+        setImmediate(() => cb(performance.now()))
+        return 1
+    }
+    const doc = makeLayoutDocument()
+    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
+    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
+    doc.body.getElementsByTagName = () => []
+    doc.createRange = () => ({
+        collapsed: true,
+        selectNodeContents() {},
+        collapse() { this.collapsed = true },
+        cloneRange() { return this },
+        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
+    })
+    document.createRange = doc.createRange
+    document.createElement = name => {
+        const node = makeLayoutNode()
+        if (name === 'iframe') {
+            Object.defineProperty(node, 'src', {
+                set() {
+                    node.contentDocument = doc
+                    setImmediate(() => node.dispatchEvent(new Event('load')))
+                },
+            })
+        }
+        return node
+    }
+
+    const paginator = new Paginator()
+    const container = paginator.shadowRoot.nodes.get('container')
+    container.clientWidth = 400
+    container.clientHeight = 800
+    paginator.shadowRoot.nodes.get('top').clientHeight = 800
+    paginator.open({
+        dir: 'ltr',
+        sections: [{
+            id: 'resize.xhtml',
+            linear: 'yes',
+            load: async () => 'ebook://ebook/processed-section?subpath=resize.xhtml',
+            unload() {},
+        }],
+    })
+    const appliedWidths = []
+    const originalSetProperty = doc.documentElement.style.setProperty.bind(doc.documentElement.style)
+    doc.documentElement.style.setProperty = (name, value, priority) => {
+        if (name === 'width') appliedWidths.push(value)
+        return originalSetProperty(name, value, priority)
+    }
+    try {
+        await paginator.goTo({ index: 0, anchor: 0 })
+        appliedWidths.length = 0
+        // Trigger two overlapping renders with different container widths via the real resize path.
+        container.clientWidth = 500
+        const firstRender = paginator.renderIfContainerSizeChanged('resize-1')
+        container.clientWidth = 620
+        const secondRender = paginator.renderIfContainerSizeChanged('resize-2')
+        await Promise.all([firstRender, secondRender])
+        assert.equal(appliedWidths.at(-1), '620px')
+    } finally {
+        paginator.destroy()
+        document.createElement = originalCreateElement
+        document.createRange = originalCreateRange
+        globalThis.requestAnimationFrame = originalRAF
+    }
 })
 
 test('reverting layout A -> B -> A while B is in flight renders A instead of leaving DOM stuck at B', async () => {
@@ -2291,134 +2523,104 @@ test('failed paginator.render does not poison #lastTypographyRenderSignature and
     }
 })
 
-test('a settled scroll in a chapter without reading markers produces a collapsed range', { timeout: 5000 }, async () => {
-    const doc = makeLayoutDocument()
-    await withProgressPaginator({ doc, flow: 'scrolled' }, async (paginator, container) => {
-        assert.equal(await paginator.goTo({ index: 0, anchor: 0 }), true)
-        container.dispatchEvent(new Event('scroll'))
-        await new Promise(resolve => setTimeout(resolve, 500))
-        const settled = new Promise(resolve => {
-            paginator.addEventListener('relocate', ({ detail }) => {
-                if (detail.reason === 'scroll') resolve(detail)
-            })
+test('debounce trailing invocation uses the latest arguments and this context', async () => {
+    const calls = []
+    const fn = function (...args) {
+        calls.push({ ctx: this, args })
+    }
+    const debounced = debounce(fn, 25)
+    const firstCtx = { name: 'first' }
+    const secondCtx = { name: 'second' }
+    const thirdCtx = { name: 'third' }
+
+    debounced.call(firstCtx, 'a', 1)
+    debounced.call(secondCtx, 'b', 2)
+    debounced.call(thirdCtx, 'c', 3)
+
+    assert.deepEqual(calls, [{ ctx: firstCtx, args: ['a', 1] }])
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(calls, [
+        { ctx: firstCtx, args: ['a', 1] },
+        { ctx: thirdCtx, args: ['c', 3] },
+    ])
+
+    // Cancel clears pending trailing call and arguments.
+    calls.length = 0
+    debounced.call(firstCtx, 'x')
+    debounced.call(secondCtx, 'y')
+    debounced.cancel()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.deepEqual(calls, [{ ctx: firstCtx, args: ['x'] }])
+})
+
+test('uncollapse clones collapsed text ranges without mutating the caller and handles boundary offsets', () => {
+    const makeTextRange = (text, offset) => {
+        const parent = { nodeType: 1, tagName: 'P' }
+        const node = { nodeType: 3, length: text.length, parentNode: parent }
+        const make = (start, end) => ({
+            collapsed: start === end,
+            startContainer: node,
+            startOffset: start,
+            endContainer: node,
+            endOffset: end,
+            setStart(c, o) { this.startContainer = c; this.startOffset = o; this.collapsed = this.startOffset === this.endOffset },
+            setEnd(c, o) { this.endContainer = c; this.endOffset = o; this.collapsed = this.startOffset === this.endOffset },
+            cloneRange() { return make(this.startOffset, this.endOffset) },
         })
-        container.scrollTop = 400
-        container.dispatchEvent(new Event('scroll'))
-        assert.equal((await settled).range.collapsed, true)
-    })
-})
-
-test('destroying paginator during pending iframe load settles goTo instead of hanging', async () => {
-    const originalCreateElement = document.createElement
-    let assignedIframe = null
-    document.createElement = name => {
-        const node = makeLayoutNode()
-        if (name === 'iframe') {
-            Object.defineProperty(node, 'src', {
-                set() { assignedIframe = node },
-            })
-        }
-        return node
+        return { range: make(offset, offset), node, parent }
     }
 
-    const paginator = new Paginator()
-    const container = paginator.shadowRoot.nodes.get('container')
-    container.clientWidth = 400
-    container.clientHeight = 800
-    paginator.shadowRoot.nodes.get('top').clientHeight = 800
-    paginator.open({
-        dir: 'ltr',
-        sections: [{
-            id: 'pending.xhtml',
-            linear: 'yes',
-            load: async () => 'ebook://ebook/processed-section?subpath=pending.xhtml',
-            unload() {},
-        }],
-    })
-    try {
-        const pendingGoTo = paginator.goTo({ index: 0, anchor: 0 })
-        await new Promise(r => setImmediate(r))
-        assert.ok(assignedIframe)
-        paginator.destroy()
-        const settled = await Promise.race([
-            pendingGoTo.then(() => 'resolved', () => 'rejected'),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('goTo hung after destroy during iframe load')), 500)),
-        ])
-        assert.ok(settled === 'resolved' || settled === 'rejected')
-    } finally {
-        paginator.destroy()
-        document.createElement = originalCreateElement
-    }
-})
+    // 1-char text node at offset 0 expands to [0, 1] without mutating original
+    const singleStart = makeTextRange('a', 0)
+    const expandedStart = uncollapse(singleStart.range)
+    assert.notEqual(expandedStart, singleStart.range)
+    assert.equal(singleStart.range.collapsed, true)
+    assert.equal(singleStart.range.startOffset, 0)
+    assert.equal(singleStart.range.endOffset, 0)
+    assert.equal(expandedStart.startOffset, 0)
+    assert.equal(expandedStart.endOffset, 1)
 
-test('concurrent paginator.render calls with different signatures serialize and end on the latest layout', async () => {
-    const originalCreateElement = document.createElement
-    const originalCreateRange = document.createRange
-    const originalRAF = globalThis.requestAnimationFrame
+    // 1-char text node at offset 1 expands backwards to [0, 1] without mutating original
+    const singleEnd = makeTextRange('a', 1)
+    const expandedEnd = uncollapse(singleEnd.range)
+    assert.notEqual(expandedEnd, singleEnd.range)
+    assert.equal(singleEnd.range.collapsed, true)
+    assert.equal(singleEnd.range.startOffset, 1)
+    assert.equal(singleEnd.range.endOffset, 1)
+    assert.equal(expandedEnd.startOffset, 0)
+    assert.equal(expandedEnd.endOffset, 1)
 
-    globalThis.requestAnimationFrame = cb => {
-        setImmediate(() => cb(performance.now()))
-        return 1
-    }
-    const doc = makeLayoutDocument()
-    doc.body.dataset.mnbFoliateWritingDirection = 'horizontal'
-    doc.body.dataset.mnbFoliateWritingMode = 'horizontal-tb'
-    doc.body.getElementsByTagName = () => []
-    doc.createRange = () => ({
+    // Multi-char text node at final character (offset = length - 1) expands to [length - 1, length]
+    const multiLastChar = makeTextRange('abc', 2)
+    const expandedLast = uncollapse(multiLastChar.range)
+    assert.notEqual(expandedLast, multiLastChar.range)
+    assert.equal(multiLastChar.range.collapsed, true)
+    assert.equal(expandedLast.startOffset, 2)
+    assert.equal(expandedLast.endOffset, 3)
+
+    // Empty text node falls back to parentNode
+    const empty = makeTextRange('', 0)
+    assert.equal(uncollapse(empty.range), empty.parent)
+
+    // Detached empty text node and non-Text nodes do not throw or return null
+    const detachedTextRange = {
         collapsed: true,
-        selectNodeContents() {},
-        collapse() { this.collapsed = true },
-        cloneRange() { return this },
-        getBoundingClientRect: () => ({ width: 400, height: 800, left: 0, top: 0 }),
-    })
-    document.createRange = doc.createRange
-    document.createElement = name => {
-        const node = makeLayoutNode()
-        if (name === 'iframe') {
-            Object.defineProperty(node, 'src', {
-                set() {
-                    node.contentDocument = doc
-                    setImmediate(() => node.dispatchEvent(new Event('load')))
-                },
-            })
-        }
-        return node
+        endOffset: 0,
+        endContainer: { nodeType: 3, length: 0, parentNode: null },
     }
+    assert.equal(uncollapse(detachedTextRange), detachedTextRange)
 
-    const paginator = new Paginator()
-    const container = paginator.shadowRoot.nodes.get('container')
-    container.clientWidth = 400
-    container.clientHeight = 800
-    paginator.shadowRoot.nodes.get('top').clientHeight = 800
-    paginator.open({
-        dir: 'ltr',
-        sections: [{
-            id: 'resize.xhtml',
-            linear: 'yes',
-            load: async () => 'ebook://ebook/processed-section?subpath=resize.xhtml',
-            unload() {},
-        }],
-    })
-    const appliedWidths = []
-    const originalSetProperty = doc.documentElement.style.setProperty.bind(doc.documentElement.style)
-    doc.documentElement.style.setProperty = (name, value, priority) => {
-        if (name === 'width') appliedWidths.push(value)
-        return originalSetProperty(name, value, priority)
+    const commentRange = {
+        collapsed: true,
+        endOffset: 0,
+        endContainer: { nodeType: 8, parentNode: empty.parent },
     }
-    try {
-        await paginator.goTo({ index: 0, anchor: 0 })
-        appliedWidths.length = 0
-        // Trigger two overlapping renders with different container widths via the real resize path.
-        container.clientWidth = 500
-        const firstRender = paginator.renderIfContainerSizeChanged('resize-1')
-        container.clientWidth = 620
-        const secondRender = paginator.renderIfContainerSizeChanged('resize-2')
-        await Promise.all([firstRender, secondRender])
-        assert.equal(appliedWidths.at(-1), '620px')
-    } finally {
-        paginator.destroy()
-        document.createElement = originalCreateElement
-        document.createRange = originalCreateRange
-        globalThis.requestAnimationFrame = originalRAF
+    assert.equal(uncollapse(commentRange), empty.parent)
+
+    const detachedDocumentRange = {
+        collapsed: true,
+        endOffset: 0,
+        endContainer: { nodeType: 9, parentNode: null },
     }
+    assert.equal(uncollapse(detachedDocumentRange), detachedDocumentRange)
 })

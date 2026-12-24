@@ -77,6 +77,21 @@ final class ReaderEBookCoordinatedSnapshotTests: XCTestCase {
         XCTAssertNotEqual(changed.observationToken, snapshot.observationToken)
     }
 
+    func testDeepDirectoryCanBeCapturedWithoutARevisionHint() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try directory(root)
+        let expected = try ReaderEBookPackageFingerprint.readSnapshot(at: source, packageDocumentPath: "OPS/book.opf")
+        let deepDirectory = (0..<64).reduce(source) { directory, _ in
+            directory.appendingPathComponent("d", isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: deepDirectory, withIntermediateDirectories: true)
+
+        XCTAssertNil(try ReaderEBookPackageSnapshot.candidateVersionToken(at: source))
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: source)
+        XCTAssertEqual(try snapshot.fingerprint(packageDocumentPath: "OPS/book.opf"), expected)
+    }
+
     func testActualSnapshotRejectsMissingSelectedRendition() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

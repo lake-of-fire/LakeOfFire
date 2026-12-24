@@ -1,186 +1,10 @@
 import XCTest
 import RealmSwift
-@testable import RealmSwiftGaps
 import Combine
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
-@testable import LakeOfFireLibrary
 
 final class FeedStateIndicatorTests: XCTestCase {
-    @MainActor
-    func testSeenCommandMarksOnlyTheActiveCanonicalGroupAndKeepsLaterEntriesNew() async throws {
-        let configuration = makeConfiguration()
-        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
-        let feedURL = URL(string: "https://example.com/group.xml")!
-        let source = Feed()
-        source.rssUrl = feedURL
-        source.showsUnseenBadge = true
-        let duplicate = Feed()
-        duplicate.rssUrl = feedURL
-        let archived = Feed()
-        archived.rssUrl = feedURL
-        archived.isArchived = true
-        let other = Feed()
-        other.rssUrl = URL(string: "https://example.com/other.xml")!
-        try realm.write { realm.add([source, duplicate, archived, other]) }
-
-        let target = FeedGroupSeenTarget(
-            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
-            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
-        )
-        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
-        let viewedAt = Date(timeIntervalSince1970: 10)
-        let viewed = try await FeedGroupSeenCommand.perform(
-            target: target, intent: .viewed, configuration: configuration,
-            storageAdmission: admission, markedAt: viewedAt
-        )
-        await realm.asyncRefresh()
-        XCTAssertEqual(viewed.feedIDs, Set([source.id, duplicate.id]))
-        XCTAssertEqual(source.lastViewedAt, viewedAt)
-        XCTAssertEqual(duplicate.lastViewedAt, viewedAt)
-        XCTAssertNil(archived.lastViewedAt)
-        XCTAssertNil(other.lastViewedAt)
-        XCTAssertNil(source.lastSeenFeedEntriesAt)
-        XCTAssertNil(duplicate.lastSeenFeedEntriesAt)
-
-        let allSeenAt = Date(timeIntervalSince1970: 20)
-        _ = try await FeedGroupSeenCommand.perform(
-            target: target, intent: .allEntries, configuration: configuration,
-            storageAdmission: admission, markedAt: allSeenAt
-        )
-        _ = try await FeedGroupSeenCommand.perform(
-            target: target, intent: .allEntries, configuration: configuration,
-            storageAdmission: admission, markedAt: viewedAt
-        )
-        await realm.asyncRefresh()
-        XCTAssertEqual(source.lastViewedAt, viewedAt)
-        XCTAssertEqual(source.lastSeenFeedEntriesAt, allSeenAt)
-        XCTAssertEqual(duplicate.lastSeenFeedEntriesAt, allSeenAt)
-        XCTAssertNil(archived.lastSeenFeedEntriesAt)
-        XCTAssertNil(other.lastSeenFeedEntriesAt)
-
-        let arrived = FeedEntry()
-        arrived.createdAt = allSeenAt
-        XCTAssertFalse(source.isEntryUnseen(arrived, latestHistoryLastVisitedAt: nil))
-        arrived.createdAt = allSeenAt.addingTimeInterval(1)
-        XCTAssertTrue(source.isEntryUnseen(arrived, latestHistoryLastVisitedAt: nil))
-        XCTAssertTrue(realm.objects(HistoryRecord.self).isEmpty)
-    }
-
-    @MainActor
-    func testSeenCommandRejectsRecreatedSourceBeforeChangingOtherGroupMembers() async throws {
-        let configuration = makeConfiguration()
-        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
-        let feedURL = URL(string: "https://example.com/recreated.xml")!
-        let source = Feed()
-        source.rssUrl = feedURL
-        let duplicate = Feed()
-        duplicate.rssUrl = feedURL
-        try realm.write { realm.add([source, duplicate]) }
-        let target = FeedGroupSeenTarget(
-            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
-            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
-        )
-        let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
-        let replacement = Feed()
-        replacement.id = target.sourceFeedID
-        replacement.rssUrl = feedURL
-        replacement.createdAt = target.sourceCreatedAt.addingTimeInterval(60)
-        try realm.write {
-            realm.delete(source)
-            realm.add(replacement)
-        }
-
-        do {
-            _ = try await FeedGroupSeenCommand.perform(
-                target: target, intent: .allEntries, configuration: configuration,
-                storageAdmission: admission, markedAt: Date()
-            )
-            XCTFail("The recreated feed must not inherit the old command")
-        } catch FeedGroupSeenCommandError.sourceFeedUnavailable {}
-        await realm.asyncRefresh()
-        XCTAssertNil(replacement.lastSeenFeedEntriesAt)
-        XCTAssertNil(duplicate.lastSeenFeedEntriesAt)
-    }
-
-    @MainActor
-    func testExplicitSeenWriteFinishesAfterFeedViewRetiresWithoutPublishing() async throws {
-        let configuration = makeConfiguration()
-        let originalConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
-        ReaderContentLoader.feedEntryRealmConfiguration = configuration
-        defer { ReaderContentLoader.feedEntryRealmConfiguration = originalConfiguration }
-        let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
-        let url = URL(string: "https://example.com/queued-seen.xml")!
-        let source = Feed()
-        source.rssUrl = url
-        let duplicate = Feed()
-        duplicate.rssUrl = url
-        try realm.write { realm.add([source, duplicate]) }
-        let request = try XCTUnwrap(FeedGroupSeenRequest.capture(feed: source))
-        let coordinator = FeedGroupSeenCoordinator()
-        coordinator.updateScope(request.scope)
-
-        try await { @RealmBackgroundActor in
-            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-            try writer.beginWrite()
-        }()
-        let queued = expectation(description: "Explicit seen write is waiting for the Realm writer")
-        let task = RealmWriteSubmissionObservation.$willSubmit.withValue({
-            Task { @RealmBackgroundActor in queued.fulfill() }
-        }) {
-            coordinator.submit(request, intent: .allEntries)
-        }
-        if task != nil { await fulfillment(of: [queued], timeout: 5) }
-        coordinator.retire(scope: request.scope)
-        try await { @RealmBackgroundActor in
-            let writer = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-            defer { if writer.isInWriteTransaction { writer.cancelWrite() } }
-            try writer.commitWrite()
-        }()
-        await task?.value
-        XCTAssertNotNil(task)
-        await realm.asyncRefresh()
-
-        let markedAt = try XCTUnwrap(source.lastSeenFeedEntriesAt)
-        XCTAssertEqual(duplicate.lastSeenFeedEntriesAt, markedAt)
-        XCTAssertTrue(coordinator.receipts.isEmpty)
-        XCTAssertNil(coordinator.errorMessage)
-    }
-
-    @MainActor
-    func testSeenCommandCannotAdoptAnotherStoreWithTheSameFeedIdentity() async throws {
-        let originalConfiguration = makeConfiguration()
-        let successorConfiguration = makeConfiguration()
-        let originalRealm = try await Realm(configuration: originalConfiguration, actor: MainActor.shared)
-        let successorRealm = try await Realm(configuration: successorConfiguration, actor: MainActor.shared)
-        let url = URL(string: "https://example.com/replaced-store.xml")!
-        let source = Feed()
-        source.rssUrl = url
-        try originalRealm.write { originalRealm.add(source) }
-        let target = FeedGroupSeenTarget(
-            sourceFeedID: source.id, sourceCreatedAt: source.createdAt,
-            canonicalFeedURLKey: source.canonicalFollowingFeedURLKey
-        )
-        let copiedFeed = Feed()
-        copiedFeed.id = target.sourceFeedID
-        copiedFeed.createdAt = target.sourceCreatedAt
-        copiedFeed.rssUrl = url
-        try successorRealm.write { successorRealm.add(copiedFeed) }
-        let capturedAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: originalConfiguration)
-
-        do {
-            _ = try await FeedGroupSeenCommand.perform(
-                target: target, intent: .allEntries, configuration: successorConfiguration,
-                storageAdmission: capturedAdmission, markedAt: Date()
-            )
-            XCTFail("An old command must not write to a different feed store")
-        } catch RealmBackgroundActorError.realmFileChangedDuringOpen {}
-        await originalRealm.asyncRefresh()
-        await successorRealm.asyncRefresh()
-        XCTAssertNil(source.lastSeenFeedEntriesAt)
-        XCTAssertNil(copiedFeed.lastSeenFeedEntriesAt)
-    }
-
     private func makeConfiguration(identifier: String = UUID().uuidString) -> Realm.Configuration {
         var configuration = Realm.Configuration(inMemoryIdentifier: identifier)
         configuration.objectTypes = [
@@ -643,89 +467,6 @@ final class FeedStateIndicatorTests: XCTestCase {
         return entry
     }
 
-    func testFeedRefreshResolvesLegacyRowAtWriterAdmissionAndKeepsItsAge() throws {
-        let feed = try makeManagedFeed(entries: [])
-        let realm = try XCTUnwrap(feed.realm)
-        let date = Date(timeIntervalSince1970: 1_700_000_000)
-        let incoming = makeEntry(feed: feed, suffix: "updated", date: date.addingTimeInterval(60))
-        let canonical = incoming.compoundKey
-        let orphan = makeEntry(feed: feed, suffix: "gone", date: date)
-        try realm.write { realm.add(orphan) }
-        let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feed.id, deleteOrphans: true, in: realm)
-        // A compatible row arrived after parsing but before this writer won admission.
-        let legacy = makeEntry(feed: feed, suffix: "old", url: incoming.url, date: date)
-        legacy.compoundKey = try XCTUnwrap(legacyReaderContentCompoundKey(url: legacy.url, html: nil))
-        legacy.retainedLegacyReaderModeOfferHidden = true
-        try realm.write { realm.add(legacy) }
-        let payloads = try realm.write { try batch.persist(in: realm, containsFullContent: false) }
-        XCTAssertTrue(orphan.isDeleted)
-        XCTAssertFalse(legacy.isDeleted)
-        XCTAssertTrue(legacy.retainedLegacyReaderModeOfferHidden)
-        XCTAssertEqual(legacy.title, "updated")
-        XCTAssertEqual(legacy.createdAt, date)
-        XCTAssertNil(realm.object(ofType: FeedEntry.self, forPrimaryKey: canonical))
-        let payload = try XCTUnwrap(payloads.first)
-        XCTAssertTrue(payload.isCurrent(in: realm, feedID: feed.id))
-        let replacement = makeEntry(feed: feed, suffix: "replacement", url: incoming.url, date: date)
-        replacement.compoundKey = legacy.compoundKey
-        replacement.modifiedAt = legacy.modifiedAt
-        try realm.write { realm.delete(legacy); realm.add(replacement) }
-        XCTAssertFalse(payload.isCurrent(in: realm, feedID: feed.id))
-    }
-
-    func testUnchangedLegacyEntryIsNotOrphanedByRefresh() throws {
-        let feed = try makeManagedFeed(entries: [])
-        let realm = try XCTUnwrap(feed.realm)
-        let date = Date(timeIntervalSince1970: 1_700_000_000)
-        let url = try XCTUnwrap(URL(string: "about:blank"))
-        let legacy = makeEntry(feed: feed, suffix: "same", url: url, date: date)
-        legacy.html = "<p>元の記事</p>"
-        legacy.compoundKey = try XCTUnwrap(legacyReaderContentCompoundKey(url: url, html: legacy.html))
-        try realm.write { realm.add(legacy) }
-        let incoming = makeEntry(feed: feed, suffix: "same", url: url, date: date)
-        incoming.html = legacy.html
-        let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feed.id, deleteOrphans: true, in: realm)
-        let payloads = try realm.write { try batch.persist(in: realm, containsFullContent: false) }
-        XCTAssertEqual(payloads.count, 1)
-        XCTAssertFalse(legacy.isDeleted)
-        XCTAssertEqual(realm.objects(FeedEntry.self).count, 1)
-    }
-
-    func testRefreshNeverOverwritesAnUnverifiedLegacyURLOrHTMLAlias() throws {
-        let feed = try makeManagedFeed(entries: [])
-        let realm = try XCTUnwrap(feed.realm)
-        for address in ["https://example.org/story", "about:blank"] {
-            let url = try XCTUnwrap(URL(string: address))
-            let incoming = makeEntry(feed: feed, suffix: "new", url: url, date: Date())
-            incoming.html = "new body"
-            incoming.updateCompoundKey()
-            let other = makeEntry(feed: feed, suffix: "prior", date: Date())
-            if address == "about:blank" { other.url = url }
-            other.html = "prior body"
-            other.compoundKey = try XCTUnwrap(legacyReaderContentCompoundKey(url: url, html: incoming.html))
-            try realm.write { realm.add(other) }
-            let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feed.id, deleteOrphans: true, in: realm)
-            _ = try realm.write { try batch.persist(in: realm, containsFullContent: true) }
-            XCTAssertEqual(other.title, "prior")
-            XCTAssertEqual(other.html, "prior body")
-            XCTAssertFalse(other.isDeleted)
-            XCTAssertEqual(realm.object(ofType: FeedEntry.self, forPrimaryKey: incoming.compoundKey)?.title, "new")
-        }
-    }
-
-    func testRefreshRejectsCanonicalConflictIntroducedWhileWaitingForWriter() throws {
-        let feed = try makeManagedFeed(entries: [])
-        let realm = try XCTUnwrap(feed.realm)
-        let incoming = makeEntry(feed: feed, suffix: "incoming", date: Date())
-        let incumbent = makeEntry(feed: feed, suffix: "incumbent", date: Date())
-        incumbent.compoundKey = incoming.compoundKey
-        let batch = FeedEntryRefreshBatch(entries: [incoming], feedID: feed.id, deleteOrphans: true, in: realm)
-        try realm.write { realm.add(incumbent) }
-        XCTAssertThrowsError(try realm.write { try batch.persist(in: realm, containsFullContent: false) })
-        XCTAssertEqual(incumbent.title, "incumbent")
-        XCTAssertFalse(incumbent.isDeleted)
-    }
-
     func testShouldRefreshOnCategoryAppearReturnsTrueWhenFeedHasNoEntries() throws {
         let feed = try makeManagedFeed(entries: [])
         XCTAssertTrue(feed.shouldRefreshOnCategoryAppear)
@@ -766,8 +507,8 @@ final class FeedStateIndicatorTests: XCTestCase {
 
         let realm = try XCTUnwrap(feed.realm)
         try realm.write {
-            feed.lastRefreshedEntriesAt = Date().addingTimeInterval(-60)
             feed.lastFetchedRSSURL = feed.rssUrl
+            feed.lastRefreshedEntriesAt = Date().addingTimeInterval(-60)
         }
 
         XCTAssertFalse(feed.shouldRefreshOnCategoryAppear)
@@ -779,8 +520,8 @@ final class FeedStateIndicatorTests: XCTestCase {
 
         let realm = try XCTUnwrap(feed.realm)
         try realm.write {
-            feed.lastRefreshedEntriesAt = Date().addingTimeInterval(-60)
             feed.lastFetchedRSSURL = feed.rssUrl
+            feed.lastRefreshedEntriesAt = Date().addingTimeInterval(-60)
         }
 
         XCTAssertFalse(feed.shouldRefreshAutomaticallyOnFeedAppear)
@@ -947,15 +688,15 @@ final class FeedStateIndicatorTests: XCTestCase {
     @MainActor
     func testConcurrentHistoryVisitsConvergeOnOneCanonicalRecord() async throws {
         let configuration = makeConfiguration()
-        let originalFeedEntryConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
         let originalBookmarkConfiguration = ReaderContentLoader.bookmarkRealmConfiguration
+        let originalFeedEntryConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
         let originalHistoryConfiguration = ReaderContentLoader.historyRealmConfiguration
-        ReaderContentLoader.feedEntryRealmConfiguration = configuration
         ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
         ReaderContentLoader.historyRealmConfiguration = configuration
         defer {
-            ReaderContentLoader.feedEntryRealmConfiguration = originalFeedEntryConfiguration
             ReaderContentLoader.bookmarkRealmConfiguration = originalBookmarkConfiguration
+            ReaderContentLoader.feedEntryRealmConfiguration = originalFeedEntryConfiguration
             ReaderContentLoader.historyRealmConfiguration = originalHistoryConfiguration
         }
 

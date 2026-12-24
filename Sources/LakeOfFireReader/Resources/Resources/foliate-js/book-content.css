@@ -3,8 +3,6 @@ html {
     color-scheme: light dark;
     cursor: inherit;
 }
-html:lang(ja),
-body:lang(ja),
 :lang(ja) {
     line-break: strict;
     -webkit-line-break: strict;
@@ -33,10 +31,8 @@ body:lang(ja),
 ) {
     text-autospace: no-autospace;
 }
-/* WebKit can reuse the horizontal advance of a publisher's digit pair
-   on switching to vertical text. Disable combining while horizontal so
-   the publisher's rule takes effect afresh on the vertical line. */
-body[data-mnb-foliate-writing-direction="horizontal"] :is(.tcy, .upright, .upright-1) {
+/* Applied only during a horizontal-to-vertical style change. */
+body[data-mnb-reset-tcy] :is(.tcy, .upright, .upright-1) {
     -webkit-text-combine: none !important;
     text-combine-upright: none !important;
 }
@@ -275,13 +271,28 @@ figure.mnb-media-wrapper:is(#reader-content, [data-mnb-reader-content-root], #re
 }
 /* In a tall vertical column, reserve the top of the column for a small
    illustration. The following lines can continue below it. Short columns,
-   captions, covers and the publisher's original layout keep normal flow. */
+   long captions, covers and the publisher's original layout keep normal flow. */
 body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration] {
     float: left !important;
     margin: 0 0 1em .8em !important;
     height: fit-content !important;
     -webkit-column-break-inside: avoid !important;
     break-inside: avoid !important;
+}
+/* Center the landscape illustration alongside its caption. A compact
+   measure keeps the prose close under the image. Prefer publisher styles. */
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure:is([data-mnb-wrap-illustration="compact-caption"], [data-mnb-wrap-illustration="caption"])) {
+    text-align: center;
+}
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure:is([data-mnb-wrap-illustration="compact-caption"], [data-mnb-wrap-illustration="caption"]) > figcaption) {
+    font-size: .84em;
+    margin-inline: auto;
+    line-break: strict;
+    text-align: start;
+}
+:where(body.reader-vertical-writing[data-mnb-forced-writing-direction="vertical"] figure[data-mnb-wrap-illustration="compact-caption"] > figcaption) {
+    max-height: 6em;
+    min-height: min-content;
 }
 body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     /*
@@ -297,6 +308,20 @@ body.reader-vertical-writing:not([data-is-ebook="true"]) m-m > m-t {
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
 }
+/* m-s has no painted box. Keep its pagination and ruby layout intact. */
+m-s.mnb-tts-current-sentence m-m:not(.mnb-selected) {
+    background-color: rgba(255, 77, 79, 0.16);
+}
+
+/* Use the platform's text paint layer. Older WebKit falls back to the
+   matching dictionary segment without introducing inline boxes. */
+::highlight(manabi-speech) {
+    background-color: rgba(255, 164, 41, 0.58);
+}
+m-s.mnb-tts-current-sentence m-m.mnb-tts-word:not(.mnb-selected) {
+    background-color: rgba(255, 164, 41, 0.58) !important;
+}
+
 body.reader-vertical-writing[data-mnb-lookup-highlight-mode="word"] m-m.mnb-selected,
 body.reader-vertical-writing:not([data-mnb-lookup-highlight-mode]) m-m.mnb-selected {
     background: transparent !important;

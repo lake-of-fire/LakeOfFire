@@ -5,15 +5,12 @@ import { ebookProgressFractionForRelocate } from '../../Sources/LakeOfFireReader
 
 import {
     LatestRestoreTransactionCoordinator,
-    announceEbookViewerInitialized,
-    finishRestoreAfterPaint,
     normalizeInitialRestoreRequest,
     restoreLocatorKind,
     PendingInitialRestoreMailbox,
     isRestoreTransactionSupersededError,
     makeSyntheticRestoreLocator,
     parseSyntheticRestoreLocator,
-    restoreSyntheticPosition,
     resolveRestoreLocator,
     fractionRestoreLocationSatisfied,
     runLocatorWithFractionFallback,
@@ -55,25 +52,28 @@ test('synthetic restore locators round trip normalized section state', () => {
     }), null)
 })
 
-test('synthetic restores scale to the new chapter size and require an owned receipt', async () => {
-    for (const [oldPage, oldCount, newCount, expected] of [[8, 40, 20, 4], [4, 5, 17, 16], [0, 1, 9, 0]]) {
-        const locator = parseSyntheticRestoreLocator(`mnb-loc-v1:7:${oldPage}:${oldCount}`)
-        const accepted = await restoreSyntheticPosition({
-            goTo({ index, anchor }, options) {
-                assert.equal(index, 7)
-                assert.equal(Math.round(anchor * (newCount - 1)), expected)
-                assert.equal(options.requireNavigationReceipt, true)
-                return false
-            },
-        }, locator)
-        assert.equal(accepted, false)
-    }
-})
-
 test('synthetic restore locators reject malformed values and clamp coordinates', () => {
     assert.equal(makeSyntheticRestoreLocator({ sectionIndex: -2, localSectionIndex: 99, rendererTotal: 4 }), 'mnb-loc-v1:0:3:4')
     assert.equal(makeSyntheticRestoreLocator({ sectionIndex: 1, localSectionIndex: 0 }), null)
     assert.equal(parseSyntheticRestoreLocator('epubcfi(/6/14!)'), null)
+    assert.equal(makeSyntheticRestoreLocator({ sectionIndex: 2 ** 53, localSectionIndex: 0, rendererTotal: 1 }), null)
+    assert.equal(resolveRestoreLocator({}).invalid, false)
+    for (const fractionalCompletion of [-1, 2, NaN, 'broken']) {
+        assert.equal(resolveRestoreLocator({ fractionalCompletion }).invalid, true)
+    }
+})
+
+test('corrupt synthetic locators cannot override a usable saved fraction', () => {
+    for (const fields of [':1:2', '0::2', '0:0:', '0:0:0', '-1:0:2', '1.5:0:2', '0:2:2',
+        '0:0:1e3', '9007199254740992:0:1']) {
+        const cfi = 'mnb-loc-v1:' + fields
+        assert.equal(parseSyntheticRestoreLocator(cfi), null, fields)
+        assert.equal(resolveRestoreLocator({ cfi }).invalid, true)
+        const saved = { cfi, fractionalCompletion: 0.6 }
+        assert.equal(resolveRestoreLocator(saved).kind, 'fraction')
+        assert.equal(restoreLocatorKind(saved), 'fraction')
+        assert.equal(normalizeInitialRestoreRequest({ requestID: 'repair', ...saved }).cfi, '')
+    }
 })
 
 test('required restore navigation preserves a terminal failure', async () => {
@@ -504,6 +504,19 @@ test('fraction restores match the renderer page rather than its completion fract
     assert.ok(Math.abs(firstPage.fraction) > 0.003)
 })
 
+test('scrolled restores clamp only to the final reachable viewport of the target section', () => {
+    const location = { sectionIndex: 1, fraction: 0.9, fractionInSection: 0.8, maxScrollFraction: 0.8 }
+    const matches = (anchor, overrides = {}) => fractionRestoreLocationSatisfied({
+        requestedFraction: (1 + anchor) / 2, target: { index: 1, anchor }, location: { ...location, ...overrides },
+    })
+    assert.equal(matches(1), true)
+    assert.equal(matches(0.9), true)
+    assert.equal(matches(0.7), false)
+    assert.equal(matches(1, { fractionInSection: 0.7 }), false)
+    assert.equal(matches(1, { sectionIndex: 0 }), false)
+    assert.equal(matches(1, { fractionInSection: 0, maxScrollFraction: 0 }), true)
+})
+
 test('fraction restore matching rejects absent geometry and retains scrolled tolerance', () => {
     const state = { requestedFraction: 0, target: { index: 0, anchor: 0 },
         location: { sectionIndex: 0, fraction: 0.5 }, paginated: true }
@@ -514,168 +527,4 @@ test('fraction restore matching rejects absent geometry and retains scrolled tol
         paginated: false, location: { sectionIndex: 0, fraction: 0.002 } }), true)
     assert.equal(fractionRestoreLocationSatisfied({ ...state,
         paginated: false, location: { sectionIndex: 0, fraction: 0.01 } }), false)
-})
-
-function invitationFixture() {
-    const { host: window } = initializationHost()
-    delete window.manabiEbookHostID
-    const messages = []
-    const installHandler = () => {
-        window.webkit = { messageHandlers: {
-            ebookViewerInitialized: { postMessage: message => messages.push(message) },
-        } }
-    }
-    const signal = hostID => {
-        window.manabiEbookHostID = hostID
-        window.manabiEbookViewerHostReady?.()
-    }
-    return { window, messages, installHandler, signal }
-}
-
-test('module waits for a late host and posts once even before ACK', () => {
-    const { window, messages, installHandler, signal } = invitationFixture()
-    announceEbookViewerInitialized(window)
-    assert.deepEqual(messages, [])
-    installHandler()
-    signal('A')
-    signal('A')
-    assert.deepEqual(messages, [{ hostID: 'A' }])
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
-    signal('A')
-    assert.equal(messages.length, 1)
-})
-
-test('a host replaced during preparation yields to the new owner until load starts', () => {
-    const { window, messages, installHandler, signal } = invitationFixture()
-    installHandler()
-    announceEbookViewerInitialized(window)
-    signal('A')
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), true)
-    signal('B')
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('B'), true)
-    window.manabiLoadEBookStarted = true
-    signal('C')
-    window.manabiLoadEBookReady = true
-    signal('D')
-    assert.deepEqual(messages, [{ hostID: 'A' }, { hostID: 'B' }])
-})
-
-test('early host invitation survives module loading and absent handler', () => {
-    const { window, messages, installHandler, signal } = invitationFixture()
-    signal('A')
-    installHandler()
-    announceEbookViewerInitialized(window)
-    assert.deepEqual(messages, [{ hostID: 'A' }])
-    assert.equal(window.manabiMarkEbookViewerInitializedAck(), true)
-})
-
-test('an unavailable bridge does not consume the host invitation', () => {
-    const { window, messages, installHandler, signal } = invitationFixture()
-    announceEbookViewerInitialized(window)
-    signal('A')
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
-    installHandler()
-    signal('A')
-    assert.deepEqual(messages, [{ hostID: 'A' }])
-})
-
-test('an obsolete ACK cannot claim a replacement invitation', () => {
-    const { window, messages, installHandler, signal } = invitationFixture()
-    installHandler()
-    announceEbookViewerInitialized(window)
-    signal('A')
-    signal('B')
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
-    assert.equal(window.manabiMarkEbookViewerInitializedAck('B'), true)
-    assert.deepEqual(messages, [{ hostID: 'A' }, { hostID: 'B' }])
-})
-
-test('pagehide retires both an unsent and an unacknowledged invitation', () => {
-    for (const alreadyPosted of [false, true]) {
-        const { window, messages, installHandler, signal } = invitationFixture()
-        installHandler()
-        announceEbookViewerInitialized(window)
-        if (alreadyPosted) signal('A')
-        window.dispatchEvent(new Event('pagehide'))
-        signal('B')
-        assert.equal(window.manabiMarkEbookViewerInitializedAck('A'), false)
-        assert.equal(messages.length, Number(alreadyPosted))
-    }
-})
-
-function initializationHost() {
-    const host = new EventTarget()
-    host.manabiEbookHostID = 'A'
-    const timers = new Map()
-    let nextID = 0
-    host.setTimeout = (action, delay) => {
-        timers.set(++nextID, { action, delay })
-        return nextID
-    }
-    host.clearTimeout = id => timers.delete(id)
-    const fire = () => {
-        const [id, { action, delay }] = timers.entries().next().value
-        timers.delete(id)
-        action()
-        return delay
-    }
-    return { host, timers, fire }
-}
-
-test('viewer retries a lost receipt until native acknowledges the attached document', () => {
-    const { host, timers, fire } = initializationHost()
-    announceEbookViewerInitialized(host)
-    const messages = []
-    host.webkit = { messageHandlers: { ebookViewerInitialized: { postMessage(message) {
-        messages.push(message)
-        host.manabiMarkEbookViewerInitializedAck()
-    } } } }
-    assert.equal(fire(), 250)
-    assert.deepEqual(messages, [{ hostID: 'A' }])
-    assert.equal(timers.size, 0)
-})
-
-test('viewer bounds retries when the bridge throws, and retires queued deliveries on pagehide or ack', () => {
-    for (const outcome of ['exhausted', 'pagehide', 'ack']) {
-        const { host, timers, fire } = initializationHost()
-        const messages = []
-        host.webkit = { messageHandlers: { ebookViewerInitialized: { postMessage(message) {
-            messages.push(message)
-            if (outcome !== 'ack') throw new Error('detached')
-        } } } }
-        announceEbookViewerInitialized(host)
-        assert.deepEqual(messages, [{ hostID: 'A' }])
-        if (outcome === 'exhausted') {
-            assert.deepEqual([fire(), fire(), fire(), fire()], [250, 600, 1200, 2500])
-            assert.equal(messages.length, 5)
-        } else {
-            const queued = timers.values().next().value.action
-            if (outcome === 'pagehide') host.dispatchEvent(new Event('pagehide'))
-            else host.manabiMarkEbookViewerInitializedAck()
-            queued()
-            assert.equal(messages.length, 1)
-        }
-        assert.equal(timers.size, 0)
-    }
-})
-
-test('terminal restore clears after paint, gives up on stuck navigation, and never clears a replacement', () => {
-    for (const result of ['paint', 'timeout', 'replaced']) {
-        const frames = [], clears = []
-        let current = true, navigating = true
-        finishRestoreAfterPaint({
-            isCurrent: () => current,
-            navigationInFlight: () => navigating,
-            requestFrame: frame => frames.push(frame),
-            clear: options => clears.push(options),
-        })
-        frames.shift()()
-        assert.deepEqual(clears, [])
-        current = result !== 'replaced'
-        navigating = result === 'timeout'
-        for (let index = 0; index < 10 && frames.length; index++) frames.shift()()
-        assert.equal(frames.length, 0)
-        assert.deepEqual(clears, !current ? [] : [navigating ? { terminal: true } : { paintCommitted: true }])
-    }
 })

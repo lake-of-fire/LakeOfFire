@@ -17,57 +17,145 @@ private actor ReaderSnippetRecoveryTestRecorder {
 }
 
 final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
-    func testSavedHeadingUsesRubySurfaceAndPreservesDistinctTitles() throws {
-        let url = try XCTUnwrap(URL(string: "https://example.com/reader"))
-        let surface = "漢字" + String(repeating: "の長い見出し", count: 9)
-        let html = """
+    func testCanonicalStoredReadabilityFallsBackToRecordDisplayTitleWhenHeadingIsEmpty() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/stored-reader-title"))
+        let storedHTML = """
         <html><body class="readability-mode">
-        <div id="reader-header"><h1 id="reader-title"><ruby>漢字<rt>かんじ</rt></ruby>\(surface.dropFirst(2))</h1></div>
-        <div id="reader-content"><p>本文</p></div>
+          <div id="reader-header"><h1 id="reader-title"></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
         </body></html>
         """
-        let listTitle = try XCTUnwrap(titleFromReadabilityHTML(html))
-        XCTAssertNotEqual(listTitle, surface)
-        XCTAssertTrue(listTitle.hasPrefix("漢字の長い見出し"))
-        let legacyTitle = try XCTUnwrap(titleFromReadabilityHTML(html.replacingOccurrences(
-            of: "<ruby>漢字<rt>かんじ</rt></ruby>", with: "漢字かんじ"
-        )))
-        for (saved, expected) in [("", surface), (listTitle, surface), (legacyTitle, surface), ("自分の題", "自分の題")] {
-            let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
-                html: html, contentURL: url, fallbackTitle: saved
+
+        let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            fallbackTitle: "Saved record title"
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Saved record title")
+        XCTAssertEqual(try document.getElementById("reader-content")?.text(), "本文を表示します。")
+    }
+
+    func testCanonicalStoredReadabilityUsesDocumentTitleWhenHeadingAndRecordTitleAreEmpty() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/document-title-fallback"))
+        let blankRecord = HistoryRecord()
+        blankRecord.url = url
+        blankRecord.title = ""
+        let storedHTML = """
+        <html><head><title>Actual article title</title></head><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: blankRecord
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Actual article title")
+    }
+
+    func testCanonicalStoredReadabilityUsesFirstNonemptyArticleHeadingBeforeDocumentTitle() throws {
+        let record = HistoryRecord()
+        record.url = try XCTUnwrap(URL(string: "https://example.com/heading-fallback"))
+        record.title = ""
+        let html = """
+        <html><head><title>Publisher</title></head><body class="readability-mode">
+          <h1 id="reader-title"></h1>
+          <div id="reader-content"><h1> </h1><h1><ruby>漢字<rt>かんじ</rt></ruby></h1><p>本文</p></div>
+        </body></html>
+        """
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(html: html, contentURL: record.url, content: record))
+        XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), "漢字")
+    }
+
+    func testCanonicalStoredReadabilityDoesNotFoldRubyReadingIntoTitle() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/ruby-reader-title"))
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title"><ruby>漢字<rt>かんじ</rt></ruby></h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let record = HistoryRecord()
+        record.url = url
+        let legacyTitle = try XCTUnwrap(readerArticleTitleEvidence(from: storedHTML)?.legacyFlattenedTitle)
+        for (savedTitle, expected) in [("", "漢字"), (legacyTitle, "漢字"), ("自分の見出し", "自分の見出し")] {
+            record.title = savedTitle
+            let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+                html: storedHTML,
+                contentURL: url,
+                content: record
             ))
-            XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), expected)
+            let document = try SwiftSoup.parse(rebuilt)
+            XCTAssertEqual(try document.getElementById("reader-title")?.text(), expected)
         }
     }
 
-    func testMissingStoredHeadingUsesFirstNonemptySurfaceThenDocumentTitle() throws {
-        let url = try XCTUnwrap(URL(string: "https://example.com/reader"))
-        for (heading, expected) in [("<h1><ruby>漢字<rt>かんじ</rt></ruby></h1>", "漢字"), ("", "Document")] {
-            let html = """
-            <html><head><title>Document</title></head><body class="readability-mode">
-            <div id="reader-header"><h1 id="reader-title"></h1></div>
-            <div id="reader-content"><h1> </h1>\(heading)<p>本文</p></div>
-            </body></html>
-            """
-            let rebuilt = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
-                html: html, contentURL: url, fallbackTitle: ""
+    func testCanonicalStoredReadabilityPreservesLongPreparedHeading() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/long-reader-title"))
+        let title = "日本語の長い見出しをそのまま保存して読み上げの注釈も含めないための文章です"
+        let storedHTML = """
+        <html><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title">\(title)</h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let record = HistoryRecord()
+        record.url = url
+        let savedListTitle = try XCTUnwrap(readerArticleTitleEvidence(from: storedHTML)?.replacement(for: ""))
+        XCTAssertNotEqual(savedListTitle, title)
+        for recordTitle in ["", savedListTitle] {
+            record.title = recordTitle
+            let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+                html: storedHTML,
+                contentURL: url,
+                content: record
             ))
-            XCTAssertEqual(try SwiftSoup.parse(rebuilt).getElementById("reader-title")?.text(), expected)
+            let document = try SwiftSoup.parse(rebuilt)
+
+            XCTAssertEqual(try document.getElementById("reader-title")?.text(), title)
         }
+    }
+
+    func testCanonicalStoredReadabilityPrefersMeaningfulRecordTitleToHTMLHeading() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/record-title-precedence"))
+        let record = HistoryRecord()
+        record.url = url
+        record.title = "Saved record title"
+        let storedHTML = """
+        <html><head><title>Document title</title></head><body class="readability-mode">
+          <div id="reader-header"><h1 id="reader-title">HTML heading</h1></div>
+          <div id="reader-content"><p>本文を表示します。</p></div>
+        </body></html>
+        """
+
+        let rebuilt = try XCTUnwrap(rebuildCanonicalStoredReadabilityHTML(
+            html: storedHTML,
+            contentURL: url,
+            content: record
+        ))
+        let document = try SwiftSoup.parse(rebuilt)
+
+        XCTAssertEqual(try document.getElementById("reader-title")?.text(), "Saved record title")
     }
 
     func testUnchangedSnippetTitlePreservesPreparedRubyAndLookupIdentity() throws {
-        let doc = try SwiftSoup.parse("""
-        <html><body><h1 id="reader-title"><m-c><m-s><m-m id="native-title-word"><ruby class="mnb-gen">
-        <m-t>学校</m-t><rt>がっこう</rt><rp>(</rp></ruby></m-m>へ行く</m-s></m-c></h1>
+        let document = try SwiftSoup.parse("""
+        <html><body><h1 id="reader-title"><m-c><m-s><m-m id="native-title-word"><ruby class="mnb-gen"><m-t>学校</m-t><rt>がっこう</rt><rp>(</rp></ruby></m-m>へ行く</m-s></m-c></h1>
         <script id="mnb-segment-metadata">{"version":1}</script></body></html>
         """)
-        let before = try doc.outerHtml()
-        XCTAssertFalse(try updateSnippetReaderTitleIfNeeded(in: doc, title: "学校へ行く"))
-        XCTAssertEqual(try doc.outerHtml(), before)
-        XCTAssertEqual(try doc.getElementById("native-title-word")?.select("rt").text(), "がっこう")
-        XCTAssertTrue(try updateSnippetReaderTitleIfNeeded(in: doc, title: "新しい題"))
-        XCTAssertEqual(try doc.getElementById("reader-title")?.text(), "新しい題")
+        let before = try document.outerHtml()
+
+        XCTAssertFalse(try updateSnippetReaderTitleIfNeeded(in: document, title: "学校へ行く"))
+        XCTAssertEqual(try document.outerHtml(), before)
+        XCTAssertEqual(try document.getElementById("native-title-word")?.select("rt").text(), "がっこう")
     }
 
     func testZeroJapaneseSnippetSnapshotDistinguishesRenderMarkerAndFontGate() throws {
@@ -171,6 +259,31 @@ final class ReaderSnippetPipelineDiagnosticsTests: XCTestCase {
         XCTAssertFalse(hasPersistedReaderSegmentMarkup(in:
             "<body class='readability-mode'><div id='reader-content'><p>犬。</p></div></body>"
         ))
+    }
+
+    func testCopiedJapaneseSnippetRequiresProcessingDespiteCanonicalReadabilityMarkup() throws {
+        let text = "学校で日本語を勉強します。"
+        let url = try XCTUnwrap(ReaderContentLoader.snippetURL(key: "copied-japanese"))
+        // Copying from Reader strips generated ruby before the pasteboard
+        // payload is saved. Canonicalizing that snippet must not mark it as
+        // already processed merely because reader-content exists.
+        let copiedSources = [
+            ReaderContentLoader.snippetHTMLFromPasteText(text),
+            ReaderContentLoader.snippetHTML(fromHTML: "<html><body><p>\(text)</p></body></html>"),
+        ]
+        for source in copiedSources {
+            let canonical = try XCTUnwrap(buildSnippetCanonicalReadabilityHTML(
+                html: source,
+                contentURL: url,
+                fallbackTitle: "Copied Japanese"
+            ))
+            XCTAssertTrue(hasCanonicalReadabilityMarkup(in: canonical))
+            XCTAssertFalse(hasPersistedReaderSegmentMarkup(in: canonical),
+                "A newly imported snippet must reach native ruby/segment injection")
+            let document = try SwiftSoup.parse(canonical)
+            XCTAssertEqual(try document.getElementById("reader-content")?.text(), text)
+            XCTAssertTrue(try document.select("m-m, m-s, m-c, m-t").isEmpty)
+        }
     }
 
     func testAdmittedPersistedSnippetRetainsDocumentWithoutReprocessing() async throws {

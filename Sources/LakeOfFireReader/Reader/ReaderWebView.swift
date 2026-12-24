@@ -24,21 +24,6 @@ fileprivate let blockedHosts = Set([
     "adservice.google.ca", "adservice.google.com", "adservice.google.jp",
 ])
 
-public enum ReaderNavigationInterception {
-    /// A native network transfer has already left WebKit. Check each next
-    /// destination before URLSession follows it, even on a multi-hop redirect.
-    public static func allowsRemoteRedirect(to url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else { return false }
-        return allowsHandler(for: url)
-    }
-
-    static func allowsHandler(for url: URL?) -> Bool {
-        guard let host = url?.host?.lowercased() else { return true }
-        return !blockedHosts.contains(where: { host.contains($0) })
-    }
-}
-
 struct ReaderWebViewObscuredInsetResolver {
     static func resolve(
         obscuredInsets: EdgeInsets?,
@@ -162,17 +147,27 @@ final class ReaderWebViewHandler {
         }
         try requireCurrentCommit()
         if let urlChangeContext { try requireCurrentURLChange(urlChangeContext) }
-        let navigationBinding = scriptCaller.currentJavaScriptBindingToken
-        var loadedSelectionIsCurrent: (() -> Bool)?
-        let isSyntheticCommit = readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
-            || (urlChangeContext == nil
-                && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
-        let automaticRefresh = preservesPlaybackForRefresh(at: state.pageURL)
+        // The owned blank stage replaces the physical renderer, but does not
+        // select content or consume the final article's playback admission.
         if state.pageURL.absoluteString == "about:blank",
-           automaticRefresh || readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+           readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
+               contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator) {
             return
         }
-        if !isSyntheticCommit {
+        let navigationBinding = scriptCaller.currentJavaScriptBindingToken
+        var loadedSelectionIsCurrent: (() -> Bool)?
+        let isSyntheticReaderCommit = readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
+            || (urlChangeContext == nil
+                && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
+        // Owned about:blank staging is physical, not the final article commit.
+        let refreshCommitsCurrentArticle = state.pageURL.absoluteString != "about:blank"
+            && readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true
+        let isAutomaticPlaybackRefresh = !refreshCommitsCurrentArticle ? false
+            : readerMediaPlayerViewModel.consumeAutomaticPlaybackRefresh(
+                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
+        let startsNewPlaybackLoad = urlChangeContext == nil
+            && !isSyntheticReaderCommit && !isAutomaticPlaybackRefresh
+        if !isSyntheticReaderCommit {
             // A different committed document no longer owns an older render
             // overlay. The expected processed-HTML commit keeps it until its
             // render-ready message arrives.
@@ -182,6 +177,9 @@ final class ReaderWebViewHandler {
             try requireCurrentCommit()
             ReaderSnippetFinalDocumentDiagnostics.record("content-load-start", contentURL: state.pageURL)
             try await readerContent.load(url: state.pageURL, consuming: selectionIntent)
+            if state.pageURL.isReaderURLLoaderURL {
+                ReaderArticleRenderTrace.record("Reader Loader Selection Resolved", url: state.pageURL)
+            }
             ReaderSnippetFinalDocumentDiagnostics.record("content-load-returned", contentURL: state.pageURL)
             try requireCurrentCommit()
             guard readerContent.pageURL.matchesReaderURL(state.pageURL),
@@ -212,17 +210,25 @@ final class ReaderWebViewHandler {
                     && (readerContent.content == nil || readerContent.content === content)
             }
             loadedSelectionIsCurrent = ownsLoadedSelection
-            // History writes can invalidate the selected wrapper. Read its media
-            // metadata while this commit still owns the live record.
-            guard ownsLoadedSelection(), readerContent.validCachedContent === content,
-                  !content.isInvalidated else { throw CancellationError() }
+            // Playback needs the live selected record before the awaited
+            // history visit can refresh Realm or invalidate its wrapper.
+            // Missing-row cleanup remains the reader mode model's concern.
+            guard ownsLoadedSelection(),
+                  readerContent.validCachedContent === content,
+                  !content.isInvalidated else {
+                throw CancellationError()
+            }
             try await readerMediaPlayerViewModel.onNavigationCommitted(
-                content: content, newState: state,
-                startsNewDocument: urlChangeContext == nil && !isSyntheticCommit && !automaticRefresh
+                content: content,
+                newState: state,
+                startsNewDocument: startsNewPlaybackLoad
             )
             try requireCurrentCommit()
-            guard ownsLoadedSelection(), readerContent.validCachedContent === content,
-                  !content.isInvalidated else { throw CancellationError() }
+            guard ownsLoadedSelection(),
+                  readerContent.validCachedContent === content,
+                  !content.isInvalidated else {
+                throw CancellationError()
+            }
             try await readerViewModel.onNavigationCommitted(
                 content: content,
                 newState: state
@@ -250,10 +256,21 @@ final class ReaderWebViewHandler {
                   currentContent.url.matchesReaderURL(state.pageURL) else {
                 throw CancellationError()
             }
+            try await readerMediaPlayerViewModel.onNavigationCommitted(
+                content: currentContent,
+                newState: state,
+                // Playback already consumed this physical document commit
+                // before reader-mode processing. This second pass refreshes
+                // metadata for the same load and must not retire restored media.
+                startsNewDocument: false
+            )
+            try Task.checkCancellation()
         } catch is CancellationError {
+            ReaderArticleRenderTrace.record("Reader Commit Cancelled", url: state.pageURL)
             ReaderSnippetFinalDocumentDiagnostics.record("commit-cancelled", contentURL: state.pageURL)
             throw CancellationError()
         } catch {
+            ReaderArticleRenderTrace.record("Reader Commit Failed", url: state.pageURL)
             ReaderSnippetFinalDocumentDiagnostics.record("commit-failed", contentURL: state.pageURL)
             // Replacement commits cancel the previous task. If an unrelated
             // operation failed at the same time, its cleanup must not release a
@@ -318,6 +335,11 @@ final class ReaderWebViewHandler {
     }
 
     func onNavigationCommitted(state: WebViewState) {
+        if state.pageURL.isReaderURLLoaderURL {
+            ReaderArticleRenderTrace.record("Reader Loader WebKit Commit", url: state.pageURL)
+        } else {
+            ReaderArticleRenderTrace.record("Reader WebKit Commit", url: state.pageURL)
+        }
         // Snapshot the native loader owner before queuing any content lookup or
         // reader-view-model callback. A same-URL retry receives a new ID.
         let sourceNavigationProgressID = state.pageURL.isReaderURLLoaderURL
@@ -329,6 +351,7 @@ final class ReaderWebViewHandler {
         if state.pageURL.isReaderURLLoaderURL,
            state.committedNavigationProgressID != nil,
            sourceNavigationProgressID == nil {
+            ReaderArticleRenderTrace.record("Reader Loader Commit Rejected", url: state.pageURL)
             return
         }
         readerModeViewModel.bindManagedFontsToPreparedReaderDocument(
@@ -375,7 +398,10 @@ final class ReaderWebViewHandler {
         disposition: WebViewNavigationFailureDisposition
     ) {
         let preservesCommittedDocument = disposition == .preservedCommittedDocument
-        if !preservesCommittedDocument {
+        if preservesCommittedDocument {
+            ReaderArticleRenderTrace.record("Reader WebKit Provisional Navigation Failed", url: state.pageURL)
+        } else {
+            ReaderArticleRenderTrace.record("Reader WebKit Navigation Failed", url: state.pageURL)
             readerContent.withdrawSelectionIntent()
             // Settle the admitted failure before a later same-URL preparation
             // can begin. Deferred public observers do not own render cleanup.
@@ -391,14 +417,6 @@ final class ReaderWebViewHandler {
         }
     }
 
-    private func preservesPlaybackForRefresh(at url: URL) -> Bool {
-        guard let content = readerContent.validCachedContent,
-              url.absoluteString == "about:blank" || content.url.matchesReaderURL(url) else { return false }
-        return readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
-            contentKey: content.compoundKey, navigator: navigator
-        )
-    }
-
     func onDocumentContextInvalidated(
         state: WebViewState,
         reason: WebViewDocumentContextInvalidationReason
@@ -412,31 +430,38 @@ final class ReaderWebViewHandler {
         let isExpectedReaderCommit = reason == .navigationCommitted
             && (readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
                 || readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
+        // A physical replacement retires script work, but an owned internal
+        // rendering/refresh still belongs to the same article playback session.
+        let refreshKeepsCurrentArticle = (state.pageURL.absoluteString == "about:blank"
+            || readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true)
+            && readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
+                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
+        let restoresInitialPlayback = reason == .navigationCommitted
+            && !isExpectedReaderCommit
+            && !refreshKeepsCurrentArticle
+            && readerMediaPlayerViewModel.preserveInitialRestoreForFirstDocumentCommit(at: state.pageURL)
         if reason == .navigationCommitted, !isExpectedReaderCommit,
-           !preservesPlaybackForRefresh(at: state.pageURL),
-           !readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
-            readerMediaPlayerViewModel.beginCommittedPlaybackLoad(at: state.pageURL, navigator: navigator)
+           !refreshKeepsCurrentArticle, !restoresInitialPlayback {
+            readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
         }
         if !isExpectedReaderCommit {
             readerContent.isRenderingReaderHTML = false
             readerModeViewModel.cancelReaderModeLoad()
         }
         if reason == .webContentProcessTerminated {
+            ReaderArticleRenderTrace.record("Reader WebKit Process Terminated", url: state.pageURL)
             onNavigationFailed?(state)
         }
         onDocumentContextInvalidated?(state, reason)
     }
 
     func onURLChanged(state: WebViewState) {
-        // Classify the prepared document's URL publication before the task
-        // manager reserves a successor selection or queues work behind finish.
-        // By then semantic commit may already have consumed the expectation.
+        // A prepared document announces its own navigation; classify before a
+        // URL task can reserve a successor selection and retire its render.
         if readerModeViewModel.isPreparedReaderDocumentURLAnnouncement(
             for: state.pageURL, intent: state.urlTransitionIntent
-        ) {
-            return
-        }
-        // Preserve the physical document captured at native URL receipt.
+        ) { return }
+        // Capture at native receipt, not after semantic commit/finish deferral.
         let context = URLChangeContext(binding: scriptCaller.currentJavaScriptBindingToken)
         navigationTaskManager.startOnURLChanged(state: state, readerContent: readerContent) { @MainActor in
             try await self.handleURLChanged(state: state, context: context)
@@ -462,6 +487,54 @@ fileprivate final class ReaderWebViewCallbackRelay: ObservableObject {
     var handler: ReaderWebViewHandler?
 }
 
+@MainActor
+fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
+    let startupTargetURL: URL?
+    let ebookURLSchemeHandler: EbookURLSchemeHandler
+    let readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
+    let internalURLSchemeHandler: InternalURLSchemeHandler
+    let webViewPrewarmer: WebViewPrewarmer?
+    private let retainedStartupNavigationDelegate: AnyObject?
+
+    init() {
+        let claimed = ReaderStartupEBookWebViewBootstrap.shared.claimIfAvailable()
+        self.startupTargetURL = claimed?.targetURL
+        self.ebookURLSchemeHandler = claimed?.ebookURLSchemeHandler ?? EbookURLSchemeHandler()
+        self.readerFileURLSchemeHandler = claimed?.readerFileURLSchemeHandler ?? ReaderFileURLSchemeHandler()
+        self.internalURLSchemeHandler = claimed?.internalURLSchemeHandler ?? InternalURLSchemeHandler()
+        self.retainedStartupNavigationDelegate = claimed?.retainedNavigationDelegate
+#if os(iOS)
+        let prewarmer = WebViewPrewarmer(
+            warmUpCount: 1,
+            keepAliveCount: 0,
+            totalCountTarget: 1,
+            skipsResetLoadOnImmediateCheckout: true,
+            defaultResetURL: URL(string: "about:blank")
+        )
+        if let preloadedWebView = claimed?.webView {
+            prewarmer.pool.seedPreloadedStartupWebView(preloadedWebView)
+        }
+        self.webViewPrewarmer = prewarmer
+#else
+        if let preloadedWebView = claimed?.webView {
+            // Only construct a macOS pool when adopting a preloaded startup
+            // WebView, with warmUpCount=0 so layout never spawns extra services.
+            let prewarmer = WebViewPrewarmer(
+                warmUpCount: 0,
+                keepAliveCount: 0,
+                totalCountTarget: 1,
+                skipsResetLoadOnImmediateCheckout: true,
+                defaultResetURL: URL(string: "about:blank")
+            )
+            prewarmer.pool.seedPreloadedStartupWebView(preloadedWebView)
+            self.webViewPrewarmer = prewarmer
+        } else {
+            self.webViewPrewarmer = nil
+        }
+#endif
+    }
+}
+
 public struct ReaderWebView: View {
     var persistentWebViewID: String? = nil
     let obscuredInsets: EdgeInsets?
@@ -485,12 +558,11 @@ public struct ReaderWebView: View {
     let lightModeTheme: LightModeTheme
     let darkModeTheme: DarkModeTheme
     
-    @EnvironmentObject private var readerFileManager: ReaderFileManager
-    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
-    @State private var ebookURLSchemeHandler = EbookURLSchemeHandler()
+    @StateObject private var startupOwner = ReaderWebViewStartupOwner()
+    private var ebookURLSchemeHandler: EbookURLSchemeHandler { startupOwner.ebookURLSchemeHandler }
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
-    @State private var readerFileURLSchemeHandler = ReaderFileURLSchemeHandler()
+    private var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler { startupOwner.readerFileURLSchemeHandler }
     // SwiftUI can rebuild this value-type view while a navigation callback is
     // suspended. Keep one task owner across those rebuilds so a newer callback,
     // failure, process termination, or disappearance can cancel older work.
@@ -522,6 +594,25 @@ public struct ReaderWebView: View {
         )
     }
 
+    private var ebookSchemeBindingState: String {
+        [
+            "handler=\(ObjectIdentifier(ebookURLSchemeHandler))",
+            "dependencyRevision=\(readerModeViewModel.processingDependencyRevision)",
+            readerModeViewModel.ebookProcessedTextCacheReader != nil ? "cacheReader=1" : "cacheReader=0",
+            readerModeViewModel.ebookProcessedTextCacheWriter != nil ? "cacheWriter=1" : "cacheWriter=0",
+            readerModeViewModel.ebookProcessingVariantProvider != nil ? "processingVariant=1" : "processingVariant=0",
+            readerModeViewModel.ebookSectionPresentationProvider != nil ? "presentation=1" : "presentation=0",
+            readerModeViewModel.processReadabilityContent != nil ? "readability=1" : "readability=0",
+            readerModeViewModel.processHTMLDocument != nil ? "htmlDocument=1" : "htmlDocument=0",
+            readerModeViewModel.processHTMLBytes != nil ? "htmlBytes=1" : "htmlBytes=0",
+            readerModeViewModel.processHTML != nil ? "html=1" : "html=0",
+            readerModeViewModel.sharedFontCSSBase64 == nil ? "fontCSS=0" : "fontCSS=1",
+            readerModeViewModel.sharedFontCSSBase64Provider == nil ? "fontCSSProvider=0" : "fontCSSProvider=1",
+            readerModeViewModel.sharedReaderFontAsset == nil ? "fontAsset=0" : "fontAsset=1",
+        ]
+        .joined(separator: " ")
+    }
+    
     public init(
         persistentWebViewID: String? = nil,
         obscuredInsets: EdgeInsets?,
@@ -568,36 +659,79 @@ public struct ReaderWebView: View {
         self.darkModeTheme = darkModeTheme
     }
 
-    /// The first scheme request may arrive before SwiftUI starts view tasks.
-    /// Install the environment's actual file manager and processing callbacks
-    /// together before WebKit can request the viewer or its first chapter.
     @MainActor
     private func configuredEBookURLSchemeHandler() -> EbookURLSchemeHandler {
         let handler = ebookURLSchemeHandler
         handler.packageSessions = readerEBookPackageSessions ?? defaultEBookPackageSessions
-        handler.readerFileManager = readerFileManager
-        handler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
-        handler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
-        handler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
-        handler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
-        handler.ebookTextProcessor = ebookTextProcessor
-        handler.processReadabilityContent = readerModeViewModel.processReadabilityContent
-        handler.processHTMLDocument = readerModeViewModel.processHTMLDocument
-        handler.processHTMLBytes = readerModeViewModel.processHTMLBytes
-        handler.processHTML = readerModeViewModel.processHTML
-        handler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
-        handler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
-        handler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
-        readerFileURLSchemeHandler.sharedReaderFontAsset = readerModeViewModel.sharedReaderFontAsset
+        if handler.readerFileManager == nil {
+            handler.readerFileManager = readerModeViewModel.readerFileManager ?? .shared
+        }
+        bindEBookURLSchemeHandler(handler)
         return handler
     }
 
+    @MainActor
+    private func bindEBookURLSchemeHandler(_ ebookURLSchemeHandler: EbookURLSchemeHandler) {
+        navigator.shouldLoadFallbackOnAttach = false
+        navigator.attachFallbackDelayNanoseconds = 700_000_000
+        ebookURLSchemeHandler.ebookProcessedTextCacheReader = readerModeViewModel.ebookProcessedTextCacheReader
+        ebookURLSchemeHandler.ebookProcessedTextCacheWriter = readerModeViewModel.ebookProcessedTextCacheWriter
+        ebookURLSchemeHandler.ebookForegroundSectionGate = readerModeViewModel.ebookForegroundSectionGate
+        ebookURLSchemeHandler.ebookProcessingVariantProvider = readerModeViewModel.ebookProcessingVariantProvider
+        ebookURLSchemeHandler.ebookSectionPresentationProvider = readerModeViewModel.ebookSectionPresentationProvider
+        ebookURLSchemeHandler.ebookSectionContextProvider = readerModeViewModel.ebookSectionContextProvider
+        ebookURLSchemeHandler.ebookResponseTrackingStatusDecorator = readerModeViewModel.ebookResponseTrackingStatusDecorator
+        ebookURLSchemeHandler.ebookTextProcessor = ebookTextProcessor
+        ebookURLSchemeHandler.processReadabilityContent = readerModeViewModel.processReadabilityContent
+        ebookURLSchemeHandler.processHTMLDocument = readerModeViewModel.processHTMLDocument
+        ebookURLSchemeHandler.processHTMLBytes = readerModeViewModel.processHTMLBytes
+        ebookURLSchemeHandler.processHTML = readerModeViewModel.processHTML
+        ebookURLSchemeHandler.sharedFontCSSBase64 = readerModeViewModel.sharedFontCSSBase64
+        ebookURLSchemeHandler.sharedFontCSSBase64Provider = readerModeViewModel.sharedFontCSSBase64Provider
+        readerModeViewModel.ebookInitialSectionPrewarmer = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID, initialRestore in
+            ebookURLSchemeHandler?.startInitialSectionPrewarm(
+                loaderURL: loaderURL,
+                packageSessionID: packageSessionID,
+                initialRestore: initialRestore
+            )
+        }
+        readerModeViewModel.ebookNativeBootstrapProvider = { [weak ebookURLSchemeHandler] loaderURL, packageSessionID, initialRestore in
+            await ebookURLSchemeHandler?.nativeBootstrapPayload(
+                loaderURL: loaderURL,
+                packageSessionID: packageSessionID,
+                initialRestore: initialRestore
+            )
+        }
+    }
+
     
+#if DEBUG
+    private static var didLogFirstBody = false
+#endif
+
     public var body: some View {
+#if DEBUG
+        let _ = {
+            if !Self.didLogFirstBody,
+               ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                Self.didLogFirstBody = true
+                let uptime = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+                NSLog("%@", "[COLD-PERF] t=\(uptime) readerWebView.firstBody")
+            }
+        }()
+#endif
         let handler = makeHandler()
         let _ = callbackRelay.handler = handler
         let ebookURLSchemeHandler = configuredEBookURLSchemeHandler()
-        let resolvedWebsiteDataStore = readerWebViewDataStore ?? WKWebsiteDataStore.default()
+        let effectiveScriptDomain: URL? = {
+            if readerViewModel.state.pageURL.absoluteString != "about:blank" {
+                return readerViewModel.state.pageURL
+            }
+            if readerContent.pageURL.absoluteString != "about:blank" {
+                return readerContent.pageURL
+            }
+            return startupOwner.startupTargetURL
+        }()
         ReaderWebViewInternal(
             persistentWebViewID: persistentWebViewID,
             obscuredInsets: obscuredInsets,
@@ -617,28 +751,32 @@ public struct ReaderWebView: View {
             darkModeTheme: darkModeTheme,
             isPreparingReaderCanvas: readerModeViewModel.isReaderModeLoading,
             scriptCaller: scriptCaller,
-            userScripts: readerViewModel.allScripts,
+            userScriptsProvider: { [weak readerViewModel] destination in
+                let domain = destination?.absoluteString == "about:blank" ? nil : destination
+                return readerViewModel?.scripts(for: domain ?? effectiveScriptDomain) ?? []
+            },
             state: $readerViewModel.state,
             readerContentPageURLString: readerContent.pageURL.absoluteString,
             ebookURLSchemeHandler: ebookURLSchemeHandler,
             readerFileURLSchemeHandler: readerFileURLSchemeHandler,
+            internalURLSchemeHandler: startupOwner.internalURLSchemeHandler,
+            webViewPrewarmer: startupOwner.webViewPrewarmer,
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
-            callbackRelay: callbackRelay,
-            resolvedWebsiteDataStore: resolvedWebsiteDataStore
+            callbackRelay: callbackRelay
         )
-        .task(id: ObjectIdentifier(navigator)) { @MainActor in
-            navigator.shouldLoadFallbackOnAttach = false
-            navigator.attachFallbackDelayNanoseconds = 700_000_000
+        .onAppear {
+            bindEBookURLSchemeHandler(ebookURLSchemeHandler)
+        }
+        .task(id: ebookSchemeBindingState) { @MainActor in
+            bindEBookURLSchemeHandler(ebookURLSchemeHandler)
         }
         .readerFileManagerSetup { readerFileManager in
             readerFileURLSchemeHandler.readerFileManager = readerFileManager
+            ebookURLSchemeHandler.readerFileManager = readerFileManager
         }
         .onDisappear {
             navigationTaskManager.cancelNavigationWork()
         }
-        // WKWebView binds its store at construction. Replace the host and
-        // its prewarmer together so a callback cannot use a different store.
-        .id(ObjectIdentifier(resolvedWebsiteDataStore))
     }
 }
 
@@ -671,51 +809,30 @@ fileprivate struct ReaderWebViewInternal: View {
     let darkModeTheme: DarkModeTheme
     let isPreparingReaderCanvas: Bool
     var scriptCaller: WebViewScriptCaller
-    var userScripts: [WebViewUserScript]
+    let userScriptsProvider: @MainActor @Sendable (URL?) -> [WebViewUserScript]
     @Binding var state: WebViewState
     let readerContentPageURLString: String
     var ebookURLSchemeHandler: EbookURLSchemeHandler
     var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
+    var internalURLSchemeHandler: InternalURLSchemeHandler
+    var webViewPrewarmer: WebViewPrewarmer?
     let sharedReaderFontAsset: SharedReaderFontAsset?
     let callbackRelay: ReaderWebViewCallbackRelay
-    let resolvedWebsiteDataStore: WKWebsiteDataStore
 
-    @State private var internalURLSchemeHandler = InternalURLSchemeHandler()
-    @State private var transcriptURLSchemeHandler = TranscriptURLSchemeHandler()
-#if os(iOS)
-    @StateObject private var webViewPrewarmer = WebViewPrewarmer(
-        warmUpCount: 1,
-        keepAliveCount: 0,
-        defaultResetURL: URL(string: "about:blank")
-    )
-#endif
+    @State private var containerCornerRadii: EBookSlideCornerRadii?
     
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.readerWebViewConfigurationTransform) private var readerWebViewConfigurationTransform
-    @Environment(\.readerNativeViewProvider) private var nativeViewProvider
-    @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
-    @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
-    @Environment(\.readerWebViewMessageHandlersTransform) private var readerWebViewMessageHandlersTransform
-    @Environment(\.webViewMessageHandlers) private var webViewMessageHandlers
+#if os(iOS)
+    @Environment(\.layoutDirection) private var layoutDirection
+#endif
 
-    private var readerThemeBackgroundColor: Color {
-        switch colorScheme {
-        case .dark:
-            switch darkModeTheme {
-            case .black:
-                return .black
-            case .gray:
-                return Color(red: Double(0x31) / 255, green: Double(0x32) / 255, blue: Double(0x34) / 255)
-            }
-        default:
-            switch lightModeTheme {
-            case .white:
-                return .white
-            case .beige:
-                return Color(red: Double(0xf7) / 255, green: Double(0xf0) / 255, blue: Double(0xd8) / 255)
-            }
-        }
+    private var canvasBackgroundColor: Color {
+        readerThemeBackgroundColor(
+            colorScheme: colorScheme,
+            lightModeTheme: lightModeTheme,
+            darkModeTheme: darkModeTheme
+        )
     }
     
     private func totalObscuredInsets(additionalInsets: EdgeInsets = .init(top: 0, leading: 0, bottom: 0, trailing: 0)) -> EdgeInsets {
@@ -734,13 +851,12 @@ fileprivate struct ReaderWebViewInternal: View {
     }
     
     public var body: some View {
-#if os(iOS)
+        // Mount the scheme handlers with their font asset already configured.
+        // A restored page can request its stylesheet as soon as WebKit attaches.
+        let _ = internalURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
+        let _ = readerFileURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
+        let _ = ebookURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
         let webViewPrewarmer: WebViewPrewarmer? = self.webViewPrewarmer
-#else
-        // A local macOS pool cannot warm before NSView construction. Loading its
-        // spare views here launches WebKit services synchronously during layout.
-        let webViewPrewarmer: WebViewPrewarmer? = nil
-#endif
         let resolvedObscuredInsets = totalObscuredInsets(
             additionalInsets: EdgeInsets(
                 top: max(0, additionalTopSafeAreaInset ?? 0),
@@ -755,31 +871,36 @@ fileprivate struct ReaderWebViewInternal: View {
             hasReaderRenderReady: state.hasReaderRenderReady
         )
         let readerAppearance: DarkModeSetting = colorScheme == .dark ? .darkModeOverride : .alwaysLightMode
+#if os(iOS)
+        let nativeLookupHitTestingEnabled = state.pageURL.isEBookURL
+#else
+        let nativeLookupHitTestingEnabled = false
+#endif
         WebView(
-            config: readerWebViewConfigurationTransform(WebViewConfig(
+            config: WebViewConfig(
                 dataDetectorsEnabled: false,
+                isScrollEnabled: !state.pageURL.isEBookURL,
                 isOpaque: !usesThemedCanvas,
-                backgroundColor: readerThemeBackgroundColor,
+                backgroundColor: canvasBackgroundColor,
                 usesSampledPageTopColorForUnderPageBackground: true,
                 usesConfiguredBackgroundForReaderDocuments: true,
                 adjustsScrollViewContentInsetsForSafeArea: false,
                 hidesTopScrollEdgeEffect: hidesTopScrollEdgeEffect,
-                nativeLookupHitTestingEnabled: state.pageURL.isEBookURL,
-                userScripts: userScripts,
-                darkModeSetting: usesThemedCanvas ? readerAppearance : .system)),
+                nativeLookupHitTestingEnabled: nativeLookupHitTestingEnabled,
+                userScriptsProvider: userScriptsProvider,
+                darkModeSetting: usesThemedCanvas ? readerAppearance : .system),
             navigator: navigator,
             state: $state,
             scriptCaller: scriptCaller,
             blockedHosts: blockedHosts,
             obscuredInsets: resolvedObscuredInsets,
+            containerCornerRadii: containerCornerRadii,
             bounces: bounces,
             schemeHandlers: [
                 (internalURLSchemeHandler, "internal"),
-                (transcriptURLSchemeHandler, TranscriptReaderProtocol.urlScheme),
                 (readerFileURLSchemeHandler, "reader-file"),
                 (ebookURLSchemeHandler, "ebook"),
             ] + schemeHandlers,
-            onMainFrameDocument: nativeViewProvider?.navigationEvent,
             onNavigationCommitted: { state in
                 callbackRelay.handler?.onNavigationCommitted(state: state)
             },
@@ -801,19 +922,6 @@ fileprivate struct ReaderWebViewInternal: View {
             onURLChanged: { state in
                 callbackRelay.handler?.onURLChanged(state: state)
             },
-            onNavigationAction: { action in
-                // A native handler (such as PDF OCR) can start a download before
-                // WebKit applies its block list. Leave blocked requests to the
-                // coordinator so it also settles loading and loader ownership.
-                guard ReaderNavigationInterception.allowsHandler(for: action.request.url) else { return nil }
-                if let readerNavigationActionContextHandler,
-                   let policy = await readerNavigationActionContextHandler(
-                       ReaderNavigationActionContext(action: action, websiteDataStore: resolvedWebsiteDataStore)
-                   ) {
-                    return policy
-                }
-                return await readerNavigationActionHandler?(action)
-            },
             onScrollBottomStateChanged: onScrollBottomStateChanged,
             shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
             buildMenu: { builder in
@@ -821,13 +929,47 @@ fileprivate struct ReaderWebViewInternal: View {
             },
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection,
-            websiteDataStore: resolvedWebsiteDataStore,
             webViewPrewarmer: webViewPrewarmer
         )
-        .background(usesThemedCanvas ? readerThemeBackgroundColor : .clear)
-        .environment(\.webViewMessageHandlers, readerWebViewMessageHandlersTransform(webViewMessageHandlers, scriptCaller))
-        .task(id: sharedReaderFontAsset) { @MainActor in
-            internalURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
+        .background(usesThemedCanvas ? canvasBackgroundColor : .clear)
+#if os(iOS)
+        .modifier(ReaderSlideContainerCornerRadiiModifier(
+            isRightToLeft: layoutDirection == .rightToLeft,
+            cornerRadii: $containerCornerRadii
+        ))
+#endif
+        .onAppear {
+        }
+        .onDisappear {
         }
     }
 }
+
+#if os(iOS)
+private struct ReaderSlideContainerCornerRadiiModifier: ViewModifier {
+    let isRightToLeft: Bool
+    @Binding var cornerRadii: EBookSlideCornerRadii?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, *) {
+            let isRTL = isRightToLeft
+            content.onGeometryChange(for: EBookSlideCornerRadii?.self) { proxy in
+                guard let radii = proxy.concentricCornerRadii else { return nil }
+                return EBookSlideCornerRadii(
+                    topLeading: radii.topLeading,
+                    topTrailing: radii.topTrailing,
+                    bottomLeading: radii.bottomLeading,
+                    bottomTrailing: radii.bottomTrailing,
+                    isRightToLeft: isRTL
+                )
+            } action: { newValue in
+                if cornerRadii != newValue {
+                    cornerRadii = newValue
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif

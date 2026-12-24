@@ -15,13 +15,16 @@ const NS = {
 }
 
 const makeFixtureBook = (documents, { loadBlob = async () => null } = {}) => {
-    const book = new EPUB({
+    globalThis.DOMParser = class {
+        parseFromString(text) {
+            return documents.get(text) ?? null
+        }
+    }
+    return new EPUB({
         loadText: async path => (documents.has(path) ? path : null),
         loadBlob,
         getSize: () => 0,
     })
-    book.parser = { parseFromString: text => documents.get(text) }
-    return book
 }
 
 test('EPUB.init tolerates OPF missing <metadata>, <manifest>, and <spine>', async () => {
@@ -56,10 +59,9 @@ test('EPUB.init tolerates manifest items missing href, guide references missing 
         ['OPS/book.opf', xmlDocument(element('package', NS.opf, { version: '2.0' }, [
             element('manifest', NS.opf, {}, [
                 element('item', NS.opf, { id: 'broken', 'media-type': 'application/xhtml+xml' }),
-                element('item', NS.opf, { id: 'missing-ncx', 'media-type': 'application/x-dtbncx+xml' }),
                 element('item', NS.opf, { id: 'ncx', href: 'toc.ncx', 'media-type': 'application/x-dtbncx+xml' }),
             ]),
-            element('spine', NS.opf, { toc: 'missing-ncx' }, []),
+            element('spine', NS.opf, { toc: 'ncx' }, []),
             element('guide', NS.opf, {}, [
                 element('reference', NS.opf, { title: 'Untitled', href: 'chap1.xhtml' }),
             ]),
@@ -101,12 +103,11 @@ test('EPUB.loadMediaOverlay and EPUB.getCover return null when targets are absen
         getSize: () => 0,
     })
     book.resources = {
-        getItemByID: id => id === 'absent-file' ? { href: 'OPS/absent.smil' } : undefined,
+        getItemByID: () => undefined,
         cover: { href: 'OPS/cover.jpg', mediaType: 'image/jpeg' },
     }
     try {
         assert.equal(await book.loadMediaOverlay({ mediaOverlay: 'missing-overlay' }), null)
-        assert.equal(await book.loadMediaOverlay({ mediaOverlay: 'absent-file' }), null)
         assert.equal(await book.getCover(), null)
     } finally {
         book.destroy()

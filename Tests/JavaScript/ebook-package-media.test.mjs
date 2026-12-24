@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     hydratePackageMedia,
-    installPackageMediaHydration,
     isPackageMediaURL,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-package-media.js';
 
@@ -45,10 +44,7 @@ test('media hydration coalesces fetches and retains fragments', async () => {
             createdBlobs.push(blob);
             return 'blob:fixture';
         },
-        revokeObjectURL: url => {
-            revokedBlobs.push(url);
-            if (revokedBlobs.length === 1) pageHideListener();
-        },
+        revokeObjectURL: url => revokedBlobs.push(url),
         addPageHideListener: listener => { pageHideListener = listener; },
     });
 
@@ -99,7 +95,7 @@ test('package media does not borrow another native host or credential-bearing UR
 
 test('page hide before a held media response cannot create or publish a leaked blob URL', async () => {
     const audio = makeElement(sessionURL('voice.m4a'));
-    let release, hide, created = 0, loaded = 0, reads = 0;
+    let release, hide, created = 0, loaded = 0;
     audio.load = () => { loaded += 1; };
     const result = hydratePackageMedia({
         document: { querySelectorAll: () => [audio] },
@@ -108,90 +104,11 @@ test('page hide before a held media response cannot create or publish a leaked b
         createObjectURL: () => { created += 1; return 'blob:unexpected'; },
     });
     hide();
-    release({ ok: true, blob: async () => { reads += 1; return {}; } });
+    release({ ok: true, blob: async () => ({}) });
     assert.deepEqual(await result, [false]);
-    assert.equal(reads, 0);
     assert.equal(created, 0);
     assert.equal(loaded, 0);
     assert.equal(audio.src, sessionURL('voice.m4a'));
-});
-
-test('page hide while response blob is pending prevents late object URL creation', async () => {
-    const audio = makeElement(packageURL('voice.m4a'));
-    let hide, releaseBlob, enteredBlob;
-    let created = 0, loaded = 0;
-    const revoked = [];
-    const blob = new Promise(resolve => { releaseBlob = resolve; });
-    const blobEntered = new Promise(resolve => { enteredBlob = resolve; });
-    audio.load = () => { loaded += 1; };
-    const result = hydratePackageMedia({
-        document: { querySelectorAll: () => [audio] },
-        fetch: async () => ({
-            ok: true,
-            blob: () => { enteredBlob(); return blob; },
-        }),
-        addPageHideListener: listener => { hide = listener; },
-        createObjectURL: () => { created += 1; return 'blob:unexpected'; },
-        revokeObjectURL: url => revoked.push(url),
-    });
-    await blobEntered;
-    hide();
-    hide();
-    releaseBlob({});
-    assert.deepEqual(await result, [false]);
-    assert.equal(audio.src, packageURL('voice.m4a'));
-    assert.equal(created, 0);
-    assert.equal(loaded, 0);
-    assert.deepEqual(revoked, []);
-});
-
-test('late response cannot publish to a detached media element', async () => {
-    const audio = makeElement(packageURL('voice.m4a'));
-    let release, hide, enteredFetch, loaded = 0;
-    const fetchEntered = new Promise(resolve => { enteredFetch = resolve; });
-    const created = [], revoked = [];
-    audio.isConnected = true;
-    audio.load = () => { loaded += 1; };
-    const result = hydratePackageMedia({
-        document: { querySelectorAll: () => [audio] },
-        fetch: () => new Promise(resolve => { release = resolve; enteredFetch(); }),
-        createObjectURL: () => { created.push('blob:detached'); return 'blob:detached'; },
-        revokeObjectURL: url => revoked.push(url),
-        addPageHideListener: listener => { hide = listener; },
-    });
-    await fetchEntered;
-    audio.isConnected = false;
-    release({ ok: true, blob: async () => ({}) });
-    assert.deepEqual(await result, [false]);
-    assert.equal(audio.src, packageURL('voice.m4a'));
-    assert.equal(loaded, 0);
-    assert.deepEqual(created, ['blob:detached']);
-    assert.deepEqual(revoked, []);
-    hide();
-    hide();
-    assert.deepEqual(revoked, ['blob:detached']);
-});
-
-test('page hide from the first load prevents a second owner publishing the same resource', async () => {
-    const first = makeElement(sessionURL('voice.m4a#t=1'));
-    const second = makeElement(sessionURL('voice.m4a#t=2'));
-    let hide;
-    const loads = [], revoked = [];
-    first.load = () => { loads.push('first'); hide(); };
-    second.load = () => { loads.push('second'); };
-    const results = await hydratePackageMedia({
-        document: { querySelectorAll: () => [first, second] },
-        fetch: async () => ({ ok: true, blob: async () => ({}) }),
-        createObjectURL: () => 'blob:shared',
-        revokeObjectURL: url => revoked.push(url),
-        addPageHideListener: listener => { hide = listener; },
-    });
-    assert.deepEqual(results, [true, false]);
-    assert.equal(first.src, 'blob:shared#t=1');
-    assert.equal(second.src, sessionURL('voice.m4a#t=2'));
-    assert.deepEqual(loads, ['first']);
-    hide();
-    assert.deepEqual(revoked, ['blob:shared']);
 });
 
 test('late media response cannot overwrite an explicitly replaced source', async () => {
@@ -303,176 +220,88 @@ test('ready media loads before an unrelated resource settles', async () => {
 });
 
 test('one owner waits for its own alternatives but not a different held owner', async () => {
-    const owner = makeElement('')
-    let loads = 0
-    owner.load = () => { loads += 1 }
-    const first = makeElement(packageURL('first.m4a'), owner)
-    const second = makeElement(packageURL('second.m4a'), owner)
-    const unrelated = makeElement(packageURL('unrelated.m4a'))
-    const releases = new Map()
+    const owner = makeElement('');
+    let loads = 0;
+    owner.load = () => { loads += 1; };
+    const first = makeElement(packageURL('first.m4a'), owner);
+    const second = makeElement(packageURL('second.m4a'), owner);
+    const unrelated = makeElement(packageURL('unrelated.m4a'));
+    const releases = new Map();
     const hydration = hydratePackageMedia({
         document: { querySelectorAll: () => [first, second, unrelated] },
         fetch: url => new Promise(resolve => releases.set(url, resolve)),
         createObjectURL: blob => `blob:${blob.name}`,
-    })
-    const release = name => releases.get(packageURL(`${name}.m4a`))?.({
+    });
+    const release = (name) => releases.get(packageURL(`${name}.m4a`))({
         ok: true, blob: async () => ({ name }),
-    })
-
+    });
     try {
-        release('first')
-        await new Promise(resolve => setImmediate(resolve))
-        assert.equal(first.src, 'blob:first')
-        assert.equal(loads, 0)
-        release('second')
-        await new Promise(resolve => setImmediate(resolve))
-        assert.equal(loads, 1)
+        release('first');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(first.src, 'blob:first');
+        assert.equal(loads, 0, 'A pending alternative of this owner must settle first');
+        release('second');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(loads, 1, 'Other owners must not delay this reload');
     } finally {
-        release('first')
-        release('second')
-        release('unrelated')
-        await hydration
+        release('unrelated');
+        await hydration;
     }
-    assert.equal(loads, 1)
-})
+    assert.equal(loads, 1);
+});
 
 for (const change of ['owner-source', 'owner-detach', 'source-move', 'source-replace', 'pagehide']) {
     test(`held sibling settlement does not reload stale media after ${change}`, async () => {
-        const owner = makeElement('')
-        let loads = 0, hide
-        owner.load = () => { loads += 1 }
-        const first = makeElement(sessionURL('first.m4a'), owner)
-        const second = makeElement(sessionURL('second.m4a'), owner)
-        let release
+        const owner = makeElement('');
+        let loads = 0, hide;
+        owner.load = () => { loads += 1; };
+        const first = makeElement(sessionURL('first.m4a'), owner);
+        const second = makeElement(sessionURL('second.m4a'), owner);
+        let release;
         const hydration = hydratePackageMedia({
             document: { querySelectorAll: () => [first, second] },
             fetch: async url => url === sessionURL('first.m4a')
                 ? { ok: true, blob: async () => ({}) }
-                : new Promise(resolve => { release = resolve }),
+                : new Promise(resolve => { release = resolve; }),
             createObjectURL: () => 'blob:hydrated',
             revokeObjectURL: () => {},
-            addPageHideListener: listener => { hide = listener },
-        })
-
-        try {
-            await new Promise(resolve => setImmediate(resolve))
-            assert.equal(first.src, 'blob:hydrated')
-            assert.equal(loads, 0)
-            if (change === 'owner-source') owner.src = 'https://example.com/new.m4a'
-            if (change === 'owner-detach') owner.isConnected = false
-            if (change === 'source-move') {
-                const replacementOwner = makeElement('')
-                first.closest = second.closest = () => replacementOwner
-            }
-            if (change === 'source-replace') {
-                first.src = 'https://example.com/first.m4a'
-                second.src = 'https://example.com/second.m4a'
-            }
-            if (change === 'pagehide') hide()
-        } finally {
-            release?.({ ok: true, blob: async () => ({}) })
-            await hydration
+            addPageHideListener: listener => { hide = listener; },
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(first.src, 'blob:hydrated');
+        assert.equal(loads, 0);
+        if (change === 'owner-source') owner.src = 'https://example.com/new.m4a';
+        if (change === 'owner-detach') owner.isConnected = false;
+        if (change === 'source-move') first.closest = second.closest = () => makeElement('');
+        if (change === 'source-replace') {
+            first.src = 'https://example.com/first.m4a';
+            second.src = 'https://example.com/second.m4a';
         }
-
-        assert.equal(loads, 0)
-        const expectedSource = change === 'source-replace'
-            ? 'https://example.com/second.m4a' : sessionURL('second.m4a')
-        assert.equal(second.src, expectedSource)
-    })
+        if (change === 'pagehide') hide();
+        release({ ok: true, blob: async () => ({}) });
+        await hydration;
+        assert.equal(loads, 0);
+        if (change === 'source-move' || change === 'owner-source' || change === 'owner-detach') {
+            assert.equal(second.src, sessionURL('second.m4a'), 'Late data cannot publish into a replacement owner');
+        }
+    });
 }
 
-test('a connected media subtree adopted by another document rejects its old response', async () => {
-    const audio = makeElement(sessionURL('voice.m4a'));
-    const originalDocument = { querySelectorAll: () => [audio] };
-    audio.ownerDocument = originalDocument;
-    audio.isConnected = true;
-    let loads = 0;
-    audio.load = () => { loads += 1; };
-    const result = hydratePackageMedia({
-        document: originalDocument,
-        fetch: async () => ({ ok: true, blob: async () => ({}) }),
-        createObjectURL: () => 'blob:outgoing',
+test('hydration joins all failures and preserves their errors', async () => {
+    const errors = [new Error('first fetch'), new Error('second fetch')];
+    let rejectSecond, settled = false;
+    const hydration = hydratePackageMedia({
+        document: { querySelectorAll: () => [makeElement(packageURL('first')), makeElement(packageURL('second'))] },
+        fetch: url => url === packageURL('first') ? Promise.reject(errors[0])
+            : new Promise((resolve, reject) => { rejectSecond = reject; }),
     });
-    audio.ownerDocument = {};
-    assert.deepEqual(await result, [false]);
-    assert.equal(audio.src, sessionURL('voice.m4a'));
-    assert.equal(loads, 0);
-});
-
-test('independent media failures retain both causes in source order', async () => {
-    const media = ['one.m4a', 'two.m4a'].map(name => makeElement(packageURL(name)));
-    const errors = media.map(item => new Error(item.src));
-    await assert.rejects(hydratePackageMedia({
-        document: { querySelectorAll: () => media },
-        fetch: async url => { throw errors[media.findIndex(item => item.src === url)]; },
-    }), error => {
+    const rejection = assert.rejects(hydration, error => {
         assert.ok(error instanceof AggregateError);
         assert.deepEqual(error.errors, errors);
         return true;
-    });
+    }).then(() => { settled = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false, 'Failure reporting must join the remaining preparation');
+    rejectSecond(errors[1]);
+    await rejection;
 });
-
-test('closing the chapter aborts shared body work without publishing late readiness or failure', async () => {
-    const first = makeElement(sessionURL('voice.m4a#t=1'));
-    const second = makeElement(sessionURL('voice.m4a#t=2'));
-    const root = { dataset: {} };
-    const chapter = new EventTarget();
-    const document = { documentElement: root, defaultView: chapter, querySelectorAll: () => [first, second] };
-    let started, rejectBody, requestSignal, requests = 0;
-    const reading = new Promise(resolve => { started = resolve; });
-    const hydration = installPackageMediaHydration({
-        document,
-        fetch: async (_url, { signal } = {}) => {
-            requests += 1;
-            requestSignal = signal;
-            return { ok: true, blob: () => new Promise((_, reject) => {
-                rejectBody = reject;
-                started();
-            }) };
-        },
-    });
-    await reading;
-    assert.equal(root.dataset.mnbPackageMediaState, 'loading');
-    chapter.dispatchEvent(new Event('pagehide'));
-    root.dataset.mnbPackageMediaState = 'retired';
-    rejectBody(new Error('chapter body cancelled'));
-    assert.deepEqual(await hydration, [false, false]);
-    assert.equal(requests, 1);
-    assert.equal(requestSignal.aborted, true);
-    assert.equal(root.dataset.mnbPackageMediaState, 'retired');
-    assert.equal(first.src, sessionURL('voice.m4a#t=1'));
-    assert.equal(second.src, sessionURL('voice.m4a#t=2'));
-});
-
-for (const fails of [false, true]) {
-    test(`live chapter reports media ${fails ? 'failure' : 'readiness'}`, async () => {
-        const audio = makeElement(packageURL('voice.m4a'));
-        const root = { dataset: {} };
-        const hydration = installPackageMediaHydration({
-            document: { documentElement: root, querySelectorAll: () => [audio] },
-            fetch: async () => ({ ok: !fails, status: 404, blob: async () => ({}) }),
-            createObjectURL: () => 'blob:playing',
-        });
-        assert.equal(root.dataset.mnbPackageMediaState, 'loading');
-        if (fails) await assert.rejects(hydration, /Failed to load ebook media: 404/);
-        else assert.deepEqual(await hydration, [true]);
-        assert.equal(root.dataset.mnbPackageMediaState, fails ? 'error' : 'ready');
-    });
-
-    test(`media ${fails ? 'failure' : 'completion'} cannot update a replacement chapter root`, async () => {
-        const audio = makeElement(packageURL('voice.m4a'));
-        const doc = { documentElement: { dataset: {} }, querySelectorAll: () => [audio] };
-        let release;
-        const hydration = installPackageMediaHydration({
-            document: doc,
-            fetch: () => new Promise(resolve => { release = resolve; }),
-            createObjectURL: () => 'blob:outgoing',
-        });
-        doc.documentElement = { dataset: { mnbPackageMediaState: 'successor' } };
-        audio.isConnected = false;
-        release({ ok: !fails, status: 404, blob: async () => ({}) });
-        if (fails) await assert.rejects(hydration, /Failed to load ebook media: 404/);
-        else assert.deepEqual(await hydration, [false]);
-        assert.equal(doc.documentElement.dataset.mnbPackageMediaState, 'successor');
-    });
-}

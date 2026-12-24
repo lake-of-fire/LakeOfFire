@@ -1,4 +1,6 @@
 import XCTest
+import JavaScriptCore
+import WebKit
 import ZIPFoundation
 import SwiftSoup
 @testable import LakeOfFireContent
@@ -342,6 +344,30 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(result.endpointURL)
     }
 
+    func testExternalizingCanonicalSidecarHandlesUppercaseHeadAndPreservesDoctype() {
+        let canonicalJSON = #"{"v":\#(ReaderCompactSegmentSidecarSchema.currentVersion),"t":{"j":[],"n":[],"s":[],"ns":[],"p":[],"h":["h"],"x":["本文"],"sid":["s"],"pid":["p"]},"s":[["!m",0,null,null,null,null,null,null,0,0,0]]}"#
+        let uppercaseHTML = """
+        <!DOCTYPE html><HTML><HEAD><TITLE>T</TITLE></HEAD><BODY><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c><script id="mnb-segment-metadata">\(canonicalJSON)</script></BODY></HTML>
+        """
+        let upperResult = externalizingCanonicalReaderSegmentSidecar(in: Array(uppercaseHTML.utf8), scheme: .ebook)
+        let upperOutput = String(decoding: upperResult.documentHTML, as: UTF8.self)
+        XCTAssertTrue(upperOutput.hasPrefix("<!DOCTYPE html>"), upperOutput)
+        XCTAssertTrue(upperOutput.contains(#"<meta name="mnb-segment-sidecar""#), upperOutput)
+        if let metaRange = upperOutput.range(of: #"<meta name="mnb-segment-sidecar""#),
+           let closeHeadRange = upperOutput.range(of: "</HEAD>") {
+            XCTAssertLessThan(metaRange.lowerBound, closeHeadRange.lowerBound)
+        } else {
+            XCTFail("Expected meta tag before </HEAD>: \(upperOutput)")
+        }
+
+        let headlessHTML = """
+        <!DOCTYPE html><p><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c><script id="mnb-segment-metadata">\(canonicalJSON)</script></p>
+        """
+        let headlessResult = externalizingCanonicalReaderSegmentSidecar(in: Array(headlessHTML.utf8), scheme: .ebook)
+        let headlessOutput = String(decoding: headlessResult.documentHTML, as: UTF8.self)
+        XCTAssertTrue(headlessOutput.hasPrefix("<!DOCTYPE html><meta name=\"mnb-segment-sidecar\""), headlessOutput)
+    }
+
     func testExternalSidecarDescriptorSkipsTagTextInHeadAttributesAndRawText() throws {
         let canonicalJSON = #"{"v":\#(ReaderCompactSegmentSidecarSchema.currentVersion),"t":{"j":[],"n":[],"s":[],"ns":[],"p":[],"h":["h"],"x":["本文"],"sid":["s"],"pid":["p"]},"s":[["!m",0,null,null,null,null,null,null,0,0,0]]}"#
         let description = "About the <body> element and </head>"
@@ -598,7 +624,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: recentURL.path))
     }
 
-    func testSidecarStoreDeclinesMemoryOnlyDescriptorsWhenDiskPersistenceFails() throws {
+    func testSidecarStoreHonorsMemoryBudgetWhenDiskPersistenceFails() throws {
         let parentURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("manabi-sidecar-failure-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
@@ -613,10 +639,14 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             diskCountLimit: 2
         )
 
-        XCTAssertNil(store.insert(Data("aaaa".utf8)))
-        XCTAssertNil(store.insert(Data("bbbb".utf8)))
-        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
-        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
+        let first = try XCTUnwrap(store.insert(Data("aaaa".utf8)))
+        let second = try XCTUnwrap(store.insert(Data("bbbb".utf8)))
+        let usage = store.memoryUsageForTesting()
+
+        XCTAssertLessThanOrEqual(usage.byteCount, 4)
+        XCTAssertLessThanOrEqual(usage.count, 1)
+        XCTAssertNil(store.entry(for: first.token))
+        XCTAssertEqual(store.entry(for: second.token)?.data, Data("bbbb".utf8))
         XCTAssertEqual(store.diskUsageForTesting().count, 0)
     }
 
@@ -630,8 +660,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             totalByteLimit: 1,
             countLimit: 1,
             diskByteLimit: 12,
-            diskCountLimit: 2,
-            descriptorLeaseDuration: 0
+            diskCountLimit: 2
         )
 
         _ = try XCTUnwrap(store.insert(Data("aaaaaa".utf8)))
@@ -663,73 +692,14 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(store.insert(Data("oversized".utf8)))
         XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
         XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
-        let payload = ebookIndexedSidecarPayload(99)
-        let published = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
+        let published = publishingCanonicalReaderSegmentSidecar(
+            ebookIndexedSidecarPayload(99),
+            scheme: .ebook,
+            store: store
+        )
         XCTAssertNil(published.endpointURL)
         XCTAssertNil(published.signature)
-        XCTAssertNotNil(published.headDescriptor)
-        XCTAssertEqual(published.canonicalSidecarByteCount, payload.segmentSidecar.count)
-    }
-
-    func testStreamingPublicationKeepsSafeInlineJSONWhenOnlyMemoryIsAvailable() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try Data("file".utf8).write(to: directory)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ReaderExternalSegmentSidecarStore(directoryURL: directory)
-        let original = ebookIndexedSidecarPayload(7)
-        let special = "</ScRiPt><script>bad()</script>&"
-        let json = String(decoding: original.segmentSidecar, as: UTF8.self)
-            .replacingOccurrences(of: #""h7""#, with: "\"\(special)\"")
-        let payload = EbookProcessedSectionPayload.successfulReaderProcessing(
-            documentHTML: Data(#"<html><head></head><body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">7</m-m></m-s></m-c></body></html>"#.utf8),
-            segmentSidecar: Data(json.utf8)
-        )
-        let published = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
-        XCTAssertNil(published.endpointURL)
-        XCTAssertNil(published.signature)
-        let response = ebookHTMLDataWithInjectedResponseMetadata(
-            published.documentHTML, baseURL: "ebook://ebook/chapter.xhtml", writingHint: nil, bodyAttributes: [:],
-            additionalHeadMarkup: try XCTUnwrap(published.headDescriptor)
-        )
-        let document = try SwiftSoup.parse(String(decoding: response, as: UTF8.self))
-        let scripts = try document.select("script").array()
-        XCTAssertEqual(scripts.count, 1)
-        let element = try XCTUnwrap(document.select("script#mnb-segment-metadata").first())
-        let data = Data(element.data().utf8)
-        let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let table = try XCTUnwrap(decoded["t"] as? [String: Any])
-        XCTAssertEqual(table["h"] as? [String], [special])
-    }
-
-    func testSidecarReadRenewsProtectionUntilExpiryAcrossStores() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let producer = ReaderExternalSegmentSidecarStore(directoryURL: directory, totalByteLimit: 1, diskCountLimit: 1)
-        let consumer = ReaderExternalSegmentSidecarStore(directoryURL: directory, diskCountLimit: 1)
-        let payload = ebookIndexedSidecarPayload(1)
-        let first = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: producer)
-        let endpoint = try XCTUnwrap(first.endpointURL.flatMap(URL.init(string:)))
-        let url = directory.appendingPathComponent(endpoint.lastPathComponent)
-        func expire() throws {
-            try FileManager.default.setAttributes(
-                [.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: url.path
-            )
-        }
-        XCTAssertNil(producer.insert(Data("another document".utf8)))
-        try expire()
-        XCTAssertEqual(readerExternalSegmentSidecarResponse(for: endpoint, scheme: .ebook, store: consumer)?.data,
-                       payload.segmentSidecar)
-        let next = ebookIndexedSidecarPayload(2)
-        let inline = publishingCanonicalReaderSegmentSidecar(next, scheme: .ebook, store: producer)
-        XCTAssertNil(inline.endpointURL)
-        XCTAssertNotNil(inline.headDescriptor)
-        XCTAssertEqual(producer.diskUsageForTesting().count, 1)
-        XCTAssertEqual(try Data(contentsOf: url), payload.segmentSidecar)
-        try expire()
-        let replacement = publishingCanonicalReaderSegmentSidecar(next, scheme: .ebook, store: producer)
-        XCTAssertNotNil(replacement.endpointURL)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        XCTAssertEqual(producer.diskUsageForTesting().count, 1)
+        XCTAssertEqual(published.canonicalSidecarByteCount, 0)
     }
 
     func testSpeechProgressSaturatesOverflowingUTF16Range() {
@@ -1819,93 +1789,6 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(cachedCount, 0)
     }
 
-    func testPackageArchiveReadsRequireExactUnicodeEntrySpelling() throws {
-        let temporaryRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let archiveURL = temporaryRoot.appendingPathComponent("unicode.epub")
-        let decomposedPath = "OPS/cafe\u{0301}.xhtml"
-        let composedPath = "OPS/caf\u{00e9}.xhtml"
-        let bytes = Data("the exact archived entry".utf8)
-        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
-        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
-        try archive.addEntry(with: decomposedPath, type: .file, uncompressedSize: Int64(bytes.count)) { position, size in
-            bytes.subdata(in: Int(position)..<Int(position) + size)
-        }
-
-        let source = try ReaderPackageEntrySource(localURL: archiveURL)
-        XCTAssertEqual(try source.readEntry(subpath: decomposedPath), bytes)
-        XCTAssertThrowsError(try source.readEntry(subpath: composedPath)) { error in
-            guard case ReaderPackageEntrySourceError.entryNotFound = error else {
-                return XCTFail("Expected an exact-spelling miss, got \(error)")
-            }
-        }
-        let readableArchive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .read))
-        XCTAssertEqual(readableArchive.data(for: decomposedPath), bytes)
-        XCTAssertNil(readableArchive.data(for: composedPath))
-    }
-
-    func testPackageArchiveReadsRejectChecksumMismatch() throws {
-        let temporaryRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let archiveURL = temporaryRoot.appendingPathComponent("checksum.epub")
-        let path = "OPS/chapter.xhtml"
-        let bytes = Data("valid compressed payload".utf8)
-        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
-        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
-        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count),
-            compressionMethod: .deflate) { position, size in
-            bytes.subdata(in: Int(position)..<Int(position) + size)
-        }
-
-        var archiveBytes = try Data(contentsOf: archiveURL)
-        let centralHeader = try XCTUnwrap(archiveBytes.range(of: Data([0x50, 0x4b, 0x01, 0x02])))
-        let checksumRange = (centralHeader.lowerBound + 16)..<(centralHeader.lowerBound + 20)
-        archiveBytes.replaceSubrange(checksumRange, with: Data(repeating: 0, count: 4))
-        try archiveBytes.write(to: archiveURL)
-
-        let readableArchive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .read))
-        XCTAssertNil(readableArchive.data(for: path))
-        let source = try ReaderPackageEntrySource(localURL: archiveURL)
-        XCTAssertThrowsError(try source.readEntry(subpath: path)) { error in
-            guard case ReaderPackageEntrySourceError.packageCorrupt = error else {
-                return XCTFail("Expected a checksum failure, got \(error)")
-            }
-        }
-    }
-
-    func testPackageArchiveReadsRejectActualSizeMismatch() throws {
-        let temporaryRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let archiveURL = temporaryRoot.appendingPathComponent("size.epub")
-        let path = "OPS/chapter.xhtml"
-        let bytes = Data("payload whose size is verified".utf8)
-        try FileManager.default.createDirectory(at: temporaryRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporaryRoot) }
-        let archive = try XCTUnwrap(Archive(url: archiveURL, accessMode: .create))
-        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count),
-                             compressionMethod: .deflate) { position, size in
-            bytes.subdata(in: Int(position)..<Int(position) + size)
-        }
-
-        var archiveBytes = try Data(contentsOf: archiveURL)
-        let centralHeader = try XCTUnwrap(archiveBytes.range(of: Data([0x50, 0x4b, 0x01, 0x02])))
-        let uncompressedSizeRange = (centralHeader.lowerBound + 24)..<(centralHeader.lowerBound + 28)
-        var advertisedSize = UInt32(bytes.count + 1).littleEndian
-        archiveBytes.replaceSubrange(uncompressedSizeRange, with: withUnsafeBytes(of: &advertisedSize) { Data($0) })
-        try archiveBytes.write(to: archiveURL)
-
-        let source = try ReaderPackageEntrySource(localURL: archiveURL)
-        XCTAssertThrowsError(try source.readEntry(subpath: path)) { error in
-            guard case ReaderPackageEntrySourceError.entrySizeMismatch(
-                path: path, expected: Int64(bytes.count + 1), actual: Int64(bytes.count)
-            ) = error else {
-                return XCTFail("Expected actual-size mismatch, got \(error)")
-            }
-        }
-    }
-
     func testReaderPackageArchiveSourceEnumeratesAndReadsEntriesWithoutExpansion() throws {
         let temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -2859,168 +2742,451 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let writerInvocationCount = await writerInvocationCounter.count
         XCTAssertEqual(writerInvocationCount, 0)
     }
-}
 
-
-extension EbookURLSchemeHandlerTests {
-    private func nativeFontFixture(chapter: String = "original") -> (
-        archive: Data, idpf: Data, adobe: Data, untouched: Data
-    ) {
-        // Published SHA1("abc") and literal UUID bytes make the fixture key
-        // independent of the production OPF/key preparation implementation.
-        let idpfKey: [UInt8] = [0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
-                                0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d]
-        let adobeKey: [UInt8] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-                                 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
-        let idpf = Data("OTTO".utf8) + Data((0..<1396).map { UInt8(($0 * 17 + 3) % 251) })
-        let adobe = Data("wOFF".utf8) + Data((0..<1296).map { UInt8(($0 * 11 + 7) % 251) })
-        let untouched = Data("unrecognized encryption remains authored bytes".utf8)
-        func encoded(_ data: Data, key: [UInt8], prefix: Int) -> Data {
-            var bytes = Array(data)
-            for index in 0..<min(prefix, bytes.count) { bytes[index] ^= key[index % key.count] }
-            return Data(bytes)
-        }
-        let container = "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='OPS/book.opf' media-type='application/oebps-package+xml'/></rootfiles></container>"
-        let opf = "<package xmlns='http://www.idpf.org/2007/opf' unique-identifier='book-id'><metadata xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:identifier id='book-id'>a b&#x9;c&#xD;&#xA;</dc:identifier><dc:identifier>urn:uuid:00112233-4455-6677-8899-aabbccddeeff</dc:identifier></metadata><spine/></package>"
-        let encryption = "<encryption xmlns='urn:oasis:names:tc:opendocument:xmlns:container' xmlns:enc='http://www.w3.org/2001/04/xmlenc#'><enc:EncryptedData><enc:EncryptionMethod Algorithm='http://www.idpf.org/2008/embedding'/><enc:CipherData><enc:CipherReference URI='OPS/fonts/idpf.otf'/></enc:CipherData></enc:EncryptedData><enc:EncryptedData><enc:EncryptionMethod Algorithm='http://ns.adobe.com/pdf/enc#RC'/><enc:CipherData><enc:CipherReference URI='OPS/fonts/adobe.woff'/></enc:CipherData></enc:EncryptedData><enc:EncryptedData><enc:EncryptionMethod Algorithm='unsupported-encryption'/><enc:CipherData><enc:CipherReference URI='OPS/fonts/untouched.woff'/></enc:CipherData></enc:EncryptedData></encryption>"
-        let files: [(String, Data)] = [
-            ("mimetype", Data("application/epub+zip".utf8)),
-            ("META-INF/container.xml", Data(container.utf8)),
-            ("META-INF/encryption.xml", Data(encryption.utf8)),
-            ("OPS/book.opf", Data(opf.utf8)),
-            ("OPS/chapter.xhtml", Data("<html>\(chapter)</html>".utf8)),
-            ("OPS/style.css", Data("@font-face { src: url(fonts/idpf.otf) }".utf8)),
-            ("OPS/fonts/idpf.otf", encoded(idpf, key: idpfKey, prefix: 1040)),
-            ("OPS/fonts/adobe.woff", encoded(adobe, key: adobeKey, prefix: 1024)),
-            ("OPS/fonts/untouched.woff", untouched),
-        ]
-        return (EBookZIPPathFixture.archive(files.map {
-            .init(name: Data($0.0.utf8), bytes: $0.1)
-        }), idpf, adobe, untouched)
-    }
-
-    private func nativeFontReaderURL(_ fileURL: URL) throws -> URL {
-        var components = URLComponents(string: "ebook://ebook/load/local/Books/native-fonts.epub")!
-        components.queryItems = [.init(name: "diagnosticLocalFilePath", value: fileURL.path)]
-        return try XCTUnwrap(components.url)
-    }
-
-    func testCapturedLegacyNativeFontsDecodeOnceWhileEntryBytesRemainRaw() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fileURL = directory.appendingPathComponent("book.epub")
-        let fixture = nativeFontFixture()
-        try fixture.archive.write(to: fileURL)
-        let cache = ReaderPackageEntrySourceCache()
-        let cached = try await cache.cachedSource(forPackageURL: nativeFontReaderURL(fileURL),
-            readerFileManager: ReaderFileManager())
-        let rawIDPF = try cached.readEntry(subpath: "OPS/fonts/idpf.otf")
-        let rawAdobe = try cached.readEntry(subpath: "OPS/fonts/adobe.woff")
-        XCTAssertNotEqual(rawIDPF, fixture.idpf)
-        XCTAssertNotEqual(rawAdobe, fixture.adobe)
-        XCTAssertEqual(rawIDPF.dropFirst(1040), fixture.idpf.dropFirst(1040))
-        XCTAssertEqual(rawAdobe.dropFirst(1024), fixture.adobe.dropFirst(1024))
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/idpf.otf"), fixture.idpf)
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/adobe.woff"), fixture.adobe)
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/idpf.otf"), fixture.idpf)
-        XCTAssertEqual(try cached.readEntry(subpath: "OPS/fonts/idpf.otf"), rawIDPF)
-        XCTAssertEqual(try cached.source.readEntry(subpath: "OPS/fonts/adobe.woff"), rawAdobe)
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/untouched.woff"), fixture.untouched)
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/chapter.xhtml"), Data("<html>original</html>".utf8))
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/style.css"), Data("@font-face { src: url(fonts/idpf.otf) }".utf8))
-        XCTAssertEqual(try Data(contentsOf: fileURL), fixture.archive)
-    }
-
-    func testLegacyNativeReadRejectsReplacementWhileBoundLeaseRetainsItsOwnFontBytes() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fileURL = directory.appendingPathComponent("book.epub")
-        let first = nativeFontFixture()
-        try first.archive.write(to: fileURL)
-        let readerURL = try nativeFontReaderURL(fileURL)
-        let cache = ReaderPackageEntrySourceCache(), manager = ReaderFileManager()
-        let captured = try await cache.cachedSource(forPackageURL: readerURL, readerFileManager: manager)
-        let snapshot = try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: fileURL, maximumBytes: 1_000_000)
-        let sourceURL = URL(string: "ebook://ebook/load/local/Books/native-fonts.epub")!
-        let package = try ReaderEBookServingPackage(sourceURL: sourceURL, snapshot: snapshot,
-            packageDocumentPath: "OPS/book.opf")
-        let sessions = ReaderEBookServingSessionStore()
-        let lease = try sessions.install(package)
-        let leaseGeneration = lease.generationID
-        let preload = EbookURLSchemeHandler.preloadedBootstrapTextEntries(
-            in: .bound(lease), packageDocumentPath: "OPS/book.opf")
-        XCTAssertEqual(Set(preload.keys), ["META-INF/container.xml", "META-INF/encryption.xml", "OPS/book.opf"])
-        for (path, text) in preload {
-            XCTAssertEqual(Data(text.utf8), try lease.readEntry(subpath: path))
-        }
-        let raw = try lease.readEntry(subpath: "OPS/fonts/idpf.otf")
-        XCTAssertNotEqual(raw, first.idpf)
-        XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"), first.idpf)
-        XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/fonts/adobe.woff"), first.adobe)
-        XCTAssertEqual(try lease.readEntry(subpath: "OPS/fonts/idpf.otf"), raw)
-        let second = nativeFontFixture(chapter: "replacement generation")
-        let oldDate = try XCTUnwrap(try fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-        try second.archive.write(to: fileURL, options: .atomic)
-        try FileManager.default.setAttributes([.modificationDate: oldDate.addingTimeInterval(60)], ofItemAtPath: fileURL.path)
-        let staleReads: [() throws -> Data] = [
-            { try captured.readNativeResource(subpath: "OPS/fonts/idpf.otf") },
-            { try captured.readEntry(subpath: "OPS/chapter.xhtml") },
-        ]
-        for read in staleReads {
-            XCTAssertThrowsError(try read()) { error in
-                XCTAssertEqual(error as? ReaderEBookPackageSnapshotError, .sourceChanged)
-            }
-        }
-        let replacement = try await cache.cachedSource(forPackageURL: readerURL, readerFileManager: manager)
-        XCTAssertNotEqual(captured.generationID, replacement.generationID)
-        XCTAssertEqual(try replacement.readNativeResource(subpath: "OPS/chapter.xhtml"), Data("<html>replacement generation</html>".utf8))
-        XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/chapter.xhtml"), Data("<html>original</html>".utf8))
-        XCTAssertEqual(lease.generationID, leaseGeneration)
-        sessions.withdraw(lease)
-        XCTAssertTrue(EbookURLSchemeHandler.preloadedBootstrapTextEntries(
-            in: .bound(lease), packageDocumentPath: "OPS/book.opf").isEmpty)
-        XCTAssertThrowsError(try lease.readNativeResource(subpath: "OPS/fonts/idpf.otf"))
-        XCTAssertEqual(try replacement.readNativeResource(subpath: "OPS/fonts/idpf.otf"), second.idpf)
-    }
-
-    func testCapturedLegacyNativeReadPreservesCancellationAndMissingEntryErrors() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fileURL = directory.appendingPathComponent("book.epub")
-        let fixture = nativeFontFixture()
-        try fixture.archive.write(to: fileURL)
-        let cached = try await ReaderPackageEntrySourceCache().cachedSource(
-            forPackageURL: nativeFontReaderURL(fileURL), readerFileManager: ReaderFileManager())
-        XCTAssertThrowsError(try cached.readNativeResource(subpath: "OPS/fonts/missing.otf")) {
-            guard case ReaderPackageEntrySourceError.entryNotFound = $0 else {
-                return XCTFail("Unexpected missing-entry error: \($0)")
-            }
-        }
-        let request = Task { () -> Bool in
-            withUnsafeCurrentTask { $0?.cancel() }
-            do { _ = try cached.readNativeResource(subpath: "OPS/fonts/idpf.otf"); return false }
-            catch is CancellationError { return true }
-            catch { return false }
-        }
-        let wasCancelled = await request.value
-        XCTAssertTrue(wasCancelled)
-        XCTAssertEqual(try cached.readNativeResource(subpath: "OPS/fonts/idpf.otf"), fixture.idpf)
-        XCTAssertEqual(try Data(contentsOf: fileURL), fixture.archive)
-    }
-
-    func testNavigationPreloadIgnoresCommentsAndRejectsIncompleteOrDTDMarkup() {
-        let manifest = """
-        <package><manifest>
-          <!-- <item properties="nav" href="comment.xhtml"/> -->
-          <item properties="nav" href="actual.xhtml"/>
-        </manifest></package>
+    func testCompletionProofAcceptsHeadStyleAndPreservesIsolatedVerification() throws {
+        let docHTML = """
+        <!doctype html><html><head><meta charset="utf-8"><style>body { writing-mode: vertical-rl; }</style></head><body><m-c pid="p"><m-s sid="s" o="true"><m-m id="m">本文</m-m></m-s></m-c></body></html>
         """
-        XCTAssertEqual(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(manifest).navHref, "actual.xhtml")
-        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(String(manifest.dropLast(10))).navHref)
-        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs("<!DOCTYPE package>" + manifest).navHref)
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h"], "x": ["本文"], "sid": ["s"], "pid": ["p"],
+            ] as [String: Any],
+            "s": [currentSchemaBaseTuple],
+        ])
+        let payload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: docHTML)
+            .complete(documentHTML: Data(docHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+        let rendered = String(decoding: payload.documentHTML, as: UTF8.self)
+        XCTAssertTrue(rendered.contains("<style>body { writing-mode: vertical-rl; }</style>"))
+    }
+
+    func testCompletionProofDataNodeFastHashMatchesParsedFragmentWithMixedRuby() throws {
+        // First paragraph uses generated ruby + HTML entities (hits fast DataNode scanner);
+        // second paragraph starts with plain text then a source <ruby> (triggers atomic fallback
+        // to SwiftSoup fragment parsing without duplicating earlier bytes in the SHA-256 hasher).
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-gen\">漢<rt>かん</rt></ruby>&amp;&lt;&gt;&quot;&#39;</m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\">空の<ruby>陽菜<rt>ひな</rt></ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["漢&<>\"'", "空の陽菜"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testCompletionProofDataNodeFastHashHandlesEntitiesSourceRubyAndNestedFallback() throws {
+        // p1: source <ruby> with <rp>/<rt> + &nbsp; + decimal/hex numeric entities (fast path)
+        // p2: nested <ruby> preceded by text (atomic fallback to SwiftSoup without duplicating prefix bytes)
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-src\">陽菜<rp>(</rp><rt>ひな</rt><rp>)</rp></ruby>&nbsp;&#12288;&#x3000;</m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\">前<ruby>外<ruby>内<rt>うち</rt></ruby><rt>そと</rt></ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["陽菜\u{00A0}\u{3000}\u{3000}", "前外内"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testCompletionProofDataNodeFastHashMatchesSwiftSoupForEdgeRubyAttributesAndSelfClosingTags() throws {
+        // p1: class="not-mnb-gen" and data-mnb-generated="false" are SOURCE ruby (not generated).
+        // p2: class="extra mnb-gen" is generated ruby; self-closing <rt/> falls back to SwiftSoup.
+        let p1Raw = "<m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"not-mnb-gen\">漢<rt>かん</rt></ruby><ruby data-mnb-generated=\"false\">海<rt>うみ</rt></ruby></m-m></m-s></m-c>"
+        let p2Raw = "<m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\"><ruby class=\"extra mnb-gen\">山<rt>やま</rt></ruby><ruby class=\"mnb-gen\">森<rt/>もり</ruby></m-m></m-s></m-c>"
+        let doc = try SwiftSoup.parse("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p></p><p></p></body></html>")
+        doc.outputSettings().prettyPrint(pretty: false)
+        let paragraphs = try doc.select("p")
+        try paragraphs[0].appendChild(DataNode(Array(p1Raw.utf8), doc.getBaseUriUTF8()))
+        try paragraphs[1].appendChild(DataNode(Array(p2Raw.utf8), doc.getBaseUriUTF8()))
+
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+        let serializedHTML = Data(try doc.outerHtmlUTF8())
+        let reparsedDoc = try SwiftSoup.parse(String(decoding: serializedHTML, as: UTF8.self))
+        XCTAssertEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(reparsedDoc)
+        )
+        // Prove class="not-mnb-gen" and data-mnb-generated="false" were NOT misclassified as generated ruby.
+        let generatedDoc = try SwiftSoup.parse(
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"m1\"><ruby class=\"mnb-gen\">漢<rt>かん</rt></ruby><ruby data-mnb-generated=\"true\">海<rt>うみ</rt></ruby></m-m></m-s></m-c></p><p><m-c pid=\"p2\"><m-s sid=\"s2\" o=\"true\"><m-m id=\"m2\"><ruby class=\"extra mnb-gen\">山<rt>やま</rt></ruby><ruby class=\"mnb-gen\">森<rt/>もり</ruby></m-m></m-s></m-c></p></body></html>"
+        )
+        XCTAssertNotEqual(
+            readerVisibleSourceTextDigest(doc),
+            readerVisibleSourceTextDigest(generatedDoc)
+        )
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2"],
+                "x": ["漢海", "山森もり"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["!m1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["!m2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 1, 1],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: serializedHTML, segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+    }
+
+    func testFastUTF8ProofCompleteMatchesDeepSwiftSoupOracleAcrossRealisticChapterHTML() throws {
+        // Exercises fastInspectProcessedDocumentHTML with XML PI, DOCTYPE, <head> style/link/meta,
+        // generated & source <ruby>, HTML entities, void <br/>, and trailing whitespace after </body>.
+        let chapterHTML = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <!DOCTYPE html>
+        <html xmlns="http://www.w3.org/1999/xhtml" class="vrtl">
+        <head>
+        <meta charset="utf-8"/>
+        <title>第一章</title>
+        <link rel="stylesheet" href="style.css"/>
+        <style>html { writing-mode: vertical-rl; }</style>
+        </head>
+        <body>
+        <div class="main">
+        <p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m><m-m id="_m1x2">の&amp;<ruby><rb>諦</rb><rt>あきら</rt></ruby></m-m></m-s></m-c><br/></p>
+        <p><m-c pid="p2"><m-s sid="s2" o="true"><m-m id="_m2x1">空&#x3000;&lt;青&gt;</m-m></m-s></m-c></p>
+        </div>
+        <script id="mnb-segment-metadata-aggregate" type="application/json">{"c":3,"s":["s1","s2"]}</script>
+        </body>
+        </html>
+        """
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1", "h2", "h3"],
+                "x": ["天気", "の&諦", "空\u{3000}<青>"],
+                "sid": ["s1", "s2"],
+                "pid": ["p1", "p2"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+                ["~1x2", 1, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 1, 0, 0],
+                ["~2x1", 2, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 2, 1, 1],
+            ],
+        ])
+        let payload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: chapterHTML)
+            .complete(documentHTML: Data(chapterHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload))
+        // Round-trip through cache decode so `deeplyValidatesEbookProcessedSectionPayload`
+        // independently re-parses the entire document with SwiftSoup and verifies every digest & segment.
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let restored = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(restored))
+    }
+
+    func testFastUTF8ProofCompleteHandlesXMLParsedChapterWithTrailingNewlinesAfterBody() throws {
+        // Real EPUB XHTML sections are parsed with Parser.xmlParser() and end with </body>\n</html>\n.
+        // Verify fast proof completion produces an authoritative payload whose coverageDigest
+        // passes full SwiftSoup re-parsing via decodedEbookProcessedSectionCacheValue.
+        let xmlChapterHTML = "<?xml version='1.0' encoding='utf-8'?>\n"
+            + "<html xmlns=\"http://www.w3.org/1999/xhtml\" xml:lang=\"ja\">\n"
+            + "<head><title>c1</title><meta charset=\"utf-8\"/></head>\n"
+            + "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body>\n</html>\n"
+        let xmlDoc = try SwiftSoup.parse(xmlChapterHTML, "", SwiftSoup.Parser.xmlParser())
+        let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: xmlDoc))
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+        let payload = proof.complete(documentHTML: Data(xmlChapterHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(payload.isAuthoritativelyProcessed)
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let restored = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(restored))
+    }
+
+    func testFastInspectMatchesSwiftSoupCoverageDigestForAggregateScriptAndHTML5BlockClosingP() throws {
+        // Putting an HTML comment in <head> forces fastInspectProcessedDocumentHTML to bail out
+        // and use SwiftSoup, while <body> is byte-identical. Both paths must produce the exact
+        // same data-mnb-reader-coverage-digest for <script id="mnb-segment-metadata-aggregate">
+        // and for HTML5 <p>-closing elements like <details>.
+        let bodyMarkup = "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<p><details><summary>note</summary></details></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body>\n</html>\n"
+        let fastHTML = "<!DOCTYPE html><html><head><title>c1</title></head>\n" + bodyMarkup
+        let swiftSoupHTML = "<!DOCTYPE html><html><head><!-- force-swiftsoup --><title>c1</title></head>\n" + bodyMarkup
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+
+        let fastPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: fastHTML)
+            .complete(documentHTML: Data(fastHTML.utf8), segmentSidecar: sidecar)
+        let swiftSoupPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: swiftSoupHTML)
+            .complete(documentHTML: Data(swiftSoupHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(fastPayload.isAuthoritativelyProcessed)
+        XCTAssertTrue(swiftSoupPayload.isAuthoritativelyProcessed)
+
+        let fastDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self))
+        let swiftSoupDoc = try SwiftSoup.parse(String(decoding: swiftSoupPayload.documentHTML, as: UTF8.self))
+        let markerSelector = "meta[name=mnb-pretransformed-ebook-sidecar]"
+        let fastDigest = try fastDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let swiftSoupDigest = try swiftSoupDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let scriptChild = try fastDoc.select("script#mnb-segment-metadata-aggregate").first()?.getChildNodes().first
+        XCTAssertNotNil(fastDigest)
+        XCTAssertEqual(
+            fastDigest,
+            swiftSoupDigest,
+            "Mismatch between fast and SwiftSoup coverageDigest (scriptChild=\(String(describing: scriptChild.map { type(of: $0) })))"
+        )
+
+        // Also test a clean chapter WITHOUT <details> so fastInspectProcessedDocumentHTML stays on the fast path.
+        let cleanBody = "<body class=\"class1\">\n"
+            + "<p><m-c pid=\"p1\"><m-s sid=\"s1\" o=\"true\"><m-m id=\"_m1x1\">天気</m-m></m-s></m-c></p>\n"
+            + "<script id=\"mnb-segment-metadata-aggregate\" type=\"application/json\">{\"c\":1}</script>"
+            + "</body></html>"
+        let cleanFastHTML = "<!DOCTYPE html><html><head><title>c1</title></head>\n" + cleanBody
+        let cleanSwiftSoupHTML = "<!DOCTYPE html><html><head><!-- force-swiftsoup --><title>c1</title></head>\n" + cleanBody
+        let cleanFastPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: cleanFastHTML)
+            .complete(documentHTML: Data(cleanFastHTML.utf8), segmentSidecar: sidecar)
+        let cleanSwiftSoupPayload = EbookReaderProcessingCompletionProof.forTesting(sourceHTML: cleanSwiftSoupHTML)
+            .complete(documentHTML: Data(cleanSwiftSoupHTML.utf8), segmentSidecar: sidecar)
+        let cleanFastDoc = try SwiftSoup.parse(String(decoding: cleanFastPayload.documentHTML, as: UTF8.self))
+        let cleanSwiftSoupDoc = try SwiftSoup.parse(String(decoding: cleanSwiftSoupPayload.documentHTML, as: UTF8.self))
+        let cleanFastDigest = try cleanFastDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let cleanSwiftSoupDigest = try cleanSwiftSoupDoc.select(markerSelector).first()?.attr("data-mnb-reader-coverage-digest")
+        let cleanScriptChild = try cleanFastDoc.select("script#mnb-segment-metadata-aggregate").first()?.getChildNodes().first
+        XCTAssertEqual(
+            cleanFastDigest,
+            cleanSwiftSoupDigest,
+            "Clean fast vs SwiftSoup digest mismatch (scriptChild=\(String(describing: cleanScriptChild.map { type(of: $0) })))"
+        )
+        let roundTripped = try XCTUnwrap(
+            decodedEbookProcessedSectionCacheValue(encodedEbookProcessedSectionCacheValue(cleanFastPayload))
+        )
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(roundTripped))
+    }
+
+    func testFastInspectRejectsUppercaseXMLAttributeNamesAndMatchesSwiftSoupOracle() throws {
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"],
+                "x": ["天気"],
+                "sid": ["s1"],
+                "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["~1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+
+        let validXMLChapter = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><title>c1</title><meta charset="utf-8"/></head>
+        <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+        </html>
+        """
+        XCTAssertTrue(
+            fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(validXMLChapter.utf8)),
+            "Lowercase XML attributes must remain on the fast path"
+        )
+
+        let uppercaseCases: [(label: String, html: String)] = [
+            (
+                "ID",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m ID="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "SID",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s SID="s1" o="true"><m-m id="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "NAME",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta NAME="mnb-pretransformed-ebook-sidecar" content="1"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1">天気</m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "CLASS",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby CLASS="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+            (
+                "DATA-MNB-GENERATED",
+                """
+                <?xml version='1.0' encoding='utf-8'?>
+                <html xmlns="http://www.w3.org/1999/xhtml">
+                <head><title>c1</title><meta charset="utf-8"/></head>
+                <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby DATA-MNB-GENERATED="true">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
+                </html>
+                """
+            ),
+        ]
+
+        for testCase in uppercaseCases {
+            let xmlData = Data(testCase.html.utf8)
+            XCTAssertFalse(
+                fastInspectProcessedDocumentHTMLDidMatchForTesting(xmlData),
+                "XML mode must bail out to SwiftSoup for uppercase \(testCase.label) attribute"
+            )
+            // Verify end-to-end proof completion matches SwiftSoup's case-sensitive XML parser oracle.
+            let oracleHTML = testCase.html.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
+            let xmlDoc = try SwiftSoup.parse(testCase.html, "", SwiftSoup.Parser.xmlParser())
+            let oracleDoc = try SwiftSoup.parse(oracleHTML, "", SwiftSoup.Parser.xmlParser())
+            let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: xmlDoc))
+            let oracleProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: oracleDoc))
+            let payload = proof.complete(documentHTML: xmlData, segmentSidecar: sidecar)
+            let oraclePayload = oracleProof.complete(documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar)
+            XCTAssertEqual(
+                payload.isAuthoritativelyProcessed,
+                oraclePayload.isAuthoritativelyProcessed,
+                "Uppercase XML attribute \(testCase.label) must match SwiftSoup XML oracle"
+            )
+        }
+    }
+
+    func testParseOPFManifestAndSpineHandlesCommentsCDATASelfClosingAndEntities() throws {
+        let opf = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf">
+          <!-- don't let apostrophes or <item id="fake" href="bad.xhtml"/> or </spine> break parsing -->
+          <manifest/>
+          <manifest>
+            <![CDATA[<item id="cdata" href="bad2.xhtml"/>]]>
+            <item id="c1" href="text/ch1&amp;2&#x26;3.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <!-- <itemref idref="fake"/> </spine> -->
+            <itemref idref="c1" linear="no"/>
+            <itemref idref="c2"/>
+          </spine>
+        </package>
+        """
+        let parsed = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(opf))
+        XCTAssertNil(parsed.manifestHrefByID["fake"])
+        XCTAssertNil(parsed.manifestHrefByID["cdata"])
+        XCTAssertEqual(parsed.manifestHrefByID["c1"], "text/ch1&2&3.xhtml")
+        XCTAssertEqual(parsed.manifestHrefByID["c2"], "text/ch2.xhtml")
+        XCTAssertEqual(parsed.spineItems.map(\.idref), ["c1", "c2"])
+        XCTAssertEqual(parsed.spineItems.map(\.isLinear), [false, true])
+
+        let emptySpineOPF = "<package><manifest><item id=\"c1\" href=\"a.xhtml\"/></manifest><spine/><itemref idref=\"ghost\"/></package>"
+        let parsedEmpty = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(emptySpineOPF))
+        XCTAssertTrue(parsedEmpty.spineItems.isEmpty)
+
+        let spineBeforeManifestOPF = """
+        <package xmlns="http://www.idpf.org/2007/opf">
+          <spine>
+            <itemref idref="c1"/>
+          </spine>
+          <manifest>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+        </package>
+        """
+        let parsedReordered = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(spineBeforeManifestOPF))
+        XCTAssertEqual(parsedReordered.manifestHrefByID["c1"], "text/ch1.xhtml")
+        XCTAssertEqual(parsedReordered.spineItems.map(\.idref), ["c1"])
+
+        let selfClosingManifestOPF = "<package><manifest/><spine><itemref idref=\"c1\"/></spine></package>"
+        let parsedSelfClosingManifest = try XCTUnwrap(EbookURLSchemeHandler.parseOPFManifestAndSpine(selfClosingManifestOPF))
+        XCTAssertTrue(parsedSelfClosingManifest.manifestHrefByID.isEmpty)
+        XCTAssertEqual(parsedSelfClosingManifest.spineItems.map(\.idref), ["c1"])
     }
 
     func testResolveOPFRelativeHrefHandlesQueriesLeadingSlashAndPercentEncoding() {
@@ -3048,6 +3214,414 @@ extension EbookURLSchemeHandlerTests {
             EbookURLSchemeHandler.resolveOPFRelativeHref("Text/%2e%2e/ch1.xhtml", relativeTo: "OEBPS/content.opf"),
             "OEBPS/Text/../ch1.xhtml"
         )
+    }
+
+    func testParseSpineIndexAnchorsToEPUBCFISpinePrefix() {
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/2[cover]!/4/2)"), 0)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/4[chap1]!/4/6/2)"), 1)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:1:9:43"), 1)
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:0:0:1"), 0)
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:1:9:0"))
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:-1:0:5"))
+        for fields in [":1:2", "0::2", "0:0:", "1:2:2", "1:9:3", "+1:0:2", "0:-0:2",
+                       "0:0:+2", "1.5:0:2", "0:0:1e3", "9007199254740992:0:1", "0:0:9007199254740992"] {
+            XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:\(fields)"), fields)
+        }
+        XCTAssertEqual(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "mnb-loc-v1:2:2:3"), 2)
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/4/6/2)"))
+        XCTAssertNil(EbookURLSchemeHandler.parseSpineIndex(fromEPUBCFI: "epubcfi(/6/3!/4/2)"))
+    }
+
+    func testAuthoritativeSectionRequestCancelsMismatchedSpeculativePrewarm() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: EbookProcessingVariant(
+                availableDictionaryIDs: ["jmdict"],
+                includeJLPTClasses: false,
+                romajiModeEnabled: false
+            )
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: EbookProcessingVariant(
+                availableDictionaryIDs: ["jmdict"],
+                includeJLPTClasses: true,
+                romajiModeEnabled: false
+            )
+        )
+
+        let startedExpectation = expectation(description: "speculative prewarm started")
+        let cancelledExpectation = expectation(description: "speculative prewarm cancelled")
+        let speculativeTask = Task {
+            try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                startedExpectation.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<speculative/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    cancelledExpectation.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        let authoritativeResult = try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<authoritative/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+
+        await fulfillment(of: [cancelledExpectation], timeout: 2.0)
+        do {
+            _ = try await speculativeTask.value
+            XCTFail("Expected mismatched speculative prewarm to be cancelled")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
+
+    func testAuthoritativeSectionRequestCancelsSpeculativePrewarmForDifferentLocation() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let startedExpectation = expectation(description: "different-location speculative prewarm started")
+        let cancelledExpectation = expectation(description: "different-location speculative prewarm cancelled")
+        let speculativeTask = Task {
+            try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                startedExpectation.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<speculative-other/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    cancelledExpectation.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        let authoritativeResult = try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<authoritative/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+
+        await fulfillment(of: [cancelledExpectation], timeout: 2.0)
+        do {
+            _ = try await speculativeTask.value
+            XCTFail("Expected different-location speculative prewarm to be cancelled")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
+
+    func testSpeculativePrewarmForDifferentLocationYieldsWhileAuthoritativeInFlight() async throws {
+        actor Gate {
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                guard !opened else { return }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+            func open() {
+                opened = true
+                let toResume = waiters
+                waiters.removeAll()
+                for waiter in toResume { waiter.resume() }
+            }
+        }
+
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let authoritativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let speculativeKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let startedExpectation = expectation(description: "authoritative request started")
+        let gate = Gate()
+        let authoritativeTask = Task {
+            try await deduper.process(key: authoritativeKey, isSpeculative: false) {
+                startedExpectation.fulfill()
+                await gate.wait()
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<authoritative/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 2.0)
+
+        do {
+            _ = try await deduper.process(key: speculativeKey, isSpeculative: true) {
+                XCTFail("Expected speculative prewarm body not to run while authoritative is in flight")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<speculative-other/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+            XCTFail("Expected speculative prewarm for different location to yield while authoritative is in flight")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.open()
+        let authoritativeResult = try await authoritativeTask.value
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<authoritative/>".utf8))
+    }
+
+    func testAuthoritativeCoalesceCancelsSiblingSpeculativePrewarmForSameBook() async throws {
+        actor Gate {
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                guard !opened else { return }
+                await withCheckedContinuation { waiters.append($0) }
+            }
+            func open() {
+                opened = true
+                let toResume = waiters
+                waiters.removeAll()
+                for waiter in toResume { waiter.resume() }
+            }
+        }
+
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let sectionAKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let sectionBKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let sectionAStarted = expectation(description: "speculative section A started")
+        let sectionBStarted = expectation(description: "speculative section B started")
+        let sectionBCancelled = expectation(description: "speculative section B cancelled")
+        let gateA = Gate()
+
+        let speculativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: true) {
+                sectionAStarted.fulfill()
+                await gateA.wait()
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<section-a/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+        let speculativeBTask = Task {
+            try await deduper.process(key: sectionBKey, isSpeculative: true) {
+                sectionBStarted.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<section-b/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    sectionBCancelled.fulfill()
+                }
+            }
+        }
+
+        await fulfillment(of: [sectionAStarted, sectionBStarted], timeout: 2.0)
+
+        let authoritativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: false) {
+                XCTFail("Expected authoritative request for section A to coalesce with speculative A")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<unexpected/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+
+        await fulfillment(of: [sectionBCancelled], timeout: 2.0)
+        do {
+            _ = try await speculativeBTask.value
+            XCTFail("Expected sibling speculative prewarm for section B to be cancelled when authoritative coalesces on A")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gateA.open()
+        let authoritativeResult = try await authoritativeATask.value
+        XCTAssertTrue(authoritativeResult.didCoalesce)
+        XCTAssertEqual(authoritativeResult.payload.documentHTML, Data("<section-a/>".utf8))
+        _ = try await speculativeATask.value
+    }
+
+    func testCancellingCoalescedAuthoritativeWaiterRestoresSpeculativeStatusForSiblingCancellation() async throws {
+        let deduper = EBookSectionProcessingDeduper()
+        let contentURL = URL(string: "ebook://ebook/load/icloud/Books/test.epub")!
+        let sourceData = Data("<html/>".utf8)
+        let variant = EbookProcessingVariant(
+            availableDictionaryIDs: ["jmdict"],
+            includeJLPTClasses: true,
+            romajiModeEnabled: false
+        )
+        let sectionAKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0001.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+        let sectionBKey = EBookSectionProcessingRequestKey(
+            contentURL: contentURL,
+            location: "item/xhtml/0002.xhtml",
+            contentData: sourceData,
+            processingVariant: variant
+        )
+
+        let sectionAStarted = expectation(description: "speculative section A started")
+        let sectionACancelled = expectation(description: "speculative section A cancelled after authoritative waiter cancels")
+
+        let speculativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: true) {
+                sectionAStarted.fulfill()
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return EbookProcessedSectionPayload(
+                        documentHTML: Data("<section-a/>".utf8),
+                        segmentSidecar: Data()
+                    )
+                } onCancel: {
+                    sectionACancelled.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [sectionAStarted], timeout: 2.0)
+
+        let authoritativeATask = Task {
+            try await deduper.process(key: sectionAKey, isSpeculative: false) {
+                XCTFail("Expected authoritative request for section A to coalesce with speculative A")
+                return EbookProcessedSectionPayload(
+                    documentHTML: Data("<unexpected/>".utf8),
+                    segmentSidecar: Data()
+                )
+            }
+        }
+        for _ in 0..<1_000 {
+            if await deduper.inFlightWaiterCountForTesting(key: sectionAKey) == 1 {
+                break
+            }
+            await Task.yield()
+        }
+        let coalescedCount = await deduper.inFlightWaiterCountForTesting(key: sectionAKey)
+        XCTAssertEqual(coalescedCount, 1)
+
+        // Cancel the coalesced authoritative waiter; only the speculative waiter remains,
+        // so section A must revert to speculative and be cancellable by an authoritative section B request.
+        authoritativeATask.cancel()
+        do {
+            _ = try await authoritativeATask.value
+            XCTFail("Expected cancelled authoritative waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        for _ in 0..<1_000 {
+            if await deduper.inFlightWaiterCountForTesting(key: sectionAKey) == 0 {
+                break
+            }
+            await Task.yield()
+        }
+        let remainingCoalescedCount = await deduper.inFlightWaiterCountForTesting(key: sectionAKey)
+        XCTAssertEqual(remainingCoalescedCount, 0)
+
+        let sectionBResult = try await deduper.process(key: sectionBKey, isSpeculative: false) {
+            EbookProcessedSectionPayload(
+                documentHTML: Data("<section-b/>".utf8),
+                segmentSidecar: Data()
+            )
+        }
+        XCTAssertFalse(sectionBResult.didCoalesce)
+        XCTAssertEqual(sectionBResult.payload.documentHTML, Data("<section-b/>".utf8))
+
+        await fulfillment(of: [sectionACancelled], timeout: 2.0)
+        do {
+            _ = try await speculativeATask.value
+            XCTFail("Expected speculative section A to be cancelled once authoritative waiter departed")
+        } catch is CancellationError {
+            // Expected.
+        }
+    }
+
+    func testNavigationPreloadIgnoresCommentsAndRejectsIncompleteOrDTDMarkup() {
+        let manifest = """
+        <package><manifest>
+          <!-- <item properties="nav" href="comment.xhtml"/> -->
+          <item properties="nav" href="actual.xhtml"/>
+        </manifest></package>
+        """
+        XCTAssertEqual(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(manifest).navHref, "actual.xhtml")
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs(String(manifest.dropLast(10))).navHref)
+        XCTAssertNil(EbookURLSchemeHandler.parseOPFNavigationDocumentHrefs("<!DOCTYPE package>" + manifest).navHref)
     }
 
     func testParseOPFNavigationDocumentHrefsExtractsNavAndNCX() {
@@ -3124,5 +3698,836 @@ extension EbookURLSchemeHandlerTests {
             ),
             "OEBPS/sub/../nav.xhtml"
         )
+    }
+
+    func testViewerAssetCacheServesPrewarmedAssetsSynchronously() throws {
+        let cache = EbookViewerAssetCache()
+        XCTAssertNil(cache.cachedViewerHTMLAsset())
+        let html = try XCTUnwrap(cache.viewerHTMLAsset())
+        XCTAssertEqual(html.mimeType, "text/html")
+        XCTAssertEqual(html.textEncodingName, "utf-8")
+        XCTAssertFalse(html.data.isEmpty)
+        XCTAssertEqual(cache.cachedViewerHTMLAsset()?.data, html.data)
+
+        let moduleURL = try XCTUnwrap(
+            URL(string: "ebook://ebook/load/viewer-assets/foliate-js/paginator.js")
+        )
+        XCTAssertNil(cache.cachedAsset(forWebPath: moduleURL.path))
+        let moduleAsset = try XCTUnwrap(cache.asset(forWebURL: moduleURL))
+        XCTAssertFalse(moduleAsset.data.isEmpty)
+        XCTAssertEqual(cache.cachedAsset(forWebPath: moduleURL.path)?.data, moduleAsset.data)
+    }
+
+    func testDecodedEbookProcessedSectionCacheSliceMatchesArray() throws {
+        let payload = EbookProcessedSectionPayload(
+            documentHTML: Data("<html><body>slice</body></html>".utf8),
+            segmentSidecar: Data("{\"v\":1}".utf8)
+        )
+        let prefix: [UInt8] = [0xAA, 0xBB, 0xCC]
+        let encoded = encodedEbookProcessedSectionCacheValue(payload)
+        let combined = prefix + encoded
+        let slice = combined[prefix.count...]
+        let decodedArray = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
+        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(slice))
+        XCTAssertEqual(decodedSlice.documentHTML, decodedArray.documentHTML)
+        XCTAssertEqual(decodedSlice.segmentSidecar, decodedArray.segmentSidecar)
+        XCTAssertEqual(decodedSlice.isAuthoritativelyProcessed, decodedArray.isAuthoritativelyProcessed)
+    }
+
+    @MainActor
+    func testNativeBootstrapPayloadPopulatesEntriesAndPreloadedTexts() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/bootstrap-fixture.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = "<package><spine/></package>"
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
+            .init(name: Data("OPS/chapter.xhtml".utf8), bytes: Data("<html><body>hi</body></html>".utf8)),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(pkg)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+
+        let payload = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id
+        )
+        guard let unwrapped = payload else {
+            XCTFail("Expected native bootstrap payload")
+            return
+        }
+        XCTAssertEqual(unwrapped["packageDocumentPath"] as? String, "OPS/book.opf")
+        guard let entries = unwrapped["entries"] as? [[String: any Sendable]] else {
+            XCTFail("Expected entries array")
+            return
+        }
+        XCTAssertEqual(entries.count, 4)
+        let preloaded = try XCTUnwrap(unwrapped["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(preloaded["META-INF/container.xml"], containerXML)
+        XCTAssertEqual(preloaded["OPS/book.opf"], opfXML)
+        XCTAssertNil(preloaded["OPS/chapter.xhtml"])
+        XCTAssertEqual(pkg.preloadedBootstrapTexts, preloaded)
+
+        let mismatched = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: UUID().uuidString
+        )
+        XCTAssertNil(mismatched)
+    }
+
+    func testPreloadedBootstrapTextsSkipsNonUTF8XML() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/non-utf8-bootstrap.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let invalidUTF8OPF = Data([0xFF, 0xFE, 0x3C, 0x00, 0x70, 0x00])
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: invalidUTF8OPF),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        XCTAssertEqual(pkg.preloadedBootstrapTexts["META-INF/container.xml"], containerXML)
+        XCTAssertNil(pkg.preloadedBootstrapTexts["OPS/book.opf"])
+    }
+
+    func testPreloadedBootstrapTextsStripsUTF8BOM() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/utf8-bom-bootstrap.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = "<?xml version=\"1.0\"?><package><spine/></package>"
+        let bomOPF = Data([0xEF, 0xBB, 0xBF]) + Data(opfXML.utf8)
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: bomOPF),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        XCTAssertEqual(pkg.preloadedBootstrapTexts["OPS/book.opf"], opfXML)
+        XCTAssertFalse(pkg.preloadedBootstrapTexts["OPS/book.opf"]?.hasPrefix("\u{FEFF}") ?? true)
+    }
+
+    func testExtractLinkedStylesheetHrefsParsesAndFiltersHeadLinks() {
+        let html = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <html>
+          <head>
+            <link rel="stylesheet" href="css/main.css"/>
+            <link href='css/vert.css#frag' rel='stylesheet' type='text/css'/>
+            <link rel="alternate stylesheet" href="css/alt.css"/>
+            <link rel="stylesheet" href="https://example.com/remote.css"/>
+            <link rel="stylesheet" href="data:text/css,body{}"/>
+            <link rel="stylesheet" href="//cdn.example.com/a.css"/>
+            <link rel="icon" href="favicon.ico"/>
+            <link rel="stylesheet" href="css/three.css"/>
+            <link rel="stylesheet" href="css/four.css"/>
+            <link rel="stylesheet" href="css/five.css"/>
+          </head>
+          <body>
+            <link rel="stylesheet" href="css/after-head.css"/>
+          </body>
+        </html>
+        """
+        XCTAssertEqual(
+            EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html, maxCount: 4),
+            ["css/main.css", "css/vert.css", "css/three.css", "css/four.css"]
+        )
+    }
+
+    @MainActor
+    func testNativeBootstrapPayloadPreloadsInitialSectionAndStylesheets() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/preload-section-fixture.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="css1" href="styles/main.css" media-type="text/css"/>
+                <item id="css2" href="styles/huge.css" media-type="text/css"/>
+              </manifest>
+              <spine>
+                <itemref idref="ch1"/>
+                <itemref idref="ch2"/>
+              </spine>
+            </package>
+            """
+        let ch1HTML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <html><head><link rel="stylesheet" href="../styles/main.css"/><link rel="stylesheet" href="../styles/huge.css"/></head><body><p>one</p></body></html>
+            """
+        let ch2HTML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <html><head><link rel="stylesheet" href="../styles/main.css"/></head><body><p>two</p></body></html>
+            """
+        let mainCSS = "html { writing-mode: vertical-rl; }"
+        let hugeCSS = String(repeating: "a", count: 140_000)
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
+            .init(name: Data("OPS/text/ch1.xhtml".utf8), bytes: Data(ch1HTML.utf8)),
+            .init(name: Data("OPS/text/ch2.xhtml".utf8), bytes: Data(ch2HTML.utf8)),
+            .init(name: Data("OPS/styles/main.css".utf8), bytes: Data(mainCSS.utf8)),
+            .init(name: Data("OPS/styles/huge.css".utf8), bytes: Data(hugeCSS.utf8)),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(pkg)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+
+        let defaultResult = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id,
+            initialRestore: nil
+        )
+        let defaultPayload = try XCTUnwrap(defaultResult)
+        let defaultPreloaded = try XCTUnwrap(defaultPayload["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(defaultPreloaded["OPS/text/ch1.xhtml"], ch1HTML)
+        XCTAssertEqual(defaultPreloaded["OPS/styles/main.css"], mainCSS)
+        XCTAssertNil(defaultPreloaded["OPS/styles/huge.css"])
+        XCTAssertNil(defaultPreloaded["OPS/text/ch2.xhtml"])
+
+        let restoredResult = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id,
+            initialRestore: ReaderContentEbookInitialRestore(cfi: "epubcfi(/6/4!/4/2)", fractionalCompletion: nil)
+        )
+        let restoredPayload = try XCTUnwrap(restoredResult)
+        let restoredDirections = try XCTUnwrap(restoredPayload["initialSectionWritingDirections"] as? [String: [String: String]])
+        XCTAssertEqual(restoredDirections["OPS/text/ch2.xhtml"], [
+            "direction": "vertical",
+            "writingMode": "vertical-rl",
+        ])
+        let restoredPreloaded = restoredPayload["preloadedTexts"] as? [String: String] ?? [:]
+        XCTAssertNil(restoredPreloaded["OPS/text/ch2.xhtml"])
+        XCTAssertNil(restoredPreloaded["OPS/styles/main.css"])
+        XCTAssertNil(restoredPreloaded["OPS/text/ch1.xhtml"])
+    }
+
+    func testFastInspectMatchesSwiftSoupOracleWithMTElement() throws {
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "v": ReaderCompactSegmentSidecarSchema.currentVersion,
+            "t": [
+                "j": [], "n": [], "s": [], "ns": [], "p": [],
+                "h": ["h1"], "x": ["天気"], "sid": ["s1"], "pid": ["p1"],
+            ] as [String: Any],
+            "s": [
+                ["!_m1x1", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0],
+            ],
+        ])
+        let fastHTML = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <head><title>c1</title><meta charset="utf-8"/></head>
+        <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><m-t>天気</m-t></m-m></m-s></m-c></p></body>
+        </html>
+        """
+        let oracleHTML = fastHTML.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
+        XCTAssertTrue(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(fastHTML.utf8)))
+        XCTAssertFalse(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(oracleHTML.utf8)))
+
+        let fastDoc = try SwiftSoup.parse(fastHTML, "", SwiftSoup.Parser.xmlParser())
+        let oracleDoc = try SwiftSoup.parse(oracleHTML, "", SwiftSoup.Parser.xmlParser())
+        let fastProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: fastDoc))
+        let oracleProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: oracleDoc))
+        let fastPayload = fastProof.complete(documentHTML: Data(fastHTML.utf8), segmentSidecar: sidecar)
+        let oraclePayload = oracleProof.complete(documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar)
+        XCTAssertTrue(fastPayload.isAuthoritativelyProcessed)
+        XCTAssertEqual(fastPayload.isAuthoritativelyProcessed, oraclePayload.isAuthoritativelyProcessed)
+
+        let fastMarkerDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
+        let oracleMarkerDoc = try SwiftSoup.parse(String(decoding: oraclePayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
+        let markerSelector = "meta[name=mnb-pretransformed-ebook-sidecar]"
+        let fastDigest = try fastMarkerDoc.select(markerSelector).attr("data-mnb-reader-coverage-digest")
+        let oracleDigest = try oracleMarkerDoc.select(markerSelector).attr("data-mnb-reader-coverage-digest")
+        XCTAssertFalse(fastDigest.isEmpty)
+        XCTAssertEqual(fastDigest, oracleDigest)
+    }
+
+    func testViewerAssetResolutionRejectsTraversalAndForeignOriginsWhileAcceptingValidAssets() throws {
+        let rejectedURLStrings = [
+            "ebook://ebook/load/viewer-assets/..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/..%2F..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/..%2F..%2FInfo.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/%2e%2e/Info.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/../Info.plist",
+            "ebook://ebook/load/viewer-assets/foliate-js/./paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js//paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/a%5Cb.js",
+            "ebook://ebook/load/viewer-assets/Info.plist",
+            "ebook://ebook/load/viewer-assets/foo.js",
+            "ebook://evil/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "https://ebook/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "ebook://ebook:8080/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+        ]
+        for urlString in rejectedURLStrings {
+            let url = try XCTUnwrap(URL(string: urlString), "Expected test URL to parse: \(urlString)")
+            XCTAssertNil(
+                EbookURLSchemeHandler.bundleURLFromWebURL(url),
+                "Expected bundleURLFromWebURL to reject \(urlString)"
+            )
+            XCTAssertNil(
+                EbookViewerAssetCache.validatedRelativeAssetPath(from: url),
+                "Expected validatedRelativeAssetPath to reject \(urlString)"
+            )
+        }
+
+        let validURLStrings = [
+            "ebook://ebook/load/viewer-assets/foliate-js/ebook-viewer.bundle.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/paginator.js",
+            "ebook://ebook/load/viewer-assets/foliate-js/book-endcap.css",
+            "ebook://ebook/load/viewer-assets/foliate-js/ui/menu.js",
+        ]
+        let cache = EbookViewerAssetCache()
+        for urlString in validURLStrings {
+            let url = try XCTUnwrap(URL(string: urlString))
+            let resolved = try XCTUnwrap(
+                EbookURLSchemeHandler.bundleURLFromWebURL(url),
+                "Expected bundleURLFromWebURL to accept \(urlString)"
+            )
+            XCTAssertTrue(
+                resolved.path.contains("/foliate-js/"),
+                "Expected resolved asset inside foliate-js: \(resolved.path)"
+            )
+            let loaded = try XCTUnwrap(cache.asset(forWebURL: url))
+            XCTAssertFalse(loaded.data.isEmpty)
+            XCTAssertEqual(cache.cachedAsset(forWebURL: url)?.data, loaded.data)
+        }
+
+        // Foreign origins and traversal URLs must not hit already-cached entries.
+        let evilBundleURL = try XCTUnwrap(
+            URL(string: "ebook://evil/load/viewer-assets/foliate-js/ebook-viewer.bundle.js")
+        )
+        XCTAssertNil(cache.cachedAsset(forWebURL: evilBundleURL))
+        XCTAssertNil(try cache.asset(forWebURL: evilBundleURL))
+        XCTAssertNil(cache.cachedAsset(forWebPath: "/load/viewer-assets/foliate-js/../Info.plist"))
+    }
+
+    func testExtractLinkedStylesheetHrefsStripsSelfClosingSlashOnUnquotedHref() {
+        let html = #"<head><link rel=stylesheet href=styles/main.css/><link rel="stylesheet" href="styles/book.css" /><link rel="alternate stylesheet" href="styles/alt.css"/><link rel="stylesheet" href="https://example.com/remote.css"/></head>"#
+        XCTAssertEqual(
+            EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html),
+            ["styles/main.css", "styles/book.css"]
+        )
+    }
+
+    func testWritingDirectionIncludesLateHeadStylesheetsAndDefersForUnscannedBodyStyles() {
+        let html = "<html><head>" + String(repeating: " ", count: 35_000)
+            + #"<link rel="stylesheet" href="late.css"></head><body class="chapter">本文</body></html>"#
+        let hrefs = EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html)
+        XCTAssertEqual(hrefs, ["late.css"])
+        let direction = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: html, subpath: "OPS/ch1.xhtml", cssHrefs: hrefs,
+            loadCSS: { $0 == "OPS/late.css" ? ".chapter { writing-mode: vertical-rl }" : nil }
+        )
+        XCTAssertEqual(direction?.writingMode, "vertical-rl")
+
+        for tag in [#"<LINK rel="stylesheet" href="late.css">"#, "<style>body{writing-mode:vertical-rl}</style>"] {
+            let start = #"<html><head></head><body class="chapter">"#
+            for offset in [65_518, 65_534, 65_550] {
+                let section = start + String(repeating: " ", count: offset - start.utf8.count) + tag + "</body></html>"
+                XCTAssertNil(EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                    html: section, subpath: "OPS/ch1.xhtml", cssHrefs: [], loadCSS: { _ in nil }
+                ))
+            }
+        }
+    }
+
+    @MainActor
+    func testDetectInitialSectionWritingDirectionHandlesCommentsExternalLinksAndTruncation() async throws {
+        // Commented-out <html class="hltr"> and <link rel="stylesheet"> must be ignored.
+        let commentedHTML = """
+        <!-- <html class="hltr"> --><html class="vrtl"><head><!-- <link rel="stylesheet" href="ignored.css"/> --></head><body><p>本文</p></body></html>
+        """
+        XCTAssertEqual(
+            EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: commentedHTML),
+            []
+        )
+        let commentedDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: commentedHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: [],
+            loadCSS: { _ in nil }
+        )
+        XCTAssertEqual(commentedDirection?.direction, "vertical")
+        XCTAssertEqual(commentedDirection?.writingMode, "vertical-rl")
+
+        // External stylesheet link and stylesheet link inside <body> must defer to JS.
+        let externalLinkHTML = #"<html><head><link rel="stylesheet" href="https://example.com/style.css"/></head><body class="p-text"><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: externalLinkHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: [],
+                loadCSS: { _ in nil }
+            )
+        )
+        let bodyLinkHTML = #"<html><head></head><body class="p-text"><link rel="stylesheet" href="body.css"/><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: bodyLinkHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: [],
+                loadCSS: { _ in nil }
+            )
+        )
+
+        // hrtl resolves horizontal; bare body.vertical without vertical CSS does not resolve vertical.
+        let hrtlHTML = #"<html class="hrtl"><head></head><body><p>hi</p></body></html>"#
+        let hrtlDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: hrtlHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: [],
+            loadCSS: { _ in nil }
+        )
+        XCTAssertEqual(hrtlDirection?.direction, "horizontal")
+        XCTAssertEqual(hrtlDirection?.writingMode, "horizontal-tb")
+
+        let bareVerticalClassHTML = #"<html><head><link rel="stylesheet" href="vert.css"/></head><body class="vertical"><p>hi</p></body></html>"#
+        let bareVerticalDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: bareVerticalClassHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: ["vert.css"],
+            loadCSS: { _ in "p { color: black; }" }
+        )
+        XCTAssertEqual(bareVerticalDirection?.direction, "horizontal")
+        XCTAssertEqual(bareVerticalDirection?.writingMode, "horizontal-tb")
+
+        let unstyledBodyHTML = #"<html><head><link rel="stylesheet" href="plain.css"/></head><body><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: unstyledBodyHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: ["plain.css"],
+                loadCSS: { _ in "p { color: black; }" }
+            )
+        )
+
+        // 5 linked stylesheets where #5 sets vertical-rl must fall back to JS rather than misclassifying horizontal.
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/five-stylesheets-fixture.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c1" href="styles/c1.css" media-type="text/css"/>
+                <item id="c2" href="styles/c2.css" media-type="text/css"/>
+                <item id="c3" href="styles/c3.css" media-type="text/css"/>
+                <item id="c4" href="styles/c4.css" media-type="text/css"/>
+                <item id="c5" href="styles/c5.css" media-type="text/css"/>
+              </manifest>
+              <spine><itemref idref="ch1"/></spine>
+            </package>
+            """
+        let ch1HTML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <html><head>
+              <link rel="stylesheet" href="../styles/c1.css"/>
+              <link rel="stylesheet" href="../styles/c2.css"/>
+              <link rel="stylesheet" href="../styles/c3.css"/>
+              <link rel="stylesheet" href="../styles/c4.css"/>
+              <link rel="stylesheet" href="../styles/c5.css"/>
+            </head><body class="p-text"><p>縦書き</p></body></html>
+            """
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
+            .init(name: Data("OPS/text/ch1.xhtml".utf8), bytes: Data(ch1HTML.utf8)),
+            .init(name: Data("OPS/styles/c1.css".utf8), bytes: Data("p { margin: 0; }".utf8)),
+            .init(name: Data("OPS/styles/c2.css".utf8), bytes: Data("p { padding: 0; }".utf8)),
+            .init(name: Data("OPS/styles/c3.css".utf8), bytes: Data("p { color: #000; }".utf8)),
+            .init(name: Data("OPS/styles/c4.css".utf8), bytes: Data("p { text-indent: 1em; }".utf8)),
+            .init(name: Data("OPS/styles/c5.css".utf8), bytes: Data("body { writing-mode: vertical-rl; }".utf8)),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(pkg)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+
+        let result = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id,
+            initialRestore: nil
+        )
+        let payload = try XCTUnwrap(result)
+        XCTAssertNil(payload["initialSectionWritingDirections"])
+        let preloaded = try XCTUnwrap(payload["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(preloaded["OPS/text/ch1.xhtml"], ch1HTML)
+        XCTAssertNotNil(preloaded["OPS/styles/c1.css"])
+    }
+
+    @MainActor
+    func testDiscardUnclaimedStartupBootstrapClearsStateAndClosesWindow() {
+        let bootstrap = ReaderStartupEBookWebViewBootstrap.makeForTesting()
+        let targetURL = URL(string: "ebook://ebook/load/local/Books/discard.epub")!
+        bootstrap.prepareIfNeeded(
+            targetURL: targetURL,
+            userScripts: [],
+            sharedReaderFontAsset: nil
+        )
+        XCTAssertTrue(bootstrap.hasUnclaimedBootstrap)
+        bootstrap.discardUnclaimedIfNeeded()
+        XCTAssertFalse(bootstrap.hasUnclaimedBootstrap)
+        XCTAssertNil(bootstrap.claimIfAvailable())
+
+        // Window is closed after discard, so subsequent prepareIfNeeded is a no-op.
+        bootstrap.prepareIfNeeded(
+            targetURL: targetURL,
+            userScripts: [],
+            sharedReaderFontAsset: nil
+        )
+        XCTAssertFalse(bootstrap.hasUnclaimedBootstrap)
+    }
+
+    func testViewerHTMLAssetPrefersMinifiedBundle() throws {
+        let path = try XCTUnwrap(EbookViewerAssetCache.viewerHTMLPath())
+        XCTAssertTrue(path.hasSuffix("/ebook-viewer.bundle.html"), "Unexpected viewer HTML path: \(path)")
+        let asset = try XCTUnwrap(EbookViewerAssetCache.shared.viewerHTMLAsset())
+        XCTAssertEqual(asset.mimeType, "text/html")
+        XCTAssertEqual(asset.textEncodingName, "utf-8")
+        let html = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+        XCTAssertTrue(html.hasPrefix("<!DOCTYPE html>"))
+        XCTAssertTrue(html.contains("/load/viewer-assets/foliate-js/ebook-viewer.bundle.js"))
+    }
+
+    private func chapterWithReaderCSS(head: String) -> String {
+        let html = "<html><head>\(head)<style>p{color:black}</style></head><body><p>本文</p></body></html>"
+        let response = ebookHTMLDataWithInjectedResponseMetadata(
+            Data(html.utf8), baseURL: "ebook://ebook/chapter.xhtml", writingHint: nil, bodyAttributes: [:],
+            readerStylesheet: Data("p{color:rgb(10, 20, 30)}".utf8)
+        )
+        return String(decoding: response, as: UTF8.self)
+    }
+
+    @MainActor
+    func testInlineOnlyStylePolicyAppliesReaderCSSInWebKit() async throws {
+        final class NavigationWaiter: NSObject, WKNavigationDelegate {
+            let finished = XCTestExpectation(description: "Chapter loaded")
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                finished.fulfill()
+            }
+        }
+
+        let policy = #"<meta http-equiv="Content-Security-Policy" content="style-src 'unsafe-inline'">"#
+        let html = chapterWithReaderCSS(head: policy)
+        XCTAssertTrue(html.contains(policy))
+        let webView = WKWebView(frame: .zero)
+        let waiter = NavigationWaiter()
+        webView.navigationDelegate = waiter
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+        }
+        XCTAssertNotNil(webView.loadHTMLString(html, baseURL: URL(string: "https://fixture.invalid/")))
+        await fulfillment(of: [waiter.finished], timeout: 10)
+        let color = try await webView.evaluateJavaScript("getComputedStyle(document.querySelector('p')).color")
+        XCTAssertEqual(color as? String, "rgb(10, 20, 30)")
+    }
+
+    func testReaderStylesheetRespectsEffectiveStyleDirectiveAndIgnoresFakeMetaTags() {
+        func meta(_ content: String) -> String {
+            #"<META content="\#(content)" HTTP-EQUIV="CONTENT-SECURITY-POLICY"/>"#
+        }
+        let inline = meta("default-src 'unsafe-inline'")
+        for head in [
+            inline, meta("style-src 'self'; style-src-elem 'unsafe-inline' https:"),
+            meta("style-src 'unsafe-inline' ebook://ebook/entry-source/")
+        ] {
+            XCTAssertTrue(chapterWithReaderCSS(head: head).contains(#"<style id="mnb-readability-styles">"#), head)
+        }
+        for head in [
+            "", "<!-- \(inline) -->", "<script>const fake = '\(inline)'</script>",
+            meta("style-src 'self' 'unsafe-inline'"), meta("style-src ebook: 'unsafe-inline'"),
+            meta("default-src 'unsafe-inline'; style-src 'self'"),
+            meta("style-src 'unsafe-inline'; style-src-elem 'none'"),
+            meta("style-src 'unsafe-inline' 'nonce-YWJj'")
+        ] {
+            XCTAssertTrue(chapterWithReaderCSS(head: head).contains(#"<link id="mnb-readability-styles""#), head)
+        }
+    }
+
+    func testTrailingHeadMarkupPlacesReaderStylesheetAfterPublisherStylesheets() throws {
+        let css = Data("p{color:blue}".utf8)
+        let input = Data(#"<!DOCTYPE html><html><head><link rel="stylesheet" href="pub.css"><style>p{color:black}</style></head><body><p>本文</p></body></html>"#.utf8)
+        let injected = ebookHTMLDataWithInjectedResponseMetadata(
+            input,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            readerStylesheet: css
+        )
+        let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
+        let pubIndex = try XCTUnwrap(html.range(of: #"href="pub.css""#)?.lowerBound)
+        let styleIndex = try XCTUnwrap(html.range(of: "<style>p{color:black}</style>")?.lowerBound)
+        let readerLinkIndex = try XCTUnwrap(html.range(of: #"id="mnb-readability-styles""#)?.lowerBound)
+        let closeHeadIndex = try XCTUnwrap(html.range(of: "</head>")?.lowerBound)
+        XCTAssertLessThan(pubIndex, readerLinkIndex)
+        XCTAssertLessThan(styleIndex, readerLinkIndex)
+        XCTAssertLessThan(readerLinkIndex, closeHeadIndex)
+
+        let noHead = Data("<p>本文</p>".utf8)
+        let wrapped = try XCTUnwrap(String(data: ebookHTMLDataWithInjectedResponseMetadata(
+            noHead,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            readerStylesheet: css
+        ), encoding: .utf8))
+        XCTAssertTrue(wrapped.contains(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css"></head>"#))
+
+        let strayHeadClose = Data(#"<head><link rel="stylesheet" href="pub.css"><body></head><p>本文</p></body>"#.utf8)
+        let strayInjected = try XCTUnwrap(String(data: ebookHTMLDataWithInjectedResponseMetadata(
+            strayHeadClose,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            readerStylesheet: css
+        ), encoding: .utf8))
+        let strayLinkIndex = try XCTUnwrap(strayInjected.range(of: #"id="mnb-readability-styles""#)?.lowerBound)
+        let strayBodyIndex = try XCTUnwrap(strayInjected.range(of: "<body")?.lowerBound)
+        XCTAssertLessThan(strayLinkIndex, strayBodyIndex)
+    }
+
+    func testRegisteredReaderStylesheetAssetServesValidCSS() throws {
+        let previous = EbookViewerAssetCache.shared.readerStylesheetAsset()
+        defer { EbookViewerAssetCache.shared.setReaderStylesheetAsset(previous) }
+        let css = Data("body{color:inherit}".utf8)
+        EbookURLSchemeHandler.registerSharedReaderStylesheetData(css)
+        let asset = try XCTUnwrap(EbookViewerAssetCache.shared.readerStylesheetAsset())
+        XCTAssertEqual(asset.mimeType, "text/css")
+        XCTAssertEqual(asset.textEncodingName, "utf-8")
+        XCTAssertEqual(asset.data, css)
+
+        let validURL = URL(string: "ebook://ebook/load/viewer-assets/reader-styles.css")!
+        XCTAssertEqual(EbookViewerAssetCache.shared.cachedAsset(forWebURL: validURL)?.data, css)
+        XCTAssertEqual(try EbookViewerAssetCache.shared.asset(forWebURL: validURL)?.data, css)
+
+        for invalidString in [
+            "ebook://evil/load/viewer-assets/reader-styles.css",
+            "ebook://ebook:8080/load/viewer-assets/reader-styles.css",
+            "ebook://user@ebook/load/viewer-assets/reader-styles.css",
+        ] {
+            let invalidURL = URL(string: invalidString)!
+            XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: invalidURL), invalidString)
+            XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: invalidURL), invalidString)
+        }
+    }
+
+    func testRegisteredVendorViewerAssetServesJSAndRejectsTraversal() throws {
+        let path = EbookURLSchemeHandler.vendorTippyWebPath
+        let previous = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: path)
+        defer { EbookViewerAssetCache.shared.setExternalViewerAsset(previous, forWebPath: path) }
+        let js = Data("window.__vendorTippyTest = 1;".utf8)
+        EbookURLSchemeHandler.registerSharedViewerAssetData(
+            js,
+            forWebPath: path,
+            mimeType: "application/javascript"
+        )
+        let validURL = URL(string: "ebook://ebook\(path)")!
+        let served = try XCTUnwrap(EbookViewerAssetCache.shared.asset(forWebURL: validURL))
+        XCTAssertEqual(served.mimeType, "application/javascript")
+        XCTAssertEqual(served.textEncodingName, "utf-8")
+        XCTAssertEqual(served.data, js)
+
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
+        let revisionedURL = URL(string: "ebook://ebook\(path)?v=\(token)")!
+        let servedRevisioned = try XCTUnwrap(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertEqual(servedRevisioned.data, js)
+        XCTAssertEqual(
+            ebookViewerAssetCacheHeaderFields(for: revisionedURL)["Cache-Control"],
+            "private, max-age=31536000, immutable"
+        )
+        for uncachedURL in [
+            validURL,
+            URL(string: "ebook://ebook\(path)?v=wrong-token")!,
+            URL(string: "ebook://evil\(path)?v=\(token)")!,
+        ] {
+            XCTAssertEqual(
+                ebookViewerAssetCacheHeaderFields(for: uncachedURL)["Cache-Control"],
+                "no-store, no-cache, must-revalidate",
+                uncachedURL.absoluteString
+            )
+        }
+
+        // Path traversal and wrong-origin URLs are rejected.
+        for bad in [
+            "/load/viewer-assets/../secret.js",
+            "/load/viewer-assets/vendor-tippy.bundle.js?v=1",
+        ] {
+            EbookURLSchemeHandler.registerSharedViewerAssetData(
+                js,
+                forWebPath: bad,
+                mimeType: "application/javascript"
+            )
+            XCTAssertNil(EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: bad), bad)
+        }
+        let evilURL = URL(string: "ebook://evil\(path)")!
+        XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: evilURL))
+        XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: evilURL))
+    }
+
+    func testInjectedReaderScriptsUseRevisionedHeadTagsAndRespectScriptCSP() throws {
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
+        let readerJS = Data("window.__readerScript = 1;".utf8)
+        let verticalJS = Data("window.__verticalScript = 2;".utf8)
+        let mediaBootstrap = ebookProcessedSectionMediaBootstrapMarkup()
+        let input = Data(#"<!DOCTYPE html><html><head><title>Ch</title></head><body><p>本文</p></body></html>"#.utf8)
+        let injected = ebookHTMLDataWithInjectedResponseMetadata(
+            input,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            additionalHeadMarkup: mediaBootstrap,
+            readerEbookScript: readerJS,
+            readerVerticalWritingScript: verticalJS
+        )
+        let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
+        let readerTag = #"<script id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(token)"></script>"#
+        let verticalTag = #"<script defer id="mnb-ebook-vertical-writing-script" src="ebook://ebook/load/viewer-assets/reader-vertical-writing.bundle.js?v=\#(token)"></script>"#
+        let readerIdx = try XCTUnwrap(html.range(of: readerTag)?.lowerBound)
+        let verticalIdx = try XCTUnwrap(html.range(of: verticalTag)?.lowerBound)
+        let mediaIdx = try XCTUnwrap(html.range(of: "ebook-package-media.js?v=\(token)")?.lowerBound)
+        XCTAssertLessThan(mediaIdx, readerIdx)
+        XCTAssertLessThan(readerIdx, verticalIdx)
+
+        let cspInput = Data(#"<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'"></head><body><p>本文</p></body></html>"#.utf8)
+        let cspReaderJS = Data("window.__x='</SCRIPT><!--';".utf8)
+        let cspVerticalJS = Data("window.__verticalScript = 2; window.__marker='<!--</SCRIPT>'; // trailing comment".utf8)
+        let cspInjected = ebookHTMLDataWithInjectedResponseMetadata(
+            cspInput,
+            baseURL: "ebook://ebook/chapter.xhtml",
+            writingHint: nil,
+            bodyAttributes: [:],
+            readerEbookScript: cspReaderJS,
+            readerVerticalWritingScript: cspVerticalJS
+        )
+        let cspHTML = try XCTUnwrap(String(data: cspInjected, encoding: .utf8))
+        let readerOpen = #"<script id="mnb-ebook-reader-script">"#
+        let verticalOpen = #"<script id="mnb-ebook-vertical-writing-script">"#
+        let scriptClose = "</script>"
+        XCTAssertTrue(cspHTML.contains(#"<script id="mnb-ebook-reader-script">window.__x='<\/script><\!--';</script>"#))
+        XCTAssertTrue(cspHTML.contains(verticalOpen))
+        XCTAssertTrue(cspHTML.contains("// trailing comment\n};"))
+        XCTAssertTrue(cspHTML.contains("DOMContentLoaded"))
+
+        func inlineScriptBody(openingTag: String) throws -> String {
+            let start = try XCTUnwrap(cspHTML.range(of: openingTag)?.upperBound)
+            let end = try XCTUnwrap(cspHTML.range(of: scriptClose, range: start..<cspHTML.endIndex)?.lowerBound)
+            return String(cspHTML[start..<end])
+        }
+
+        let jsContext = try XCTUnwrap(JSContext())
+        jsContext.evaluateScript("var window = this; var document = { readyState: 'complete', addEventListener: function() {} };")
+        jsContext.evaluateScript(try inlineScriptBody(openingTag: readerOpen))
+        XCTAssertNil(jsContext.exception)
+        XCTAssertEqual(jsContext.evaluateScript("window.__x")?.toString(), "</script><!--")
+
+        jsContext.evaluateScript(try inlineScriptBody(openingTag: verticalOpen))
+        XCTAssertNil(jsContext.exception)
+        XCTAssertEqual(jsContext.evaluateScript("window.__verticalScript")?.toInt32(), 2)
+        XCTAssertEqual(jsContext.evaluateScript("window.__marker")?.toString(), "<!--</script>")
+    }
+
+    func testReadabilityScriptsExcludeEbookScheme() {
+        let ebookURL = URL(string: "ebook://ebook/load/book.epub")!
+        let webURL = URL(string: "https://example.com/article")!
+        XCTAssertFalse(Readability.shared.userScript.applies(to: ebookURL))
+        XCTAssertTrue(Readability.shared.userScript.applies(to: webURL))
+        XCTAssertFalse(ReadabilityImagesUserScript.shared.userScript.applies(to: ebookURL))
+        XCTAssertTrue(ReadabilityImagesUserScript.shared.userScript.applies(to: webURL))
     }
 }

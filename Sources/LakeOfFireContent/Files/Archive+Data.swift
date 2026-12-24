@@ -8,7 +8,7 @@ import ZIPFoundation
 public extension Archive {
     func data(for subpath: String) -> Data? {
         guard let subpath = try? ReaderPackageEntrySource.sanitizeSubpath(subpath),
-              let entry = first(where: { $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8) }) else { return nil }
+              let entry = self[subpath] else { return nil }
 
         // This convenience API predates ReaderPackageEntrySource. Keep it
         // bounded as it is also used by callers handling untrusted archives.
@@ -33,7 +33,8 @@ public extension Archive {
                 actualSize = newSize
                 data.append(chunk)
             }
-            guard checksum == entry.checksum, actualSize == Int64(entry.uncompressedSize) else { return nil }
+            guard checksum == entry.checksum,
+                  actualSize == Int64(entry.uncompressedSize) else { return nil }
             return data
         } catch {
             return nil
@@ -107,7 +108,6 @@ public enum ReaderPackageEntrySourceError: Swift.Error, Sendable {
     case entrySizeExceeded(path: String, size: Int64, limit: Int64)
     case aggregateSizeExceeded(size: Int64, limit: Int64)
     case actualEntrySizeExceeded(path: String, size: Int64, limit: Int64)
-    case entrySizeMismatch(path: String, expected: Int64, actual: Int64)
 }
 
 public struct ReaderPackageEntrySource: Sendable {
@@ -118,13 +118,6 @@ public struct ReaderPackageEntrySource: Sendable {
 
     private let kind: Kind
     private let limits: ReaderPackageResourceLimits
-
-    fileprivate var backingURL: URL {
-        switch kind {
-        case .directory(let rootURL): return rootURL
-        case .archive(let fileURL): return fileURL
-        }
-    }
 
     public init(
         localURL: URL,
@@ -192,13 +185,8 @@ public struct ReaderPackageEntrySource: Sendable {
             } catch {
                 throw ReaderPackageEntrySourceError.packageCorrupt
             }
-            // ZIPFoundation's String-keyed subscript uses Swift String
-            // equality, which treats canonically equivalent Unicode spellings
-            // as equal. Archive paths are byte identities; resolve only the
-            // exact UTF-8 spelling exposed by the central directory.
-            guard let entry = archive.first(where: {
-                $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8)
-            }) else {
+            guard let entry = archive[subpath],
+                  entry.type == .file else {
                 throw ReaderPackageEntrySourceError.entryNotFound
             }
             let advertisedSize = try Self.checkedSize(of: entry)
@@ -212,7 +200,7 @@ public struct ReaderPackageEntrySource: Sendable {
             var data = Data()
             var actualSize: Int64 = 0
             do {
-                let checksum = try archive.extract(entry, bufferSize: 65_536, skipCRC32: false) { chunk in
+                let checksum = try archive.extract(entry) { chunk in
                     try Task.checkCancellation()
                     let chunkSize = Int64(chunk.count)
                     let (newSize, overflow) = actualSize.addingReportingOverflow(chunkSize)
@@ -226,14 +214,7 @@ public struct ReaderPackageEntrySource: Sendable {
                     actualSize = newSize
                     data.append(chunk)
                 }
-                guard actualSize == advertisedSize else {
-                    throw ReaderPackageEntrySourceError.entrySizeMismatch(
-                        path: subpath,
-                        expected: advertisedSize,
-                        actual: actualSize
-                    )
-                }
-                guard checksum == entry.checksum else {
+                guard checksum == entry.checksum, actualSize == advertisedSize else {
                     throw ReaderPackageEntrySourceError.packageCorrupt
                 }
             } catch is CancellationError {
@@ -265,12 +246,8 @@ public struct ReaderPackageEntrySource: Sendable {
     ) throws -> ReaderPackageEntryResponseMetadata {
         let metadata = try mimeType(subpath: rawSubpath)
         guard metadata.textEncodingName != nil else { return metadata }
-        return Self.textResponseMetadata(mimeType: metadata.mimeType, data: data)
-    }
-
-    static func textResponseMetadata(mimeType: String, data: Data) -> ReaderPackageEntryResponseMetadata {
         return ReaderPackageEntryResponseMetadata(
-            mimeType: mimeType,
+            mimeType: metadata.mimeType,
             textEncodingName: Self.detectedTextEncoding(in: data).ianaName
         )
     }
@@ -608,68 +585,24 @@ public actor ReaderPackageEntrySourceCache {
         public let source: ReaderPackageEntrySource
         public let entries: [ReaderPackageEntryMetadata]
         public let generationID: String
-        private let preparedFontObfuscation: Result<ReaderEBookFontObfuscation, Error>?
+        private let fontObfuscation: ReaderEBookFontObfuscation
 
         public init(source: ReaderPackageEntrySource, entries: [ReaderPackageEntryMetadata], generationID: String) {
             self.source = source
             self.entries = entries
             self.generationID = generationID
-            preparedFontObfuscation = nil
+            self.fontObfuscation = .empty
         }
 
-        fileprivate init(source: ReaderPackageEntrySource, entries: [ReaderPackageEntryMetadata],
-                         generationID: String,
-                         preparedFontObfuscation: Result<ReaderEBookFontObfuscation, Error>) {
-            self.source = source
-            self.entries = entries
-            self.generationID = generationID
-            self.preparedFontObfuscation = preparedFontObfuscation
+        init(source: ReaderPackageEntrySource, entries: [ReaderPackageEntryMetadata], generationID: String,
+             fontObfuscation: ReaderEBookFontObfuscation) {
+            self.source = source; self.entries = entries; self.generationID = generationID
+            self.fontObfuscation = fontObfuscation
         }
 
-        // A captured legacy generation must not borrow replacement bytes or
-        // decoder metadata after waiting outside the cache actor. Preserve the
-        // immutable-package/root-observation contract used by cache lookup.
-        private func validateGeneration() throws {
-            try Task.checkCancellation()
-            let token = try ReaderPackageEntrySourceCache.freshnessToken(for: source.backingURL)
-            guard generationID == ReaderPackageEntrySourceCache.generationID(for: token) else {
-                throw ReaderEBookPackageSnapshotError.sourceChanged
-            }
-        }
-
-        public func readEntry(subpath: String) throws -> Data {
-            try validateGeneration()
-            let data = try source.readEntry(subpath: subpath)
-            try validateGeneration()
-            return data
-        }
-
-        /// Native HTML/CSS bypasses Foliate's decoder. Keep raw /entry reads
-        /// separate and derive instructions only from this captured source.
-        public func readNativeResource(subpath rawSubpath: String) throws -> Data {
-            try validateGeneration()
-            let subpath = try ReaderPackageEntrySource.sanitizeSubpath(rawSubpath)
-            let fontObfuscation: ReaderEBookFontObfuscation
-            if let preparedFontObfuscation {
-                fontObfuscation = try preparedFontObfuscation.get()
-            } else {
-                // Preserve the public initializer for externally constructed
-                // values; production cache generations always retain a result.
-                fontObfuscation = try ReaderEBookFontObfuscation.prepare(
-                    entries: entries, packageDocumentPath: nil
-                ) { try readEntry(subpath: $0) }
-            }
-            let rawBytes = try readEntry(subpath: subpath)
-            let data = try fontObfuscation.decode(rawBytes, subpath: subpath)
-            try validateGeneration()
-            return data
-        }
-
-        public func mimeType(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
-            try validateGeneration()
-            let metadata = try source.mimeType(subpath: subpath, data: data)
-            try validateGeneration()
-            return metadata
+        public func readNativeResource(subpath: String) throws -> Data {
+            let rawBytes = try source.readEntry(subpath: subpath)
+            return try fontObfuscation.decode(rawBytes, subpath: subpath)
         }
     }
 
@@ -679,7 +612,7 @@ public actor ReaderPackageEntrySourceCache {
         let localURL: URL
         let freshnessToken: String
         let generationID: String
-        let fontObfuscation: Result<ReaderEBookFontObfuscation, Error>
+        let fontObfuscation: ReaderEBookFontObfuscation
     }
 
     private let countLimit: Int
@@ -720,25 +653,24 @@ public actor ReaderPackageEntrySourceCache {
            cached.freshnessToken == freshnessToken {
             try Task.checkCancellation()
             recordAccess(forKey: cacheKey)
-            return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID,
-                                preparedFontObfuscation: cached.fontObfuscation)
+            return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID, fontObfuscation: cached.fontObfuscation)
         }
 
         let source = try Self.preparedSource(for: localURL)
         let entries = try source.enumerateEntries()
         let generationID = Self.generationID(for: freshnessToken)
-        let captured = CachedSource(source: source, entries: entries, generationID: generationID)
-        // Prepare once for this generation under the existing actor. Preserve
-        // native-only errors without making raw /entry depend on font metadata.
-        let fontObfuscation = Result {
-            try ReaderEBookFontObfuscation.prepare(entries: entries, packageDocumentPath: nil) {
-                try captured.readEntry(subpath: $0)
-            }
+        let fontObfuscation: ReaderEBookFontObfuscation
+        do {
+            fontObfuscation = try ReaderEBookFontObfuscation.prepare(
+                entries: entries, packageDocumentPath: nil, readEntry: source.readEntry(subpath:)
+            )
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            // Optional obfuscation metadata must not break legacy packages
+            // whose raw resource reads previously succeeded.
+            fontObfuscation = .empty
         }
         try Task.checkCancellation()
-        guard try Self.freshnessToken(for: localURL) == freshnessToken else {
-            throw ReaderEBookPackageSnapshotError.sourceChanged
-        }
         store(
             CacheRecord(
                 source: source,
@@ -750,8 +682,7 @@ public actor ReaderPackageEntrySourceCache {
             ),
             forKey: cacheKey
         )
-        return CachedSource(source: source, entries: entries, generationID: generationID,
-                            preparedFontObfuscation: fontObfuscation)
+        return CachedSource(source: source, entries: entries, generationID: generationID, fontObfuscation: fontObfuscation)
     }
 
     private func freshCachedSource(forKey cacheKey: String) throws -> CachedSource? {
@@ -765,8 +696,7 @@ public actor ReaderPackageEntrySourceCache {
         }
         try Task.checkCancellation()
         recordAccess(forKey: cacheKey)
-        return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID,
-                                preparedFontObfuscation: cached.fontObfuscation)
+        return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID, fontObfuscation: cached.fontObfuscation)
     }
 
     private func store(_ record: CacheRecord, forKey cacheKey: String) {

@@ -10,75 +10,65 @@ import Foundation
 /// cannot roll back an acknowledgment or neutral Article already committed.
 @MainActor
 enum ReaderEBookInitialization {
-    /// A retry can arrive before the acknowledgement crosses back to WebKit.
-    /// Only a fresh initialization or a different document may replace an active
-    /// attempt. Late cleanup must never retire its replacement.
     @MainActor
-    final class Attempts<Binding: Equatable> {
+    final class Attempts {
         private var latest: UUID?
-        private var activeOrCompletedBinding: Binding?
-        private var invitation: (binding: Binding, id: String)?
 
-        // Repeated SwiftUI updates may announce the same document. A replacement
-        // binding (even at the same URL) must never accept the old receipt.
-        func invite(binding: Binding) -> String? {
-            guard activeOrCompletedBinding != binding else { return nil }
-            if let invitation, invitation.binding == binding { return invitation.id }
-            let id = UUID().uuidString
-            invitation = (binding, id)
-            return id
-        }
-
-        func accept(binding: Binding, hostID: String) -> UUID? {
-            guard let invitation, invitation.binding == binding, invitation.id == hostID else { return nil }
-            return begin(binding: binding, isRetry: true)
-        }
-
-        func begin(binding: Binding, isRetry: Bool) -> UUID? {
-            if isRetry, activeOrCompletedBinding == binding { return nil }
+        func begin() -> UUID {
             let id = UUID()
             latest = id
-            activeOrCompletedBinding = binding
             return id
         }
 
         func isCurrent(_ id: UUID) -> Bool { latest == id }
 
-        func finish(_ id: UUID, succeeded: Bool) {
-            guard isCurrent(id) else { return }
-            latest = nil
-            if !succeeded { activeOrCompletedBinding = nil }
+        func finish(_ id: UUID) {
+            if latest == id { invalidate() }
         }
 
-        func invalidate() {
-            invitation = nil
-            latest = nil
-            activeOrCompletedBinding = nil
-        }
+        func invalidate() { latest = nil }
     }
 
-    // A superseded open can resolve normally. Check the exact renderer load,
-    // even when its replacement opens the same URL and package capability.
+    /// Return one WebKit-bridgeable value after the renderer's own async
+    /// completion. Its promise may resolve without opening on supersession.
     static let loadViewerScript = """
-        const opening = window.loadEBook({
+        await window.loadEBook({
             url,
             packageSessionID,
             layoutMode,
+            pageTurnStyle,
             initialRestore,
-            readerPresentationState
+            readerPresentationState,
+            nativeBootstrap
         });
-        const token = window.manabiLoadEBookToken;
-        const result = await opening;
-        return token != null && window.manabiLoadEBookToken === token
-            && result?.superseded !== true
-            && window.manabiLoadEBookReady === true
+        return window.manabiLoadEBookReady === true
             && window.manabiLoadEBookURL === url
             && window.manabiLoadEBookPackageSessionID === packageSessionID;
         """
 
-    enum LoadError: Error {
-        case viewerDidNotOpen
-    }
+#if DEBUG
+    static let loadViewerScriptWithColdTrace = """
+        globalThis.__manabiColdTrace = true;
+        await window.loadEBook({
+            url,
+            packageSessionID,
+            layoutMode,
+            pageTurnStyle,
+            initialRestore,
+            readerPresentationState,
+            nativeBootstrap
+        });
+        const ready = window.manabiLoadEBookReady === true
+            && window.manabiLoadEBookURL === url
+            && window.manabiLoadEBookPackageSessionID === packageSessionID;
+        const p = globalThis.__manabiLoadEBookPerf || {};
+        const totalMs = typeof p.tStart === 'number' ? Math.round(performance.now() - p.tStart) : -1;
+        return {
+            ready,
+            perf: `loader=${p.loaderMs ?? -1}ms bookInit=${p.bookInitMs ?? -1}ms viewOpen=${p.viewOpenMs ?? -1}ms display=${p.displayMs ?? -1}ms total=${totalMs}ms`
+        };
+        """
+#endif
 
     static func perform<Binding: Equatable & Sendable, Prepared: Sendable, Restore: Sendable>(
         receiptBinding: Binding?,
@@ -97,16 +87,36 @@ enum ReaderEBookInitialization {
             guard currentBinding() == binding, isCurrentAttempt() else { throw CancellationError() }
         }
         try validate()
+#if DEBUG
+        let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
+        let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try registerFrame(binding)
         try validate()
         try await acknowledge(binding)
+#if DEBUG
+        let tAck = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try validate()
         let prepared = try await prepare(binding)
+#if DEBUG
+        let tPrepare = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
         try validate()
         do {
             let position = try await restore(binding)
+#if DEBUG
+            let tRestore = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
+#endif
             try validate()
             try await publish(binding, prepared, position)
+#if DEBUG
+            if coldTrace {
+                let tEnd = CFAbsoluteTimeGetCurrent()
+                let ms = { (d: Double) in Int((d * 1000).rounded()) }
+                print("[COLD-PERF] ebookInit.done ack=\(ms(tAck - t0))ms prepare=\(ms(tPrepare - tAck))ms restore=\(ms(tRestore - tPrepare))ms publish=\(ms(tEnd - tRestore))ms total=\(ms(tEnd - t0))ms")
+            }
+#endif
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -117,4 +127,8 @@ enum ReaderEBookInitialization {
         try validate()
         didFinish(prepared, .success(()))
     }
+}
+
+enum ReaderEBookInitializationError: Error {
+    case viewerDidNotOpen
 }

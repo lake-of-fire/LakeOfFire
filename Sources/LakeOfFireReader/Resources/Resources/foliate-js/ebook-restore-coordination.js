@@ -1,67 +1,3 @@
-// The module and the native binding can become ready in either order. Wait
-// for a document-specific invitation before starting the delivery retry budget.
-export const announceEbookViewerInitialized = host => {
-    const delays = [250, 600, 1200, 2500]
-    let current = null
-    let retired = false
-    const cancelTimer = () => {
-        if (current?.timer != null) host.clearTimeout(current.timer)
-    }
-    host.addEventListener('pagehide', () => {
-        retired = true
-        cancelTimer()
-    }, { once: true })
-
-    host.manabiMarkEbookViewerInitializedAck = (hostID = current?.hostID) => {
-        if (retired || !current || current.hostID !== hostID || host.manabiEbookHostID !== hostID
-            || !current.posted) return false
-        current.acknowledged = true
-        cancelTimer()
-        return true
-    }
-    host.manabiEbookViewerHostReady = () => {
-        const hostID = host.manabiEbookHostID
-        if (!hostID || retired || host.manabiLoadEBookStarted) return
-        if (current?.hostID === hostID && current.posted) return
-        cancelTimer()
-        const receipt = current = { hostID, posted: false, acknowledged: false, timer: null }
-        const active = () => !retired && current === receipt && !receipt.acknowledged
-            && host.manabiEbookHostID === hostID && !host.manabiLoadEBookStarted
-        const announce = attempt => {
-            if (!active()) return
-            const handler = host.webkit?.messageHandlers?.ebookViewerInitialized
-            if (handler) {
-                const previouslyPosted = receipt.posted
-                receipt.posted = true
-                try {
-                    handler.postMessage({ hostID })
-                } catch {
-                    // A detached bridge can throw while a replacement is attaching.
-                    receipt.posted = previouslyPosted
-                }
-            }
-            if (active() && attempt < delays.length) {
-                receipt.timer = host.setTimeout(() => announce(attempt + 1), delays[attempt])
-            }
-        }
-        announce(0)
-    }
-    host.manabiEbookViewerHostReady()
-}
-
-// A terminal restore may have visible content but no further didDisplay event.
-// Give an in-flight navigation a bounded opportunity to finish. A replacement
-// owns its own cover and must not be cleared by the old frame callback.
-export const finishRestoreAfterPaint = ({ isCurrent, navigationInFlight, requestFrame, clear }) => {
-    const afterFrame = remaining => requestFrame(() => {
-        if (!isCurrent()) return
-        if (!navigationInFlight()) clear({ paintCommitted: true })
-        else if (remaining === 0) clear({ terminal: true })
-        else afterFrame(remaining - 1)
-    })
-    afterFrame(8)
-}
-
 const RESTORE_LOCATOR_PREFIX = 'mnb-loc-v1:'
 
 export const makeSyntheticRestoreLocator = ({ sectionIndex, localSectionIndex, rendererTotal }) => {
@@ -72,18 +8,19 @@ export const makeSyntheticRestoreLocator = ({ sectionIndex, localSectionIndex, r
         0,
         Math.min(normalizedRendererTotal - 1, Math.round(localSectionIndex))
     )
+    if (![normalizedSectionIndex, normalizedLocalSectionIndex, normalizedRendererTotal].every(Number.isSafeInteger)) return null
     return `${RESTORE_LOCATOR_PREFIX}${normalizedSectionIndex}:${normalizedLocalSectionIndex}:${normalizedRendererTotal}`
 }
 
 export const parseSyntheticRestoreLocator = value => {
     if (typeof value !== 'string' || !value.startsWith(RESTORE_LOCATOR_PREFIX)) return null
     const parts = value.slice(RESTORE_LOCATOR_PREFIX.length).split(':')
-    if (parts.length !== 3) return null
-    const [sectionIndexRaw, localSectionIndexRaw, rendererTotalRaw] = parts.map(Number)
-    if (![sectionIndexRaw, localSectionIndexRaw, rendererTotalRaw].every(Number.isFinite)) return null
-    const sectionIndex = Math.max(0, Math.round(sectionIndexRaw))
-    const rendererTotal = Math.max(1, Math.round(rendererTotalRaw))
-    const localSectionIndex = Math.max(0, Math.min(rendererTotal - 1, Math.round(localSectionIndexRaw)))
+    // The writer normalizes coordinates before saving. Never coerce a
+    // damaged field (including an empty string) into a different page.
+    if (parts.length !== 3 || !parts.every(part => /^\d+$/.test(part))) return null
+    const [sectionIndex, localSectionIndex, rendererTotal] = parts.map(Number)
+    if (![sectionIndex, localSectionIndex, rendererTotal].every(Number.isSafeInteger)
+        || localSectionIndex >= rendererTotal) return null
     return {
         sectionIndex,
         localSectionIndex,
@@ -92,12 +29,10 @@ export const parseSyntheticRestoreLocator = value => {
     }
 }
 
-// A synthetic page number belongs to the old layout. Resolve its relative
-// chapter position against the mounted renderer in both startup paths.
-export const restoreSyntheticPosition = (renderer, locator) => renderer.goTo({
-    index: locator.sectionIndex,
-    anchor: locator.fractionInSection,
-}, { requireNavigationReceipt: true })
+const usableRestoreCFI = value => {
+    const cfi = typeof value === 'string' ? value.trim() : ''
+    return cfi.startsWith(RESTORE_LOCATOR_PREFIX) && !parseSyntheticRestoreLocator(cfi) ? '' : cfi
+}
 
 export const parseSpineOnlyEpubCFI = (value) => {
     if (typeof value !== 'string') return null;
@@ -115,8 +50,7 @@ export const coerceRestoreFraction = (...values) => {
             if (typeof value === 'string' && value.trim().length > 0) return Number(value);
             return NaN;
         })
-        .filter((value) => Number.isFinite(value))
-        .map((value) => Math.max(0, Math.min(1, value)));
+        .filter((value) => Number.isFinite(value) && value >= 0 && value <= 1);
     return numbers.find((value) => value > 0) ?? numbers[0] ?? null;
 };
 
@@ -125,13 +59,15 @@ export const coerceRestoreFraction = (...values) => {
 export const resolveRestoreLocator = (saved = {}) => {
     const fraction = coerceRestoreFraction(saved?.fractionalCompletion)
     const hasFraction = fraction != null && fraction >= 0
-    const synthetic = parseSyntheticRestoreLocator(saved?.cfi)
-    const spineSectionIndex = synthetic ? null : parseSpineOnlyEpubCFI(saved?.cfi)
-    const cfi = !synthetic && !Number.isInteger(spineSectionIndex) && typeof saved?.cfi === 'string'
-        ? saved.cfi.trim() : ''
+    const savedCFI = usableRestoreCFI(saved?.cfi)
+    const synthetic = parseSyntheticRestoreLocator(savedCFI)
+    const spineSectionIndex = synthetic ? null : parseSpineOnlyEpubCFI(savedCFI)
+    const cfi = !synthetic && !Number.isInteger(spineSectionIndex) ? savedCFI : ''
     const kind = synthetic ? 'synthetic' : (Number.isInteger(spineSectionIndex) ? 'spine-cfi'
         : (cfi ? 'cfi' : (hasFraction ? 'fraction' : 'none')))
-    return { synthetic, spineSectionIndex, cfi, fraction, kind,
+    const invalid = kind === 'none' && (saved?.fractionalCompletion != null
+        || (typeof saved?.cfi === 'string' && saved.cfi.trim().length > 0))
+    return { synthetic, spineSectionIndex, cfi, fraction, kind, invalid,
         usesFraction: hasFraction && !synthetic && !cfi }
 }
 
@@ -145,7 +81,14 @@ export const fractionRestoreLocationSatisfied = ({
     const sectionIndex = location?.section?.current ?? location?.sectionIndex
     if (!Number.isFinite(requestedFraction) || !Number.isInteger(target?.index) || sectionIndex !== target.index
         || !Number.isFinite(location?.fraction)) return false
-    if (!paginated) return Math.abs(location.fraction - requestedFraction) <= tolerance
+    if (!paginated) {
+        const { maxScrollFraction, fractionInSection } = location
+        if (Number.isFinite(maxScrollFraction) && Number.isFinite(target.anchor)) {
+            const reachable = Math.min(target.anchor, maxScrollFraction)
+            return Number.isFinite(fractionInSection) && Math.abs(fractionInSection - reachable) <= tolerance
+        }
+        return Math.abs(location.fraction - requestedFraction) <= tolerance
+    }
 
     const pageFraction = location?.pageFraction
     const fractionInSection = location?.fractionInSection
@@ -404,8 +347,9 @@ export class PendingInitialRestoreMailbox {
 }
 
 export const restoreLocatorKind = ({ cfi, fractionalCompletion }) => {
-    if (parseSyntheticRestoreLocator(cfi)) return 'synthetic'
-    if (typeof cfi === 'string' && cfi.length > 0) return 'cfi'
+    const locator = usableRestoreCFI(cfi)
+    if (parseSyntheticRestoreLocator(locator)) return 'synthetic'
+    if (locator) return 'cfi'
     return Number.isFinite(fractionalCompletion)
         && fractionalCompletion >= 0
         && fractionalCompletion <= 1
@@ -417,7 +361,7 @@ export const normalizeInitialRestoreRequest = value => {
     if (!value || typeof value !== 'object') return null
 
     const requestID = typeof value.requestID === 'string' ? value.requestID.trim() : ''
-    const cfi = typeof value.cfi === 'string' ? value.cfi : ''
+    const cfi = usableRestoreCFI(value.cfi)
     const hasFractionalCompletion = value.fractionalCompletion !== null
         && value.fractionalCompletion !== undefined
     if (hasFractionalCompletion

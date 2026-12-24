@@ -100,6 +100,118 @@ test('stylesheet rewriting leaves unresolved URLs and other function names intac
     })
 })
 
+test('layout adaptation respects declaration and dimension token boundaries', async () => {
+    const css = `.page-break-before, .-epub-marker, .size10vw {
+  --label: page-break-before;
+  --size: size10vw;
+  --unit: 10vwx;
+  width: -10vw; height: +10vh; margin: 1e-1vw;
+  -epub-writing-mode: vertical-rl; page-break-inside: avoid;
+}`
+    await withStylesheet(css, [], output => {
+        assert.equal(output, css
+            .replace('width: -10vw; height: +10vh; margin: 1e-1vw;', 'width: -80px; height: 60px; margin: 0.8px;')
+            .replace('-epub-writing-mode:', 'writing-mode:')
+            .replace('page-break-inside:', '-webkit-column-break-inside:'))
+    })
+})
+
+test('CSS URL imports retain layer, supports and media conditions', async () => {
+    await withStylesheet('@import url("theme.css?edition=2#part") layer(book) supports(display: grid) print;', [
+        { href: 'OPS/theme.css', mediaType: 'text/css' },
+    ], async css => {
+        const match = css.match(/^@import url\("(blob:[^"]+#part)"\) layer\(book\) supports\(display: grid\) print;$/)
+        assert.ok(match, css)
+        assert.equal(await (await fetch(match[1])).text(), 'p { color: green; }')
+    })
+})
+
+test('CSS local fragments and unresolved query references preserve authored spelling', async () => {
+    const css = String.raw`p { filter: url(#shade); background: url("missing\(1\).png?v=2#part"); }`
+    await withStylesheet(css, [], output => assert.equal(output, css))
+})
+
+test('escaped newlines in strings and unterminated comments protect authored text', async () => {
+    const css = 'p::after { content: "10vw\\\n-epub-page-break-before"; } /* 10vw url("images/cover.png")'
+    await withStylesheet(css, [image('images/cover.png')], (output, loaded) => {
+        assert.equal(output, css)
+        assert.deepEqual(loaded, [])
+    })
+})
+
+for (const gap of ['/**/', ' /* one */\t/**/\n /* two */ ']) {
+    test(`comment-separated declaration names adapt through the shipping Loader: ${JSON.stringify(gap)}`, async () => {
+        const css = `p { page-break-before${gap}: always; -epub-writing-mode${gap}: vertical-rl; -epub-page-break-inside${gap}: avoid; }`
+        await withStylesheet(css, [], output => {
+            assert.equal(output, `p { -webkit-column-break-before${gap}: always; writing-mode${gap}: vertical-rl; -webkit-column-break-inside${gap}: avoid; }`)
+        })
+    })
+}
+
+test('earlier protected tokens retain declaration context across comments', async () => {
+    const css = `@import /* keep */ "https://example.com/book.css" layer(book) screen;
+p { content: "keep; { 10vw" /* keep */ page-break-before/**/: sentinel;
+  --image: url("https://example.com/10vw") /* keep */ -epub-writing-mode/**/: sentinel;
+  /* lead */ page-break-after /* gap */ : always;
+  content: "-epub-writing-mode/**/: 10vw";
+  background: url("https://example.com/page-break-before/**/:10vw");
+  -epub-writing-mode/**/: vertical-rl; width: -1e1vw;
+}`
+    await withStylesheet(css, [], output => {
+        assert.equal(output, css
+            .replace('page-break-after /* gap */ :', '-webkit-column-break-after /* gap */ :')
+            .replace('-epub-writing-mode/**/: vertical-rl', 'writing-mode/**/: vertical-rl')
+            .replace('width: -1e1vw', 'width: -80px'))
+    })
+})
+
+test('comment-separated selector and value identifiers retain their spelling', async () => {
+    const css = `page-break-before/**/:hover, -epub-writing-mode/**/:focus {
+  --label: page-break-before/**/:value;
+  --another: -epub-writing-mode/**/:value;
+  page-break-inside/**/: avoid;
+}`
+    await withStylesheet(css, [], output => {
+        assert.equal(output, css.replace('page-break-inside/**/: avoid', '-webkit-column-break-inside/**/: avoid'))
+    })
+})
+
+
+test('escaped brace custom-property values retain writing-mode adaptation', async () => {
+    const css = String.raw`p { --mode\{: vertical-rl; -epub-writing-mode: var(--mode\{); }`
+    await withStylesheet(css, [], output => {
+        assert.equal(output, String.raw`p { --mode\{: vertical-rl; writing-mode: var(--mode\{); }`)
+    })
+})
+
+for (const identifier of [String.raw`--mode\{`, String.raw`--mode\7b `,
+    String.raw`--mode\00007b`, String.raw`--mode\7b` + '\r\n',
+    String.raw`--mode\\\{`, String.raw`--mode\5c \{`]) {
+    test(`ordinary and hex escaped braces preserve declarations: ${JSON.stringify(identifier)}`, async () => {
+        const breakIdentifier = identifier.replace('--mode', '--break')
+        const css = `p { ${identifier}: vertical-rl; ${breakIdentifier}: always; -epub-writing-mode/**/: var(${identifier}); page-break-before /*keep*/ : var(${breakIdentifier}); }`
+        await withStylesheet(css, [], output => {
+            assert.equal(output, css
+                .replace('-epub-writing-mode/**/:', 'writing-mode/**/:')
+                .replace('page-break-before /*keep*/ :', '-webkit-column-break-before /*keep*/ :'))
+        })
+    })
+}
+
+test('escaped backslashes leave actual selector braces structural', async () => {
+    const css = String.raw`page-break-before:hover.tail\\{ -epub-writing-mode/**/: vertical-rl; }
+-epub-writing-mode:hover.tail\5c { page-break-before/**/: always; }`
+    await withStylesheet(css, [], output => {
+        assert.equal(output, String.raw`page-break-before:hover.tail\\{ writing-mode/**/: vertical-rl; }
+-epub-writing-mode:hover.tail\5c { -webkit-column-break-before/**/: always; }`)
+    })
+})
+
+test('unprefixed writing-mode and escaped custom variables remain authored', async () => {
+    const css = String.raw`p { --mode\{: vertical-rl; writing-mode/**/: var(--mode\{); }`
+    await withStylesheet(css, [], output => assert.equal(output, css))
+})
+
 
 test('layout adaptation preserves selectors, custom properties and value identifiers', async () => {
     const css = `.w10vw, #page-break-before, .has-epub-marker, #10vw {
@@ -158,26 +270,13 @@ test('grouping rules retain an enclosing declaration context', async () => {
     })
 })
 
-const nestedCustomProperty = '--theme: { inner: { -epub-writing-mode: sentinel; page-break-before: sentinel; }; };'
-const nestedValueDeclarations = nestedCustomProperty + ' -epub-writing-mode: vertical-rl; page-break-before: always;'
-const adaptedValueDeclarations = nestedCustomProperty + ' writing-mode: vertical-rl; -webkit-column-break-before: always;'
 
-test('nested custom-property blocks preserve property-like value identifiers in stylesheets', async () => {
-    await withStylesheet(`p { ${nestedValueDeclarations} }`, [], output => {
-        assert.equal(output, `p { ${adaptedValueDeclarations} }`)
+test('nested custom-property blocks preserve property-like value identifiers', async () => {
+    const css = 'p { --theme: { inner: { -epub-writing-mode: sentinel; page-break-before: sentinel; }; }; '
+        + '-epub-writing-mode: vertical-rl; page-break-before: always; }'
+    await withStylesheet(css, [], output => {
+        assert.equal(output, css
+            .replace('-epub-writing-mode: vertical-rl', 'writing-mode: vertical-rl')
+            .replace('page-break-before: always', '-webkit-column-break-before: always'))
     })
-})
-
-test('nested custom-property blocks preserve property-like value identifiers in inline styles', async () => {
-    const loader = new Loader({
-        resources: { manifest: [] },
-        loadText: async () => null,
-        loadBlob: async () => null,
-    })
-    try {
-        const output = await loader.replaceCSS(nestedValueDeclarations, 'OPS/chapter.xhtml', [], true)
-        assert.equal(output, adaptedValueDeclarations)
-    } finally {
-        loader.destroy()
-    }
 })

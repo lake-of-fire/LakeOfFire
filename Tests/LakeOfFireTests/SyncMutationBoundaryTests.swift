@@ -1,7 +1,7 @@
 import BigSyncKit
 import Combine
-import Foundation
 import RealmSwift
+@testable import SwiftUIWebView
 @testable import RealmSwiftGaps
 import XCTest
 @testable import LakeOfFireContent
@@ -170,38 +170,6 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertEqual(pendingMutation(for: catalog, in: realm)?.changedAt, deletedAt)
     }
 
-    func testOPDSJournalFailureRollsBackCreationAndDeletion() throws {
-        let configuration = makeConfiguration(objectTypes: [OPDSCatalog.self])
-        let realm = try Realm(configuration: configuration)
-        let catalog = try realm.write {
-            try OPDSCatalog.add(title: "Library", url: "https://example.test/opds", to: realm)
-        }
-        let originalGeneration = try XCTUnwrap(pendingMutation(for: catalog, in: realm)?.generation)
-        let originalDate = catalog.modifiedAt
-        BigSyncMutationTracking.install(
-            configurations: [configuration], excludedClassNames: [],
-            mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable }
-        )
-
-        XCTAssertThrowsError(try realm.write {
-            _ = try OPDSCatalog.add(title: "Rejected", url: "https://example.test/other", to: realm)
-        }) { error in
-            guard case BigSyncMutationIdentityError.unavailable = error else {
-                return XCTFail("Unexpected catalog creation error: \(error)")
-            }
-        }
-        XCTAssertThrowsError(try realm.write { try catalog.softDelete() }) { error in
-            guard case BigSyncMutationIdentityError.unavailable = error else {
-                return XCTFail("Unexpected catalog deletion error: \(error)")
-            }
-        }
-
-        XCTAssertEqual(realm.objects(OPDSCatalog.self).count, 1)
-        XCTAssertFalse(catalog.isDeleted)
-        XCTAssertEqual(catalog.modifiedAt, originalDate)
-        XCTAssertEqual(pendingMutation(for: catalog, in: realm)?.generation, originalGeneration)
-    }
-
     @RealmBackgroundActor
     func testEbookMetadataJournalsPublicationOnlyUpdateOnce() async throws {
         let configuration = makeConfiguration(objectTypes: [ContentFile.self])
@@ -317,38 +285,6 @@ final class SyncMutationBoundaryTests: XCTestCase {
         try await Bookmark.removeAll(realmConfiguration: configuration)
         XCTAssertTrue(saved.isDeleted)
         XCTAssertNotEqual(pendingMutation(for: saved, in: realm)?.generation, generation)
-    }
-
-    func testHistoryDeletionRollsBackWithoutJournalIdentityAndCanRetry() throws {
-        let configuration = makeConfiguration(objectTypes: [HistoryRecord.self])
-        let realm = try Realm(configuration: configuration)
-        let visit = makeHistory(url: "https://example.com/history-delete")
-        let originalDate = visit.modifiedAt
-        try realm.write { realm.add(visit) }
-        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
-            mutationJournalIdentityProvider: { throw BigSyncMutationIdentityError.unavailable })
-        XCTAssertThrowsError(try realm.write {
-            try HistoryRecord.markOpenedRecordsDeleted(matching: visit.url, in: realm)
-        }) { error in
-            guard case BigSyncMutationIdentityError.unavailable = error else {
-                return XCTFail("Unexpected history error: \(error)")
-            }
-        }
-        XCTAssertFalse(visit.isDeleted)
-        XCTAssertEqual(visit.modifiedAt, originalDate)
-        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
-
-        BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [],
-            mutationJournalIdentityProvider: {
-                .init(installationIdentifier: "history-test", replicaBindingGenerationIdentifier: "binding")
-            })
-        let timestamp = Date(timeIntervalSinceReferenceDate: 54_000)
-        let count = try realm.write {
-            try HistoryRecord.markOpenedRecordsDeleted(matching: visit.url, in: realm, at: timestamp)
-        }
-        XCTAssertEqual(count, 1)
-        XCTAssertTrue(visit.isDeleted)
-        XCTAssertEqual(pendingMutation(for: visit, in: realm)?.changedAt, timestamp)
     }
 
     @MainActor
@@ -492,36 +428,6 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertNotNil(pendingMutation(for: exact, in: realm))
         XCTAssertFalse(original.isDeleted)
         XCTAssertEqual(pendingMutation(for: original, in: realm)?.generation, generation)
-    }
-
-    @RealmBackgroundActor
-    func testMediaResurrectionJournalsOnlyTheVerifiedAddress() async throws {
-        let configuration = makeConfiguration(objectTypes: [MediaStatus.self])
-        let previous = LibraryDataManager.realmConfiguration
-        defer { LibraryDataManager.realmConfiguration = previous }
-        LibraryDataManager.realmConfiguration = configuration
-        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
-        let legacy = MediaStatus()
-        legacy.url = try XCTUnwrap(URL(string: "https://example.com/articles/14fvu6x"))
-        legacy.compoundKey = ReaderPersistentIdentity.legacy(legacy.url.absoluteString)
-        legacy.isDeleted = true
-        let other = try XCTUnwrap(URL(string: "https://example.com/articles/1ufqmqw"))
-        XCTAssertEqual(legacy.compoundKey, ReaderPersistentIdentity.legacy(other.absoluteString))
-        try await realm.asyncWrite { realm.add(legacy) }
-
-        let created = try await MediaStatus.getOrCreate(url: other)
-        XCTAssertEqual(created.compoundKey, ReaderPersistentIdentity.url(other))
-        XCTAssertNotNil(pendingMutation(for: created, in: realm))
-        XCTAssertTrue(legacy.isDeleted)
-        XCTAssertNil(pendingMutation(for: legacy, in: realm))
-
-        let restored = try await MediaStatus.getOrCreate(url: legacy.url)
-        XCTAssertEqual(restored.compoundKey, legacy.compoundKey)
-        XCTAssertFalse(legacy.isDeleted)
-        let generation = try XCTUnwrap(pendingMutation(for: legacy, in: realm)?.generation)
-        _ = try await MediaStatus.getOrCreate(url: legacy.url)
-        XCTAssertEqual(pendingMutation(for: legacy, in: realm)?.generation, generation)
-        XCTAssertEqual(realm.objects(MediaStatus.self).count, 2)
     }
 
     @RealmBackgroundActor
@@ -822,13 +728,11 @@ final class SyncMutationBoundaryTests: XCTestCase {
         }
         await fulfillment(of: [submitted], timeout: 5)
         toggle.cancel()
-        // A protected write retains its execution lease until the cancelled
-        // native ticket acquires the writer and rolls back. Let it settle.
-        barrier.release()
         do {
             _ = try await toggle.value
             XCTFail("A cancelled waiter must not mutate the bookmark")
         } catch is CancellationError { }
+        barrier.release()
         try await owner.value
         try await realm.asyncRefresh()
         XCTAssertTrue(realm.objects(Bookmark.self).isEmpty)
@@ -982,98 +886,6 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertEqual(pendingMutation(for: bookmark, in: realm)?.generation, deletionGeneration)
         XCTAssertEqual(history.isDemoted, true)
         XCTAssertNil(pendingMutation(for: history, in: historyRealm))
-    }
-
-    @MainActor
-    func testBookmarkCommitAndObservedStatusSurviveHistoryOpenFailure() async throws {
-        let configuration = makeConfiguration(objectTypes: [Bookmark.self, HistoryRecord.self])
-        let historyURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bookmark-history-\(UUID().uuidString).realm")
-        let historyConfiguration = Realm.Configuration(
-            fileURL: historyURL,
-            readOnly: true,
-            objectTypes: [Bookmark.self, HistoryRecord.self, BigSyncPendingMutation.self]
-        )
-        XCTAssertFalse(FileManager.default.fileExists(atPath: historyURL.path))
-        let previousHistoryConfiguration = ReaderContentLoader.historyRealmConfiguration
-        let previousBookmarkConfiguration = ReaderContentLoader.bookmarkRealmConfiguration
-        defer {
-            ReaderContentLoader.historyRealmConfiguration = previousHistoryConfiguration
-            ReaderContentLoader.bookmarkRealmConfiguration = previousBookmarkConfiguration
-        }
-        ReaderContentLoader.bookmarkRealmConfiguration = configuration
-        ReaderContentLoader.historyRealmConfiguration = historyConfiguration
-        addTeardownBlock {
-            await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
-        }
-        let realm = try await Realm.open(configuration: configuration)
-        let source = makeHistory(url: "https://example.com/history-open-failure")
-
-        // Confirm the cache observes a live change before submitting the toggle.
-        let markerSource = makeHistory(url: "https://example.com/bookmark-observation-marker")
-        let marker = Bookmark()
-        marker.url = markerSource.url
-        marker.updateCompoundKey()
-        try await realm.asyncWrite { realm.add(marker) }
-        let cache = BookmarkStatusCache()
-        cache.startIfNeeded()
-        await waitForBookmarkStatus(true, source: markerSource, cache: cache)
-        try await realm.asyncWrite { realm.delete(marker) }
-        await waitForBookmarkStatus(false, source: markerSource, cache: cache)
-        XCTAssertFalse(cache.isBookmarked(source))
-
-        var presentation = BookmarkActionPresentation()
-        let request = presentation.begin(contentKey: source.compoundKey)
-        do {
-            _ = try await source.toggleBookmark(realmConfiguration: configuration)
-            XCTFail("The history store must reject a missing read-only file")
-        } catch let error as RealmBackgroundActorError {
-            guard case .realmFileChangedDuringOpen = error else { throw error }
-            XCTAssertTrue(presentation.recordFailure(error, for: request, currentContentKey: source.compoundKey))
-        }
-        XCTAssertEqual(presentation.failure, request)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: historyURL.path))
-        await waitForBookmarkStatus(true, source: source, cache: cache)
-        presentation.acknowledge(request)
-        XCTAssertNil(presentation.failure)
-
-        try await realm.asyncRefresh()
-        let bookmark = try XCTUnwrap(realm.object(ofType: Bookmark.self, forPrimaryKey: source.compoundKey))
-        let mutation = try XCTUnwrap(pendingMutation(for: bookmark, in: realm))
-        XCTAssertTrue(cache.isBookmarked(source))
-        XCTAssertFalse(bookmark.isDeleted)
-        XCTAssertEqual(realm.objects(Bookmark.self).count, 1)
-        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
-        XCTAssertEqual(mutation.objectIdentifier, bookmark.compoundKey)
-        XCTAssertEqual(mutation.changedAt, bookmark.modifiedAt)
-        XCTAssertFalse(mutation.generation.isEmpty)
-    }
-
-    @MainActor
-    func testBookmarkFailureAcknowledgementRespectsCurrentButtonRequest() {
-        enum Failure: Error { case unavailable }
-
-        var presentation = BookmarkActionPresentation()
-        let original = presentation.begin(contentKey: "bookmark")
-        let current = presentation.begin(contentKey: "bookmark")
-        XCTAssertFalse(presentation.recordFailure(Failure.unavailable, for: original, currentContentKey: "bookmark"))
-        XCTAssertFalse(presentation.recordFailure(CancellationError(), for: current, currentContentKey: "bookmark"))
-        XCTAssertFalse(presentation.recordFailure(Failure.unavailable, for: current, currentContentKey: "replacement"))
-        XCTAssertFalse(presentation.recordFailure(Failure.unavailable, for: current, currentContentKey: nil))
-        XCTAssertNil(presentation.failure)
-
-        XCTAssertTrue(presentation.recordFailure(Failure.unavailable, for: current, currentContentKey: "bookmark"))
-        presentation.acknowledge(original)
-        XCTAssertEqual(presentation.failure, current)
-        presentation.acknowledge(current)
-        XCTAssertNil(presentation.failure)
-
-        let disappearing = presentation.begin(contentKey: "bookmark")
-        XCTAssertTrue(presentation.recordFailure(Failure.unavailable, for: disappearing, currentContentKey: "bookmark"))
-        presentation.retire()
-        XCTAssertNil(presentation.failure)
-        XCTAssertFalse(presentation.recordFailure(Failure.unavailable, for: disappearing, currentContentKey: "bookmark"))
-        XCTAssertNil(presentation.failure)
     }
 
     @MainActor
@@ -1402,6 +1214,32 @@ final class SyncMutationBoundaryTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedArticleLoaderDefersHistoryVisitUntilArticleCommits() async throws {
+        let configuration = makeNavigationConfiguration()
+        let realm = try await Realm.open(configuration: configuration)
+        let history = makeHistory(url: "https://example.com/saved-feed-article")
+        history.rssContainsFullContent = true
+        history.isReaderModeByDefault = true
+        history.html = "<p>Saved feed text.</p>"
+        try await realm.asyncWrite { realm.add(history) }
+        let previousVisit = history.lastVisitedAt
+        let model = ReaderViewModel(realmConfiguration: configuration, systemScripts: [])
+        var state = WebViewState.empty
+        state.pageURL = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: history.url))
+
+        try await model.onNavigationCommitted(content: history, newState: state)
+        try await realm.asyncRefresh()
+        XCTAssertEqual(history.lastVisitedAt, previousVisit)
+        XCTAssertNil(pendingMutation(for: history, in: realm))
+
+        state.pageURL = history.url
+        try await model.onNavigationCommitted(content: history, newState: state)
+        try await realm.asyncRefresh()
+        XCTAssertGreaterThan(history.lastVisitedAt, previousVisit)
+        XCTAssertNotNil(pendingMutation(for: history, in: realm))
+    }
+
+    @MainActor
     func testNavigationCommitDoesNotRewriteDeletedHistoryOrUnmanagedContent() async throws {
         let configuration = makeNavigationConfiguration()
         let realm = try await Realm.open(configuration: configuration)
@@ -1441,6 +1279,109 @@ final class SyncMutationBoundaryTests: XCTestCase {
         try await realm.asyncRefresh()
         XCTAssertEqual(history.lastVisitedAt, Date(timeIntervalSinceReferenceDate: 59_000))
         XCTAssertNil(pendingMutation(for: history, in: realm))
+    }
+
+    @MainActor
+    func testQueuedNavigationCommitVisitsOriginalLiveHistoryRow() async throws {
+        try await assertQueuedNavigationCommitRetiresOriginal(change: "unchanged")
+    }
+
+    @MainActor
+    func testQueuedNavigationCommitDoesNotVisitRecreatedHistoryRow() async throws {
+        try await assertQueuedNavigationCommitRetiresOriginal(change: "recreate")
+    }
+
+    @MainActor
+    func testQueuedNavigationCommitDoesNotVisitRemovedHistoryRow() async throws {
+        try await assertQueuedNavigationCommitRetiresOriginal(change: "remove")
+    }
+
+    @MainActor
+    func testQueuedNavigationCommitDoesNotVisitRetargetedHistoryRow() async throws {
+        try await assertQueuedNavigationCommitRetiresOriginal(change: "retarget")
+    }
+
+    @MainActor
+    private func assertQueuedNavigationCommitRetiresOriginal(change: String) async throws {
+        let configuration = makeNavigationConfiguration()
+        let realm = try await Realm.open(configuration: configuration)
+        let source = makeHistory(url: "https://example.com/queued-history-visit")
+        // ReaderViewModel asynchronously creates and journals a missing library
+        // configuration. Seed that independent fixture prerequisite before its
+        // observer starts so it cannot race the rejected-visit journal assertion.
+        let library = LibraryConfiguration()
+        try await realm.asyncWrite {
+            realm.add(source)
+            realm.add(library)
+        }
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        let sourceKey = source.compoundKey
+        let sourceCreatedAt = source.createdAt
+        let sourceURL = source.url
+        let originalVisit = source.lastVisitedAt
+        let model = ReaderViewModel(realmConfiguration: configuration, systemScripts: [])
+        let barrier = BookmarkWriterOwnerBarrier()
+        let owner = Task {
+            try await barrier.hold(configuration: configuration, beforeCommit: { owningRealm in
+                let row = try XCTUnwrap(owningRealm.object(ofType: HistoryRecord.self, forPrimaryKey: sourceKey))
+                if change == "unchanged" { return }
+                if change == "retarget" {
+                    row.url = URL(string: "https://example.com/retargeted-history")!
+                } else {
+                    owningRealm.delete(row)
+                    if change == "recreate" {
+                        let replacement = HistoryRecord()
+                        replacement.url = sourceURL
+                        replacement.createdAt = sourceCreatedAt
+                        replacement.lastVisitedAt = originalVisit
+                        replacement.updateCompoundKey()
+                        XCTAssertEqual(replacement.compoundKey, sourceKey)
+                        owningRealm.add(replacement)
+                    }
+                }
+            })
+        }
+        defer { barrier.release() }
+        await fulfillment(of: [barrier.entered], timeout: 5)
+        let submitted = expectation(description: "History visit queued behind external owner")
+        submitted.assertForOverFulfill = false
+        let visit = Task { @MainActor in
+            try await RealmWriteSubmissionObservation.$willSubmit.withValue({ submitted.fulfill() }) {
+                try await model.onNavigationCommitted(content: source, newState: .empty)
+            }
+        }
+        addTeardownBlock {
+            barrier.release()
+            _ = await visit.result
+            _ = await owner.result
+            await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        await fulfillment(of: [submitted], timeout: 5)
+        barrier.release()
+        try await owner.value
+        try await visit.value
+        try await realm.asyncRefresh()
+        if change == "unchanged" {
+            XCTAssertGreaterThan(source.lastVisitedAt, originalVisit)
+            let mutation = try XCTUnwrap(pendingMutation(for: source, in: realm))
+            XCTAssertEqual(mutation.changedAt, source.explicitlyModifiedAt)
+        } else if change == "remove" {
+            XCTAssertTrue(realm.objects(HistoryRecord.self).isEmpty)
+        } else {
+            let current = try XCTUnwrap(realm.object(ofType: HistoryRecord.self, forPrimaryKey: sourceKey))
+            XCTAssertEqual(current.lastVisitedAt, originalVisit)
+            XCTAssertNil(pendingMutation(for: current, in: realm))
+            if change == "recreate" {
+                XCTAssertTrue(source.isInvalidated)
+                XCTAssertEqual(current.createdAt, sourceCreatedAt,
+                               "Creation timestamp equality cannot confer physical row ownership")
+            } else {
+                XCTAssertEqual(current.url.absoluteString, "https://example.com/retargeted-history")
+            }
+        }
+        if change != "unchanged" {
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        }
     }
 
     private func makeNavigationConfiguration() -> Realm.Configuration {
@@ -1504,11 +1445,80 @@ final class SyncMutationBoundaryTests: XCTestCase {
             forPrimaryKey: object.objectSchema.className + "." + objectIdentifier
         )
     }
+
+    func testMediaTranscriptDecodeWebVTTDataRejectsOversizedFrameHeader() throws {
+        // Construct a minimal 13-byte zstd frame header declaring > maxDecodedWebVTTBytes
+        // (magic 0xFD2FB528, Frame_Header_Descriptor 0xE0 = 8-byte FCS + single-segment, 8-byte LE size).
+        func makeZstdHeader(declaredSize: UInt64) -> Data {
+            var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xE0])
+            var littleEndianSize = declaredSize.littleEndian
+            withUnsafeBytes(of: &littleEndianSize) { data.append(contentsOf: $0) }
+            return data
+        }
+
+        for oversized in [MediaTranscript.maxDecodedWebVTTBytes + 1, UInt64(1) << 40] {
+            let payload = makeZstdHeader(declaredSize: oversized)
+            do {
+                _ = try MediaTranscript.decodeWebVTTData(payload)
+                XCTFail("Expected MediaTranscriptCodecError.contentTooLarge for declared size \(oversized)")
+            } catch MediaTranscriptCodecError.contentTooLarge {
+                // Expected.
+            } catch {
+                XCTFail("Unexpected error for declared size \(oversized): \(error)")
+            }
+        }
+
+        let validWebVTT = "WEBVTT\n\n00:00.000 --> 00:01.000\nこんにちは"
+        let encoded = try MediaTranscript.encodeWebVTT(validWebVTT)
+        XCTAssertEqual(try MediaTranscript.decodeWebVTT(encoded), validWebVTT)
+    }
+
+    func testMediaTranscriptSetWebVTTUpdatesManagedRealmObjectWithoutMutatingPrimaryKey() throws {
+        let configuration = makeConfiguration(objectTypes: [MediaTranscript.self])
+        let realm = try Realm(configuration: configuration)
+
+        let transcript = MediaTranscript()
+        transcript.contentURL = URL(string: "https://example.com/video")!
+        transcript.stableMediaIdentity = MediaTranscript.stableMediaIdentity(
+            url: URL(string: "https://example.com/video.mp4")!
+        )
+        transcript.languageCode = "ja"
+        try transcript.setWebVTT(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n最初",
+            isGenerated: true,
+            transcriptLocale: "ja-JP",
+            sourceDuration: 10.0
+        )
+        let originalKey = transcript.compoundKey
+        XCTAssertFalse(originalKey.isEmpty)
+
+        try realm.write {
+            realm.add(transcript)
+        }
+        XCTAssertNotNil(transcript.realm)
+
+        // Updating WebVTT on a managed Realm object must not reassign primaryKey compoundKey.
+        try realm.write {
+            try transcript.setWebVTT(
+                "WEBVTT\n\n00:00.000 --> 00:02.000\n更新後",
+                isGenerated: false,
+                transcriptLocale: "ja-JP",
+                sourceDuration: 12.0,
+                mediaFingerprint: "fp-2"
+            )
+        }
+
+        XCTAssertEqual(transcript.compoundKey, originalKey)
+        XCTAssertEqual(try transcript.webVTTString(), "WEBVTT\n\n00:00.000 --> 00:02.000\n更新後")
+        XCTAssertEqual(transcript.sourceDuration, 12.0)
+        XCTAssertEqual(transcript.mediaFingerprint, "fp-2")
+        XCTAssertFalse(transcript.isGenerated)
+    }
 }
 
 /// Holds a synchronous transaction on its own queue and Realm. Its transaction
 /// never suspends an actor or crosses a task boundary.
-private final class BookmarkWriterOwnerBarrier: @unchecked Sendable {
+final class BookmarkWriterOwnerBarrier: @unchecked Sendable {
     let entered = XCTestExpectation(description: "External bookmark writer owner entered")
     private let queue = DispatchQueue(label: "LakeOfFireTests.bookmark-external-owner")
     private let releaseSemaphore = DispatchSemaphore(value: 0)

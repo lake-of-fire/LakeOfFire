@@ -13,8 +13,8 @@ export class BookEndcap {
     #destroyed = false
     #generation = 0
     #admissionRevision = 0
-    #externalBusy = false
     #busy = false
+    #externalBusy = false
     #finished = false
     // One visit owns both visibility and the accessibility state it restores.
     // Reentering with equal values still creates a different visit.
@@ -40,8 +40,8 @@ export class BookEndcap {
         this.element.innerHTML = `
             <div class="manabi-book-endcap-content">
                 <h1 tabindex="-1">End of Book</h1>
-                <p class="manabi-book-endcap-description">Choose how to finish this book.</p>
-                <button type="button" class="manabi-book-endcap-action">Finish Book</button>
+                <p class="manabi-book-endcap-description" hidden>Check your progress with the &ldquo;Familiarity&rdquo; menu.</p>
+                <button type="button" class="manabi-book-endcap-action" disabled>Finish Book</button>
                 <p class="manabi-book-endcap-error" role="alert" hidden></p>
             </div>`
         host.append(this.element)
@@ -101,6 +101,9 @@ export class BookEndcap {
         const visit = this.#visibility
         if (!visit.visible) return false
         const departure = this.#visibility = { visible: false, restoration: visit }
+        // Native finish checks belong to the departing location. A committed
+        // JavaScript action and its recovery still belong to the book.
+        this.#externalBusy = false
         const isCurrent = () => this.#visibility === departure
         // Retire visibility, retaining the baseline only during restoration.
         // Reentry inherits it in a distinct visit; old effects then stop.
@@ -125,17 +128,18 @@ export class BookEndcap {
     accountDidChange() {
         if (this.#destroyed) return
         this.#generation += 1
-        this.#externalBusy = false; this.#busy = false; this.#ready = false; this.#finished = false; this.#recovery = null
+        this.#busy = false; this.#externalBusy = false; this.#ready = false; this.#finished = false; this.#recovery = null
         this.#message = null
         this.#render()
     }
 
     setExternalBusy(busy, message = null) {
-        if (this.#destroyed) return false
+        if (this.#destroyed || !this.#visibility.visible || (busy !== true && !this.#externalBusy)) return
         this.#externalBusy = busy === true
-        this.#message = typeof message === 'string' && message ? message : null
+        if (message !== undefined) {
+            this.#message = typeof message === 'string' && message ? message : null
+        }
         this.#render()
-        return true
     }
 
     setReady(ready) {
@@ -154,14 +158,29 @@ export class BookEndcap {
         this.#render()
     }
 
-    async activate() {
-        if (this.#destroyed || !this.#visibility.visible || this.busy || (!this.#ready && !this.#recovery)) return false
+    activate() {
+        return this.#activate(null)
+    }
+
+    // Native has completed its unread-chapter check and any confirmation.
+    // Transfer its busy state to the same command/recovery path as a direct
+    // action, without asking it to present another confirmation.
+    performConfirmedFinish(perform) {
+        return this.#activate(perform)
+    }
+
+    async #activate(confirmedFinish) {
+        if (this.#destroyed || !this.#visibility.visible || this.#busy || (!this.#ready && !this.#recovery)) return false
+        if (confirmedFinish) {
+            if (!this.#externalBusy || this.#finished || this.#recovery) return false
+            this.#externalBusy = false
+        } else if (this.#externalBusy) return false
         const generation = this.#generation, finished = this.#finished
         const recovery = this.#recovery, visit = this.#visibility
         const admissionRevision = this.#admissionRevision
         const action = recovery?.action || (finished ? 'startBookOver' : 'finishBook')
         const isCurrent = () => !this.#destroyed && generation === this.#generation
-        const mayDispatch = () => isCurrent() && this.#busy && !this.#externalBusy && this.#visibility === visit
+        const mayDispatch = () => isCurrent() && this.#busy && this.#visibility === visit
             && this.#recovery === recovery && (recovery !== null
                 || (this.#admissionRevision === admissionRevision && this.#ready && this.#finished === finished))
         this.#busy = true
@@ -171,7 +190,7 @@ export class BookEndcap {
             // Busy rendering and replaceable callback lookup can retire the
             // activation. Never capture a new account's command from that click.
             if (!mayDispatch()) return false
-            const perform = recovery ? this.recoverAction : this.performAction
+            const perform = recovery ? this.recoverAction : (confirmedFinish ?? this.performAction)
             if (!mayDispatch()) return false
             if (typeof perform !== 'function') throw new Error('Book Actions are unavailable. Reopen the book and try again.')
             const result = await Reflect.apply(perform, this, [recovery ? { ...recovery } : action])
@@ -185,6 +204,11 @@ export class BookEndcap {
                 this.#recovery = nextRecovery
                 this.#message = message
                 return false
+            }
+            if (result?.confirmationPresented === true) {
+                this.#recovery = null
+                this.#message = null
+                return true
             }
             const ok = result?.ok
             if (ok !== true) {
@@ -239,13 +263,14 @@ export class BookEndcap {
         // retires the pass; a same-account update supplies the latest values.
         // Optional paint never escapes activate() or prevents promise settlement.
         for (const update of [
-            () => { this.heading.textContent = this.#finished ? 'Finished' : 'End of Book' },
-            () => { this.description.hidden = this.#finished },
+            () => { this.heading.textContent = this.#finished ? 'You finished!' : 'End of Book' },
+            () => { this.description.hidden = !this.#finished },
             () => { this.button.textContent = this.#recovery
                 ? (this.#recovery.kind === 'navigate' ? 'Go to Beginning' : 'Check Status')
                 : this.#finished ? 'Start Book Over' : 'Finish Book' },
-            () => { this.button.disabled = this.busy || (!this.#ready && !this.#recovery) },
-            () => this.element.setAttribute('aria-busy', String(this.busy)),
+            () => { this.button.disabled = this.#busy || this.#externalBusy || (!this.#ready && !this.#recovery) },
+            () => this.element.setAttribute('aria-busy', String(this.#busy || this.#externalBusy)),
+            () => this.element.setAttribute('data-finished', String(this.#finished)),
             () => { this.error.hidden = this.#message === null },
             () => { if (this.#message !== null) this.error.textContent = this.#message },
         ]) {

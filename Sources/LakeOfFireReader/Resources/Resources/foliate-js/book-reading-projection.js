@@ -10,5 +10,8 @@ export const applyBookReadingProjection = (reader, state, apply) => {
         ownedManualSentenceIDs: Array.isArray(state.ownedManualSentenceIDs) ? state.ownedManualSentenceIDs : [],
         manualSupportRevision: typeof state.manualSupportRevision === 'string' ? state.manualSupportRevision : null,
         manualOverlayUnmarkEnabled: state.manualOverlayUnmarkEnabled === true,
+        chapterReadStatusesByLocation: state.chapterReadStatusesByLocation && typeof state.chapterReadStatusesByLocation === 'object'
+            ? state.chapterReadStatusesByLocation
+            : null,
         articleMarkedAsFinished: state.finished })
 }
