@@ -557,15 +557,13 @@ extension ReaderModeViewModel {
                         retireRender(forKey: canonicalRenderKey(requestedURL), ifOwnedBy: renderGeneration)
                         return
                     }
-                    let issuedLoad = navigator.load(
+                    guard let issued = navigator.loadPreparedData(
                         transformedHTMLData,
                         mimeType: "text/html",
                         characterEncodingName: "UTF-8",
                         baseURL: displayURL,
                         progressSourceID: sourceNavigationProgressID
-                    )
-                    guard issuedLoad,
-                          let issued = navigator.issuedDataNavigationIdentity else {
+                    ) else {
                         clearSyntheticReaderLoaderExpectation(ifOwnedBy: expectationReceipt)
                         cancelReaderModeLoad(for: requestedURL, ifOwnedBy: renderGeneration,
                             readerContent: readerContent, originatingContentIsCurrent: originatingContentIsCurrent)
