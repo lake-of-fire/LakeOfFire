@@ -873,10 +873,11 @@ export class LayeredPageTurnController {
             }
         }, { signal, passive: false })
     }
-    #preparationMetadata({ isTouch = false, deferredTouchFlick = false, touchStartEpochMs, allowBookEndcap = true }) {
+    #preparationMetadata({ isTouch = false, deferredTouchFlick = false, touchStartEpochMs, allowBookEndcap = true, isSideButton = false }) {
         const meta = { isTouch, deferredTouchFlick, progress: this.progress }
         if ((isTouch || deferredTouchFlick) && Number.isFinite(touchStartEpochMs)) meta.touchStartEpochMs = touchStartEpochMs
         if (!allowBookEndcap) meta.allowBookEndcap = false
+        if (isSideButton === true) meta.isSideButton = true
         return meta
     }
     #moveDrag(pointer, signed) {
@@ -1067,10 +1068,14 @@ export class LayeredPageTurnController {
         if (direct && (this.env.document.hidden || this.env.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
             return direct()
         }
-        const cleanTurnOptions = isDeferredTouchFlick ? { ...options } : options
+        const isSideButton = options?.isSideButton === true
+        const cleanTurnOptions = (isDeferredTouchFlick || isSideButton) ? { ...options } : options
         if (isDeferredTouchFlick) {
             delete cleanTurnOptions.__deferredTouchFlick
             delete cleanTurnOptions.touchStartEpochMs
+        }
+        if (isSideButton) {
+            delete cleanTurnOptions.isSideButton
         }
         // Lookup boundary turns retain the selection until movement is proven.
         this.explicitTurn = true
@@ -1079,6 +1084,7 @@ export class LayeredPageTurnController {
                 deferredTouchFlick: isDeferredTouchFlick,
                 touchStartEpochMs: isDeferredTouchFlick ? options.touchStartEpochMs : null,
                 allowBookEndcap: options?.allowBookEndcap,
+                isSideButton,
             })
             return await this.finish(true, cleanTurnOptions, null)
         } finally { this.explicitTurn = false }

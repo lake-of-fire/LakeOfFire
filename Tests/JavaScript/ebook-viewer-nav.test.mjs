@@ -1083,3 +1083,68 @@ test('a committed forward card honors destination chrome even immediately after 
         globalThis.__manabiLastForwardPageTurnHideAtMs = lastHide
     }
 })
+
+test('_postNativeOverlayState disables side pagination for both ebook and generic lookup flags', () => {
+    const previousDocument = globalThis.document
+    const previousWindow = globalThis.window
+    const posted = []
+    const attrs = new Map()
+    const dataset = {}
+    const leftBtn = { disabled: false, hidden: false }
+    const rightBtn = { disabled: false, hidden: false }
+    const body = {
+        classList: { contains: () => false },
+        dataset,
+        getAttribute: name => attrs.get(name) ?? null,
+    }
+    try {
+        globalThis.document = {
+            body,
+            getElementById: id => id === 'btn-scroll-left' ? leftBtn : (id === 'btn-scroll-right' ? rightBtn : null),
+        }
+        globalThis.window = {
+            webkit: {
+                messageHandlers: {
+                    ebookNativeOverlayState: { postMessage: message => posted.push(message) },
+                },
+            },
+        }
+        const hud = new NavigationHUD({})
+        hud.lastRelocateDetail = { sectionIndex: 0 }
+
+        hud._postNativeOverlayState('baseline')
+        assert.equal(posted.at(-1).canGoLeft, true)
+        assert.equal(posted.at(-1).canGoRight, true)
+
+        dataset.mnbEbookLookupPresented = 'true'
+        hud._postNativeOverlayState('ebookLookupDataset')
+        assert.equal(posted.at(-1).canGoLeft, false)
+        assert.equal(posted.at(-1).canGoRight, false)
+        delete dataset.mnbEbookLookupPresented
+
+        attrs.set('data-mnb-ebook-lookup-presented', 'true')
+        hud._postNativeOverlayState('ebookLookupAttr')
+        assert.equal(posted.at(-1).canGoLeft, false)
+        assert.equal(posted.at(-1).canGoRight, false)
+        attrs.delete('data-mnb-ebook-lookup-presented')
+
+        attrs.set('data-mnb-lookup-popover-presented', 'true')
+        hud._postNativeOverlayState('genericLookupAttr')
+        assert.equal(posted.at(-1).canGoLeft, false)
+        assert.equal(posted.at(-1).canGoRight, false)
+        attrs.delete('data-mnb-lookup-popover-presented')
+
+        dataset.mnbLookupPopoverPresented = 'true'
+        hud._postNativeOverlayState('genericLookupDataset')
+        assert.equal(posted.at(-1).canGoLeft, false)
+        assert.equal(posted.at(-1).canGoRight, false)
+        delete dataset.mnbLookupPopoverPresented
+
+        hud._postNativeOverlayState('restored')
+        assert.equal(posted.at(-1).canGoLeft, true)
+        assert.equal(posted.at(-1).canGoRight, true)
+    } finally {
+        globalThis.document = previousDocument
+        globalThis.window = previousWindow
+    }
+})

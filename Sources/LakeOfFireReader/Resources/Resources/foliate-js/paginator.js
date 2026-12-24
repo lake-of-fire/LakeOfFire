@@ -8391,6 +8391,7 @@ export class Paginator extends HTMLElement {
             kind,
             isTouch,
             deferredTouchFlick: meta?.deferredTouchFlick === true,
+            ...(meta?.isSideButton === true ? { isSideButton: true } : {}),
             ...(Number.isFinite(meta?.touchStartEpochMs) ? { touchStartEpochMs: meta.touchStartEpochMs } : {}),
             progress: initialProgress,
             themeBackground: this.#resolvedSlideThemeBackground(),

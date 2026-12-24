@@ -954,7 +954,10 @@ export class NavigationHUD {
         const relocateBackEnabled = this._relocateButtonEnabled('back');
         const relocateForwardEnabled = this._relocateButtonEnabled('forward');
         const isLoading = document.body?.classList?.contains?.('loading') === true;
-        const lookupPresented = document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true';
+        const lookupPresented = document.body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+            || document.body?.dataset?.mnbLookupPopoverPresented === 'true'
+            || document.body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
+            || document.body?.dataset?.mnbEbookLookupPresented === 'true';
         const hasLoadedBookLocation = Boolean(
             this.lastRelocateDetail
             || (Array.isArray(this.navContext?.sections) && this.navContext.sections.length > 0)

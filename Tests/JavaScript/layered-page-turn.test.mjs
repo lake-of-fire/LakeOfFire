@@ -3069,3 +3069,34 @@ test('bindEndcap is idempotent, manages touchAction lifecycle, and cleans up poi
     controller.destroy()
     assert.equal(second.style.touchAction, '')
 })
+
+test('turn forwards isSideButton only in preparation metadata and omits it for non-side-button turns', async () => {
+    const { controller, renderer, flush, frame } = fixture()
+    const preparedMeta = []
+    renderer.preparePageTurnSync = (direction, meta) => {
+        preparedMeta.push({ direction, meta })
+        return {
+            nativeManaged: true,
+            direction,
+            update() { return true },
+            awaitNativeFinish() { return Promise.resolve(true) },
+            cancel() {},
+        }
+    }
+
+    const sideTurn = controller.turn(1, { ignoreIfNavigationInFlight: true, isSideButton: true })
+    await flush()
+    await frame()
+    assert.equal(await sideTurn, true)
+    assert.equal(preparedMeta.length, 1)
+    assert.equal(preparedMeta[0].meta?.isSideButton, true)
+
+    const boundaryTurn = controller.turn(1, { allowBookEndcap: false })
+    await flush()
+    await frame()
+    assert.equal(await boundaryTurn, true)
+    assert.equal(preparedMeta.length, 2)
+    assert.equal('isSideButton' in (preparedMeta[1].meta ?? {}), false)
+
+    controller.destroy()
+})

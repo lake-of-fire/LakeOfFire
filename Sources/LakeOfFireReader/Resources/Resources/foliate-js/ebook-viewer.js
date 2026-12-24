@@ -2657,6 +2657,18 @@ window.manabiSetCompactNavigationSheetDetentState = (state = {}) => {
     };
 };
 
+const isLookupSidePaginationSuppressed = (nowMs = Date.now()) => {
+    const body = document.body;
+    if (body?.getAttribute?.('data-mnb-lookup-popover-presented') === 'true'
+        || body?.dataset?.mnbLookupPopoverPresented === 'true'
+        || body?.getAttribute?.('data-mnb-ebook-lookup-presented') === 'true'
+        || body?.dataset?.mnbEbookLookupPresented === 'true') {
+        return true;
+    }
+    const suppressUntil = globalThis.__manabiSuppressSidePaginationUntilMs;
+    return typeof suppressUntil === 'number' && Number.isFinite(suppressUntil) && nowMs < suppressUntil;
+};
+
 const normalizeChromeInsetCSSValue = (value) => {
     if (typeof value === 'number' && Number.isFinite(value)) {
         return `${value}px`;
@@ -12691,7 +12703,7 @@ class Reader {
         // Side-nav scroll handlers
         const runSideButtonPageTurn = async (side, method, button, eventType) => {
             const compactDisabled = isCompactNavigationSheetSidePaginationDisabled();
-            if (button?.disabled || compactDisabled) {
+            if (button?.disabled || compactDisabled || isLookupSidePaginationSuppressed()) {
                 return;
             }
             if (!this.#usesSlidePageTurns() && (side === 'left' || side === 'right')) {
@@ -12707,15 +12719,18 @@ class Reader {
                     eventType,
                 },
                 move: async () => method === 'goLeft'
-                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true })
-                    : await this.view.goRight({ ignoreIfNavigationInFlight: true }),
+                    ? await this.view.goLeft({ ignoreIfNavigationInFlight: true, isSideButton: true })
+                    : await this.view.goRight({ ignoreIfNavigationInFlight: true, isSideButton: true }),
             });
         };
         const leftSideBtn = document.getElementById('btn-scroll-left');
         this.#listen(leftSideBtn, 'click', async () => {
             const now = Date.now();
-            if (globalThis.__manabiLastSideButtonTouchActivation?.side === 'left'
-                && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700) {
+            if (isLookupSidePaginationSuppressed(now)
+                || (globalThis.__manabiLastSideButtonTouchSuppressed?.side === 'left'
+                    && now - globalThis.__manabiLastSideButtonTouchSuppressed.timestamp < 700)
+                || (globalThis.__manabiLastSideButtonTouchActivation?.side === 'left'
+                    && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700)) {
                 return;
             }
             await runSideButtonPageTurn('left', 'goLeft', leftSideBtn, 'click');
@@ -12723,8 +12738,11 @@ class Reader {
         const rightSideBtn = document.getElementById('btn-scroll-right');
         this.#listen(rightSideBtn, 'click', async () => {
             const now = Date.now();
-            if (globalThis.__manabiLastSideButtonTouchActivation?.side === 'right'
-                && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700) {
+            if (isLookupSidePaginationSuppressed(now)
+                || (globalThis.__manabiLastSideButtonTouchSuppressed?.side === 'right'
+                    && now - globalThis.__manabiLastSideButtonTouchSuppressed.timestamp < 700)
+                || (globalThis.__manabiLastSideButtonTouchActivation?.side === 'right'
+                    && now - globalThis.__manabiLastSideButtonTouchActivation.timestamp < 700)) {
                 return;
             }
             await runSideButtonPageTurn('right', 'goRight', rightSideBtn, 'click');
@@ -12736,7 +12754,22 @@ class Reader {
         document.querySelectorAll('.side-nav').forEach(nav => {
             let touchOrigin = null;
             let touchDragged = false;
+            let touchSuppressedByLookup = false;
+            const side = nav.id === 'btn-scroll-left' ? 'left' : (nav.id === 'btn-scroll-right' ? 'right' : null);
             this.#listen(nav, 'touchstart', (event) => {
+                if (isLookupSidePaginationSuppressed()) {
+                    touchSuppressedByLookup = true;
+                    touchOrigin = null;
+                    touchDragged = false;
+                    if (side) {
+                        globalThis.__manabiLastSideButtonTouchSuppressed = {
+                            side,
+                            timestamp: Date.now(),
+                        };
+                    }
+                    return;
+                }
+                touchSuppressedByLookup = false;
                 if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) {
                     touchOrigin = null;
                     touchDragged = false;
@@ -12768,11 +12801,22 @@ class Reader {
                 const movedOnEnd = !!(touchOrigin && endTouch
                     && Math.hypot(endTouch.clientX - touchOrigin.x, endTouch.clientY - touchOrigin.y) >= 4);
                 const wasDragged = touchDragged || movedOnEnd;
+                const suppressedByLookup = touchSuppressedByLookup || isLookupSidePaginationSuppressed();
                 touchOrigin = null;
                 touchDragged = false;
+                touchSuppressedByLookup = false;
+                if (suppressedByLookup) {
+                    event.preventDefault?.();
+                    if (side) {
+                        globalThis.__manabiLastSideButtonTouchSuppressed = {
+                            side,
+                            timestamp: Date.now(),
+                        };
+                    }
+                    return;
+                }
                 if (wasDragged || this.view?.renderer?.pageTurnPreviewActive) return;
                 if (nav.disabled || isCompactNavigationSheetSidePaginationDisabled()) return;
-                const side = nav.id === 'btn-scroll-left' ? 'left' : (nav.id === 'btn-scroll-right' ? 'right' : null);
                 const method = side === 'left' ? 'goLeft' : (side === 'right' ? 'goRight' : null);
                 if (side && method) {
                     event.preventDefault?.();
@@ -12787,6 +12831,7 @@ class Reader {
                 nav.classList.remove('pressed');
                 touchOrigin = null;
                 touchDragged = false;
+                touchSuppressedByLookup = false;
             });
         });
 

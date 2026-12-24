@@ -191,7 +191,12 @@ struct OPDSCatalogsView: View {
         .navigationTitle("Ebook Catalogs")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
+                if #available(iOS 26, macOS 26, *) {
+                    Button(role: .close) { dismiss() }
+                        .tint(.primary)
+                } else {
+                    Button("Done") { dismiss() }
+                }
             }
             ToolbarItem(placement: .primaryAction) {
                 Button("Add") { bookLibraryModalsModel.showingAddCatalog = true }
@@ -217,7 +222,12 @@ struct OPDSCatalogDetailView: View {
         .navigationTitle("Catalog Details")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
+                if #available(iOS 26, macOS 26, *) {
+                    Button(role: .close) { dismiss() }
+                        .tint(.primary)
+                } else {
+                    Button("Done") { dismiss() }
+                }
             }
         }
         .onAppear {

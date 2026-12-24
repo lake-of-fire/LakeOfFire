@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const foliateDir = path.resolve(
+    __dirname,
+    '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js'
+)
+const viewerSource = fs.readFileSync(path.join(foliateDir, 'ebook-viewer.js'), 'utf8')
+const bundleHtml = fs.readFileSync(path.join(foliateDir, 'ebook-viewer.bundle.html'), 'utf8')
+
+function createSideButtonHarness() {
+    const makeButton = id => {
+        const listeners = new Map()
+        const classes = new Set()
+        return {
+            id,
+            disabled: false,
+            classList: {
+                add: cls => classes.add(cls),
+                remove: cls => classes.delete(cls),
+                contains: cls => classes.has(cls),
+            },
+            addEventListener(type, fn) {
+                if (!listeners.has(type)) listeners.set(type, [])
+                listeners.get(type).push(fn)
+            },
+            async dispatch(type, event = {}) {
+                const payload = {
+                    preventDefaultCalled: false,
+                    preventDefault() { this.preventDefaultCalled = true },
+                    ...event,
+                }
+                for (const fn of listeners.get(type) ?? []) {
+                    await fn(payload)
+                }
+                return payload
+            },
+        }
+    }
+
+    const leftBtn = makeButton('btn-scroll-left')
+    const rightBtn = makeButton('btn-scroll-right')
+    const attrs = new Map()
+    const dataset = {}
+    const calls = []
+    let fakeNow = 10_000
+
+    class FakeDate {
+        static now() { return fakeNow }
+    }
+
+    const context = {
+        Date: FakeDate,
+        Number,
+        Math,
+        console,
+        globalThis: null,
+        document: {
+            body: {
+                dataset,
+                getAttribute: name => attrs.get(name) ?? null,
+            },
+            getElementById: id => id === 'btn-scroll-left' ? leftBtn : (id === 'btn-scroll-right' ? rightBtn : null),
+            querySelectorAll: selector => selector === '.side-nav' ? [leftBtn, rightBtn] : [],
+        },
+        isCompactNavigationSheetSidePaginationDisabled: () => false,
+    }
+    context.globalThis = context
+
+    const helperStart = viewerSource.indexOf('const isLookupSidePaginationSuppressed =')
+    const helperEnd = viewerSource.indexOf('const normalizeChromeInsetCSSValue =', helperStart)
+    assert.ok(helperStart >= 0 && helperEnd > helperStart, 'isLookupSidePaginationSuppressed block must exist')
+
+    const handlersStart = viewerSource.indexOf('const runSideButtonPageTurn =')
+    const handlersEnd = viewerSource.indexOf('// Side-nav opacity wiring', handlersStart)
+    assert.ok(handlersStart >= 0 && handlersEnd > handlersStart, 'side-nav handlers block must exist')
+
+    const host = {
+        view: {
+            renderer: { pageTurnPreviewActive: false },
+            goLeft: async opts => { calls.push({ method: 'goLeft', opts }); return true },
+            goRight: async opts => { calls.push({ method: 'goRight', opts }); return true },
+        },
+        '#listen': (el, type, fn) => el.addEventListener(type, fn),
+        '#usesSlidePageTurns': () => true,
+        '#fadeSideNavChevronAfterFullOpacity': () => {},
+        '#runPageTurn': async ({ move }) => await move(),
+    }
+
+    const adaptedHandlers = viewerSource
+        .slice(handlersStart, handlersEnd)
+        .replaceAll('this.#listen', 'host["#listen"]')
+        .replaceAll('this.#usesSlidePageTurns', 'host["#usesSlidePageTurns"]')
+        .replaceAll('this.#fadeSideNavChevronAfterFullOpacity', 'host["#fadeSideNavChevronAfterFullOpacity"]')
+        .replaceAll('this.#runPageTurn', 'host["#runPageTurn"]')
+        .replaceAll('this.view', 'host.view')
+
+    vm.runInNewContext(
+        `${viewerSource.slice(helperStart, helperEnd)}\n${adaptedHandlers}\nthis.isLookupSidePaginationSuppressed = isLookupSidePaginationSuppressed;`,
+        { ...context, host }
+    )
+    const isSuppressed = vm.runInNewContext(
+        `${viewerSource.slice(helperStart, helperEnd)}\nisLookupSidePaginationSuppressed`,
+        context
+    )
+
+    return {
+        leftBtn,
+        rightBtn,
+        attrs,
+        dataset,
+        calls,
+        context,
+        isSuppressed,
+        advance(ms) { fakeNow += ms },
+    }
+}
+
+test('isLookupSidePaginationSuppressed honors body attributes, dataset flags, and cooldown window', () => {
+    const h = createSideButtonHarness()
+    assert.equal(h.isSuppressed(), false)
+
+    h.dataset.mnbEbookLookupPresented = 'true'
+    assert.equal(h.isSuppressed(), true)
+    delete h.dataset.mnbEbookLookupPresented
+    assert.equal(h.isSuppressed(), false)
+
+    h.attrs.set('data-mnb-ebook-lookup-presented', 'true')
+    assert.equal(h.isSuppressed(), true)
+    h.attrs.delete('data-mnb-ebook-lookup-presented')
+
+    h.dataset.mnbLookupPopoverPresented = 'true'
+    assert.equal(h.isSuppressed(), true)
+    delete h.dataset.mnbLookupPopoverPresented
+
+    h.attrs.set('data-mnb-lookup-popover-presented', 'true')
+    assert.equal(h.isSuppressed(), true)
+    h.attrs.delete('data-mnb-lookup-popover-presented')
+
+    h.context.__manabiSuppressSidePaginationUntilMs = 10_350
+    assert.equal(h.isSuppressed(), true)
+    h.advance(349)
+    assert.equal(h.isSuppressed(), true)
+    h.advance(1)
+    assert.equal(h.isSuppressed(), false)
+})
+
+test('side-button touchstart/touchend/click are suppressed while lookup is open and during cooldown', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+
+    await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
+    await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+
+    // Lookup closes, but cooldown window is active.
+    delete h.dataset.mnbEbookLookupPresented
+    h.context.__manabiSuppressSidePaginationUntilMs = 10_350
+    h.advance(100)
+    await h.leftBtn.dispatch('touchstart', { touches: [{ clientX: 20, clientY: 400 }] })
+    await h.leftBtn.dispatch('touchend', { changedTouches: [{ clientX: 20, clientY: 400 }] })
+    await h.leftBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+})
+
+test('a touch started during lookup suppresses touchend and trailing click even after lookup closes', async () => {
+    const h = createSideButtonHarness()
+    h.dataset.mnbEbookLookupPresented = 'true'
+
+    await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
+    // Native dismisses lookup before touchend arrives, with no remaining cooldown.
+    delete h.dataset.mnbEbookLookupPresented
+    h.context.__manabiSuppressSidePaginationUntilMs = 0
+
+    const endEvent = await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
+    assert.equal(endEvent.preventDefaultCalled, true)
+    assert.equal(h.calls.length, 0)
+
+    // Trailing synthetic click within 700ms is also suppressed.
+    h.advance(200)
+    await h.rightBtn.dispatch('click')
+    assert.equal(h.calls.length, 0)
+
+    // After the 700ms window expires, a fresh tap works and tags isSideButton: true.
+    h.advance(600)
+    await h.rightBtn.dispatch('touchstart', { touches: [{ clientX: 360, clientY: 400 }] })
+    await h.rightBtn.dispatch('touchend', { changedTouches: [{ clientX: 360, clientY: 400 }] })
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+        { method: 'goRight', opts: { ignoreIfNavigationInFlight: true, isSideButton: true } },
+    ])
+})
+
+test('ebook-viewer.bundle.html hides and disables pointer events on side nav buttons during ebook lookup', () => {
+    assert.match(
+        bundleHtml,
+        /body\[data-mnb-ebook-lookup-presented="true"\]\s+#btn-scroll-left,[\s\S]*?body\[data-mnb-ebook-lookup-presented="true"\]\s+#btn-scroll-right\s*\{[^}]*display:\s*none\s*!important;[^}]*pointer-events:\s*none\s*!important;/
+    )
+})

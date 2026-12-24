@@ -1579,8 +1579,11 @@
                     display: none !important;
                 }
                 body[data-mnb-lookup-popover-presented="true"] #btn-scroll-left,
-                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right {
+                body[data-mnb-lookup-popover-presented="true"] #btn-scroll-right,
+                body[data-mnb-ebook-lookup-presented="true"] #btn-scroll-left,
+                body[data-mnb-ebook-lookup-presented="true"] #btn-scroll-right {
                     display: none !important;
+                    pointer-events: none !important;
                 }
                 #btn-scroll-left {
                     left: 0;
