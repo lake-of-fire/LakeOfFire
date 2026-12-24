@@ -121,9 +121,14 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public var scriptCaller = WebViewScriptCaller()
     @Published private(set) var webViewUserScripts: [WebViewUserScript] = []
     private var systemScriptsProvider: (@MainActor () -> [WebViewUserScript])?
+    private var ebookSystemScriptsProvider: (@MainActor () -> [WebViewUserScript])?
     private lazy var systemScripts: [WebViewUserScript] = {
         defer { systemScriptsProvider = nil }
         return (systemScriptsProvider?() ?? []) + LibraryConfiguration.defaultSystemScripts
+    }()
+    private lazy var ebookSystemScripts: [WebViewUserScript] = {
+        defer { ebookSystemScriptsProvider = nil }
+        return ebookSystemScriptsProvider?() ?? []
     }()
     
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
@@ -147,6 +152,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             || reason.hasPrefix("invalidation:renderer.relocate")
             || reason.hasPrefix("invalidation:renderer.goTo")
             || reason.hasPrefix("invalidation:chapter-pass-changed")
+            || reason.hasPrefix("invalidation:font-family-change")
             || reason.hasPrefix("invalidation:same-page")
             || reason.hasPrefix("invalidation:unspecified")
             || reason == "producer-unavailable"
@@ -206,6 +212,19 @@ public class ReaderViewModel: NSObject, ObservableObject {
         Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
             + systemScripts + webViewUserScripts
     }
+
+    /// Returns scheme-scoped scripts without eagerly initializing web-only
+    /// bundles (`manabi-reader-main.bundle.js`, Readability) during cold ebook launch.
+    @MainActor
+    public func scripts(for domain: URL?) -> [WebViewUserScript] {
+        if domain?.isEBookURL == true, hasEBookSystemScriptsProviderOrLoaded {
+            return Self.builtInReaderScripts + [ReaderSVGImageReadinessBridge.userScript]
+                + ebookSystemScripts + webViewUserScripts
+        }
+        return allScripts
+    }
+
+    private var hasEBookSystemScriptsProviderOrLoaded = false
 
     @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
@@ -401,9 +420,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     public init(
         realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration,
-        systemScriptsProvider: @escaping @MainActor () -> [WebViewUserScript]
+        systemScriptsProvider: @escaping @MainActor () -> [WebViewUserScript],
+        ebookSystemScriptsProvider: (@MainActor () -> [WebViewUserScript])? = nil
     ) {
         self.systemScriptsProvider = systemScriptsProvider
+        self.ebookSystemScriptsProvider = ebookSystemScriptsProvider
+        self.hasEBookSystemScriptsProviderOrLoaded = ebookSystemScriptsProvider != nil
         super.init()
         Task { @RealmBackgroundActor [weak self, realmConfiguration] in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)

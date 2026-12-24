@@ -3965,9 +3965,14 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             initialRestore: ReaderContentEbookInitialRestore(cfi: "epubcfi(/6/4!/4/2)", fractionalCompletion: nil)
         )
         let restoredPayload = try XCTUnwrap(restoredResult)
-        let restoredPreloaded = try XCTUnwrap(restoredPayload["preloadedTexts"] as? [String: String])
-        XCTAssertEqual(restoredPreloaded["OPS/text/ch2.xhtml"], ch2HTML)
-        XCTAssertEqual(restoredPreloaded["OPS/styles/main.css"], mainCSS)
+        let restoredDirections = try XCTUnwrap(restoredPayload["initialSectionWritingDirections"] as? [String: [String: String]])
+        XCTAssertEqual(restoredDirections["OPS/text/ch2.xhtml"], [
+            "direction": "vertical",
+            "writingMode": "vertical-rl",
+        ])
+        let restoredPreloaded = restoredPayload["preloadedTexts"] as? [String: String] ?? [:]
+        XCTAssertNil(restoredPreloaded["OPS/text/ch2.xhtml"])
+        XCTAssertNil(restoredPreloaded["OPS/styles/main.css"])
         XCTAssertNil(restoredPreloaded["OPS/text/ch1.xhtml"])
     }
 
@@ -4076,6 +4081,150 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html),
             ["styles/main.css", "styles/book.css"]
         )
+    }
+
+    @MainActor
+    func testDetectInitialSectionWritingDirectionHandlesCommentsExternalLinksAndTruncation() async throws {
+        // Commented-out <html class="hltr"> and <link rel="stylesheet"> must be ignored.
+        let commentedHTML = """
+        <!-- <html class="hltr"> --><html class="vrtl"><head><!-- <link rel="stylesheet" href="ignored.css"/> --></head><body><p>本文</p></body></html>
+        """
+        XCTAssertEqual(
+            EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: commentedHTML),
+            []
+        )
+        let commentedDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: commentedHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: [],
+            loadCSS: { _ in nil }
+        )
+        XCTAssertEqual(commentedDirection?.direction, "vertical")
+        XCTAssertEqual(commentedDirection?.writingMode, "vertical-rl")
+
+        // External stylesheet link and stylesheet link inside <body> must defer to JS.
+        let externalLinkHTML = #"<html><head><link rel="stylesheet" href="https://example.com/style.css"/></head><body class="p-text"><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: externalLinkHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: [],
+                loadCSS: { _ in nil }
+            )
+        )
+        let bodyLinkHTML = #"<html><head></head><body class="p-text"><link rel="stylesheet" href="body.css"/><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: bodyLinkHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: [],
+                loadCSS: { _ in nil }
+            )
+        )
+
+        // hrtl resolves horizontal; bare body.vertical without vertical CSS does not resolve vertical.
+        let hrtlHTML = #"<html class="hrtl"><head></head><body><p>hi</p></body></html>"#
+        let hrtlDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: hrtlHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: [],
+            loadCSS: { _ in nil }
+        )
+        XCTAssertEqual(hrtlDirection?.direction, "horizontal")
+        XCTAssertEqual(hrtlDirection?.writingMode, "horizontal-tb")
+
+        let bareVerticalClassHTML = #"<html><head><link rel="stylesheet" href="vert.css"/></head><body class="vertical"><p>hi</p></body></html>"#
+        let bareVerticalDirection = EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+            html: bareVerticalClassHTML,
+            subpath: "OPS/ch1.xhtml",
+            cssHrefs: ["vert.css"],
+            loadCSS: { _ in "p { color: black; }" }
+        )
+        XCTAssertEqual(bareVerticalDirection?.direction, "horizontal")
+        XCTAssertEqual(bareVerticalDirection?.writingMode, "horizontal-tb")
+
+        let unstyledBodyHTML = #"<html><head><link rel="stylesheet" href="plain.css"/></head><body><p>hi</p></body></html>"#
+        XCTAssertNil(
+            EbookURLSchemeHandler.detectInitialSectionWritingDirection(
+                html: unstyledBodyHTML,
+                subpath: "OPS/ch1.xhtml",
+                cssHrefs: ["plain.css"],
+                loadCSS: { _ in "p { color: black; }" }
+            )
+        )
+
+        // 5 linked stylesheets where #5 sets vertical-rl must fall back to JS rather than misclassifying horizontal.
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/five-stylesheets-fixture.epub")!
+        let containerXML = """
+            <?xml version="1.0"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+            """
+        let opfXML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+              <manifest>
+                <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c1" href="styles/c1.css" media-type="text/css"/>
+                <item id="c2" href="styles/c2.css" media-type="text/css"/>
+                <item id="c3" href="styles/c3.css" media-type="text/css"/>
+                <item id="c4" href="styles/c4.css" media-type="text/css"/>
+                <item id="c5" href="styles/c5.css" media-type="text/css"/>
+              </manifest>
+              <spine><itemref idref="ch1"/></spine>
+            </package>
+            """
+        let ch1HTML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <html><head>
+              <link rel="stylesheet" href="../styles/c1.css"/>
+              <link rel="stylesheet" href="../styles/c2.css"/>
+              <link rel="stylesheet" href="../styles/c3.css"/>
+              <link rel="stylesheet" href="../styles/c4.css"/>
+              <link rel="stylesheet" href="../styles/c5.css"/>
+            </head><body class="p-text"><p>縦書き</p></body></html>
+            """
+        let bytes = EBookZIPPathFixture.archive([
+            .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
+            .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
+            .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
+            .init(name: Data("OPS/text/ch1.xhtml".utf8), bytes: Data(ch1HTML.utf8)),
+            .init(name: Data("OPS/styles/c1.css".utf8), bytes: Data("p { margin: 0; }".utf8)),
+            .init(name: Data("OPS/styles/c2.css".utf8), bytes: Data("p { padding: 0; }".utf8)),
+            .init(name: Data("OPS/styles/c3.css".utf8), bytes: Data("p { color: #000; }".utf8)),
+            .init(name: Data("OPS/styles/c4.css".utf8), bytes: Data("p { text-indent: 1em; }".utf8)),
+            .init(name: Data("OPS/styles/c5.css".utf8), bytes: Data("body { writing-mode: vertical-rl; }".utf8)),
+        ])
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes.write(to: fileURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let snapshot = try await ReaderEBookPackageSnapshot.capture(at: fileURL)
+        let pkg = try ReaderEBookServingPackage(
+            sourceURL: sourceURL,
+            snapshot: snapshot,
+            packageDocumentPath: "OPS/book.opf"
+        )
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(pkg)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+
+        let result = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id,
+            initialRestore: nil
+        )
+        let payload = try XCTUnwrap(result)
+        XCTAssertNil(payload["initialSectionWritingDirections"])
+        let preloaded = try XCTUnwrap(payload["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(preloaded["OPS/text/ch1.xhtml"], ch1HTML)
+        XCTAssertNotNil(preloaded["OPS/styles/c1.css"])
     }
 
     @MainActor

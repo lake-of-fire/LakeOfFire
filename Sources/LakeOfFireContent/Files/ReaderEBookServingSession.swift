@@ -149,6 +149,9 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     public let package: ReaderEBookServingPackage
     private let lock = NSLock()
     private var revoked = false
+    private var rawEntryCache = [String: Data]()
+    private static let rawEntryCacheLimit = 2
+    private static let rawEntryCacheMaxBytes = 512 * 1024
 
     fileprivate init(package: ReaderEBookServingPackage) {
         id = UUID().uuidString.lowercased()
@@ -158,7 +161,16 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     }
 
     fileprivate func revoke() {
-        lock.lock(); revoked = true; lock.unlock()
+        lock.lock()
+        revoked = true
+        rawEntryCache.removeAll()
+        lock.unlock()
+    }
+
+    internal var cachedEntryCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return rawEntryCache.count
     }
 
     public func validate() throws {
@@ -173,6 +185,34 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
         try validate()
         let data = try package.readEntry(subpath: subpath)
         try validate()
+        return data
+    }
+
+    /// Reads an entry with a tiny bounded cache (up to 2 entries, <=512KB each)
+    /// so cold-open prewarm, native bootstrap, and `/processed-section` inflate
+    /// the initial EPUB chapter from the ZIP only once.
+    public func readCachedEntry(subpath: String, maxCachedBytes: Int = 512 * 1024) throws -> Data {
+        try validate()
+        lock.lock()
+        let cached = rawEntryCache[subpath]
+        lock.unlock()
+        if let cached {
+            try validate()
+            return cached
+        }
+        let data = try package.readEntry(subpath: subpath)
+        try validate()
+        let effectiveMax = min(maxCachedBytes, Self.rawEntryCacheMaxBytes)
+        if data.count <= effectiveMax {
+            lock.lock()
+            if !revoked {
+                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[subpath] == nil {
+                    rawEntryCache.removeAll(keepingCapacity: true)
+                }
+                rawEntryCache[subpath] = data
+            }
+            lock.unlock()
+        }
         return data
     }
 

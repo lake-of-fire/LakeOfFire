@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES,
     computeColumnPageCount,
     computeNodeLastColumnPage,
+    cssPixelValuesMatch,
+    expandedSizeCacheKey,
     findLastSubstantiveContentNode,
     lockedPageTurnQueueDecision,
     normalizeSingleMediaPageTarget,
@@ -13,11 +16,13 @@ import {
     paginatorPageTurnMovementResult,
     paginatorRenderSignature,
     preparePaginatorLayoutMeasurement,
+    readCachedExpandedSize,
     readerLoadPathsMatch,
     revealPaginatorDocument,
     scrolledPageTurnDecision,
     resolveBlankPageTarget,
     shouldSuppressPostPageTurnDuplicate,
+    writeCachedExpandedSize,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/paginator-decisions.js'
 
 test('reveals a document by removing its one-shot layout bootstrap', () => {
@@ -471,4 +476,88 @@ test('computeNodeLastColumnPage handles horizontal LTR/RTL, 2-column spreads, ve
     )
     assert.equal(computeNodeLastColumnPage({ rects: [], side: 'width', pageSize: 390 }), null)
     assert.equal(computeNodeLastColumnPage({ rects: [{ left: 0, right: 10, width: 10, height: 10 }], pageSize: 0 }), null)
+})
+
+test('expandedSizeCacheKey tracks real EbookSectionPresentationPolicy attributes and styles', () => {
+    const makeDoc = (overrides = {}) => {
+        const styleMap = new Map([
+            ['--mnb-content-font', overrides.hFont ?? 'Hiragino'],
+            ['--mnb-content-vertical-font', overrides.vFont ?? 'YuKyokasho'],
+        ])
+        return {
+            location: { href: overrides.href ?? 'ebook://ebook/processed-section?sourceURL=book.epub&subpath=ch1.xhtml' },
+            body: {
+                dataset: {
+                    mnbNativeContentFingerprint: overrides.fingerprint ?? 'fp1',
+                    mnbPresentationRevision: overrides.rev ?? 'rev1',
+                    mnbFuriganaEnabled: overrides.furigana ?? 'true',
+                    mnbRomajiModeEnabled: overrides.romaji ?? 'false',
+                    mnbFontInjected: overrides.fontInjected ?? '1',
+                },
+                style: {
+                    fontSize: overrides.fontSize ?? '18px',
+                    fontWeight: overrides.fontWeight ?? '400',
+                    getPropertyValue: name => styleMap.get(name) ?? '',
+                },
+            },
+            documentElement: {
+                dataset: {
+                    mnbFontInjected: overrides.fontInjected ?? '1',
+                },
+            },
+            fonts: {
+                status: overrides.fontsStatus ?? 'loaded',
+            },
+        }
+    }
+    const layout = { width: 390, height: 720, columnWidth: 390, gap: 20, divisor: 1 }
+    const base = expandedSizeCacheKey(makeDoc(), layout, true, true)
+    assert.ok(base)
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ rev: 'rev2' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ vFont: 'Klee' }), layout, true, true))
+    assert.equal(base, expandedSizeCacheKey(makeDoc({ hFont: 'OtherFont' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ fontSize: '20px' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ fontWeight: '600' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ furigana: 'false' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ romaji: 'true' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ fontInjected: '0' }), layout, true, true))
+    assert.notEqual(base, expandedSizeCacheKey(makeDoc({ fontsStatus: 'loading' }), layout, true, true))
+    assert.equal(expandedSizeCacheKey(makeDoc({ fingerprint: '' }), layout, true, true), null)
+    assert.equal(expandedSizeCacheKey(makeDoc({ href: 'ebook://ebook/processed-section?sourceURL=book.epub' }), layout, true, true), null)
+})
+
+test('expanded size cache round trips, rejects side mismatches, and evicts oldest entries past max LRU size', () => {
+    const store = new Map()
+    const storage = {
+        getItem: k => store.has(k) ? store.get(k) : null,
+        setItem: (k, v) => { store.set(k, v) },
+    }
+    writeCachedExpandedSize('k0', 1440.4, 'height', storage)
+    assert.equal(readCachedExpandedSize('k0', 720, 'height', storage), 1440.4)
+    assert.equal(readCachedExpandedSize('k0', 720, 'width', storage), null)
+    assert.equal(readCachedExpandedSize('k0', 2000, 'height', storage), null)
+
+    const fractional3x = 23 * (1220 / 3)
+    writeCachedExpandedSize('k3x', fractional3x, 'height', storage)
+    assert.ok(Math.abs(readCachedExpandedSize('k3x', 400, 'height', storage) - fractional3x) < 0.001)
+
+    for (let i = 1; i <= MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES; i += 1) {
+        writeCachedExpandedSize(`k${i}`, 1000 + i, 'height', storage)
+    }
+    assert.equal(readCachedExpandedSize('k0', 720, 'height', storage), null)
+    assert.equal(readCachedExpandedSize(`k${MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES}`, 720, 'height', storage), 1000 + MANABI_EXPANDED_SIZE_CACHE_MAX_ENTRIES)
+})
+
+test('cssPixelValuesMatch tolerates tiny CSSOM float32 drift without relaxing non-px comparisons', () => {
+    assert.equal(cssPixelValuesMatch('773.333313px', '773.3333333333334px'), true)
+    assert.equal(cssPixelValuesMatch('0px', '0.005px'), true)
+    assert.equal(cssPixelValuesMatch('-12.001px', '-12px'), true)
+    assert.equal(cssPixelValuesMatch('773px', '774px'), false)
+    assert.equal(cssPixelValuesMatch('0', '0px'), false)
+    assert.equal(cssPixelValuesMatch('100%', '100%'), true)
+    assert.equal(cssPixelValuesMatch('100%', '99.99%'), false)
+    assert.equal(cssPixelValuesMatch('auto', 'auto'), true)
+    assert.equal(cssPixelValuesMatch('0px 1px', '0px 1.001px'), false)
+    assert.equal(cssPixelValuesMatch('1', '1'), true)
+    assert.equal(cssPixelValuesMatch('1', '1.001'), false)
 })

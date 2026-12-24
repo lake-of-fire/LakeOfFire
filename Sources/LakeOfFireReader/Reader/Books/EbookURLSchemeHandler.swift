@@ -779,7 +779,7 @@ private enum EbookResolvedPackageSource: Sendable {
     func readEntry(subpath: String) throws -> Data {
         switch self {
         case let .legacy(source): return try source.source.readEntry(subpath: subpath)
-        case let .bound(lease): return try lease.readEntry(subpath: subpath)
+        case let .bound(lease): return try lease.readCachedEntry(subpath: subpath)
         }
     }
     func readNativeResource(subpath: String) throws -> Data {
@@ -1770,15 +1770,18 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let preload = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled, (try? capturedRead.validate()) != nil else {
-                return lease.package.preloadedBootstrapTexts
+                return (
+                    preloadedTexts: lease.package.preloadedBootstrapTexts,
+                    writingDirections: [String: [String: String]]()
+                )
             }
-            return Self.preloadInitialSectionTexts(
+            return Self.preloadInitialSectionBootstrap(
                 in: lease,
                 packageDocumentPath: packageDocumentPath,
                 initialRestore: initialRestore
             )
         }
-        let preloadedTexts = await withTaskCancellationHandler {
+        let preloaded = await withTaskCancellationHandler {
             await preload.value
         } onCancel: {
             preload.cancel()
@@ -1786,11 +1789,95 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         guard !Task.isCancelled, (try? capturedRead.validate()) != nil else {
             return nil
         }
-        return [
+        var payload: [String: any Sendable] = [
             "entries": entries,
             "packageDocumentPath": packageDocumentPath,
-            "preloadedTexts": preloadedTexts,
+            "preloadedTexts": preloaded.preloadedTexts,
         ]
+        if !preloaded.writingDirections.isEmpty {
+            payload["initialSectionWritingDirections"] = preloaded.writingDirections
+        }
+        return payload
+    }
+
+    nonisolated private static let writingDirectionHTMLCommentRegex = try! NSRegularExpression(
+        pattern: #"<!--[\s\S]*?-->"#
+    )
+    nonisolated private static let writingDirectionCSSCommentRegex = try! NSRegularExpression(
+        pattern: #"/\*[\s\S]*?\*/"#
+    )
+    nonisolated private static let writingDirectionCSSRuleRegex = try! NSRegularExpression(
+        pattern: #"([^{}@;]+)\{([^{}]*)\}"#
+    )
+    nonisolated private static let writingDirectionDeclRegex = try! NSRegularExpression(
+        pattern: #"(?:^|;)\s*(?:-webkit-)?writing-mode\s*:\s*([^;]+)"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let writingDirectionSimpleSelectorRegex = try! NSRegularExpression(
+        pattern: #"^(?:(html|body|:root))?(?:\.([a-zA-Z0-9_-]+))*$"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let writingDirectionClassTokenRegex = try! NSRegularExpression(
+        pattern: #"\.([a-zA-Z0-9_-]+)"#
+    )
+    nonisolated private static let writingDirectionRootBodyRegex = try! NSRegularExpression(
+        pattern: #"(?:html|body|:root)"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let writingDirectionAtRuleOrImportantRegex = try! NSRegularExpression(
+        pattern: #"@(?:media|supports|layer|container|import)\b|!important"#,
+        options: [.caseInsensitive]
+    )
+
+    nonisolated private static func strippingHTMLComments(_ html: String) -> String {
+        guard html.contains("<!--") else { return html }
+        let range = NSRange(html.startIndex..., in: html)
+        return writingDirectionHTMLCommentRegex.stringByReplacingMatches(
+            in: html,
+            range: range,
+            withTemplate: ""
+        )
+    }
+
+    nonisolated private static func hasExternalOrBodyStylesheetLink(in commentStrippedHTML: String) -> Bool {
+        let headCloseLowerBound = commentStrippedHTML
+            .range(of: "</head>", options: [.caseInsensitive])?.lowerBound
+        var cursor = commentStrippedHTML.startIndex
+        while let tagStart = commentStrippedHTML.range(
+            of: "<link",
+            options: [.caseInsensitive],
+            range: cursor..<commentStrippedHTML.endIndex
+        ) {
+            let afterName = tagStart.upperBound
+            guard afterName < commentStrippedHTML.endIndex else { break }
+            let nextChar = commentStrippedHTML[afterName]
+            guard nextChar.isWhitespace || nextChar == ">" || nextChar == "/" else {
+                cursor = afterName
+                continue
+            }
+            guard let tagEnd = commentStrippedHTML[afterName...].firstIndex(of: ">") else { break }
+            let attrSlice = commentStrippedHTML[afterName..<tagEnd]
+            cursor = commentStrippedHTML.index(after: tagEnd)
+            let attrs = parseSimpleHTMLAttributes(attrSlice)
+            guard let rel = attrs["rel"] else { continue }
+            let relTokens = rel.lowercased().split(whereSeparator: { $0.isWhitespace })
+            guard relTokens.contains("stylesheet"), !relTokens.contains("alternate") else { continue }
+            if let headCloseLowerBound, tagStart.lowerBound >= headCloseLowerBound {
+                return true
+            }
+            let rawHref = attrs["href"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if rawHref.isEmpty || rawHref.hasPrefix("//") {
+                return true
+            }
+            let lowerHref = rawHref.lowercased()
+            if lowerHref.hasPrefix("http:")
+                || lowerHref.hasPrefix("https:")
+                || lowerHref.hasPrefix("data:")
+                || lowerHref.hasPrefix("blob:") {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated static func extractLinkedStylesheetHrefs(
@@ -1798,7 +1885,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         maxCount: Int = 4
     ) -> [String] {
         guard maxCount > 0 else { return [] }
-        let scanSlice = String(decoding: html.utf8.prefix(32_768), as: UTF8.self)
+        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(32_768), as: UTF8.self))
         let headSlice: Substring
         if let headCloseRange = scanSlice.range(of: "</head>", options: [.caseInsensitive]) {
             headSlice = scanSlice[..<headCloseRange.lowerBound]
@@ -1889,11 +1976,198 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         return result
     }
 
-    nonisolated private static func preloadInitialSectionTexts(
+    /// Resolves the initial section's writing direction natively when unambiguous
+    /// so `window.loadEBook(...)` can skip serializing large raw HTML/CSS strings
+    /// over the WebKit bridge and skip JS `DOMParser` probing. Falls back cleanly
+    /// to including `preloadedTexts` whenever rules are ambiguous.
+    nonisolated static func detectInitialSectionWritingDirection(
+        html: String,
+        subpath: String,
+        cssHrefs: [String],
+        loadCSS: (String) -> String?
+    ) -> (direction: String, writingMode: String)? {
+        let scanSlice = strippingHTMLComments(String(decoding: html.utf8.prefix(65_536), as: UTF8.self))
+        if html.utf8.count > 65_536,
+           scanSlice.range(of: "<body", options: [.caseInsensitive]) == nil {
+            return nil
+        }
+        func extractTagAttributes(named tagName: String) -> [String: String] {
+            var cursor = scanSlice.startIndex
+            while let start = scanSlice.range(of: "<\(tagName)", options: [.caseInsensitive], range: cursor..<scanSlice.endIndex) {
+                let afterName = start.upperBound
+                guard afterName < scanSlice.endIndex else { break }
+                let ch = scanSlice[afterName]
+                guard ch.isWhitespace || ch == ">" || ch == "/" else {
+                    cursor = afterName
+                    continue
+                }
+                guard let end = scanSlice[afterName...].firstIndex(of: ">") else { break }
+                return parseSimpleHTMLAttributes(scanSlice[afterName..<end])
+            }
+            return [:]
+        }
+        func inlineWritingMode(from style: String?) -> String? {
+            guard let style, !style.isEmpty else { return nil }
+            guard let match = Self.writingDirectionDeclRegex.firstMatch(in: style, range: NSRange(style.startIndex..., in: style)),
+                  let range = Range(match.range(at: 1), in: style) else {
+                return nil
+            }
+            let mode = style[range].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return (mode == "vertical-rl" || mode == "vertical-lr" || mode == "horizontal-tb") ? mode : nil
+        }
+        let htmlAttrs = extractTagAttributes(named: "html")
+        let bodyAttrs = extractTagAttributes(named: "body")
+        if let mode = inlineWritingMode(from: bodyAttrs["style"]) ?? inlineWritingMode(from: htmlAttrs["style"]) {
+            if mode == "vertical-rl" || mode == "vertical-lr" {
+                return ("vertical", mode)
+            }
+            return ("horizontal", "horizontal-tb")
+        }
+        let rootClasses = (htmlAttrs["class"] ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let bodyClasses = (bodyAttrs["class"] ?? "").split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let rootClassSet = Set(rootClasses)
+        let bodyClassSet = Set(bodyClasses)
+        let explicitDataDir = bodyAttrs["data-mnb-writing-direction"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Any inline <style> mentioning writing-mode or @import defers to JS probe.
+        let lowerScan = scanSlice.lowercased()
+        var cursor = lowerScan.startIndex
+        while let styleStart = lowerScan.range(of: "<style", range: cursor..<lowerScan.endIndex) {
+            let afterName = styleStart.upperBound
+            guard afterName < lowerScan.endIndex else { break }
+            let nextCh = lowerScan[afterName]
+            guard nextCh.isWhitespace || nextCh == ">" else {
+                cursor = afterName
+                continue
+            }
+            guard let openEnd = lowerScan[afterName...].firstIndex(of: ">") else { return nil }
+            let contentStart = lowerScan.index(after: openEnd)
+            guard let closeStart = lowerScan.range(of: "</style", range: contentStart..<lowerScan.endIndex) else {
+                return nil
+            }
+            let styleBody = lowerScan[contentStart..<closeStart.lowerBound]
+            if styleBody.contains("writing-mode") || styleBody.contains("@import") {
+                return nil
+            }
+            cursor = closeStart.upperBound
+        }
+
+        if rootClassSet.contains("vltr") { return ("vertical", "vertical-lr") }
+        if explicitDataDir == "vertical" || rootClassSet.contains("vrtl") || bodyClassSet.contains("reader-vertical-writing") {
+            return ("vertical", "vertical-rl")
+        }
+        if explicitDataDir == "horizontal" || rootClassSet.contains("hltr") || rootClassSet.contains("hrtl") {
+            return ("horizontal", "horizontal-tb")
+        }
+
+        if hasExternalOrBodyStylesheetLink(in: scanSlice) {
+            return nil
+        }
+
+        if cssHrefs.isEmpty {
+            return !bodyClasses.isEmpty ? ("horizontal", "horizontal-tb") : nil
+        }
+
+        // Load linked stylesheets conservatively (mirrors ebook-viewer.js fast path).
+        var collectedCSS = [String]()
+        var hasWritingModeDecl = false
+        for href in cssHrefs {
+            let resolved = resolveOPFRelativeHref(href, relativeTo: subpath)
+            guard !resolved.isEmpty, let cssText = loadCSS(resolved) else {
+                return nil
+            }
+            let lowerCSS = cssText.lowercased()
+            if lowerCSS.contains("@import") {
+                return nil
+            }
+            if lowerCSS.contains("writing-mode") {
+                hasWritingModeDecl = true
+            }
+            collectedCSS.append(cssText)
+        }
+
+        if !hasWritingModeDecl {
+            return !bodyClasses.isEmpty ? ("horizontal", "horizontal-tb") : nil
+        }
+
+        var matchedModes = Set<String>()
+        for rawCSS in collectedCSS {
+            let fullRange = NSRange(rawCSS.startIndex..., in: rawCSS)
+            let stripped = Self.writingDirectionCSSCommentRegex.stringByReplacingMatches(in: rawCSS, range: fullRange, withTemplate: "")
+            let lowerStripped = stripped.lowercased()
+            guard lowerStripped.contains("writing-mode") else { continue }
+            let strippedRange = NSRange(stripped.startIndex..., in: stripped)
+            if Self.writingDirectionAtRuleOrImportantRegex.firstMatch(in: stripped, range: strippedRange) != nil {
+                return nil
+            }
+            let rules = Self.writingDirectionCSSRuleRegex.matches(in: stripped, range: strippedRange)
+            guard !rules.isEmpty else { return nil }
+            for rule in rules {
+                guard let selRange = Range(rule.range(at: 1), in: stripped),
+                      let declRange = Range(rule.range(at: 2), in: stripped) else {
+                    return nil
+                }
+                let decls = String(stripped[declRange])
+                guard decls.lowercased().contains("writing-mode") else { continue }
+                let wmMatches = Self.writingDirectionDeclRegex.matches(in: decls, range: NSRange(decls.startIndex..., in: decls))
+                var ruleMode: String?
+                for wmMatch in wmMatches {
+                    guard let valRange = Range(wmMatch.range(at: 1), in: decls) else { return nil }
+                    let val = decls[valRange].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard val == "vertical-rl" || val == "vertical-lr" || val == "horizontal-tb" else {
+                        return nil
+                    }
+                    ruleMode = val
+                }
+                guard let ruleMode else { return nil }
+                for rawSel in stripped[selRange].split(separator: ",") {
+                    let sel = rawSel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !sel.isEmpty else { continue }
+                    let selNSRange = NSRange(sel.startIndex..., in: sel)
+                    guard let sm = Self.writingDirectionSimpleSelectorRegex.firstMatch(in: sel, range: selNSRange) else {
+                        if Self.writingDirectionRootBodyRegex.firstMatch(in: sel, range: selNSRange) != nil {
+                            return nil
+                        }
+                        continue
+                    }
+                    let tagPart: String?
+                    if let tr = Range(sm.range(at: 1), in: sel) {
+                        tagPart = sel[tr].lowercased()
+                    } else {
+                        tagPart = nil
+                    }
+                    let classes = Self.writingDirectionClassTokenRegex.matches(in: sel, range: selNSRange).compactMap { m -> String? in
+                        Range(m.range(at: 1), in: sel).map { String(sel[$0]) }
+                    }
+                    let matchesRoot = (tagPart == nil || tagPart == "html" || tagPart == ":root")
+                        && (tagPart != nil || !classes.isEmpty)
+                        && classes.allSatisfy { rootClassSet.contains($0) }
+                    let matchesBody = (tagPart == nil || tagPart == "body")
+                        && (tagPart != nil || !classes.isEmpty)
+                        && classes.allSatisfy { bodyClassSet.contains($0) }
+                    if matchesRoot || matchesBody {
+                        matchedModes.insert(ruleMode)
+                    }
+                }
+            }
+        }
+        guard matchedModes.count == 1, let mode = matchedModes.first else {
+            return nil
+        }
+        if mode == "vertical-rl" || mode == "vertical-lr" {
+            return ("vertical", mode)
+        }
+        if mode == "horizontal-tb", rootClassSet.contains("hltr") || !bodyClasses.isEmpty {
+            return ("horizontal", "horizontal-tb")
+        }
+        return nil
+    }
+
+    nonisolated private static func preloadInitialSectionBootstrap(
         in lease: ReaderEBookServingLease,
         packageDocumentPath: String,
         initialRestore: ReaderContentEbookInitialRestore?
-    ) -> [String: String] {
+    ) -> (preloadedTexts: [String: String], writingDirections: [String: [String: String]]) {
         var merged = lease.package.preloadedBootstrapTexts
         let maxSectionBytes = 262_144
         let maxStylesheetBytes = 131_072
@@ -1902,26 +2176,27 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 if let preloaded = merged[subpath] {
                     return Data(preloaded.utf8)
                 }
-                return try lease.readEntry(subpath: subpath)
+                return try lease.readCachedEntry(subpath: subpath)
             },
             packageDocumentPath: packageDocumentPath,
             initialRestore: initialRestore
         ) else {
-            return merged
+            return (merged, [:])
         }
         var entrySizes = [Data: Int](minimumCapacity: lease.package.entries.count)
         for entry in lease.package.entries {
             entrySizes[Data(entry.path.utf8)] = entry.size
         }
+        var loadedExtra = [String: String]()
         func loadUTF8Entry(subpath: String, maxBytes: Int) -> String? {
-            if let existing = merged[subpath] {
+            if let existing = merged[subpath] ?? loadedExtra[subpath] {
                 return existing
             }
             guard !Task.isCancelled,
                   let knownSize = entrySizes[Data(subpath.utf8)],
                   knownSize >= 0,
                   knownSize <= maxBytes,
-                  let data = try? lease.readEntry(subpath: subpath),
+                  let data = try? lease.readCachedEntry(subpath: subpath, maxCachedBytes: maxBytes),
                   data.count == knownSize else {
                 return nil
             }
@@ -1942,21 +2217,37 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             guard let text = String(data: payload, encoding: .utf8) else {
                 return nil
             }
-            guard merged[subpath] == nil else { return nil }
-            merged[subpath] = text
+            loadedExtra[subpath] = text
             return text
         }
         guard let sectionHTML = loadUTF8Entry(subpath: sectionSubpath, maxBytes: maxSectionBytes) else {
-            return merged
+            return (merged, [:])
         }
-        let cssHrefs = extractLinkedStylesheetHrefs(fromSectionHTML: sectionHTML, maxCount: 4)
+        let rawCSSHrefs = extractLinkedStylesheetHrefs(fromSectionHTML: sectionHTML, maxCount: 5)
+        let cssHrefs = Array(rawCSSHrefs.prefix(4))
+        if rawCSSHrefs.count <= 4,
+           let resolvedDirection = detectInitialSectionWritingDirection(
+            html: sectionHTML,
+            subpath: sectionSubpath,
+            cssHrefs: cssHrefs,
+            loadCSS: { loadUTF8Entry(subpath: $0, maxBytes: maxStylesheetBytes) }
+           ) {
+            // Unambiguous native resolution: omit raw HTML/CSS strings from IPC!
+            return (
+                merged,
+                [sectionSubpath: ["direction": resolvedDirection.direction, "writingMode": resolvedDirection.writingMode]]
+            )
+        }
         for href in cssHrefs {
             guard !Task.isCancelled else { break }
             let resolvedCSS = resolveOPFRelativeHref(href, relativeTo: sectionSubpath)
             guard !resolvedCSS.isEmpty else { continue }
             _ = loadUTF8Entry(subpath: resolvedCSS, maxBytes: maxStylesheetBytes)
         }
-        return merged
+        for (key, value) in loadedExtra where merged[key] == nil {
+            merged[key] = value
+        }
+        return (merged, [:])
     }
 
     nonisolated static func parseSpineIndex(fromEPUBCFI cfi: String) -> Int? {

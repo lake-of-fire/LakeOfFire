@@ -6,6 +6,8 @@ import {
     POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS as MANABI_POST_PAGE_TURN_DUPLICATE_SUPPRESSION_MS,
     computeColumnPageCount as manabiComputeColumnPageCount,
     computeNodeLastColumnPage as manabiComputeNodeLastColumnPage,
+    cssPixelValuesMatch as manabiCssPixelValuesMatch,
+    expandedSizeCacheKey as manabiExpandedSizeCacheKey,
     findLastSubstantiveContentNode as manabiFindLastSubstantiveContentNode,
     lockedPageTurnQueueDecision as manabiLockedPageTurnQueueDecision,
     normalizeSingleMediaPageTarget as manabiNormalizeSingleMediaPageTarget,
@@ -15,11 +17,13 @@ import {
     paginatorPageTurnMovementResult as manabiPaginatorPageTurnMovementResult,
     paginatorRenderSignature as manabiPaginatorRenderSignature,
     preparePaginatorLayoutMeasurement as manabiPreparePaginatorLayoutMeasurement,
+    readCachedExpandedSize as manabiReadCachedExpandedSize,
     readerLoadPathsMatch as manabiReaderLoadPathsMatch,
     revealPaginatorDocument as manabiRevealPaginatorDocument,
     resolveBlankPageTarget as manabiResolveBlankPageTarget,
     scrolledPageTurnDecision as manabiScrolledPageTurnDecision,
     shouldSuppressPostPageTurnDuplicate as manabiShouldSuppressPostPageTurnDuplicate,
+    writeCachedExpandedSize as manabiWriteCachedExpandedSize,
 } from './paginator-decisions.js'
 import { edgeRubberBandOffset, horizontalWheelPageDelta, isNearBlackPaperLuma, LayeredPageTurnController, nestedScrollOwnsInput, pageTurnDirectionForSpine, paperLiftStrength, parseCSSColorLuma, slideGeometry, wheelPageDistance } from './layered-page-turn.js'
 import {
@@ -272,7 +276,7 @@ const manabiRunPaginatorBoundary = async (stage, payload, operation, { logReader
     }
 };
 const manabiSetStyleIfChanged = (style, property, value) => {
-    if (!style || style[property] === value) {
+    if (!style || manabiCssPixelValuesMatch(style[property], value)) {
         return false;
     }
     style[property] = value;
@@ -1572,15 +1576,33 @@ class View {
             'max-width': 'none',
             'margin': '0',
         })
+        const coldSub = this.#coldRenderMetrics;
+        // Pre-size the iframe to the cached expandedSize before revealing the
+        // document from `display:none` so WebKit runs ONE full-chapter layout
+        // instead of laying out at 1 page and re-laying out after expand().
+        const expandedSizeKey = (!this.#isCacheWarmer && !this.#isPreview)
+            ? manabiExpandedSizeCacheKey(doc, this.layout, vertical, this.#rtl)
+            : null;
+        const cachedExpandedSize = manabiReadCachedExpandedSize(expandedSizeKey, this._size, paginationSide);
+        const initialIframeSize = cachedExpandedSize ?? this._size;
+        if (coldSub) {
+            coldSub.preHit = cachedExpandedSize != null ? 1 : 0;
+            coldSub.preSz = cachedExpandedSize;
+        }
+        if (cachedExpandedSize != null) {
+            preMeasureGeometryChanged =
+                manabiSetStyleIfChanged(this.#element.style, 'padding', '0px') || preMeasureGeometryChanged
+            preMeasureGeometryChanged =
+                this.#applyOverlayerGeometry(vertical, paginationSide, initialIframeSize) || preMeasureGeometryChanged
+        }
         preMeasureGeometryChanged =
-            manabiSetStyleIfChanged(this.#iframe.style, paginationSide, `${this._size}px`) || preMeasureGeometryChanged
+            manabiSetStyleIfChanged(this.#iframe.style, paginationSide, `${initialIframeSize}px`) || preMeasureGeometryChanged
         preMeasureGeometryChanged =
-            manabiSetStyleIfChanged(this.#element.style, paginationSide, `${this._size}px`) || preMeasureGeometryChanged
+            manabiSetStyleIfChanged(this.#element.style, paginationSide, `${cachedExpandedSize != null ? cachedExpandedSize + this._size * 2 : this._size}px`) || preMeasureGeometryChanged
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#iframe.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
         preMeasureGeometryChanged =
             manabiSetStyleIfChanged(this.#element.style, paginationOtherSide, '100%') || preMeasureGeometryChanged
-        const coldSub = this.#coldRenderMetrics;
         this.#prepareTextLayout(doc)
         const imgStartedAt = coldSub ? manabiPerfNow() : 0;
         this.setImageSize()
@@ -1638,6 +1660,16 @@ class View {
         const start = prior.getBoundingClientRect()[axis]
         if (Math.abs(start - end.getBoundingClientRect()[axis]) > 2)
             prior.removeAttribute('data-mnb-closing-pair')
+    }
+    #applyOverlayerGeometry(vertical, side, size) {
+        if (!this.#overlayer) return false
+        const style = this.#overlayer.element.style
+        let changed = false
+        changed = manabiSetStyleIfChanged(style, 'margin', '0px') || changed
+        changed = manabiSetStyleIfChanged(style, 'left', vertical ? '0px' : `${this._size}px`) || changed
+        changed = manabiSetStyleIfChanged(style, 'top', vertical ? `${this._size}px` : '0px') || changed
+        changed = manabiSetStyleIfChanged(style, side, `${size}px`) || changed
+        return changed
     }
     async #awaitDirection() {
         if (this.#vertical === null) await this.#directionReady;
@@ -2070,24 +2102,41 @@ class View {
                         }
                         const geometryApplyStartedAt = manabiPerfNow();
                         let geometryChanged = false
-                        geometryChanged = manabiSetStyleIfChanged(this.#element.style, 'padding', '0') || geometryChanged
-                        geometryChanged = manabiSetStyleIfChanged(this.#iframe.style, side, `${expandedSize}px`) || geometryChanged
-                        geometryChanged = manabiSetStyleIfChanged(this.#element.style, side, `${expandedSize + this._size * 2}px`) || geometryChanged
-                        geometryChanged = manabiSetStyleIfChanged(this.#iframe.style, otherSide, '100%') || geometryChanged
-                        geometryChanged = manabiSetStyleIfChanged(this.#element.style, otherSide, '100%') || geometryChanged
+                        const geomProps = coldSub ? [] : null
+                        const trackGeom = (tag, changed) => {
+                            if (changed) {
+                                geometryChanged = true
+                                if (geomProps) geomProps.push(tag)
+                            }
+                        }
+                        trackGeom('pad', manabiSetStyleIfChanged(this.#element.style, 'padding', '0px'))
+                        trackGeom('ifS', manabiSetStyleIfChanged(this.#iframe.style, side, `${expandedSize}px`))
+                        trackGeom('elS', manabiSetStyleIfChanged(this.#element.style, side, `${expandedSize + this._size * 2}px`))
+                        trackGeom('ifO', manabiSetStyleIfChanged(this.#iframe.style, otherSide, '100%'))
+                        trackGeom('elO', manabiSetStyleIfChanged(this.#element.style, otherSide, '100%'))
                         if (documentElement) {
-                            geometryChanged = manabiSetStyleIfChanged(documentElement.style, side, `${this._size}px`) || geometryChanged
+                            trackGeom('doc', manabiSetStyleIfChanged(documentElement.style, side, `${this._size}px`))
                         }
                         if (this.#overlayer) {
-                            geometryChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'margin', '0') || geometryChanged
-                            geometryChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'left', this.#vertical ? '0' : `${this._size}px`) || geometryChanged
-                            geometryChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'top', this.#vertical ? `${this._size}px` : '0') || geometryChanged
-                            geometryChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, side, `${expandedSize}px`) || geometryChanged
+                            trackGeom('ovl', this.#applyOverlayerGeometry(this.#vertical, side, expandedSize))
                             if (geometryChanged) {
                                 this.#overlayer.redraw()
                             }
                         }
-                        if (coldSub) coldSub.geomMs = Math.round(manabiPerfNow() - geometryApplyStartedAt);
+                        if (coldSub) {
+                            coldSub.geomMs = Math.round(manabiPerfNow() - geometryApplyStartedAt);
+                            coldSub.geomChg = geometryChanged ? 1 : 0;
+                            if (geometryChanged && geomProps.length > 0) {
+                                coldSub.geomProps = geomProps.join(',');
+                                coldSub.expSz = expandedSize;
+                            }
+                        }
+                        if (!this.#isCacheWarmer && !this.#isPreview && expandedSize > 0) {
+                            const writeCacheKey = manabiExpandedSizeCacheKey(doc, this.layout, this.#vertical, this.#rtl);
+                            if (writeCacheKey) {
+                                manabiWriteCachedExpandedSize(writeCacheKey, expandedSize, side);
+                            }
+                        }
                         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('paginator.expand.geometryApply', geometryApplyStartedAt, {
                             cacheWarmer: this.#isCacheWarmer,
                             vertical: this.#vertical,
@@ -2124,11 +2173,11 @@ class View {
                         if (this.#vertical) {
                             manabiSetStyleIfChanged(this.#element.style, 'paddingLeft', paddingTop)
                             manabiSetStyleIfChanged(this.#element.style, 'paddingRight', paddingBottom)
-                            manabiSetStyleIfChanged(this.#element.style, 'paddingTop', '0')
-                            manabiSetStyleIfChanged(this.#element.style, 'paddingBottom', '0')
+                            manabiSetStyleIfChanged(this.#element.style, 'paddingTop', '0px')
+                            manabiSetStyleIfChanged(this.#element.style, 'paddingBottom', '0px')
                         } else {
-                            manabiSetStyleIfChanged(this.#element.style, 'paddingLeft', '0')
-                            manabiSetStyleIfChanged(this.#element.style, 'paddingRight', '0')
+                            manabiSetStyleIfChanged(this.#element.style, 'paddingLeft', '0px')
+                            manabiSetStyleIfChanged(this.#element.style, 'paddingRight', '0px')
                             manabiSetStyleIfChanged(this.#element.style, 'paddingTop', paddingTop)
                             manabiSetStyleIfChanged(this.#element.style, 'paddingBottom', paddingBottom)
                         }
@@ -2141,16 +2190,16 @@ class View {
                             if (this.#vertical) {
                                 overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginLeft', paddingTop) || overlayerChanged
                                 overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginRight', paddingBottom) || overlayerChanged
-                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginTop', '0') || overlayerChanged
-                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginBottom', '0') || overlayerChanged
+                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginTop', '0px') || overlayerChanged
+                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginBottom', '0px') || overlayerChanged
                             } else {
-                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginLeft', '0') || overlayerChanged
-                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginRight', '0') || overlayerChanged
+                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginLeft', '0px') || overlayerChanged
+                                overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginRight', '0px') || overlayerChanged
                                 overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginTop', paddingTop) || overlayerChanged
                                 overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'marginBottom', paddingBottom) || overlayerChanged
                             }
-                            overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'left', '0') || overlayerChanged
-                            overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'top', '0') || overlayerChanged
+                            overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'left', '0px') || overlayerChanged
+                            overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, 'top', '0px') || overlayerChanged
                             overlayerChanged = manabiSetStyleIfChanged(this.#overlayer.element.style, side, `${expandedSize}px`) || overlayerChanged
                             if (overlayerChanged) {
                                 this.#overlayer.redraw()

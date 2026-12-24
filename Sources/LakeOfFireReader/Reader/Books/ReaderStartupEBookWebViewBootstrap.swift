@@ -17,6 +17,7 @@ import UIKit
 @MainActor
 public final class ReaderStartupEBookWebViewBootstrap {
     public struct ClaimedBootstrap {
+        public let targetURL: URL
         public let webView: EnhancedWKWebView
         public let ebookURLSchemeHandler: EbookURLSchemeHandler
         public let readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
@@ -153,6 +154,7 @@ public final class ReaderStartupEBookWebViewBootstrap {
         webView.beginStartupPreload(url: targetURL, navigation: navigation)
 
         claimed = ClaimedBootstrap(
+            targetURL: targetURL,
             webView: webView,
             ebookURLSchemeHandler: ebookHandler,
             readerFileURLSchemeHandler: readerFileHandler,

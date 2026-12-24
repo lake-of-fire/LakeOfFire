@@ -64,6 +64,14 @@ public struct EbookProcessedSectionPayload: Sendable {
 }
 
 @_spi(ReaderProcessing)
+public struct RevalidatedEbookProcessingResult: Sendable {
+    public let payload: EbookProcessedSectionPayload
+    /// Finalized `<m-s sid="..." h="...">` identifiers extracted during the
+    /// single-pass HTML verification when the fast scanner succeeded.
+    public let finalizedSentenceIdentifiers: [String]?
+}
+
+@_spi(ReaderProcessing)
 public func revalidatedReaderProcessingPayload(
     documentHTML: Data,
     segmentSidecar: Data
@@ -71,6 +79,24 @@ public func revalidatedReaderProcessingPayload(
     EbookProcessedSectionPayload.revalidatedCachedReaderProcessing(
         documentHTML: documentHTML,
         segmentSidecar: segmentSidecar
+    )
+}
+
+@_spi(ReaderProcessing)
+public func revalidatedReaderProcessingPayloadWithSentenceIdentifiers(
+    documentHTML: Data,
+    segmentSidecar: Data
+) -> RevalidatedEbookProcessingResult? {
+    let payload = EbookProcessedSectionPayload(
+        validatedDocumentHTML: documentHTML,
+        segmentSidecar: segmentSidecar
+    )
+    guard let validation = deeplyValidatesEbookProcessedSectionPayloadWithSentences(payload) else {
+        return nil
+    }
+    return RevalidatedEbookProcessingResult(
+        payload: payload,
+        finalizedSentenceIdentifiers: validation.finalizedSentenceIdentifiers
     )
 }
 
@@ -490,11 +516,17 @@ private func fastStableHash(data: Data) -> UInt64 {
 private func deeplyValidatesEbookProcessedSectionPayload(
     _ payload: EbookProcessedSectionPayload
 ) -> Bool {
+    deeplyValidatesEbookProcessedSectionPayloadWithSentences(payload) != nil
+}
+
+private func deeplyValidatesEbookProcessedSectionPayloadWithSentences(
+    _ payload: EbookProcessedSectionPayload
+) -> (valid: Bool, finalizedSentenceIdentifiers: [String]?)? {
 #if DEBUG
     let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
     let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
 #endif
-    guard payload.isAuthoritativelyProcessed else { return false }
+    guard payload.isAuthoritativelyProcessed else { return nil }
     if !payload.segmentSidecar.isEmpty {
         // Overlap JSON sidecar decoding + structural validation + sidecar revision hash
         // with single-pass UTF-8 HTML inspection on two cores.
@@ -525,7 +557,8 @@ private func deeplyValidatesEbookProcessedSectionPayload(
         if let fast = fastInspectProcessedDocumentHTML(
             payload.documentHTML,
             allowTransportMarker: true,
-            includeSourceVisibleTextDigest: false
+            includeSourceVisibleTextDigest: false,
+            extractFinalizedSentenceIdentifiers: true
         ),
            let marker = fast.transportMarker,
            fast.hasCompleteJapaneseCoverage,
@@ -578,23 +611,23 @@ private func deeplyValidatesEbookProcessedSectionPayload(
                         print("[COLD-PERF] deepValidate fast=true ms=\(ms(tEnd - t0)) html=\(ms(tAfterHTML - t0))ms sidecarWait=\(ms(tAfterSidecarWait - tAfterHTML))ms segs=\(fast.segmentRecords.count)")
                     }
 #endif
-                    return true
+                    return (true, fast.finalizedSentenceIdentifiers)
                 }
             }
         }
     }
     guard let html = String(data: payload.documentHTML, encoding: .utf8),
           let document = try? SwiftSoup.parse(html) else {
-        return false
+        return nil
     }
     let inspection = inspectReaderDocument(document, includeSourceVisibleTextDigest: false)
     guard let documentSegmentIdentifiers = inspection.segmentIdentifiers,
           inspection.hasCompleteJapaneseCoverage,
           !inspection.hasCanonicalSidecar else {
-        return false
+        return nil
     }
     guard !payload.segmentSidecar.isEmpty else {
-        return documentSegmentIdentifiers.isEmpty
+        let valid = documentSegmentIdentifiers.isEmpty
             && inspection.transportMarkers.count == 1
             && inspection.transportMarkers.first.map {
                 readerSegmentFreeTransportMarkerIsValid(
@@ -602,6 +635,7 @@ private func deeplyValidatesEbookProcessedSectionPayload(
                     inspection: inspection
                 )
             } == true
+        return valid ? (true, nil) : nil
     }
     guard !documentSegmentIdentifiers.isEmpty,
           inspection.transportMarkers.count == 1,
@@ -612,7 +646,7 @@ private func deeplyValidatesEbookProcessedSectionPayload(
               inspection: inspection,
               documentSegmentIdentifiers: documentSegmentIdentifiers
           ) else {
-        return false
+        return nil
     }
 #if DEBUG
     if coldTrace {
@@ -620,7 +654,7 @@ private func deeplyValidatesEbookProcessedSectionPayload(
         print("[COLD-PERF] deepValidate fast=false ms=\(ms) segs=\(documentSegmentIdentifiers.count)")
     }
 #endif
-    return true
+    return (true, nil)
 }
 
 private struct FastReaderSegmentRecord {
@@ -711,6 +745,7 @@ private struct FastReaderDocumentInspection {
     let coverageDigest: String
     let sourceVisibleTextDigest: String
     let transportMarker: FastTransportMarkerAttributes?
+    let finalizedSentenceIdentifiers: [String]?
 }
 
 /// Strict single-pass UTF-8 verifier for freshly serialized processed ebook HTML.
@@ -722,7 +757,8 @@ private struct FastReaderDocumentInspection {
 private func fastInspectProcessedDocumentHTML(
     _ documentHTML: Data,
     allowTransportMarker: Bool = false,
-    includeSourceVisibleTextDigest: Bool = true
+    includeSourceVisibleTextDigest: Bool = true,
+    extractFinalizedSentenceIdentifiers: Bool = false
 ) -> FastReaderDocumentInspection? {
     let count = documentHTML.count
     guard count >= 32 else { return nil }
@@ -1180,6 +1216,8 @@ private func fastInspectProcessedDocumentHTML(
         var sentenceCount = 0
         var sentenceOwnershipValid = true
         var hasCompleteJapaneseCoverage = true
+        var finalizedSentenceIDs = [String]()
+        var finalizedSentenceIDsValid = extractFinalizedSentenceIdentifiers
 
         var activeSentenceID: String? = nil
         let dashBytes: [UInt8] = [0x2D]
@@ -1675,6 +1713,15 @@ private func fastInspectProcessedDocumentHTML(
                     sentenceCount += 1
                     if sid.isEmpty || !owned || !sentenceIdentifiers.insert(sid).inserted {
                         sentenceOwnershipValid = false
+                        finalizedSentenceIDsValid = false
+                    } else if finalizedSentenceIDsValid {
+                        if let parsedH = parseUniqueAttribute(named: "h", from: cursor, to: tagEnd, xmlMode: sawXMLDeclaration) {
+                            if let nativeHash = parsedH, !nativeHash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                finalizedSentenceIDs.append(sid)
+                            }
+                        } else {
+                            finalizedSentenceIDsValid = false
+                        }
                     }
                     activeSentenceID = sid
                     activeSentenceIDBytes = Array(sid.utf8)
@@ -1796,7 +1843,8 @@ private func fastInspectProcessedDocumentHTML(
             hasCompleteJapaneseCoverage: hasCompleteJapaneseCoverage,
             coverageDigest: readerSHA256Hex(coverageHasher.finalize()),
             sourceVisibleTextDigest: includeSourceVisibleTextDigest ? readerSHA256Hex(sourceHasher.finalize()) : "",
-            transportMarker: foundTransportMarker
+            transportMarker: foundTransportMarker,
+            finalizedSentenceIdentifiers: finalizedSentenceIDsValid ? finalizedSentenceIDs : nil
         )
     }
 }

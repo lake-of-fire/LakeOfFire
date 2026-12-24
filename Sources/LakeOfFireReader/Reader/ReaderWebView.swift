@@ -489,6 +489,7 @@ fileprivate final class ReaderWebViewCallbackRelay: ObservableObject {
 
 @MainActor
 fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
+    let startupTargetURL: URL?
     let ebookURLSchemeHandler: EbookURLSchemeHandler
     let readerFileURLSchemeHandler: ReaderFileURLSchemeHandler
     let internalURLSchemeHandler: InternalURLSchemeHandler
@@ -496,12 +497,13 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
     private let retainedStartupNavigationDelegate: AnyObject?
 
     init() {
-#if os(iOS)
         let claimed = ReaderStartupEBookWebViewBootstrap.shared.claimIfAvailable()
+        self.startupTargetURL = claimed?.targetURL
         self.ebookURLSchemeHandler = claimed?.ebookURLSchemeHandler ?? EbookURLSchemeHandler()
         self.readerFileURLSchemeHandler = claimed?.readerFileURLSchemeHandler ?? ReaderFileURLSchemeHandler()
         self.internalURLSchemeHandler = claimed?.internalURLSchemeHandler ?? InternalURLSchemeHandler()
         self.retainedStartupNavigationDelegate = claimed?.retainedNavigationDelegate
+#if os(iOS)
         let prewarmer = WebViewPrewarmer(
             warmUpCount: 1,
             keepAliveCount: 0,
@@ -514,12 +516,21 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
         }
         self.webViewPrewarmer = prewarmer
 #else
-        ReaderStartupEBookWebViewBootstrap.shared.discardUnclaimedIfNeeded()
-        self.ebookURLSchemeHandler = EbookURLSchemeHandler()
-        self.readerFileURLSchemeHandler = ReaderFileURLSchemeHandler()
-        self.internalURLSchemeHandler = InternalURLSchemeHandler()
-        self.retainedStartupNavigationDelegate = nil
-        self.webViewPrewarmer = nil
+        if let preloadedWebView = claimed?.webView {
+            // Only construct a macOS pool when adopting a preloaded startup
+            // WebView, with warmUpCount=0 so layout never spawns extra services.
+            let prewarmer = WebViewPrewarmer(
+                warmUpCount: 0,
+                keepAliveCount: 0,
+                totalCountTarget: 1,
+                skipsResetLoadOnImmediateCheckout: true,
+                defaultResetURL: URL(string: "about:blank")
+            )
+            prewarmer.pool.seedPreloadedStartupWebView(preloadedWebView)
+            self.webViewPrewarmer = prewarmer
+        } else {
+            self.webViewPrewarmer = nil
+        }
 #endif
     }
 }
@@ -694,10 +705,33 @@ public struct ReaderWebView: View {
     }
 
     
+#if DEBUG
+    private static var didLogFirstBody = false
+#endif
+
     public var body: some View {
+#if DEBUG
+        let _ = {
+            if !Self.didLogFirstBody,
+               ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1" {
+                Self.didLogFirstBody = true
+                let uptime = String(format: "%.3f", ProcessInfo.processInfo.systemUptime)
+                NSLog("%@", "[COLD-PERF] t=\(uptime) readerWebView.firstBody")
+            }
+        }()
+#endif
         let handler = makeHandler()
         let _ = callbackRelay.handler = handler
         let ebookURLSchemeHandler = configuredEBookURLSchemeHandler()
+        let effectiveScriptDomain: URL? = {
+            if readerViewModel.state.pageURL.absoluteString != "about:blank" {
+                return readerViewModel.state.pageURL
+            }
+            if readerContent.pageURL.absoluteString != "about:blank" {
+                return readerContent.pageURL
+            }
+            return startupOwner.startupTargetURL
+        }()
         ReaderWebViewInternal(
             persistentWebViewID: persistentWebViewID,
             obscuredInsets: obscuredInsets,
@@ -717,7 +751,7 @@ public struct ReaderWebView: View {
             darkModeTheme: darkModeTheme,
             isPreparingReaderCanvas: readerModeViewModel.isReaderModeLoading,
             scriptCaller: scriptCaller,
-            userScripts: readerViewModel.allScripts,
+            userScripts: readerViewModel.scripts(for: effectiveScriptDomain),
             state: $readerViewModel.state,
             readerContentPageURLString: readerContent.pageURL.absoluteString,
             ebookURLSchemeHandler: ebookURLSchemeHandler,
@@ -819,13 +853,7 @@ fileprivate struct ReaderWebViewInternal: View {
         let _ = internalURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
         let _ = readerFileURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
         let _ = ebookURLSchemeHandler.sharedReaderFontAsset = sharedReaderFontAsset
-#if os(iOS)
         let webViewPrewarmer: WebViewPrewarmer? = self.webViewPrewarmer
-#else
-        // A local macOS pool cannot warm before NSView construction. Loading its
-        // spare views here launches WebKit services synchronously during layout.
-        let webViewPrewarmer: WebViewPrewarmer? = nil
-#endif
         let resolvedObscuredInsets = totalObscuredInsets(
             additionalInsets: EdgeInsets(
                 top: max(0, additionalTopSafeAreaInset ?? 0),

@@ -282,6 +282,11 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
 
+    func testFontFamilyChangeIsTransientMarkReadInvalidation() {
+        XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change"))
+        XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change-child"))
+    }
+
     func testRestoringArticleProgressDoesNotChangeNavigationVisibility() throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let url = try XCTUnwrap(URL(string: "https://example.com/restoring-article"))
@@ -4090,5 +4095,39 @@ extension ReaderWebViewCallbackContractTests {
         mode.beginReaderModeLoad(for: url)
         XCTAssertFalse(mode.isPreparedReaderDocumentURLAnnouncement(for: url, intent: preparedIntent),
             "Completed preparation cannot exempt a later same-URL selection")
+    }
+
+    @MainActor
+    func testScriptsForDomainUsesEBookFastPathOnlyForEBookURLs() {
+        let webMarker = "window.__webOnlyScript = true;"
+        let ebookMarker = "window.__ebookOnlyScript = true;"
+        let webScript = WebViewUserScript(
+            source: webMarker,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            allowedDomains: []
+        )
+        let ebookScript = WebViewUserScript(
+            source: ebookMarker,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            allowedDomains: []
+        )
+        let model = ReaderViewModel(
+            realmConfiguration: makeReaderCallbackLibraryConfiguration(),
+            systemScriptsProvider: { [webScript] },
+            ebookSystemScriptsProvider: { [ebookScript] }
+        )
+
+        let ebookURL = URL(string: "ebook://ebook/load/local/Books/book.epub")!
+        let ebookScripts = model.scripts(for: ebookURL).map(\.source)
+        XCTAssertTrue(ebookScripts.contains(ebookMarker))
+        XCTAssertFalse(ebookScripts.contains(webMarker))
+
+        for domain in [nil, URL(string: "about:blank"), URL(string: "https://example.com/article")] {
+            let sources = model.scripts(for: domain).map(\.source)
+            XCTAssertTrue(sources.contains(webMarker), "Expected web script for \(domain?.absoluteString ?? "nil")")
+            XCTAssertFalse(sources.contains(ebookMarker), "Did not expect ebook-only script for \(domain?.absoluteString ?? "nil")")
+        }
     }
 }

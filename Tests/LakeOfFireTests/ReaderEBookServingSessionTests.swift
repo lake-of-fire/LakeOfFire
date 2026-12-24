@@ -399,6 +399,17 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/font.otf"), plain)
     }
 
+    func testReadCachedEntryClearsCacheOnWithdrawalAndRejectsSubsequentReads() throws {
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(package("Cached"))
+        XCTAssertEqual(lease.cachedEntryCountForTesting, 0)
+        XCTAssertEqual(try lease.readCachedEntry(subpath: "OPS/chapter.xhtml"), Data("Cached".utf8))
+        XCTAssertEqual(lease.cachedEntryCountForTesting, 1)
+        store.withdraw(lease)
+        XCTAssertEqual(lease.cachedEntryCountForTesting, 0)
+        XCTAssertThrowsError(try lease.readCachedEntry(subpath: "OPS/chapter.xhtml"))
+    }
+
 #if DEBUG
     func testLegacyCacheOwnsFontDecoderAndKeepsRawSourceReads() async throws {
         let plain = Data(repeating: 0x42, count: 1200), raw = xorFont(plain, key: idpfTestKey)

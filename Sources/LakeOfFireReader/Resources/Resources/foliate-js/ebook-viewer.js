@@ -1384,7 +1384,7 @@ const computeRawSectionWritingDirection = async (
     }));
 };
 
-function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, packageSessionID = null } = {}) {
+function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, packageSessionID = null, initialSectionWritingDirections = null } = {}) {
     const rawSectionWritingDirectionCache = createOwnedAsyncCache({
         shouldRemember: value => value != null,
     });
@@ -1398,8 +1398,14 @@ function makeReplaceURL(sourceURL, loadText = null, { isCurrent = () => true, pa
         if (!href) {
             throw new Error('Direct processed section URL requires a spine href');
         }
+        const precomputedDirection = initialSectionWritingDirections && typeof initialSectionWritingDirections === 'object'
+            ? initialSectionWritingDirections[href]
+            : null;
         const writingDirection =
-            await computeRawSectionWritingDirection(
+            (precomputedDirection && typeof precomputedDirection.direction === 'string' && typeof precomputedDirection.writingMode === 'string'
+                ? precomputedDirection
+                : null)
+            ?? await computeRawSectionWritingDirection(
                 sourceURL,
                 href,
                 loadText,
@@ -5667,6 +5673,7 @@ const makeNativeEpubLoader = async (source, { isCurrent = () => true, nativeBoot
         packageDocumentPath = null,
         preloadedTextEntries: rawPreloadedTextEntries = null,
         preloadedTexts: rawBootstrapPreloadedTexts = null,
+        initialSectionWritingDirections = null,
     } = hasValidBootstrap
         ? nativeBootstrap
         : await fetchNativeEntries(source)
@@ -5712,7 +5719,11 @@ const makeNativeEpubLoader = async (source, { isCurrent = () => true, nativeBoot
         const text = await readNativeEntryText(response)
         return isActive() ? text : null
     }
-    const replaceURL = makeReplaceURL(url, loadText, { isCurrent: isActive, packageSessionID: source.packageSessionID })
+    const replaceURL = makeReplaceURL(url, loadText, {
+        isCurrent: isActive,
+        packageSessionID: source.packageSessionID,
+        initialSectionWritingDirections,
+    })
     return {
         entries,
         loadText,
@@ -8171,7 +8182,20 @@ class Reader {
             this.#syncPageTrackingButtons('progress-applied', null, 2).catch((error) => console.error(error));
         } else {
             this.pageTrackingStatesGeneration = -1;
-            this.#scheduleNativeMarkReadStateRefresh('progress-applied');
+            if (this.#canPublishNativeMarkReadStateNow()
+                && !this.#lastPageReadAppearance
+                && !this.#pageActionFeedback
+                && !this.#pendingCommittedUnmarkProjection
+                && this.#markReadBusyOwners.size === 0) {
+                if (this.nativeMarkReadStateRefreshHandle) {
+                    cancelAnimationFrame(this.nativeMarkReadStateRefreshHandle);
+                    this.nativeMarkReadStateRefreshHandle = null;
+                }
+                this.#pendingNativeMarkReadStateRefresh = null;
+                void this.#ensureVisiblePageTrackingState('progress-applied').catch((error) => console.error(error));
+            } else {
+                this.#scheduleNativeMarkReadStateRefresh('progress-applied');
+            }
         }
         if (this.#nativeSlideTrackingSignature() !== previousSlideTrackingSignature) {
             this.#postNativeSlideStateReady('progress-applied');
@@ -12435,10 +12459,9 @@ class Reader {
         }
         this.hasSettledInitialPaginatorLayout = false;
         if (file?.kind === 'native') this.#nativePackageSource = file
-        const initialRestoreOption = options?.initialRestore ?? null;
-        const deferNavigationParsing = Boolean(
-            initialRestoreOption && resolveRestoreLocator(initialRestoreOption).kind !== 'none'
-        );
+        // Always defer TOC/nav parsing for native EPUBs so cold launch from
+        // page 1 is never blocked by nav.xhtml / toc.ncx XML parsing.
+        const deferNavigationParsing = file?.kind === 'native';
         const view = await getView(file, {
             isCurrent,
             deferNavigationParsing,
@@ -14903,8 +14926,11 @@ class Reader {
                         : -1;
                     const preIframeMs = p.paginator?.preIframeMs ?? -1;
                     const renderSub = p.paginator?.renderSub;
+                    const geomPropsStr = (renderSub?.geomChg === 1 && renderSub?.geomProps)
+                        ? `,geomProps=${renderSub.geomProps},pre=${renderSub.preSz ?? -1},exp=${renderSub.expSz ?? -1}`
+                        : '';
                     const renderSubStr = renderSub
-                        ? `[prep=${renderSub.prepMs ?? -1},kern=${renderSub.kernMs ?? -1},img=${renderSub.imgMs ?? -1},close=${renderSub.closeMs ?? -1},raf=${renderSub.rafMs ?? -1},meas=${renderSub.measMs ?? -1},geom=${renderSub.geomMs ?? -1},onExp=${renderSub.onExpMs ?? -1}]`
+                        ? `[prep=${renderSub.prepMs ?? -1},kern=${renderSub.kernMs ?? -1},img=${renderSub.imgMs ?? -1},close=${renderSub.closeMs ?? -1},raf=${renderSub.rafMs ?? -1},meas=${renderSub.measMs ?? -1},geom=${renderSub.geomMs ?? -1},preHit=${renderSub.preHit ?? -1},geomChg=${renderSub.geomChg ?? -1}${geomPropsStr},onExp=${renderSub.onExpMs ?? -1}]`
                         : '';
                     const pagStr = p.paginator
                         ? ` pag=(pre=${preIframeMs}ms iframe=${p.paginator.iframeLoadMs ?? -1}ms sidecar=${p.paginator.sidecarMs ?? -1}ms[f=${p.paginator.sidecarFetchMs ?? -1},p=${p.paginator.sidecarParseMs ?? -1}${p.paginator.sidecarDeferred ? ',def' : ''}] after=${p.paginator.afterLoadMs ?? -1}ms dir=${p.paginator.dirMs ?? -1}ms font=${p.paginator.fontMs ?? -1}ms before=${p.paginator.beforeRenderMs ?? -1}ms render=${p.paginator.renderMs ?? -1}ms${renderSubStr} post=${postRenderMs}ms)`
