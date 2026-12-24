@@ -13184,35 +13184,37 @@ class Reader {
         const toc = book.toc
         if (toc && !this.#tocView) {
             const { createTOCView } = await import('./ui/tree.js')
-            if (!this.#isLifecycleCurrent(lifecycleGeneration) || this.#tocView) return
-            this.#tocView = createTOCView(toc, async (href) => {
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                await this.goToHref(href, 'toc').catch(e => console.error(e))
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                this.closeSideBar()
-            }, (href, action) => {
-                if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
-                const resolvedLocation = this.#resolveTOCLocation(href);
-                const isOnEndcap = this.bookEndcap?.visible === true;
-                const currentLocation = this.bookReadingRuntime?.state?.context?.sectionLocation ?? null;
-                // Post synchronously inside the click turn so the isolated-world
-                // WebViewTrustedUserAction admission is consumed before any async
-                // chapter navigation can expire its 1.5s lifetime.
-                window.webkit?.messageHandlers?.ebookTOCChapterAction?.postMessage?.({
-                    action,
-                    href,
-                    sectionLocation: resolvedLocation ?? null,
-                    topWindowURL: window.location.href,
-                    documentStartedAtMs: readerDocumentStartedAtMs(),
-                });
-                this.closeSideBar();
-                if (isOnEndcap || (resolvedLocation && resolvedLocation !== currentLocation)) {
-                    this.goToHref(href, 'toc-chapter-action').catch(e => console.error(e));
-                }
-            })
-            $('#toc-view').append(this.#tocView.element)
-            this.#syncTOCReadStatuses()
-            this.#syncSidebarChapter(true)
+            if (!this.#isLifecycleCurrent(lifecycleGeneration)) return
+            if (!this.#tocView) {
+                this.#tocView = createTOCView(toc, async (href) => {
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    await this.goToHref(href, 'toc').catch(e => console.error(e))
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    this.closeSideBar()
+                }, (href, action) => {
+                    if (!this.#isLifecycleCurrent(lifecycleGeneration)) return;
+                    const resolvedLocation = this.#resolveTOCLocation(href);
+                    const isOnEndcap = this.bookEndcap?.visible === true;
+                    const currentLocation = this.bookReadingRuntime?.state?.context?.sectionLocation ?? null;
+                    // Post synchronously inside the click turn so the isolated-world
+                    // WebViewTrustedUserAction admission is consumed before any async
+                    // chapter navigation can expire its 1.5s lifetime.
+                    window.webkit?.messageHandlers?.ebookTOCChapterAction?.postMessage?.({
+                        action,
+                        href,
+                        sectionLocation: resolvedLocation ?? null,
+                        topWindowURL: window.location.href,
+                        documentStartedAtMs: readerDocumentStartedAtMs(),
+                    });
+                    this.closeSideBar();
+                    if (isOnEndcap || (resolvedLocation && resolvedLocation !== currentLocation)) {
+                        this.goToHref(href, 'toc-chapter-action').catch(e => console.error(e));
+                    }
+                })
+                $('#toc-view').append(this.#tocView.element)
+                this.#syncTOCReadStatuses()
+                this.#syncSidebarChapter(true)
+            }
         }
 
         // load and show highlights embedded in the file by Calibre
