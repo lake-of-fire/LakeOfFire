@@ -307,6 +307,21 @@ const getMetadata = opf => {
     } = childGetter(opf, NS.OPF)
     const $metadata = $(opf.documentElement, 'metadata')
     const els = $metadata ? Array.from($metadata.children) : []
+    const refinementsByID = new Map()
+    for (const el of els) {
+        const reference = el.getAttribute('refines')
+        if (!reference?.startsWith('#')) continue
+        let id
+        try { id = decodeURIComponent(reference.slice(1)) }
+        catch (error) {
+            if (!(error instanceof URIError)) throw error
+            continue
+        }
+        if (!id) continue
+        const refinements = refinementsByID.get(id)
+        if (refinements) refinements.push(el)
+        else refinementsByID.set(id, [el])
+    }
     const getValue = (obj, el, visited = new Set()) => {
         if (!el || visited.has(el)) return null
         const nextVisited = new Set(visited)
@@ -318,7 +333,7 @@ const getMetadata = opf => {
         if (!props.length && !attrs.length) return value
         const id = el.getAttribute('id')
         const refines = id
-            ? els.filter(candidate => !nextVisited.has(candidate) && filterAttribute('refines', '#' + id)(candidate))
+            ? (refinementsByID.get(id) ?? []).filter(candidate => !nextVisited.has(candidate))
             : []
         const result = Object.fromEntries([
                 ['value', value]
