@@ -162,6 +162,8 @@ const makeMetadataBook = metadata => {
 
 const metadataElement = (name, attributes, value) =>
     element(name, metadataNamespace.dc, attributes, [], value)
+const metadataProperty = (property, value, attributes = {}) =>
+    element('meta', metadataNamespace.opf, { property, ...attributes }, [], value)
 const refinement = (id, property, value, attributes = {}) =>
     element('meta', metadataNamespace.opf, {
         refines: '#' + id, property, ...attributes,
@@ -307,6 +309,47 @@ test('explicit EPUB 3 refinements override legacy role and sort attributes', asy
         await book.init()
         assert.equal(book.metadata.author, undefined)
         assert.deepEqual(book.metadata.editor, [{ name: 'Editor', sortAs: 'New name' }])
+    } finally { book.destroy() }
+})
+
+test('EPUB decodes local refinement fragments once and preserves the exact XML ID', async () => {
+    const book = makeMetadataBook([
+        metadataElement('creator', { id: 'author-米%2F' }, 'A. Translator'),
+        metadataProperty('role', 'trl', {
+            refines: '#author-%E7%B1%B3%252F', scheme: 'marc:relators',
+        }),
+        metadataProperty('file-as', 'Translator, A.', {
+            refines: '#author-%E7%B1%B3%252F',
+        }),
+    ])
+    try {
+        await book.init()
+        assert.deepEqual(book.metadata.translator, [
+            { name: 'A. Translator', sortAs: 'Translator, A.' },
+        ])
+        assert.equal(book.sections.length, 1)
+    } finally { book.destroy() }
+})
+
+test('malformed and nonlocal refinement fragments do not abort EPUB opening', async () => {
+    const book = makeMetadataBook([
+        metadataElement('creator', { id: 'author' }, 'A. Author'),
+        metadataProperty('role', 'trl', {
+            refines: '#author-%E0%A4%A', scheme: 'marc:relators',
+        }),
+        metadataProperty('role', 'pbl', {
+            refines: 'other.opf#author', scheme: 'marc:relators',
+        }),
+    ])
+    try {
+        await book.init()
+        assert.deepEqual(book.metadata.author, [
+            { name: 'A. Author', sortAs: null },
+        ])
+        assert.equal(book.metadata.translator, undefined)
+        assert.equal(book.metadata.publisher, undefined)
+        assert.equal(book.sections.length, 1)
+        assert.equal((await book.sections[0].createDocument()).documentElement.localName, 'html')
     } finally { book.destroy() }
 })
 
