@@ -396,7 +396,7 @@ func ebookHTMLDataWithInjectedResponseMetadata(
 }
 
 private let ebookReaderStylesheetLink = Data(
-    #"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css">"#.utf8
+    #"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css?v=\#(EbookViewerAssetCache.sessionAssetToken)">"#.utf8
 )
 
 private func ebookReaderStylesheetMarkup(css: Data, inline: Bool) -> Data {
@@ -414,7 +414,7 @@ private func ebookEscapeInlineScript(_ js: Data) -> String {
 
 private func ebookReaderEbookScriptMarkup(js: Data, inline: Bool) -> Data {
     guard inline else {
-        return Data(#"<script id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(EbookViewerAssetCache.sessionAssetToken)"></script>"#.utf8)
+        return Data(#"<script defer id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(EbookViewerAssetCache.sessionAssetToken)"></script>"#.utf8)
     }
     let text = ebookEscapeInlineScript(js)
     return Data(#"<script id="mnb-ebook-reader-script">\#(text)</script>"#.utf8)

@@ -590,7 +590,13 @@ fileprivate actor EBookLoadingActor {
         }()
         let data: Data
         if shouldEnablePageTurnInteractionDiagnostic || shouldEnableProgressAdmissionDiagnostic {
-            var html = try String(contentsOfFile: viewerHtmlPath, encoding: .utf8)
+            let baseHTMLData = try EbookViewerAssetCache.shared.viewerHTMLAsset()?.data
+            var html: String
+            if let baseHTMLData, let decoded = String(data: baseHTMLData, encoding: .utf8) {
+                html = decoded
+            } else {
+                html = try String(contentsOfFile: viewerHtmlPath, encoding: .utf8)
+            }
             let diagnosticPayload = """
             <script>
             (function() {
@@ -848,6 +854,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     public static let readerEbookScriptWebPath = EbookViewerAssetCache.readerEbookScriptWebPath
+    public static let readerEbookLookupScriptWebPath = EbookViewerAssetCache.readerEbookLookupScriptWebPath
+    public static let readerEbookManualReadScriptWebPath = EbookViewerAssetCache.readerEbookManualReadScriptWebPath
     public static let readerVerticalWritingScriptWebPath = EbookViewerAssetCache.readerVerticalWritingScriptWebPath
     public static var viewerAssetSessionToken: String { EbookViewerAssetCache.sessionAssetToken }
     public static let vendorTippyWebPath = EbookViewerAssetCache.vendorTippyWebPath
