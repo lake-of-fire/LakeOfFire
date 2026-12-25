@@ -703,19 +703,6 @@ func normalisedReadabilityTitle(_ raw: String?) -> String? {
     return trimmed.isEmpty ? nil : trimmed.truncate(36)
 }
 
-struct ReaderArticleTitleEvidence: Sendable {
-    let heading: String
-    let legacyFlattenedTitle: String?
-
-    func replacement(for storedTitle: String) -> String? {
-        if storedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || storedTitle == legacyFlattenedTitle {
-            return heading
-        }
-        return nil
-    }
-}
-
 func legacyFlattenedReadabilityTitle(
     in element: SwiftSoup.Element?, differingFrom heading: String
 ) -> String? {
@@ -724,18 +711,6 @@ func legacyFlattenedReadabilityTitle(
           flattened != heading,
           (try? element.select("ruby rt, ruby rtc").first()) != nil else { return nil }
     return flattened
-}
-
-func readerArticleTitleEvidence(from html: String) -> ReaderArticleTitleEvidence? {
-    guard let doc = try? SwiftSoup.parse(html) else { return nil }
-    let headings = [try? doc.getElementById("reader-title"), try? doc.getElementsByTag("h1").first()]
-    for case let element? in headings {
-        guard let heading = normalisedReadabilityTitle(readerHeadingTextWithoutRuby(element)) else { continue }
-        return ReaderArticleTitleEvidence(
-            heading: heading, legacyFlattenedTitle: legacyFlattenedReadabilityTitle(in: element, differingFrom: heading)
-        )
-    }
-    return nil
 }
 
 internal func titleFromReadabilityDocument(_ doc: SwiftSoup.Document) -> String? {
@@ -987,6 +962,7 @@ func propagateReaderModeDefaults(
     for url: URL,
     primaryKey: String,
     primaryClassName: String,
+    storage: ReaderContentLoader.ReaderModePropagationStorage,
     readabilityHTML: String,
     fallbackTitle: String?,
     derivedTitle: String? = nil,
@@ -1011,6 +987,7 @@ func propagateReaderModeDefaults(
         for: url,
         excludingPrimaryKey: primaryKey,
         primaryClassName: primaryClassName,
+        storage: storage,
         readabilityHTML: storageReadabilityHTML,
         resolvedTitle: resolvedTitle,
         legacyFlattenedTitle: sourceTitle?.legacyFlattenedTitle,

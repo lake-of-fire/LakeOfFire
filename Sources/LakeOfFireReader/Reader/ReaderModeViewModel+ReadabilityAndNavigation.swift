@@ -25,6 +25,7 @@ extension ReaderModeViewModel {
     internal func showReadabilityContent(
         readerContent: ReaderContent,
         readabilityContent: String,
+        propagationStorage: ReaderContentLoader.ReaderModePropagationStorage = .init(),
         renderToSelector: String?,
         in frameInfo: WKFrameInfo?,
         scriptCaller: WebViewScriptCaller,
@@ -57,6 +58,7 @@ extension ReaderModeViewModel {
         }
         // Keep the selection captured when this render began; a same-URL
         // replacement cannot grant an older HTML payload fresh authority.
+        let preparedPropagation = readerContent.content.map { propagationStorage.capturingPrimary($0) } ?? propagationStorage
         let resolvedContent: (any ReaderContentProtocol)?
         do {
             resolvedContent = try await readerContent.getContent()
@@ -99,7 +101,8 @@ extension ReaderModeViewModel {
             && !url.isReaderFileURL
             && (content.content?.isEmpty ?? true)
         let resolvedStoredHTML = shouldStoreReaderHTML ? stripRuntimeReadabilityAssets(from: readabilityContent) : nil
-        let originalTitle = content.title
+        let capturedPropagation = preparedPropagation.capturingPrimary(content)
+        let originalTitle = capturedPropagation.capturedPrimaryTitle ?? content.title
         let repairsArticleTitle = !url.isSnippetURL && !url.isEBookURL && !url.isFileURL
             && !url.isNativeReaderView && !url.isReaderFileURL
         let resolvedTitleIfNeeded: String? = {
@@ -131,7 +134,8 @@ extension ReaderModeViewModel {
             defer { ReaderArticleRenderTrace.record("Reader Metadata Write End", url: url, generation: renderGeneration) }
             let processingAccount = ReaderModeProcessingAccountContext.account
             try await content.asyncWrite(
-                account: processingAccount.map { ($0.access, $0.snapshot) }
+                account: processingAccount.map { ($0.access, $0.snapshot) },
+                admittingMutation: selectionIsCurrent
             ) { _, content in
                 guard selectionIsCurrent(), !Task.isCancelled else { throw CancellationError() }
                 content.isReaderModeByDefault = true
@@ -588,13 +592,15 @@ extension ReaderModeViewModel {
                 }
                 // Repair saved article titles and update other copies after
                 // dispatch, so storage discovery never delays the render.
-                guard !url.isSnippetURL, selectionIsCurrent() else { return }
+                guard !url.isSnippetURL, originatingContentIsCurrent(),
+                      selectionIsCurrent(), !Task.isCancelled else { return }
                 Task(priority: .utility) { @ReaderViewModelActor in
                     do {
                         try await propagateReaderModeDefaults(
                             for: url,
                             primaryKey: primaryRecordCompoundKey,
                             primaryClassName: primaryRecordClassName,
+                            storage: capturedPropagation,
                             readabilityHTML: readabilityContent,
                             fallbackTitle: titleForDisplay,
                             derivedTitle: derivedTitle,

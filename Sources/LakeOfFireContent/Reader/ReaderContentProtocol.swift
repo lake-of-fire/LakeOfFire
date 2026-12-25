@@ -197,8 +197,14 @@ public extension ReaderContentProtocol {
         set { audioSubtitlesRoleRawValue = newValue?.rawValue }
     }
 
+    /// An unsupported recording still belongs to this article. It must not
+    /// fall back to a previous article's playable URLs in the header.
+    var hasAuthoredVoiceAudio: Bool {
+        voiceAudioURL != nil || !voiceAudioURLs.isEmpty
+    }
+
     var hasContentAudio: Bool {
-        voiceAudioURL != nil || !voiceAudioURLs.isEmpty || (audioSubtitlesURL != nil && audioSubtitlesRole != .media)
+        hasAuthoredVoiceAudio || (audioSubtitlesURL != nil && audioSubtitlesRole != .media)
     }
 
     /// Headphone badges describe recordings the player can try. Keep subtitle

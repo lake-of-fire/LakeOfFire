@@ -373,12 +373,14 @@ final class ReaderMediaMetadataTests: XCTestCase {
         let audioURL = URL(string: "https://example.com/audio-1.m4a")!
         listOnlyEntry.voiceAudioURLs.append(audioURL)
         XCTAssertTrue(listOnlyEntry.hasContentAudio)
+        XCTAssertTrue(listOnlyEntry.hasAuthoredVoiceAudio)
         XCTAssertTrue(listOnlyEntry.hasAudio)
 
         let subtitleOnlyEntry = FeedEntry()
         subtitleOnlyEntry.audioSubtitlesURL = URL(string: "https://example.com/subtitles.vtt")!
         subtitleOnlyEntry.audioSubtitlesRoleRawValue = AudioSubtitlesRole.content.rawValue
         XCTAssertTrue(subtitleOnlyEntry.hasContentAudio)
+        XCTAssertFalse(subtitleOnlyEntry.hasAuthoredVoiceAudio)
         XCTAssertFalse(subtitleOnlyEntry.hasAudio)
         XCTAssertEqual(
             subtitleOnlyEntry.contentSubtitleURL,
@@ -400,6 +402,7 @@ final class ReaderMediaMetadataTests: XCTestCase {
         entry.voiceAudioURL = ogg
         entry.voiceAudioURLs.append(oga)
         XCTAssertTrue(entry.hasContentAudio)
+        XCTAssertTrue(entry.hasAuthoredVoiceAudio)
         XCTAssertFalse(entry.hasAudio)
         XCTAssertEqual(entry.resolvedVoiceAudioURLs, [ogg, oga])
         let availability = ReaderAudioAvailabilitySnapshot(
