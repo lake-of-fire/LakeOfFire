@@ -268,8 +268,13 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }()
     
     @MainActor
+    public static var startupEBookShellUserScripts: [WebViewUserScript] {
+        builtInReaderScripts + ReaderWebMediaBridge.userScripts
+    }
+
+    @MainActor
     public var allScripts: [WebViewUserScript] {
-        Self.builtInReaderScripts + ReaderWebMediaBridge.userScripts + systemScripts + webViewUserScripts
+        Self.startupEBookShellUserScripts + systemScripts + webViewUserScripts
     }
 
     @MainActor
