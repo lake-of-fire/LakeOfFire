@@ -161,26 +161,16 @@ final class ReaderWebViewHandler {
         }
         try requireCurrentCommit()
         if let urlChangeContext { try requireCurrentURLChange(urlChangeContext) }
-        // The owned blank stage replaces the physical renderer, but does not
-        // select content or consume the final article's playback admission.
-        if state.pageURL.absoluteString == "about:blank",
-           readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
-               contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator) {
-            return
-        }
         let navigationBinding = scriptCaller.currentJavaScriptBindingToken
         var loadedSelectionIsCurrent: (() -> Bool)?
         let isSyntheticReaderCommit = readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
             || (urlChangeContext == nil
                 && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
-        // Owned about:blank staging is physical, not the final article commit.
-        let refreshCommitsCurrentArticle = state.pageURL.absoluteString != "about:blank"
-            && readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true
-        let isAutomaticPlaybackRefresh = !refreshCommitsCurrentArticle ? false
-            : readerMediaPlayerViewModel.consumeAutomaticPlaybackRefresh(
-                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
-        let startsNewPlaybackLoad = urlChangeContext == nil
-            && !isSyntheticReaderCommit && !isAutomaticPlaybackRefresh
+        let automaticRefresh = preservesPlaybackForRefresh(at: state.pageURL)
+        if state.pageURL.absoluteString == "about:blank",
+           automaticRefresh || readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            return
+        }
         if !isSyntheticReaderCommit {
             // A different committed document no longer owns an older render
             // overlay. The expected processed-HTML commit keeps it until its
@@ -235,7 +225,7 @@ final class ReaderWebViewHandler {
             try await readerMediaPlayerViewModel.onNavigationCommitted(
                 content: content,
                 newState: state,
-                startsNewDocument: startsNewPlaybackLoad
+                startsNewDocument: urlChangeContext == nil && !isSyntheticReaderCommit && !automaticRefresh
             )
             try requireCurrentCommit()
             guard ownsLoadedSelection(),
@@ -431,6 +421,14 @@ final class ReaderWebViewHandler {
         }
     }
 
+    private func preservesPlaybackForRefresh(at url: URL) -> Bool {
+        guard let content = readerContent.validCachedContent,
+              url.absoluteString == "about:blank" || content.url.matchesReaderURL(url) else { return false }
+        return readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
+            contentKey: content.compoundKey, navigator: navigator
+        )
+    }
+
     func onDocumentContextInvalidated(
         state: WebViewState,
         reason: WebViewDocumentContextInvalidationReason
@@ -444,19 +442,10 @@ final class ReaderWebViewHandler {
         let isExpectedReaderCommit = reason == .navigationCommitted
             && (readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
                 || readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
-        // A physical replacement retires script work, but an owned internal
-        // rendering/refresh still belongs to the same article playback session.
-        let refreshKeepsCurrentArticle = (state.pageURL.absoluteString == "about:blank"
-            || readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true)
-            && readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
-                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
-        let restoresInitialPlayback = reason == .navigationCommitted
-            && !isExpectedReaderCommit
-            && !refreshKeepsCurrentArticle
-            && readerMediaPlayerViewModel.preserveInitialRestoreForFirstDocumentCommit(at: state.pageURL)
         if reason == .navigationCommitted, !isExpectedReaderCommit,
-           !refreshKeepsCurrentArticle, !restoresInitialPlayback {
-            readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
+           !preservesPlaybackForRefresh(at: state.pageURL),
+           !readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            readerMediaPlayerViewModel.beginCommittedPlaybackLoad(at: state.pageURL, navigator: navigator)
         }
         if !isExpectedReaderCommit {
             readerContent.isRenderingReaderHTML = false
