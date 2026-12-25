@@ -4,7 +4,6 @@ import LakeOfFireFiles
 import LakeOfFireContentUI
 import LakeOfFireContent
 import LakeOfFireCore
-import LakeOfFireOPDS
 import RealmSwift
 import RealmSwiftGaps
 
@@ -129,8 +128,8 @@ class OPDSCatalogsViewModel: ObservableObject {
         }
     }
     
-    func deleteCatalogs(at offsets: IndexSet) {
-        let catalogIDsToDelete = offsets.map { catalogs[$0].id }
+    func deleteCatalogs(ids catalogIDsToDelete: [UUID]) {
+        guard !catalogIDsToDelete.isEmpty else { return }
         Task { @RealmBackgroundActor [weak self] in
             do {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
@@ -138,11 +137,12 @@ class OPDSCatalogsViewModel: ObservableObject {
                 )
                 await realm.asyncRefresh()
                 try await realm.asyncWritePreservingOwnership {
+                    let timestamp = Date()
                     for catalog in Array(
                         realm.objects(OPDSCatalog.self)
                             .where { $0.id.in(catalogIDsToDelete) }
                     ) {
-                        try catalog.softDelete()
+                        try catalog.softDelete(at: timestamp)
                     }
                 }
             } catch {
@@ -163,26 +163,35 @@ struct OPDSCatalogsView: View {
     @EnvironmentObject private var bookLibraryModalsModel: BookLibraryModalsModel
     
     var body: some View {
+        let catalogs = viewModel.catalogs
         List {
-            ForEach(Array(viewModel.catalogs.enumerated()), id: \.element.id) { index, catalog in
+            if let errorMessage = viewModel.errorMessage {
+                Section {
+                    Text(errorMessage).foregroundStyle(.red)
+                    Button("Dismiss Error") { viewModel.errorMessage = nil }
+                }
+            }
+            ForEach(catalogs) { catalog in
                 Button(catalog.title) {
                     showingCatalogDetail = catalog
                 }
 #if os(macOS)
                 .contextMenu {
                     Button(role: .destructive) {
-                        deleteCatalogs(at: IndexSet(integer: index))
+                        viewModel.deleteCatalogs(ids: [catalog.id])
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
                 }
 #endif
             }
-            .onDelete(perform: deleteCatalogs)
+            .onDelete { offsets in
+                viewModel.deleteCatalogs(ids: offsets.map { catalogs[$0].id })
+            }
         }
         .sheet(item: $showingCatalogDetail) { catalog in
             NavigationStack {
-                OPDSCatalogDetailView(catalog: catalog)
+                OPDSCatalogDetailView(catalogURL: catalog.url)
             }
 #if os(macOS)
             .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
@@ -200,54 +209,6 @@ struct OPDSCatalogsView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button("Add") { bookLibraryModalsModel.showingAddCatalog = true }
-            }
-        }
-    }
-    
-    private func deleteCatalogs(at offsets: IndexSet) {
-        viewModel.deleteCatalogs(at: offsets)
-    }
-}
-
-struct OPDSCatalogDetailView: View {
-    let catalog: OPDSCatalogSnapshot
-    @Environment(\.dismiss) private var dismiss
-    @State private var publications: [Publication] = []
-    @State private var errorMessage: String?
-    
-    var body: some View {
-        List(publications) { publication in
-            Text(publication.title)
-        }
-        .navigationTitle("Catalog Details")
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                if #available(iOS 26, macOS 26, *) {
-                    Button(role: .close) { dismiss() }
-                        .tint(.primary)
-                } else {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .onAppear {
-            fetchCatalog()
-        }
-    }
-    
-    private func fetchCatalog() {
-        guard let url = URL(string: catalog.url) else {
-            errorMessage = "Invalid catalog URL"
-            return
-        }
-        
-        OPDSParser.parseURL(url: url) { parseData, error in
-            DispatchQueue.main.async {
-                if let feed = parseData?.feed {
-                    self.publications = feed.publications.map { Publication(title: $0.metadata.title) }
-                } else if let error = error {
-                    self.errorMessage = "Failed to fetch catalog data: \(error.localizedDescription)"
-                }
             }
         }
     }

@@ -223,7 +223,7 @@ struct BookListRow: View {
 
     @MainActor private var currentDownload: Downloadable? {
         guard let descriptor else { return nil }
-        return downloadController.downloadable(for: descriptor.id) ?? descriptor
+        return ReaderFileManager.currentDownload(descriptor)
     }
 
     @MainActor
@@ -274,7 +274,7 @@ struct BookListRow: View {
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 Button("Cancel", role: .cancel) {
-                    selectionOwner.cancelOpenSelection(for: publication.id)
+                    selectionOwner.cancelOpenSelection(for: publication)
                     Task { await downloadController.cancelInProgressDownload(download) }
                 }
                 .buttonStyle(.borderless)
@@ -307,7 +307,7 @@ struct BookListRow: View {
     @MainActor
     private func select(_ action: BookLibraryRowAction) {
         guard currentDownload?.isActive != true else { return }
-        selectionOwner.startOpenSelection(publicationID: publication.id) { selection in
+        selectionOwner.startOpenSelection(for: publication) { selection in
             errorMessage = nil
             let isCurrent = { @MainActor in selectionOwner.isCurrentOpenSelection(selection) }
             do {
@@ -382,10 +382,10 @@ struct BookListRow: View {
 
         // When a transfer fails, a verified copy on the other drive can still open.
         guard download.isFailed, let replacement = try? await resolveDownload() else { return }
-        let candidate = downloadController.downloadable(for: replacement.id) ?? replacement
+        let candidate = ReaderFileManager.currentDownload(replacement)
         guard await Self.isVerifiedDownloadReplacement(candidate, for: download),
               !Task.isCancelled, currentDownload === download, download.isFailed, !download.isActive,
-              (downloadController.downloadable(for: replacement.id) ?? replacement) === candidate,
+              ReaderFileManager.currentDownload(replacement) === candidate,
               !candidate.isActive, !candidate.isFailed else { return }
         descriptor = replacement
         verifiedDownload = candidate
@@ -394,7 +394,9 @@ struct BookListRow: View {
 
     @MainActor
     static func isVerifiedDownloadReplacement(_ candidate: Downloadable, for failed: Downloadable) async -> Bool {
-        guard candidate.id != failed.id, !candidate.isActive else { return false }
+        guard candidate.id != failed.id, !candidate.isActive,
+              candidate.url.absoluteString == failed.url.absoluteString,
+              candidate.executionConfigurationSignature == failed.executionConfigurationSignature else { return false }
         return await ReaderFileManager.isDownloadReadyForImport(candidate)
     }
 
