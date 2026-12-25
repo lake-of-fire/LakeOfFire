@@ -65,6 +65,7 @@ import {
     captureReaderArticleProducerOwner,
     carryReaderArticleProducerOwner,
     observeReaderArticleProducerReadiness,
+    readerArticleProducerIsOptional,
     readerArticleProducerOwnerIsCurrent,
 } from './reader-producer-evidence.js'
 import { resetReaderTransientState } from './reader-transient-state.js'
@@ -9275,7 +9276,7 @@ class Reader {
         const hasStates = pageTrackingStates.length > 0;
         const completionAction = this.completionAction;
         const producerReady = this.#markReadProducerReadiness?.ready
-            ?? (globalThis.manabiArticleProducer == null);
+            ?? readerArticleProducerIsOptional();
         const mayShowPage = !this.#closed && !this.bookEndcap?.visible
             && (!this.bookReadingRuntime || this.bookReadingRuntime.state.ready)
             && document.body?.dataset?.mnbMarkReadButtonsVisible !== 'false';

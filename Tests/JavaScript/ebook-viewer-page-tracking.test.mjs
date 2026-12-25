@@ -177,6 +177,8 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         stableEbookSegmentIdentityVersion: 1,
         readerDocumentStartedAtMs: () => 1,
         captureReaderArticleProducerOwner: () => producerOwner,
+        readerArticleProducerIsOptional: ({ producer = context.manabiArticleProducer } = {}) =>
+            producer == null && typeof context.webkit?.messageHandlers?.readerArticleProducerReady?.postMessage !== 'function',
         readerArticleProducerOwnerIsCurrent: () => true,
         ignoreNextIncomingHideNavigation() {},
         ignoreNextIncomingRevealNavigation() {},
