@@ -1174,9 +1174,14 @@ public struct ReaderContentLoader {
         guard doc.head()?.children().isEmpty() ?? true else {
             return false
         }
-        return (
-            ((doc.body()?.children().isEmpty()) ?? true)
-            || ((doc.body()?.children().first()?.tagNameNormal() ?? "") == "pre" && doc.body()?.children().count == 1) )
+        guard let body = doc.body(), !body.children().isEmpty() else { return true }
+        // Extracting a single pre as plain text must not discard text siblings,
+        // authored ruby, line breaks or other embedded markup.
+        guard body.children().count == 1,
+              let pre = body.children().first(),
+              pre.tagNameNormal() == "pre",
+              pre.children().isEmpty() else { return false }
+        return body.textNodes().allSatisfy { $0.isBlank() }
     }
     
     public static func textToHTMLDoc(_ text: String) throws -> SwiftSoup.Document {
