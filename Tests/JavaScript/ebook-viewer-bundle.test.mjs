@@ -49,3 +49,46 @@ test('ebook-viewer.bundle.html minifies inline styles while preserving doctype, 
         `expected >=30KB savings: raw=${Buffer.byteLength(rawHTML, 'utf8')} bundle=${Buffer.byteLength(bundleHTML, 'utf8')}`,
     )
 })
+
+test('injectBodyDatasetAttributes preserves self-closing XHTML <body/> and literal $ in hrefs', async () => {
+    const viewerSource = await readFile(new URL('ebook-viewer.js', foliateDirURL), 'utf8')
+    const start = viewerSource.indexOf('const injectBodyDatasetAttributes = (html, attributes) => {')
+    assert.ok(start >= 0, 'injectBodyDatasetAttributes not found in ebook-viewer.js')
+    const end = viewerSource.indexOf('\n};', start)
+    assert.ok(end > start, 'injectBodyDatasetAttributes end not found')
+    const fnSource = viewerSource.slice(start, end + 3)
+    const injectBodyDatasetAttributes = new Function(`${fnSource}\nreturn injectBodyDatasetAttributes;`)()
+
+    const selfClosing = injectBodyDatasetAttributes(
+        '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body/></html>',
+        { 'data-mnb-source-href': 'Text/cover.xhtml' },
+    )
+    assert.equal(
+        selfClosing,
+        '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body data-mnb-source-href="Text/cover.xhtml"/></html>',
+    )
+
+    const spacedSelfClosing = injectBodyDatasetAttributes(
+        '<html><body class="blank" data-mnb-source-href=old/></html>',
+        { 'data-mnb-source-href': 'Text/part$1$&$\'.xhtml' },
+    )
+    assert.equal(
+        spacedSelfClosing,
+        '<html><body class="blank" data-mnb-source-href="Text/part$1$&amp;$\'.xhtml"/></html>',
+    )
+})
+
+test('fb2.js escapes CSS attribute values in TOC and anchor selectors', async () => {
+    const fb2Source = await readFile(new URL('fb2.js', foliateDirURL), 'utf8')
+    const start = fb2Source.indexOf('const escapeCSSString =')
+    assert.ok(start >= 0, 'escapeCSSString not found in fb2.js')
+    const end = fb2Source.indexOf('// the link is from the TOC', start)
+    assert.ok(end > start, 'escapeCSSString end not found in fb2.js')
+    const escapeCSSString = new Function(`${fb2Source.slice(start, end)}\nreturn escapeCSSString;`)()
+
+    assert.equal(escapeCSSString('sec"1\\test'), 'sec\\"1\\\\test')
+    assert.equal(escapeCSSString('line1\nline2\r\0'), 'line1\\a line2\\d \\fffd ')
+    assert.ok(fb2Source.includes('doc.querySelector(`[${dataID}="${escapeCSSString(b)}"]`)'))
+    assert.ok(fb2Source.includes('doc.querySelector(`[${dataID}="${escapeCSSString(id)}"]`)'))
+})
+

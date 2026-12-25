@@ -345,11 +345,18 @@ export const makeFB2 = async (blob) => {
             if (!Number.isInteger(index) || index < 0 || index >= book.sections.length) {
                 return null
             }
-            // the link is from the TOC
+    const escapeCSSString = value => String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\d ')
+        .replace(/\n/g, '\\a ')
+        .replace(/\f/g, '\\c ')
+        .replace(/\0/g, '\\fffd ')
+    // the link is from the TOC
             return {
                 index,
                 anchor: b != null && b !== ''
-                    ? doc => doc.querySelector(`[${dataID}="${b}"]`)
+                    ? doc => doc.querySelector(`[${dataID}="${escapeCSSString(b)}"]`)
                     : null,
             }
         }
@@ -359,7 +366,7 @@ export const makeFB2 = async (blob) => {
             : null
     }
     book.splitTOCHref = href => href?.split('#')?.map(x => Number(x)) ?? []
-    book.getTOCFragment = (doc, id) => doc.querySelector(`[${dataID}="${id}"]`)
+    book.getTOCFragment = (doc, id) => doc.querySelector(`[${dataID}="${escapeCSSString(id)}"]`)
 
     book.destroy = () => {
         for (const url of urls) URL.revokeObjectURL(url)

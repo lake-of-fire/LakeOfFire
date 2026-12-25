@@ -2578,9 +2578,10 @@ const injectBodyDatasetAttributes = (html, attributes) => {
     let bodyTag = bodyTagMatch[0];
     for (const [key, value] of entries) {
         const escapedValue = escapeAttributeValue(value);
-        const attributePattern = new RegExp(`\\s${key}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]*))?`, 'ig');
+        const escapedKey = String(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const attributePattern = new RegExp(`\\s${escapedKey}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s/>]*))?`, 'ig');
         bodyTag = bodyTag.replace(attributePattern, '');
-        bodyTag = bodyTag.replace(/>$/, ` ${key}="${escapedValue}">`);
+        bodyTag = bodyTag.replace(/\s*(\/?>)$/, (_, close) => ` ${key}="${escapedValue}"${close}`);
     }
     return html.slice(0, bodyTagMatch.index) + bodyTag + html.slice(bodyTagMatch.index + bodyTagMatch[0].length);
 };
