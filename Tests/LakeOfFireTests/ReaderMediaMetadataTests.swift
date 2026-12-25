@@ -125,18 +125,35 @@ final class ReaderMediaMetadataTests: XCTestCase {
         let unsupported = URL(string: "https://example.com/voice.oga")!
         var state = WebViewState.empty
         state.pageURL = content.url
-        let model = ReaderMediaPlayerViewModel()
 
         for committedAudioURL in [nil, unsupported] {
-            content.voiceAudioURL = committedAudioURL
-            XCTAssertTrue(model.prepareInitialRestoreRecordedAudio(
-                contentKey: content.compoundKey, contentURL: content.url, audioURLs: [unsupported, playable]
-            ))
+            let model = ReaderMediaPlayerViewModel()
+            let navigator = WebViewNavigator()
+            let intent = navigator.beginNavigationIntent()
+            guard case .issued(let receipt) = navigator.dispatch(URLRequest(url: content.url), for: intent) else {
+                return XCTFail("The restore navigation must be accepted")
+            }
+            model.requestRecordedAudioRestore(attempt: UUID(), url: content.url, request: receipt)
+            model.beginCommittedPlaybackLoad(at: content.url, navigator: navigator)
             let loadID = model.currentContentLoadID
+
+            content.voiceAudioURL = committedAudioURL
             try await model.onNavigationCommitted(content: content, newState: state)
             XCTAssertEqual(model.currentContentLoadID, loadID)
-            XCTAssertEqual(model.isMediaPlayerPresented, committedAudioURL == nil)
-            XCTAssertEqual(model.audioURLs, committedAudioURL == nil ? [playable] : [])
+            XCTAssertFalse(model.isMediaPlayerPresented)
+            XCTAssertTrue(model.audioURLs.isEmpty)
+
+            content.voiceAudioURL = playable
+            try await model.onNavigationCommitted(content: content, newState: state, startsNewDocument: false)
+            XCTAssertEqual(model.currentContentLoadID, loadID)
+            XCTAssertTrue(model.isMediaPlayerPresented)
+            XCTAssertEqual(model.audioURLs, [playable])
+
+            content.voiceAudioURL = unsupported
+            try await model.onNavigationCommitted(content: content, newState: state, startsNewDocument: false)
+            XCTAssertEqual(model.currentContentLoadID, loadID)
+            XCTAssertFalse(model.isMediaPlayerPresented)
+            XCTAssertTrue(model.audioURLs.isEmpty)
         }
     }
 
@@ -159,15 +176,19 @@ final class ReaderMediaMetadataTests: XCTestCase {
 
 
     @MainActor
-    func testMinimizedControlsRequireFirstPlaybackForCurrentDocument() {
+    func testMinimizedControlsRequireFirstPlaybackForCurrentDocument() async throws {
         let model = ReaderMediaPlayerViewModel()
-        let url = URL(string: "https://example.com/audio-current")!
-        model.beginPlaybackContentLoad(contentKey: "current", contentURL: url)
-        model.audioURLs = [URL(string: "https://example.com/audio.m4a")!]
-        model.isMediaPlayerPresented = true
+        let content = HistoryRecord()
+        content.url = URL(string: "https://example.com/audio-current")!
+        content.compoundKey = "current"
+        content.voiceAudioURL = URL(string: "https://example.com/audio.m4a")!
+        content.autoOpenMediaPlayer = true
+        var state = WebViewState.empty
+        state.pageURL = content.url
+        try await model.onNavigationCommitted(content: content, newState: state)
         XCTAssertTrue(model.hasAnyPlayableMedia)
         XCTAssertFalse(model.shouldShowMinimizedPlaybackControls)
-        model.registerPlaybackStart(contentKey: "current", contentLoadID: model.currentContentLoadID)
+        model.registerPlaybackStart(contentKey: content.compoundKey, contentLoadID: model.currentContentLoadID)
         XCTAssertTrue(model.shouldShowMinimizedPlaybackControls)
         model.isPlaying = false
         XCTAssertTrue(model.shouldShowMinimizedPlaybackControls, "Pause retains current-document first use")
@@ -196,15 +217,23 @@ final class ReaderMediaMetadataTests: XCTestCase {
     }
 
     @MainActor
-    func testStalePlaybackCannotRetargetReplacementOrPendingDocument() {
+    func testStalePlaybackCannotRetargetReplacementOrPendingDocument() async throws {
         let model = ReaderMediaPlayerViewModel()
         let url = URL(string: "https://example.com/audio")!
-        model.beginPlaybackContentLoad(contentKey: "old", contentURL: url)
+        var state = WebViewState.empty
+        state.pageURL = url
+        let original = HistoryRecord()
+        original.url = url
+        original.compoundKey = "old"
+        try await model.onNavigationCommitted(content: original, newState: state)
         let old = model.currentContentLoadID
         model.invalidatePlaybackForDocumentLoad()
         model.registerPlaybackStart(contentKey: "old", contentLoadID: old)
         XCTAssertFalse(model.hasStartedPlaybackForCurrentContent)
-        model.beginPlaybackContentLoad(contentKey: "new", contentURL: url)
+        let replacement = HistoryRecord()
+        replacement.url = url
+        replacement.compoundKey = "new"
+        try await model.onNavigationCommitted(content: replacement, newState: state)
         let current = model.currentContentLoadID
         model.registerPlaybackStart(contentKey: "old", contentLoadID: current)
         model.registerPlaybackStart(contentKey: "old", contentLoadID: old)
@@ -611,10 +640,14 @@ final class ReaderMediaMetadataTests: XCTestCase {
     }
 
     @MainActor
-    func testSeekingReadAloudToEndClearsSavedResumePosition() {
+    func testSeekingReadAloudToEndClearsSavedResumePosition() async throws {
         let viewModel = ReaderMediaPlayerViewModel()
-        viewModel.beginPlaybackContentLoad(contentKey: "read-aloud-end-\(UUID().uuidString)",
-                                           contentURL: URL(string: "https://example.com/read-aloud-end")!)
+        let content = HistoryRecord()
+        content.url = URL(string: "https://example.com/read-aloud-end")!
+        content.compoundKey = "read-aloud-end-\(UUID().uuidString)"
+        var state = WebViewState.empty
+        state.pageURL = content.url
+        try await viewModel.onNavigationCommitted(content: content, newState: state)
         let utterances = [
             ReaderTTSUtterance(sentenceIdentifier: "s1", text: "One."),
             ReaderTTSUtterance(sentenceIdentifier: "s2", text: "Two."),

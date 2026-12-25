@@ -1,8 +1,10 @@
 import AVFoundation
 import Combine
+import LakeOfFireContent
 import XCTest
 @testable import JapaneseLanguageTools
 @testable import LakeOfFireReader
+@testable import SwiftUIWebView
 
 @MainActor
 final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
@@ -227,7 +229,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion + 1)
     }
 
-    func testTerminalFinishDuringSynchronousPausePreservesSavedCursorAndRebuilds() throws {
+    func testTerminalFinishDuringSynchronousPausePreservesSavedCursorAndRebuilds() async throws {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-terminal-pause-\(UUID().uuidString)"
@@ -247,10 +249,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let lease = SpeechOwnershipTestAudioSessionLease()
         let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.beginPlaybackContentLoad(
-            contentKey: contentKey,
-            contentURL: URL(string: "https://example.com/speech")!
-        )
+        try await commitArticle(for: viewModel, contentKey: contentKey)
         XCTAssertTrue(viewModel.presentAITTS(utterances: utterances, autoplay: true))
         let first = try XCTUnwrap(synthesizer.utterances.first)
         let terminal = try XCTUnwrap(synthesizer.utterances.last)
@@ -284,7 +283,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
     }
 
-    func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() {
+    func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() async throws {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-restored-position-\(UUID().uuidString)"
@@ -304,7 +303,8 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
             lease: SpeechOwnershipTestAudioSessionLease()
         )
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.beginPlaybackContentLoad(
+        try await commitArticle(
+            for: viewModel,
             contentKey: contentKey,
             contentURL: URL(string: "https://example.com/shortened-article")!
         )
@@ -678,7 +678,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(resumedLease.releaseCount, 1)
     }
 
-    func testIntermediateFinishRestoresNextSentenceBeforeDidStartAndRejectsObsoletePersistence() throws {
+    func testIntermediateFinishRestoresNextSentenceBeforeDidStartAndRejectsObsoletePersistence() async throws {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-finish-checkpoint-\(UUID().uuidString)"
@@ -699,7 +699,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let lease = SpeechOwnershipTestAudioSessionLease()
         let viewModel = makeModel(synthesizer: synthesizer, lease: lease)
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
+        try await commitArticle(for: viewModel, contentKey: contentKey)
         let queue = utterances + [
             ReaderTTSUtterance(sentenceIdentifier: "checkpoint-3", text: "三文目です。"),
             ReaderTTSUtterance(sentenceIdentifier: "checkpoint-4", text: "最後の文章です。"),
@@ -720,7 +720,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         let restoredLease = SpeechOwnershipTestAudioSessionLease()
         let restored = makeModel(synthesizer: restoredSynthesizer, lease: restoredLease)
         defer { restored.clearAITTSPlaybackQueue() }
-        restored.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
+        try await commitArticle(for: restored, contentKey: contentKey)
         XCTAssertTrue(restored.presentAITTS(utterances: queue, autoplay: false))
         XCTAssertEqual(restored.ttsCurrentSentenceIdentifier, "admission-2")
         XCTAssertEqual(restored.ttsProgressValue, 1)
@@ -949,7 +949,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsCurrentSentenceIdentifier, "admission-1")
     }
 
-    func testDelayedFinishAfterRefusedResumeRebuildsFromRetainedCursor() throws {
+    func testDelayedFinishAfterRefusedResumeRebuildsFromRetainedCursor() async throws {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
         let contentKey = "speech-refused-resume-\(UUID().uuidString)"
@@ -978,7 +978,7 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
             }
         )
         defer { viewModel.clearAITTSPlaybackQueue() }
-        viewModel.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
+        try await commitArticle(for: viewModel, contentKey: contentKey)
         let queue = windowedUtterances
         XCTAssertTrue(viewModel.presentAITTS(utterances: queue, autoplay: true))
         XCTAssertEqual(synthesizer.utterances.count, 8)
@@ -1225,6 +1225,19 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         (0..<10).map {
             ReaderTTSUtterance(sentenceIdentifier: "refill-\($0)", text: "続きの文章\($0)です。")
         }
+    }
+
+    private func commitArticle(
+        for viewModel: ReaderMediaPlayerViewModel,
+        contentKey: String,
+        contentURL: URL = URL(string: "https://example.com/speech")!
+    ) async throws {
+        let content = HistoryRecord()
+        content.url = contentURL
+        content.compoundKey = contentKey
+        var state = WebViewState.empty
+        state.pageURL = contentURL
+        try await viewModel.onNavigationCommitted(content: content, newState: state)
     }
 
     private func makeModel(
