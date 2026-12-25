@@ -1620,6 +1620,9 @@ public struct ReaderContentLoader {
     }
 
     static func docIsPlainText(doc: SwiftSoup.Document) -> Bool {
+        guard doc.head()?.children().isEmpty() ?? true else {
+            return false
+        }
         return (
             ((doc.body()?.children().isEmpty()) ?? true)
             || ((doc.body()?.children().first()?.tagNameNormal() ?? "") == "pre" && doc.body()?.children().count == 1) )
@@ -1653,16 +1656,42 @@ public struct ReaderContentLoader {
         return "<html><body>\(paragraphs.joined())</body></html>"
     }
     
+    private static func inlineEscapedPlainTextHTML(_ text: String) -> String {
+        let escapedLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.escapeHtml() }
+            .joined(separator: "<br>")
+        return "<html><body>\(escapedLines)</body></html>"
+    }
+
     public static func textToHTML(_ text: String, forceRaw: Bool = false) -> String {
         var convertedText = text
         if forceRaw {
             convertedText = rawPlainTextToHTML(text)
         } else if let doc = try? SwiftSoup.parse(text) {
             if docIsPlainText(doc: doc) {
-                convertedText = "<html><body>\(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "<br>"))</body></html>"
+                let body = doc.body()
+                let isSinglePreBody = body?.children().count == 1
+                    && body?.children().first()?.tagNameNormal() == "pre"
+                let hasExplicitHTMLDocumentEnvelope = text.range(
+                    of: #"^\s*(?:<!doctype\b|<html[\s>]|<body[\s>])"#,
+                    options: [.regularExpression, .caseInsensitive]
+                ) != nil
+                let extractedText: String
+                if isSinglePreBody, let pre = body?.children().first() {
+                    extractedText = (try? pre.text(trimAndNormaliseWhitespace: false)) ?? text
+                } else if hasExplicitHTMLDocumentEnvelope, let body {
+                    // Use parsed body text so explicit HTML documents are not double-wrapped or double-escaped.
+                    extractedText = (try? body.text(trimAndNormaliseWhitespace: false)) ?? text
+                } else {
+                    // Preserve raw text because HTML5 drops unclosed tags like `<B\n...` with empty body children.
+                    extractedText = text
+                }
+                convertedText = inlineEscapedPlainTextHTML(extractedText)
             }
         } else {
-            convertedText = "<html><body>\(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "<br>"))</body></html>"
+            convertedText = inlineEscapedPlainTextHTML(text)
         }
         return convertedText
     }
