@@ -54,6 +54,24 @@ final class ReaderSnippetTitleTests: XCTestCase {
         XCTAssertNil(ReaderContentLoader.readerLoaderURL(for: dataURL))
     }
 
+    func testTextToHTMLEscapesPlainTextAndPreBlocksWithoutMisclassifyingHeadMarkup() throws {
+        let escapedPlain = ReaderContentLoader.textToHTML("3 < 5 & 7 > 2\nA <B\n猫")
+        XCTAssertEqual(escapedPlain, "<html><body>3 &lt; 5 &amp; 7 &gt; 2<br>A &lt;B<br>猫</body></html>")
+
+        let preWrapped = ReaderContentLoader.textToHTML("<pre>猫 &lt;犬&gt;\n鳥</pre>")
+        XCTAssertEqual(preWrapped, "<html><body>猫 &lt;犬&gt;<br>鳥</body></html>")
+
+        let alreadyWrapped = ReaderContentLoader.textToHTML("<html><body>猫 &amp; 犬\n鳥</body></html>")
+        XCTAssertEqual(alreadyWrapped, "<html><body>猫 &amp; 犬<br>鳥</body></html>")
+
+        let scriptPrefixed = "<script>window.__bad = 1</script>\n猫"
+        XCTAssertEqual(
+            ReaderContentLoader.normalizeIngestedText(scriptPrefixed, source: .paste).format,
+            .html
+        )
+        XCTAssertEqual(ReaderContentLoader.textToHTML(scriptPrefixed), scriptPrefixed)
+    }
+
     private func makeRealmConfiguration(name: String = UUID().uuidString) -> Realm.Configuration {
         let realmURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(name)
