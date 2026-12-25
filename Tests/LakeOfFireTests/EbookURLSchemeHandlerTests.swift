@@ -4280,8 +4280,11 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(asset.mimeType, "text/html")
         XCTAssertEqual(asset.textEncodingName, "utf-8")
         let html = try XCTUnwrap(String(data: asset.data, encoding: .utf8))
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
         XCTAssertTrue(html.hasPrefix("<!DOCTYPE html>"))
-        XCTAssertTrue(html.contains("/load/viewer-assets/foliate-js/ebook-viewer.bundle.js"))
+        XCTAssertTrue(html.contains(#"href="/load/viewer-assets/foliate-js/ebook-viewer.bundle.js?v=\#(token)""#))
+        XCTAssertTrue(html.contains(#"src="/load/viewer-assets/foliate-js/ebook-viewer.bundle.js?v=\#(token)""#))
+        XCTAssertFalse(html.contains(#""/load/viewer-assets/foliate-js/ebook-viewer.bundle.js""#))
     }
 
     private func chapterWithReaderCSS(head: String) -> String {
@@ -4367,7 +4370,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             bodyAttributes: [:],
             readerStylesheet: css
         ), encoding: .utf8))
-        XCTAssertTrue(wrapped.contains(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css"></head>"#))
+        XCTAssertTrue(wrapped.contains(#"<link id="mnb-readability-styles" rel="stylesheet" href="/load/viewer-assets/reader-styles.css?v=\#(EbookViewerAssetCache.sessionAssetToken)"></head>"#))
 
         let strayHeadClose = Data(#"<head><link rel="stylesheet" href="pub.css"><body></head><p>本文</p></body>"#.utf8)
         let strayInjected = try XCTUnwrap(String(data: ebookHTMLDataWithInjectedResponseMetadata(
@@ -4395,6 +4398,11 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let validURL = URL(string: "ebook://ebook/load/viewer-assets/reader-styles.css")!
         XCTAssertEqual(EbookViewerAssetCache.shared.cachedAsset(forWebURL: validURL)?.data, css)
         XCTAssertEqual(try EbookViewerAssetCache.shared.asset(forWebURL: validURL)?.data, css)
+        let revisionedCSSURL = URL(string: "ebook://ebook/load/viewer-assets/reader-styles.css?v=\(EbookURLSchemeHandler.viewerAssetSessionToken)")!
+        XCTAssertEqual(
+            ebookViewerAssetCacheHeaderFields(for: revisionedCSSURL)["Cache-Control"],
+            "private, max-age=31536000, immutable"
+        )
 
         for invalidString in [
             "ebook://evil/load/viewer-assets/reader-styles.css",
@@ -4476,7 +4484,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             readerVerticalWritingScript: verticalJS
         )
         let html = try XCTUnwrap(String(data: injected, encoding: .utf8))
-        let readerTag = #"<script id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(token)"></script>"#
+        let readerTag = #"<script defer id="mnb-ebook-reader-script" src="ebook://ebook/load/viewer-assets/reader-ebook.bundle.js?v=\#(token)"></script>"#
         let verticalTag = #"<script defer id="mnb-ebook-vertical-writing-script" src="ebook://ebook/load/viewer-assets/reader-vertical-writing.bundle.js?v=\#(token)"></script>"#
         let readerIdx = try XCTUnwrap(html.range(of: readerTag)?.lowerBound)
         let verticalIdx = try XCTUnwrap(html.range(of: verticalTag)?.lowerBound)

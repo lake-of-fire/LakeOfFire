@@ -24,6 +24,8 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     static let sessionAssetToken: String = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
     static let readerStylesheetWebPath = "/load/viewer-assets/reader-styles.css"
     static let readerEbookScriptWebPath = "/load/viewer-assets/reader-ebook.bundle.js"
+    static let readerEbookLookupScriptWebPath = "/load/viewer-assets/reader-ebook-lookup.bundle.js"
+    static let readerEbookManualReadScriptWebPath = "/load/viewer-assets/reader-ebook-manual-read.bundle.js"
     static let readerVerticalWritingScriptWebPath = "/load/viewer-assets/reader-vertical-writing.bundle.js"
     static let vendorTippyWebPath = "/load/viewer-assets/vendor-tippy.bundle.js"
     static let vendorDOMPurifyWebPath = "/load/viewer-assets/vendor-dompurify.bundle.js"
@@ -166,7 +168,17 @@ final class EbookViewerAssetCache: @unchecked Sendable {
             return hit
         }
         guard let path = Self.viewerHTMLPath() else { return nil }
-        let data = try loadData(for: URL(fileURLWithPath: path))
+        let rawData = try loadData(for: URL(fileURLWithPath: path))
+        let unrevisionedRef = #""/load/viewer-assets/foliate-js/ebook-viewer.bundle.js""#
+        let revisionedRef = #""/load/viewer-assets/foliate-js/ebook-viewer.bundle.js?v=\#(Self.sessionAssetToken)""#
+        let data: Data
+        if let html = String(data: rawData, encoding: .utf8),
+           html.contains(unrevisionedRef),
+           let revisedData = html.replacingOccurrences(of: unrevisionedRef, with: revisionedRef).data(using: .utf8) {
+            data = revisedData
+        } else {
+            data = rawData
+        }
         let entry = CachedAsset(data: data, mimeType: "text/html", textEncodingName: "utf-8")
         lock.lock()
         cachedViewerHTML = entry
