@@ -1160,6 +1160,13 @@ enum ReaderContentSelectionOpenAction: Equatable {
     }
 }
 
+/// Separates a refused load from a request accepted by the navigator.
+/// Acceptance includes requests queued before native attachment.
+public enum ReaderContentLoadResult: Equatable, Sendable {
+    case suppressed
+    case issued(WebViewNavigator.NavigationDispatchReceipt)
+}
+
 public extension WebViewNavigator {
     @MainActor
     func openReaderContentSelection(
@@ -1168,6 +1175,9 @@ public extension WebViewNavigator {
         readerModeViewModel: ReaderModeViewModel?,
         source: String = "WebViewNavigator.openReaderContentSelection"
     ) async throws {
+        try Task.checkCancellation()
+        // An already-mounted selection still replaces any pending resolver.
+        beginNavigationIntent()
         switch ReaderContentSelectionOpenAction.resolve(
             contentURL: content.url,
             currentPageURL: currentPageURL
@@ -1196,10 +1206,64 @@ public extension WebViewNavigator {
         didDispatchLoad: @MainActor () -> Void = {}
     ) async throws {
         try await loadResolvedContent(
-            content: content, readerModeViewModel: readerModeViewModel, shouldLoad: shouldLoad,
-            willDispatchLoad: willDispatchLoad, didDispatchLoad: didDispatchLoad,
+            content: content,
+            readerModeViewModel: readerModeViewModel,
+            shouldLoad: shouldLoad,
+            willDispatchLoad: willDispatchLoad,
+            didDispatchLoad: didDispatchLoad,
             resolveURL: {
                 try await ReaderContentLoader.load(content: content, readerFileManager: readerFileManager)
+            }
+        )
+    }
+
+    /// The receipt callback runs synchronously when the navigator accepts the
+    /// request. Check current receipt and source ownership before revealing it.
+    @MainActor
+    func load(
+        content: any ReaderContentProtocol,
+        readerFileManager: ReaderFileManager = ReaderFileManager.shared,
+        readerModeViewModel: ReaderModeViewModel?,
+        shouldLoad: @MainActor () -> Bool = { true },
+        willDispatchLoad: @MainActor () -> Void = {},
+        forceReload: Bool = false,
+        continuing recoveryIntent: NavigationIntent? = nil,
+        didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void
+    ) async throws -> ReaderContentLoadResult {
+        try await loadResolvedContent(
+            content: content,
+            readerModeViewModel: readerModeViewModel,
+            shouldLoad: shouldLoad,
+            willDispatchLoad: willDispatchLoad,
+            forceReload: forceReload,
+            continuing: recoveryIntent,
+            revalidateAdmissionBeforeDispatch: true,
+            didDispatchLoad: didDispatchLoad,
+            resolveURL: {
+                try await ReaderContentLoader.load(content: content, readerFileManager: readerFileManager)
+            }
+        )
+    }
+
+    @MainActor
+    internal func loadResolvedContent(
+        content: any ReaderContentProtocol,
+        readerModeViewModel: ReaderModeViewModel?,
+        shouldLoad: @MainActor () -> Bool,
+        willDispatchLoad: @MainActor () -> Void = {},
+        didDispatchLoad: @MainActor () -> Void,
+        resolveURL: @MainActor () async throws -> URL?
+    ) async throws {
+        guard !Task.isCancelled else { return }
+        _ = try await loadResolvedContent(
+            content: content,
+            readerModeViewModel: readerModeViewModel,
+            shouldLoad: shouldLoad,
+            willDispatchLoad: willDispatchLoad,
+            didDispatchLoad: { _ in didDispatchLoad() },
+            resolveURL: {
+                let url = try await resolveURL()
+                return Task.isCancelled ? nil : url
             }
         )
     }
@@ -1212,48 +1276,73 @@ public extension WebViewNavigator {
         readerModeViewModel: ReaderModeViewModel?,
         shouldLoad: @MainActor () -> Bool,
         willDispatchLoad: @MainActor () -> Void = {},
-        didDispatchLoad: @MainActor () -> Void = {},
+        forceReload: Bool = false,
+        continuing recoveryIntent: NavigationIntent? = nil,
+        revalidateAdmissionBeforeDispatch: Bool = false,
+        didDispatchLoad: @MainActor (NavigationDispatchReceipt) -> Void = { _ in },
         resolveURL: @MainActor () async throws -> URL?
-    ) async throws {
-        guard !Task.isCancelled else { return }
+    ) async throws -> ReaderContentLoadResult {
+        try Task.checkCancellation()
+        // Reserve before resolving so a newer selection of the same URL wins.
+        // Recovery continues the lost document's intent.
+        let intent = recoveryIntent ?? beginNavigationIntent()
+        guard isCurrent(intent) else { return .suppressed }
         let beginSnapshot = debugLoadSnapshot
-        if let url = try await resolveURL() {
-            // Callers refreshing an existing document can lose ownership while
-            // native content is being resolved. Check before any UI mutation.
-            guard !Task.isCancelled, shouldLoad(), !Task.isCancelled else { return }
-            let loadSnapshot = debugLoadSnapshot
-            if loadSnapshot.lastRequestURL == url.absoluteString
-                || loadSnapshot.lastDataLoadBaseURL == url.absoluteString
-                || loadSnapshot.lastHTMLBaseURL == url.absoluteString
-                || loadSnapshot.currentWebViewURL == url.absoluteString {
-                if loadSnapshot.isLoading {
-                    return
+        let resolvedURL: URL?
+        do {
+            resolvedURL = try await resolveURL()
+        } catch {
+            if revalidateAdmissionBeforeDispatch && !isCurrent(intent) { return .suppressed }
+            throw error
+        }
+        guard let url = resolvedURL else { return .suppressed }
+        try Task.checkCancellation()
+        // Legacy callers use shouldLoad to publish a one-shot accepted hint.
+        guard isCurrent(intent), shouldLoad(), isCurrent(intent) else { return .suppressed }
+        let loadSnapshot = debugLoadSnapshot
+        let targetStillCurrent =
+            loadSnapshot.currentWebViewURL == url.absoluteString
+            || loadSnapshot.lastRequestURL == url.absoluteString
+            || loadSnapshot.lastDataLoadBaseURL == url.absoluteString
+            || loadSnapshot.lastHTMLBaseURL == url.absoluteString
+        if targetStillCurrent && loadSnapshot.isLoading && !forceReload { return .suppressed }
+        let navigatorMovedSinceBegin =
+            beginSnapshot.currentWebViewURL != loadSnapshot.currentWebViewURL
+            || beginSnapshot.lastRequestURL != loadSnapshot.lastRequestURL
+            || beginSnapshot.lastDataLoadBaseURL != loadSnapshot.lastDataLoadBaseURL
+            || beginSnapshot.lastHTMLBaseURL != loadSnapshot.lastHTMLBaseURL
+        if navigatorMovedSinceBegin && !targetStillCurrent { return .suppressed }
+
+        if let readerModeViewModel {
+            if url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
+                readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
+            }
+            if let onWillLoad = readerModeViewModel.onWillLoadReaderContentURL {
+                guard isCurrent(intent) else { return .suppressed }
+                if revalidateAdmissionBeforeDispatch {
+                    try Task.checkCancellation()
+                    guard shouldLoad(), isCurrent(intent) else { return .suppressed }
                 }
+                onWillLoad(url)
             }
-            let navigatorMovedSinceBegin =
-                beginSnapshot.currentWebViewURL != loadSnapshot.currentWebViewURL
-                || beginSnapshot.lastRequestURL != loadSnapshot.lastRequestURL
-                || beginSnapshot.lastDataLoadBaseURL != loadSnapshot.lastDataLoadBaseURL
-                || beginSnapshot.lastHTMLBaseURL != loadSnapshot.lastHTMLBaseURL
-            let targetStillCurrent =
-                loadSnapshot.currentWebViewURL == url.absoluteString
-                || loadSnapshot.lastRequestURL == url.absoluteString
-                || loadSnapshot.lastDataLoadBaseURL == url.absoluteString
-                || loadSnapshot.lastHTMLBaseURL == url.absoluteString
-            if navigatorMovedSinceBegin && !targetStillCurrent {
-                return
-            }
-            // No presentation effect may precede the stale-navigation check.
-            if let readerModeViewModel {
-                if url.isHTTP || url.isFileURL || url.isSnippetURL || url.isReaderURLLoaderURL {
-                    readerModeViewModel.readerModeLoading(content.isReaderModeByDefault || url.isReaderURLLoaderURL)
-                }
-                readerModeViewModel.onWillLoadReaderContentURL?(url)
-            }
-            willDispatchLoad()
-            load(URLRequest(url: url))
-            didDispatchLoad()
-        } else {
+        }
+        guard isCurrent(intent) else { return .suppressed }
+        if revalidateAdmissionBeforeDispatch {
+            try Task.checkCancellation()
+            guard shouldLoad(), isCurrent(intent) else { return .suppressed }
+        }
+        willDispatchLoad()
+        guard isCurrent(intent) else { return .suppressed }
+        if revalidateAdmissionBeforeDispatch {
+            try Task.checkCancellation()
+            guard shouldLoad(), isCurrent(intent) else { return .suppressed }
+        }
+        switch dispatch(URLRequest(url: url), for: intent) {
+        case .refused:
+            return .suppressed
+        case .issued(let receipt):
+            didDispatchLoad(receipt)
+            return .issued(receipt)
         }
     }
 }

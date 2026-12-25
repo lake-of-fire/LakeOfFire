@@ -24,6 +24,20 @@ fileprivate let blockedHosts = Set([
     "adservice.google.ca", "adservice.google.com", "adservice.google.jp",
 ])
 
+public enum ReaderNavigationInterception {
+    /// Native requests must apply the Reader host policy to every redirect.
+    public static func allowsRemoteRedirect(to url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return allowsHandler(for: url)
+    }
+
+    static func allowsHandler(for url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return true }
+        return !blockedHosts.contains(where: { host.contains($0) })
+    }
+}
+
 struct ReaderWebViewObscuredInsetResolver {
     static func resolve(
         obscuredInsets: EdgeInsets?,
@@ -562,6 +576,7 @@ public struct ReaderWebView: View {
     private var ebookURLSchemeHandler: EbookURLSchemeHandler { startupOwner.ebookURLSchemeHandler }
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
+    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
     private var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler { startupOwner.readerFileURLSchemeHandler }
     // SwiftUI can rebuild this value-type view while a navigation callback is
     // suspended. Keep one task owner across those rebuilds so a newer callback,
@@ -723,6 +738,9 @@ public struct ReaderWebView: View {
         let handler = makeHandler()
         let _ = callbackRelay.handler = handler
         let ebookURLSchemeHandler = configuredEBookURLSchemeHandler()
+        let defaultDataStore = WKWebsiteDataStore.default()
+        let websiteDataStore = readerWebViewDataStore ?? defaultDataStore
+        let canUseStartupPool = websiteDataStore === defaultDataStore
         let effectiveScriptDomain: URL? = {
             if readerViewModel.state.pageURL.absoluteString != "about:blank" {
                 return readerViewModel.state.pageURL
@@ -730,7 +748,7 @@ public struct ReaderWebView: View {
             if readerContent.pageURL.absoluteString != "about:blank" {
                 return readerContent.pageURL
             }
-            return startupOwner.startupTargetURL
+            return canUseStartupPool ? startupOwner.startupTargetURL : nil
         }()
         ReaderWebViewInternal(
             persistentWebViewID: persistentWebViewID,
@@ -760,9 +778,11 @@ public struct ReaderWebView: View {
             ebookURLSchemeHandler: ebookURLSchemeHandler,
             readerFileURLSchemeHandler: readerFileURLSchemeHandler,
             internalURLSchemeHandler: startupOwner.internalURLSchemeHandler,
-            webViewPrewarmer: startupOwner.webViewPrewarmer,
+            // The startup pool's preloaded WebView belongs to the default store.
+            webViewPrewarmer: canUseStartupPool ? startupOwner.webViewPrewarmer : nil,
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
-            callbackRelay: callbackRelay
+            callbackRelay: callbackRelay,
+            websiteDataStore: websiteDataStore
         )
         .onAppear {
             bindEBookURLSchemeHandler(ebookURLSchemeHandler)
@@ -777,6 +797,8 @@ public struct ReaderWebView: View {
         .onDisappear {
             navigationTaskManager.cancelNavigationWork()
         }
+        // WebKit fixes this store when it creates the native view.
+        .id(ObjectIdentifier(websiteDataStore))
     }
 }
 
@@ -818,11 +840,15 @@ fileprivate struct ReaderWebViewInternal: View {
     var webViewPrewarmer: WebViewPrewarmer?
     let sharedReaderFontAsset: SharedReaderFontAsset?
     let callbackRelay: ReaderWebViewCallbackRelay
+    let websiteDataStore: WKWebsiteDataStore
 
     @State private var containerCornerRadii: EBookSlideCornerRadii?
     
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readerNativeViewProvider) private var nativeViewProvider
+    @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
+    @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
 #if os(iOS)
     @Environment(\.layoutDirection) private var layoutDirection
 #endif
@@ -919,8 +945,21 @@ fileprivate struct ReaderWebViewInternal: View {
                     reason: reason
                 )
             },
+            onMainFrameDocument: nativeViewProvider?.navigationEvent,
             onURLChanged: { state in
                 callbackRelay.handler?.onURLChanged(state: state)
+            },
+            onNavigationAction: { action in
+                // Leave blocked requests to the coordinator so it settles the
+                // loading and navigation owner before a native handler acts.
+                guard ReaderNavigationInterception.allowsHandler(for: action.request.url) else { return nil }
+                if let readerNavigationActionContextHandler,
+                   let policy = await readerNavigationActionContextHandler(
+                       ReaderNavigationActionContext(action: action, websiteDataStore: websiteDataStore)
+                   ) {
+                    return policy
+                }
+                return await readerNavigationActionHandler?(action)
             },
             onScrollBottomStateChanged: onScrollBottomStateChanged,
             shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
@@ -929,6 +968,7 @@ fileprivate struct ReaderWebViewInternal: View {
             },
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection,
+            websiteDataStore: websiteDataStore,
             webViewPrewarmer: webViewPrewarmer
         )
         .background(usesThemedCanvas ? canvasBackgroundColor : .clear)
