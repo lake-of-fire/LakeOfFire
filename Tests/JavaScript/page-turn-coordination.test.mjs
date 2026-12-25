@@ -3,11 +3,41 @@ import test from 'node:test'
 
 import {
     PAGE_TURN_MOVEMENT_DISPOSITION,
+    nativeEBookSlideBridge,
     observedPageTurnMovementDisposition,
     pageTurnMovementDisposition,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/page-turn-coordination.js'
 
 const disposition = PAGE_TURN_MOVEMENT_DISPOSITION
+
+test('slide messages retain their producer document across same-view replacement', () => {
+    const document = {}
+    const received = []
+    const view = {
+        document,
+        webkit: { messageHandlers: { ebookSlideController: { postMessage: value => received.push(value) } } },
+    }
+
+    assert.equal(nativeEBookSlideBridge(view), null)
+    document.__swiftUIWebViewNavigationScrollDocument = 'first'
+    const first = nativeEBookSlideBridge(view)
+    first.postMessage({ action: 'begin' })
+
+    document.__swiftUIWebViewNavigationScrollDocument = 'successor'
+    first.postMessage({ action: 'finish' })
+    const successor = nativeEBookSlideBridge(view)
+    successor.postMessage({ action: 'begin' })
+
+    view.document = { __swiftUIWebViewNavigationScrollDocument: 'replacement' }
+    successor.postMessage({ action: 'finish' })
+    nativeEBookSlideBridge(view).postMessage({ action: 'stateReady' })
+
+    assert.deepEqual(received, [
+        { action: 'begin', scrollDocument: 'first' },
+        { action: 'begin', scrollDocument: 'successor' },
+        { action: 'stateReady', scrollDocument: 'replacement' },
+    ])
+})
 
 test('classifies only explicit renderer receipts as authoritative movement or no-move', () => {
     assert.equal(pageTurnMovementDisposition(true), disposition.moved)

@@ -181,6 +181,7 @@ struct ReaderUnhandledTapUserScript {
     const requiresUserScrollIntent = \(requiresUserScrollIntent ? "true" : "false");
     let scrollNavigationEnabled = !requiresUserScrollIntent;
     let lastTrustedScrollInputAt = { value: 0 };
+    let scrollDocument = null;
     const scrollInputEvents = ['touchmove', 'wheel', 'keydown'];
     const SCROLL_THRESHOLD = 24;
     const USER_SCROLL_INTENT_LIFETIME_MS = 1500;
@@ -199,6 +200,29 @@ struct ReaderUnhandledTapUserScript {
     let lastMaximumScrollY = maximumScrollY();
     let lastViewportHeight = window.innerHeight;
     let lastDocumentScrollHeight = documentScrollHeight();
+    function syncScrollDocument() {
+        const sender = \(WebViewNavigationScrollSemantics.scrollDocumentJavaScript);
+        if (typeof sender !== 'string' || sender.length === 0) return false;
+        if (scrollDocument !== sender) {
+            scrollDocument = sender;
+            lastScrollPosition.x = window.scrollX || 0;
+            lastScrollPosition.y = window.scrollY || 0;
+            lastMaximumScrollY = maximumScrollY();
+            lastViewportHeight = window.innerHeight;
+            lastDocumentScrollHeight = documentScrollHeight();
+            scrollNavigationEnabled = !requiresUserScrollIntent;
+            lastTrustedScrollInputAt.value = -Infinity;
+            lastTrustedScrollInputType = null;
+            lastPostWasTouchDownwardHide = false;
+            pendingTouchDownwardHide = false;
+            bottomRevealAwaitingDeparture = false;
+            observedBottomDeparture = false;
+            accumulatedScroll.value = 0;
+            lastPostedScrollHidden.value = null;
+        }
+        return true;
+    }
+
     function isScrollInput(event) {
         if (event.isTrusted !== true || event.defaultPrevented) return false;
         switch (event.type) {
@@ -215,7 +239,7 @@ struct ReaderUnhandledTapUserScript {
     }
 
     function enableScrollNavigation(event) {
-        if (!isScrollInput(event)) return;
+        if (!syncScrollDocument() || !isScrollInput(event)) return;
         lastTrustedScrollInputAt.value = Date.now();
         lastTrustedScrollInputType = event.type === 'touchmove' ? 'touch'
             : event.type === 'wheel' ? 'wheel' : 'keyboard';
@@ -255,6 +279,7 @@ struct ReaderUnhandledTapUserScript {
                     hideNavigationDueToScroll: hidden,
                     reason,
                     source: 'nonEBookDocumentScroll',
+                    scrollDocument,
                     direction: bottomDeparture ? 'backward' : 'forward',
                     inputType: touchDrivenDownwardHide ? 'touch' : null
                 });
@@ -277,6 +302,7 @@ struct ReaderUnhandledTapUserScript {
                 clientX: null,
                 clientY: null,
                 hideNavigationDueToScroll: hidden,
+                scrollDocument,
                 reason: observedDeparture ? 'documentScrollUp' : reason,
                 inputType: lastTrustedScrollInputType
             });
@@ -284,6 +310,7 @@ struct ReaderUnhandledTapUserScript {
     }
 
     function handleDocumentScroll() {
+        if (!syncScrollDocument()) return;
         const currentX = window.scrollX || 0;
         const maximumY = maximumScrollY();
         const viewportHeight = window.innerHeight;
@@ -379,7 +406,7 @@ struct ReaderUnhandledTapUserScript {
     }
 
     function handleDocumentScrollEnd(event) {
-        if (event.target !== document || !event.isTrusted || !pendingTouchDownwardHide) return;
+        if (event.target !== document || !event.isTrusted || !syncScrollDocument() || !pendingTouchDownwardHide) return;
         pendingTouchDownwardHide = false;
         const maximumY = maximumScrollY();
         if (maximumY <= 2 || (window.scrollY || 0) >= maximumY - 2) return;
@@ -387,6 +414,7 @@ struct ReaderUnhandledTapUserScript {
             hideNavigationDueToScroll: true,
             reason: 'documentTouchScrollSettled',
             source: 'nonEBookDocumentScroll',
+            scrollDocument,
             direction: 'forward',
             inputType: 'touch'
         });
