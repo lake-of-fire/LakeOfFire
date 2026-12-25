@@ -3,6 +3,18 @@
 // debounced callback, retry, or reply must never manufacture a new producer
 // target from whatever happens to be visible when it runs.
 
+const hostRequiresReaderArticleProducer = () => {
+    try {
+        return typeof globalThis.webkit?.messageHandlers?.readerArticleProducerReady?.postMessage === 'function'
+    } catch (_) {
+        return false
+    }
+}
+
+export const readerArticleProducerIsOptional = ({
+    producer = globalThis.manabiArticleProducer,
+} = {}) => producer == null && !hostRequiresReaderArticleProducer()
+
 /**
  * Capture the native-issued Article producer ticket installed by the Core
  * user script. `captureIfReady` also coalesces a cold setup handshake, but it
@@ -13,10 +25,11 @@ export const captureReaderArticleProducerOwner = ({
 } = {}) => {
     // LakeOfFireReader also runs in hosts that do not install Manabi's native
     // producer contract. Preserve their historical local message path. Once a
-    // host exposes the producer object, however, an unavailable/malformed
-    // capture must fail closed rather than becoming an unfenced message.
+    // host exposes the producer object or registers its native bootstrap
+    // handler, an unavailable/malformed capture must fail closed rather than
+    // becoming an unfenced message.
     if (producer == null) {
-        return Object.freeze({ required: false })
+        return hostRequiresReaderArticleProducer() ? null : Object.freeze({ required: false })
     }
     if (typeof producer.captureIfReady !== 'function') return null
     try {
@@ -75,7 +88,7 @@ export const readerArticleProducerOwnerIsCurrent = (owner, {
     producer = globalThis.manabiArticleProducer,
 } = {}) => {
     if (!owner) return false
-    if (owner.required === false) return producer == null
+    if (owner.required === false) return producer == null && !hostRequiresReaderArticleProducer()
     if (typeof owner.token !== 'string' || !owner.token
         || typeof owner.frameURL !== 'string' || !owner.frameURL
         || !Number.isFinite(owner.documentStartedAtMs)) return false
@@ -111,7 +124,9 @@ export const observeReaderArticleProducerReadiness = ({
         const producer = getProducer()
         let owner = null
         try {
-            owner = producer == null ? Object.freeze({ required: false }) : producer.capture?.()
+            owner = producer == null
+                ? (hostRequiresReaderArticleProducer() ? null : Object.freeze({ required: false }))
+                : producer.capture?.()
             if (!readerArticleProducerOwnerIsCurrent(owner, { producer })) owner = null
         } catch (_) {}
         const currentProducer = getProducer()

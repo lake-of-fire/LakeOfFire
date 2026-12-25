@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
     captureReaderArticleProducerOwner,
     carryReaderArticleProducerOwner,
+    readerArticleProducerIsOptional,
     readerArticleProducerOwnersMatch,
     observeReaderArticleProducerReadiness,
     readerArticleProducerOwnerIsCurrent,
@@ -232,4 +233,37 @@ test('Core ticket capture preserves the original owner through delayed setup', (
     const message = carryReaderArticleProducerOwner({ sectionID: 'one' }, captured, { producer })
     assert.equal(captureCount, 1)
     assert.deepEqual(message.readerArticleProducer, capturedOwner)
+})
+
+test('fails closed when native producer bootstrap handler is present without producer object', () => {
+    const previousWebkit = globalThis.webkit
+    const target = new EventTarget()
+    const changes = []
+    try {
+        delete globalThis.webkit
+        assert.equal(readerArticleProducerIsOptional({ producer: null }), true)
+        globalThis.webkit = {
+            messageHandlers: {
+                readerArticleProducerReady: { postMessage() {} },
+            },
+        }
+        assert.equal(readerArticleProducerIsOptional({ producer: null }), false)
+        assert.equal(captureReaderArticleProducerOwner({ producer: null }), null)
+        assert.equal(captureReaderArticleProducerOwner({ producer: undefined }), null)
+        assert.equal(readerArticleProducerOwnerIsCurrent({ required: false }, { producer: null }), false)
+        const observation = observeReaderArticleProducerReadiness({
+            target,
+            getProducer: () => null,
+            onChange: ready => changes.push(ready),
+        })
+        assert.equal(observation.ready, false)
+        assert.deepEqual(changes, [false])
+        observation.close()
+    } finally {
+        if (previousWebkit === undefined) {
+            delete globalThis.webkit
+        } else {
+            globalThis.webkit = previousWebkit
+        }
+    }
 })

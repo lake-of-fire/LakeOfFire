@@ -118,6 +118,8 @@ function createReaderHarness() {
         stableEbookSegmentIdentityVersion: 1,
         nativeMarkReadCommandMessage: payload => payload,
         readerDocumentStartedAtMs: () => 1000,
+        readerArticleProducerIsOptional: ({ producer = context.manabiArticleProducer } = {}) =>
+            producer == null && typeof context.webkit?.messageHandlers?.readerArticleProducerReady?.postMessage !== 'function',
         readerArticleProducerOwnerIsCurrent: () => true,
         $: () => null,
         debounce: fn => { const wrapped = (...args) => fn(...args); wrapped.cancel = () => {}; return wrapped },
