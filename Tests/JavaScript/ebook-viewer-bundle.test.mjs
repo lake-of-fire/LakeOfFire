@@ -82,7 +82,7 @@ test('fb2.js escapes CSS attribute values in TOC and anchor selectors', async ()
     const fb2Source = await readFile(new URL('fb2.js', foliateDirURL), 'utf8')
     const start = fb2Source.indexOf('const escapeCSSString =')
     assert.ok(start >= 0, 'escapeCSSString not found in fb2.js')
-    const end = fb2Source.indexOf('// the link is from the TOC', start)
+    const end = fb2Source.indexOf('\n    book.resolveHref =', start)
     assert.ok(end > start, 'escapeCSSString end not found in fb2.js')
     const escapeCSSString = new Function(`${fb2Source.slice(start, end)}\nreturn escapeCSSString;`)()
 
