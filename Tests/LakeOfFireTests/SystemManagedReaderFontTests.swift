@@ -2,9 +2,45 @@ import CoreText
 import XCTest
 import WebKit
 import LakeOfFireFiles
-import LakeOfFireReader
+@testable import LakeOfFireReader
+@testable import SwiftUIWebView
 
 final class SystemManagedReaderFontTests: XCTestCase {
+    @MainActor
+    func testExplicitManagedRefreshRefusesThePreviousBinding() async throws {
+        let caller = WebViewScriptCaller()
+        let model = ReaderModeViewModel()
+        let url = URL(string: "https://example.invalid/article")!
+        var evaluations = 0
+        let firstOwner = UUID()
+        let currentOwner = UUID()
+        caller.installBinding(ownedBy: firstOwner, asyncCaller: { _, _, _, _ in
+            evaluations += 1
+            return .init(nil)
+        }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil })
+        let retired = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+
+        caller.installBinding(ownedBy: currentOwner, asyncCaller: { _, _, _, _ in
+            evaluations += 1
+            return .init(nil)
+        }, unsafeCaller: nil, snapshotCapture: nil, coordinateOriginInWindow: { nil })
+        defer { _ = caller.clearBinding(ownedBy: currentOwner) }
+        let active = try XCTUnwrap(caller.currentJavaScriptBindingToken)
+        model.managedFontDocumentBinding = active
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        await model.refreshManagedFontsInSyntheticReaderDocument(
+            scriptCaller: caller, pageURL: url, requiring: retired
+        )
+        XCTAssertEqual(evaluations, 0)
+        await model.refreshManagedFontsInSyntheticReaderDocument(
+            scriptCaller: caller, pageURL: url, requiring: active
+        )
+        XCTAssertEqual(evaluations, 1)
+    }
+
     func testRuntimeDeliveryIsAnExplicitPartOfFontAssetIdentity() {
         let names = ["YuKyokasho": "Helvetica", "YuKyokasho Yoko": "Helvetica-Oblique"]
         let local = SharedReaderFontAsset(systemFontNames: names,
@@ -65,7 +101,12 @@ final class SystemManagedReaderFontTests: XCTestCase {
         XCTAssertEqual(stylesheet.response.statusCode, 200)
         let routes = try fontRoutes(in: String(decoding: stylesheet.data, as: UTF8.self))
         let available = try XCTUnwrap(routes.first { $0.fragment == "Helvetica" })
-        let unavailable = try XCTUnwrap(routes.first { $0.fragment == missing })
+        XCTAssertFalse(routes.contains { $0.fragment == missing })
+        let encodedName = Data(missing.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let unavailable = try XCTUnwrap(URL(string: "internal://local/manabi-fonts/system-\(encodedName)"))
         let availableResponse = try XCTUnwrap(sharedReaderFontResponse(for: available, asset: asset))
         XCTAssertEqual(availableResponse.response.statusCode, 200)
         XCTAssertFalse(availableResponse.data.isEmpty)
@@ -174,7 +215,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
     }
 
     @MainActor
-    func testFailedRuntimeFaceDoesNotHideInstalledFamily() async throws {
+    func testUnavailableRuntimeFaceDoesNotHideInstalledFamily() async throws {
         let installedFamily = "Menlo"
         let missingPostScriptName = "ManabiMissingFont-\(UUID().uuidString)"
         let asset = SharedReaderFontAsset(
@@ -214,11 +255,10 @@ final class SystemManagedReaderFontTests: XCTestCase {
             const style = document.createElement("style");
             style.textContent = css;
             document.head.append(style);
-            try { await document.fonts.load("400 42px " + JSON.stringify(alias), sample); } catch (_) {}
-            const routeFailed = Array.from(document.fonts).some(face => face.family === alias && face.status === "error");
+            const aliasIsAbsent = Array.from(document.fonts).every(face => face.family !== alias);
             return {
                 nativeDiffersFromGeneric: nativePixels !== genericPixels,
-                routeFailed,
+                aliasIsAbsent,
                 newStackUsesNativeFace: raster(familyList + ", serif") === nativePixels,
             };
             """, arguments: [
@@ -228,7 +268,7 @@ final class SystemManagedReaderFontTests: XCTestCase {
                 "familyList": asset.cssFontFamilyList(for: installedFamily),
             ], in: nil, contentWorld: .page)
         let checks = try XCTUnwrap(result as? [String: Bool])
-        for key in ["nativeDiffersFromGeneric", "routeFailed", "newStackUsesNativeFace"] {
+        for key in ["nativeDiffersFromGeneric", "aliasIsAbsent", "newStackUsesNativeFace"] {
             XCTAssertEqual(checks[key], true, key)
         }
     }

@@ -85,6 +85,93 @@ public struct SharedReaderFontAsset: Hashable, Sendable {
     }
 }
 
+/// Publishes the existing installation's dependency before a native CSS provider
+/// can suspend. Completion is still fenced by this exact receipt and document.
+public let sharedReaderFontSourcePreparationJavaScript = #"""
+(function(sourceID, revision) {
+    const root = document.documentElement;
+    if (!root || BigInt(String(revision)) < BigInt(String(globalThis.manabiReaderFontAvailabilityRevision || '0'))) return false;
+    const previous = globalThis.manabiReaderFontStyleInstallation;
+    // A slower provider may still be preparing a newer revision. Keep its
+    // receipt alive until completion, failure, or a same/newer request.
+    const pending = previous?.stylesheet;
+    if (pending?.sourceID && pending.root === root && pending.state === 'pending'
+        && BigInt(String(revision)) < BigInt(String(pending.revision || '0'))) return false;
+    let resolve;
+    const previousStylesheet = previous?.stylesheet?.sourceID
+        ? previous.stylesheet.previousStylesheet : previous?.stylesheet;
+    const receipt = { sourceID, revision, root, previousStylesheet, state: 'pending',
+        ready: new Promise(done => { resolve = done; }) };
+    const settle = state => {
+        if (receipt.state !== 'pending') return;
+        receipt.state = state;
+        window.removeEventListener('pagehide', cancelled);
+        resolve(state);
+    };
+    const cancelled = () => settle('cancelled');
+    receipt.cancel = cancelled;
+    receipt.complete = settle;
+    const installation = { stylesheet: receipt };
+    globalThis.manabiReaderFontStyleInstallation = installation;
+    window.addEventListener('pagehide', cancelled, { once: true });
+    // Retire another source attempt, but keep a valid physical sheet alive
+    // while the replacement provider is deciding whether it has CSS at all.
+    if (previous?.stylesheet?.sourceID) previous.stylesheet.cancel();
+    return true;
+})
+"""#
+
+/// Emitted by both reader font installers. A receipt describes one physical
+/// stylesheet request; it grants no document or reading-progress authority.
+public let sharedReaderFontStylesheetInstallerJavaScript = #"""
+(function installReaderFontStylesheet(installation, previousInstallation, style, href) {
+    const root = document.documentElement;
+    const previous = previousInstallation?.stylesheet;
+    installation.installStylesheet = (nextStyle, nextHref) => {
+        if (globalThis.manabiReaderFontStyleInstallation !== installation
+            || document.documentElement !== root) return null;
+        return installReaderFontStylesheet(installation, installation, nextStyle, nextHref);
+    };
+    let receipt = style.__manabiReaderFontStylesheetReceipt;
+    if (!receipt || receipt.root !== root || receipt.href !== href
+        || style.href !== href || receipt.state === 'cancelled') {
+        receipt?.cancel();
+        let resolve;
+        receipt = { root, style, href, state: 'pending',
+            ready: new Promise(done => { resolve = done; }) };
+        const settle = state => {
+            if (receipt.state !== 'pending') return;
+            receipt.state = state;
+            style.removeEventListener('load', loaded);
+            style.removeEventListener('error', failed);
+            window.removeEventListener('pagehide', cancelled);
+            resolve(state);
+        };
+        const current = () => style.__manabiReaderFontStylesheetReceipt === receipt
+            && document.documentElement === root && style.href === href;
+        const loaded = () => settle(current() ? 'loaded' : 'cancelled');
+        const failed = () => settle(current() ? 'failed' : 'cancelled');
+        const cancelled = () => settle('cancelled');
+        receipt.cancel = cancelled;
+        style.__manabiReaderFontStylesheetReceipt = receipt;
+        installation.stylesheet = receipt;
+        try {
+            style.addEventListener('load', loaded);
+            style.addEventListener('error', failed);
+            window.addEventListener('pagehide', cancelled, { once: true });
+            if (style.href === href && style.sheet) settle('loaded');
+            else if (style.href !== href) style.href = href;
+        } catch (_) { settle('failed'); }
+    }
+    installation.stylesheet = receipt;
+    if (previous && previous !== receipt) previous.cancel();
+    return receipt;
+})
+"""#
+
+/// Substituted when a blob stylesheet is attached to a specific Reader revision.
+public let sharedReaderFontRevisionPlaceholder = "__MANABI_READER_FONT_REVISION__"
+
 // The endpoint encodes logical identity only, never a filesystem path. Each
 // registered PostScript name retains its route across downloads and file changes.
 private func sharedReaderFontRuntimeFilename(postScriptName: String) -> String {
@@ -297,7 +384,7 @@ private func sharedReaderFontHTTPResponse(
 
 /// Builds the same face definitions for the local scheme and generated pages.
 /// The source URL carries the current font availability revision.
-private func sharedReaderFontFaceCSS(
+public func sharedReaderFontFaceCSS(
     for sourceURL: URL, asset: SharedReaderFontAsset
 ) -> String? {
     guard let fontURL = sharedReaderFontFontURL(for: sourceURL, asset: asset) else { return nil }
@@ -309,18 +396,13 @@ private func sharedReaderFontFaceCSS(
                   let resourceURL = sharedReaderFontFontURL(
                       for: sourceURL, asset: asset, postScriptName: postScriptName
                   ),
-                  sharedReaderFontRuntimeResource(postScriptName: postScriptName) != nil else {
+                  let resource = sharedReaderFontRuntimeResource(postScriptName: postScriptName) else {
                 // The stylesheet serves both reading directions. Skip an
                 // unavailable face while retaining any installed sibling face;
                 // the missing font byte route remains a strict 404.
                 continue
             }
-            // Publish only exact installed faces. An unavailable vertical face
-            // must not prevent the horizontal face from being used; requests
-            // for missing faces still fail at the stylesheet or byte endpoint.
-            let formatHint = sharedReaderFontRuntimeResource(postScriptName: postScriptName)
-                .map { " format(\"\($0.format)\")" } ?? ""
-            source = "url(\"\(resourceURL.absoluteString)\")" + formatHint
+            source = "url(\"\(resourceURL.absoluteString)\") format(\"\(resource.format)\")"
         } else if let postScriptName = asset.systemFontNames[supportedFamilyName] {
             source = "local('\(postScriptName)')"
         } else {

@@ -1039,6 +1039,34 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         }
     }
 
+    func testOlderFontRequestCannotDisplacePendingNewerSource() async throws {
+        try await withSharedFontWebView { mode, caller, webView, _, _ in
+            let url = try XCTUnwrap(URL(string: "https://example.invalid/saved-article"))
+            let gate = ReaderCallbackGate()
+            let entered = self.expectation(description: "Preparing revision 8")
+            mode.readerFontAvailabilityRevisionProvider = { 8 }
+            mode.sharedFontCSSBase64Provider = {
+                entered.fulfill()
+                await gate.wait()
+                return Data("html { color: inherit; }".utf8).base64EncodedString()
+            }
+            let newest = Task { @MainActor in
+                await mode.injectSharedFontIfNeeded(scriptCaller: caller, pageURL: url)
+            }
+            await self.fulfillment(of: [entered], timeout: 5)
+            mode.readerFontAvailabilityRevisionProvider = { 7 }
+            mode.sharedFontCSSBase64Provider = {
+                XCTFail("The older request displaced a pending revision")
+                return nil
+            }
+            await mode.injectSharedFontIfNeeded(scriptCaller: caller, pageURL: url)
+            await gate.release()
+            await newest.value
+            let revision = try await webView.evaluateJavaScript("globalThis.manabiReaderFontAvailabilityRevision")
+            XCTAssertEqual(revision as? String, "8")
+        }
+    }
+
     func testAbandonedFontSourceSettlesAndPreservesInstalledStylesheet() async throws {
         try await withSharedFontWebView { mode, caller, webView, _, _ in
             let url = try XCTUnwrap(URL(string: "https://example.invalid/saved-article"))
