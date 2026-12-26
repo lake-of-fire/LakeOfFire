@@ -76,6 +76,24 @@ final class ReaderContentNavigationIntentTests: XCTestCase {
         XCTAssertEqual(events, ["will", "did", "returned"])
     }
 
+    func testStaleContinuationCannotStartResolutionOrDisplaceTheCurrentIntent() async throws {
+        let navigator = WebViewNavigator()
+        let stale = navigator.beginNavigationIntent()
+        navigator.load(URLRequest(url: url))
+        let current = navigator.navigationIntent
+        var resolverCalls = 0
+
+        let result = try await navigator.loadResolvedContent(
+            content: record(), readerModeViewModel: nil, shouldLoad: { true },
+            continuing: stale, didDispatchLoad: { _ in XCTFail("Stale continuation dispatched") },
+            resolveURL: { resolverCalls += 1; return self.url }
+        )
+
+        XCTAssertEqual(result, .suppressed)
+        XCTAssertEqual(resolverCalls, 0)
+        XCTAssertTrue(navigator.isCurrent(current))
+    }
+
     func testSameURLExplicitRequestDuringResolutionSuppressesOlderLoad() async throws {
         let navigator = WebViewNavigator(), content = record()
         let resolver = Resolver(entered: expectation(description: "First resolver entered"))

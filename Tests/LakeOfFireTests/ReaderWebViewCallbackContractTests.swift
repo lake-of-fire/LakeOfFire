@@ -2581,7 +2581,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                     let fence = try XCTUnwrap(fixture.readerContent.makeNativeContentCommitFence(for: url))
                     let navigator = fixture.handler.navigator
                     try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
-                        shouldLoad: { true }, didDispatchLoad: {
+                        shouldLoad: { true }, didDispatchLoad: { _ in
                             media.retainPlaybackForAutomaticRefresh(contentKey: record.compoundKey,
                                 navigator: navigator, contentIsCurrent: fence)
                         }, resolveURL: { url })
@@ -2620,7 +2620,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 readerModeViewModel: mode,
                 shouldLoad: { true },
                 willDispatchLoad: { XCTFail("Retired URL resolution cannot prepare a navigation") },
-                didDispatchLoad: { XCTFail("Retired URL resolution cannot dispatch a navigation") },
+                didDispatchLoad: { _ in XCTFail("Retired URL resolution cannot dispatch a navigation") },
                 resolveURL: {
                     entered.fulfill()
                     await gate.wait()
@@ -2632,7 +2632,10 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 2)
         operation.cancel()
         await gate.release()
-        try await operation.value
+        do {
+            _ = try await operation.value
+            XCTFail("Cancelled resolution must throw")
+        } catch is CancellationError {}
 
         XCTAssertFalse(mode.isReaderModeLoading)
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, previousRequest)
@@ -2656,7 +2659,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         let fence = try XCTUnwrap(fixture.readerContent.makeNativeContentCommitFence(for: url))
         let navigator = fixture.handler.navigator
         try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
-            shouldLoad: { true }, didDispatchLoad: {
+            shouldLoad: { true }, didDispatchLoad: { _ in
                 media.retainPlaybackForAutomaticRefresh(contentKey: record.compoundKey,
                     navigator: navigator, contentIsCurrent: fence)
             }, resolveURL: { url })
