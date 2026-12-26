@@ -138,7 +138,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             if isLibraryPresented { startObservingRealmIfNeeded() }
         }
     }
-    private let observesRealm: Bool
+    enum ObservationMode { case eager, onDemand, disabled }
+    private let observation: ObservationMode
     private(set) var hasStartedRealmObservation = false
     
     @Published private var preparedOPMLExport: (opml: OPML, fileURL: URL, data: Data)?
@@ -222,10 +223,14 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         self.init(observesRealm: true)
     }
 
-    init(observesRealm: Bool) {
+    convenience init(observesRealm: Bool) {
+        self.init(observation: observesRealm ? .eager : .disabled)
+    }
+
+    init(observation: ObservationMode) {
         let realmConfiguration = LibraryDataManager.realmConfiguration
         self.realmConfiguration = realmConfiguration
-        self.observesRealm = observesRealm
+        self.observation = observation
         exportUserOPML = {
             try await LibraryDataManager.shared.exportUserOPML(
                 realmConfiguration: realmConfiguration
@@ -233,7 +238,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
         super.init()
         observeOPMLOwner()
-        startObservingRealmIfNeeded()
+        if observation == .eager { startObservingRealmIfNeeded() }
     }
 
     private func observeOPMLOwner() {
@@ -243,7 +248,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     private func startObservingRealmIfNeeded() {
-        guard observesRealm, !hasStartedRealmObservation else { return }
+        guard observation != .disabled, !hasStartedRealmObservation else { return }
         hasStartedRealmObservation = true
         let realmConfiguration = self.realmConfiguration
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
