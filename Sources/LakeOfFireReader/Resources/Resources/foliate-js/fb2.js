@@ -336,6 +336,14 @@ export const makeFB2 = async (blob) => {
         }
     }).filter(item => item)
 
+    const escapeCSSString = value => String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\d ')
+        .replace(/\n/g, '\\a ')
+        .replace(/\f/g, '\\c ')
+        .replace(/\0/g, '\\fffd ')
+
     book.resolveHref = href => {
         if (!href || typeof href !== 'string') return null
         const [a, b] = href.split('#')
@@ -345,14 +353,7 @@ export const makeFB2 = async (blob) => {
             if (!Number.isInteger(index) || index < 0 || index >= book.sections.length) {
                 return null
             }
-    const escapeCSSString = value => String(value)
-        .replace(/\\/g, '\\\\')
-        .replace(/"/g, '\\"')
-        .replace(/\r/g, '\\d ')
-        .replace(/\n/g, '\\a ')
-        .replace(/\f/g, '\\c ')
-        .replace(/\0/g, '\\fffd ')
-    // the link is from the TOC
+            // the link is from the TOC
             return {
                 index,
                 anchor: b != null && b !== ''
