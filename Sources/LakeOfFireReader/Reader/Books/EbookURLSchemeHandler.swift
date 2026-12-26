@@ -793,7 +793,7 @@ private enum EbookResolvedPackageSource: Sendable {
     }
     func readEntry(subpath: String) throws -> Data {
         switch self {
-        case let .legacy(source): return try source.source.readEntry(subpath: subpath)
+        case let .legacy(source): return try source.readEntry(subpath: subpath)
         case let .bound(lease): return try lease.readCachedEntry(subpath: subpath)
         }
     }
@@ -805,7 +805,7 @@ private enum EbookResolvedPackageSource: Sendable {
     }
     func mimeType(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
         switch self {
-        case let .legacy(source): return try source.source.mimeType(subpath: subpath, data: data)
+        case let .legacy(source): return try source.mimeType(subpath: subpath, data: data)
         case let .bound(lease): return try lease.metadata(subpath: subpath, data: data)
         }
     }
