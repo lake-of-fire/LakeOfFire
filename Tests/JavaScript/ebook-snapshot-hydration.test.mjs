@@ -1232,6 +1232,8 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal((await paginator.completeNativeSlideTurn(jsSeq, true)).moved, true)
         assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-11), false)
         delete globalThis.webkit
+        if (previousScrollDocument2 === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument2
 
         // Cross-chapter chained commit succeeding must report moved: true and updated sectionIndex.
         failCh3Load = true
