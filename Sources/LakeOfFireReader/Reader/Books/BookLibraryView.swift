@@ -164,6 +164,10 @@ public struct BookLibraryView: View {
         readerContentListViewModel.hasLoadedBefore && readerContentListViewModel.filteredContents.isEmpty
     }
 
+    private var localContentSelection: Binding<String?> {
+        viewModel.localContentSelectionBinding(contentSelection)
+    }
+
     private var mediaTypeTitleLowercased: String {
         viewModel.mediaTypeTitle.lowercased()
     }
@@ -232,7 +236,7 @@ public struct BookLibraryView: View {
         } else {
             ReaderContentListItems(
                 viewModel: readerContentListViewModel,
-                entrySelection: contentSelection,
+                entrySelection: localContentSelection,
                 includeSource: false,
                 alwaysShowThumbnails: true,
                 showSeparators: false,
@@ -256,7 +260,7 @@ public struct BookLibraryView: View {
 
     @ViewBuilder
     var list: some View {
-        List(selection: contentSelection) {
+        List(selection: localContentSelection) {
             if #available(iOS 17, macOS 14.0, *) {
                 Section(isExpanded: $isMyBooksExpanded) {
                     myBooksSection
@@ -444,6 +448,20 @@ public class BookLibraryViewModel: ObservableObject {
         activeOpenPublicationID = nil
     }
 
+    func localContentSelectionBinding(_ selection: Binding<String?>) -> Binding<String?> {
+        Binding(
+            get: { selection.wrappedValue },
+            set: { [weak self] value, transaction in
+                // A local row can open while the library remains visible.
+                // Every nonnil write is a selection, including a repeated key.
+                if value != nil {
+                    self?.cancelOpenSelection()
+                }
+                selection.transaction(transaction).wrappedValue = value
+            }
+        )
+    }
+
     func fetchAllData() async {
         // A cancelled entrant must not revoke a healthy current producer.
         guard !Task.isCancelled else { return }
@@ -494,6 +512,7 @@ public class BookLibraryViewModel: ObservableObject {
                         $0.title == previous.title
                             && $0.author == previous.author
                             && $0.publicationDate == previous.publicationDate
+                    && $0.publicationCivilYear == previous.publicationCivilYear
                             && $0.coverURL == previous.coverURL
                             && $0.downloadURL == previous.downloadURL
                             && $0.summary == previous.summary
@@ -593,7 +612,8 @@ public class BookLibraryViewModel: ObservableObject {
                 coverURL: coverURL,
                 downloadURL: acquisition?.url,
                 summary: publication.metadata.description ?? publication.metadata.subtitle,
-                downloadMediaType: acquisition?.mediaType
+                downloadMediaType: acquisition?.mediaType,
+                publicationCivilYear: publication.metadata.publicationCivilYear
             )
         }
     }
@@ -633,9 +653,10 @@ public class BookLibraryViewModel: ObservableObject {
                 ) {
                     return (mapped, nil)
                 }
-                guard let allBooksLink = document.feed?.navigation.first(where: {
-                    $0.title?.hasPrefix("All Books") == true
-                }) else {
+                let isAllBooksLink: (LakeOfFireOPDS.Link) -> Bool = { $0.title?.hasPrefix("All Books") == true }
+                guard let feed = document.feed,
+                      let allBooksLink = feed.navigation.first(where: isAllBooksLink)
+                        ?? feed.groups.lazy.flatMap(\.navigation).first(where: isAllBooksLink) else {
                     return ([], "No publications or navigable links found")
                 }
                 guard let allBooksURL = allBooksLink.url(relativeTo: documentURL) else {
@@ -805,4 +826,11 @@ public struct Publication: Identifiable, Hashable {
     public var summary: String?
     public var hasContentAudio = false
     public var downloadMediaType: String?
+    public var publicationCivilYear: Int? = nil
+
+    var publicationYearText: String? {
+        guard let publicationDate else { return nil }
+        if let publicationCivilYear { return String(publicationCivilYear) }
+        return Calendar.current.dateComponents([.year], from: publicationDate).year.map { String($0) }
+    }
 }

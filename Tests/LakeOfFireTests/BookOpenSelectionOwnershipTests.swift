@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import Foundation
 import SwiftUIDownloads
 import SwiftUIWebView
@@ -32,6 +33,98 @@ private actor BookOpenSelectionGate {
 }
 
 final class BookOpenSelectionOwnershipTests: XCTestCase {
+    @MainActor
+    func testLocalBookSelectionRevokesEditorOpenBeforeForwarding() async throws {
+        let viewModel = BookLibraryViewModel()
+        let gate = BookOpenSelectionGate()
+        var events: [String] = []
+        let editor = try XCTUnwrap(viewModel.startOpenSelection { selection in
+            do {
+                try await viewModel.open(
+                    selection: selection,
+                    stages: .init(
+                        resolveDownloadable: { true },
+                        existsLocally: { true },
+                        importContent: { _ in
+                            await gate.suspendIgnoringCancellation()
+                            events.append("editor-import-finished")
+                            return true
+                        },
+                        loadContent: {
+                            events.append("editor-load")
+                            return true
+                        },
+                        navigate: { _ in events.append("editor-navigate") },
+                        publishNavigation: { events.append("editor-publish") }
+                    )
+                )
+            } catch {
+                XCTFail("unexpected Editor open error: \(error)")
+            }
+        })
+        await gate.waitUntilSuspended()
+
+        var selectedKey: String? = "local-book"
+        let selection = viewModel.localContentSelectionBinding(Binding(
+            get: { selectedKey },
+            set: { key in
+                XCTAssertTrue(editor.isCancelled)
+                selectedKey = key
+                events.append("local-selection")
+            }
+        ))
+        selection.wrappedValue = "local-book"
+        await gate.release()
+        await editor.value
+
+        XCTAssertEqual(selection.wrappedValue, "local-book")
+        XCTAssertEqual(events, ["local-selection", "editor-import-finished"])
+    }
+
+    @MainActor
+    func testClearingLocalBookSelectionKeepsCurrentEditorOpen() async throws {
+        let viewModel = BookLibraryViewModel()
+        let gate = BookOpenSelectionGate()
+        var events: [String] = []
+        let editor = try XCTUnwrap(viewModel.startOpenSelection { selection in
+            do {
+                try await viewModel.open(
+                    selection: selection,
+                    stages: .init(
+                        resolveDownloadable: { true },
+                        existsLocally: { true },
+                        importContent: { _ in
+                            await gate.suspendIgnoringCancellation()
+                            return true
+                        },
+                        loadContent: { true },
+                        navigate: { claim in
+                            XCTAssertTrue(claim.isCurrent())
+                            events.append("editor-navigate")
+                        },
+                        publishNavigation: { events.append("editor-publish") }
+                    )
+                )
+            } catch {
+                XCTFail("unexpected Editor open error: \(error)")
+            }
+        })
+        await gate.waitUntilSuspended()
+
+        var selectedKey: String? = "local-book"
+        let selection = viewModel.localContentSelectionBinding(Binding(
+            get: { selectedKey },
+            set: { selectedKey = $0 }
+        ))
+        selection.wrappedValue = nil
+        await gate.release()
+        await editor.value
+
+        XCTAssertNil(selection.wrappedValue)
+        XCTAssertFalse(editor.isCancelled)
+        XCTAssertEqual(events, ["editor-navigate", "editor-publish"])
+    }
+
     @MainActor
     func testOpeningTheAlreadySelectedPublicationDoesNotLoadASecondReader() {
         let selected = URL(string: "ebook://ebook/load/local/Books/selected.epub")!

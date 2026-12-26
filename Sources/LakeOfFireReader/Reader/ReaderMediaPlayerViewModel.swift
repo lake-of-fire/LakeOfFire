@@ -1242,12 +1242,13 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func beginReadAloudAudioInterruption() {
-        if !isReadAloudAudioInterruptionActive { playbackInteractionRevision &+= 1 }
-        // Retire pre-interruption work before it can install and autoplay a new queue.
-        if isPreparingReadAloud { cancelReadAloudPreparation() }
         guard !isReadAloudAudioInterruptionActive else { return }
         isReadAloudAudioInterruptionActive = true
-        guard playbackSource == .aiTextToSpeech else { return }
+        playbackInteractionRevision &+= 1
+        // Cancelling preparation publishes synchronously. An observer can
+        // request playback before cancellation returns.
+        if isPreparingReadAloud { cancelReadAloudPreparation() }
+        guard isReadAloudAudioInterruptionActive, playbackSource == .aiTextToSpeech else { return }
         shouldResumeAITTSAfterAudioInterruption = isPlaying
         pauseAITTSPlayback()
     }

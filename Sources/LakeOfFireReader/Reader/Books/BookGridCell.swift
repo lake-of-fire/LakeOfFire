@@ -13,7 +13,7 @@ fileprivate struct BookGridCellContent: View {
     let imageURL: URL?
     let title: String
     let author: String?
-    let publicationDate: Date?
+    let publicationYearText: String?
     var onSelected: ((Bool) -> Void)? = nil
     
     var body: some View {
@@ -35,7 +35,7 @@ fileprivate struct BookGridCellContent: View {
                 VStack(alignment: .leading) {
                     Text(title)
                         .font(.headline)
-                    Text("\(author ?? "")\(author != nil && publicationDate != nil ? " • " : "")\(publicationDate != nil ? String(Calendar.current.component(.year, from: publicationDate!)) : "")")
+                    Text([author, publicationYearText].compactMap { $0 }.joined(separator: " • "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -58,7 +58,7 @@ fileprivate struct DownloadableBookGridCell: View {
     let imageURL: URL?
     let title: String
     let author: String?
-    let publicationDate: Date?
+    let publicationYearText: String?
     var onSelected: ((Bool) -> Void)? = nil
     @ObservedObject var downloadable: Downloadable
     
@@ -69,7 +69,7 @@ fileprivate struct DownloadableBookGridCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 0)
-            BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate) { _ in
+            BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText) { _ in
                 buttonPress()
             }
             HidingDownloadButton(
@@ -142,7 +142,7 @@ struct BookGridCell: View {
     let imageURL: URL?
     let title: String
     let author: String?
-    let publicationDate: Date?
+    let publicationYearText: String?
     let downloadURL: URL?
     let downloadMediaType: String?
     var onSelected: ((Bool) -> Void)? = nil
@@ -150,11 +150,11 @@ struct BookGridCell: View {
     @State private var downloadable: Downloadable?
     //    @StateObject private var viewModel = ReaderContentCellViewModel<C>()
     
-    init(imageURL: URL?, title: String, author: String?, publicationDate: Date?, downloadURL: URL?, downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil) {
+    init(imageURL: URL?, title: String, author: String?, publicationYearText: String?, downloadURL: URL?, downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil) {
         self.imageURL = imageURL
         self.title = title
         self.author = author
-        self.publicationDate = publicationDate
+        self.publicationYearText = publicationYearText
         self.downloadURL = downloadURL
         self.downloadMediaType = downloadMediaType
         self.onSelected = onSelected
@@ -164,9 +164,9 @@ struct BookGridCell: View {
         let download = BookDownloadIdentity(url: downloadURL, name: title, mediaType: downloadMediaType)
         VStack(alignment: .leading, spacing: 0) {
             if let downloadable = downloadable {
-                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate, onSelected: onSelected, downloadable: downloadable)
+                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected, downloadable: downloadable)
             } else {
-                BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationDate: publicationDate, onSelected: onSelected)
+                BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected)
             }
         }
         .task(id: download) { @MainActor in
