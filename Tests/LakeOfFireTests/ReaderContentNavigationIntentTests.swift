@@ -324,6 +324,40 @@ final class ReaderContentNavigationIntentTests: XCTestCase {
         XCTAssertEqual(permissionCalls, 0)
     }
 
+    func testLegacyTaskCancellationDuringResolutionRetiresWithoutPresentingAnError() async throws {
+        let navigator = WebViewNavigator(), content = record()
+        let resolver = Resolver(entered: expectation(description: "Legacy request resolving"))
+        let task = Task { @MainActor in
+            try await navigator.loadResolvedContent(
+                content: content, readerModeViewModel: nil,
+                shouldLoad: { XCTFail("A retired task must not present a hint"); return false },
+                didDispatchLoad: { XCTFail("A retired task must not dispatch") },
+                resolveURL: {
+                    let value = await resolver.resolve()
+                    try Task.checkCancellation()
+                    return value
+                })
+        }
+        await fulfillment(of: [resolver.entered], timeout: 5)
+        task.cancel()
+        resolver.release(url)
+        try await task.value
+        XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, "nil")
+    }
+
+    func testLegacyLoadStillPropagatesResolverCancellationWhenItsOwnTaskIsLive() async throws {
+        let navigator = WebViewNavigator()
+        do {
+            try await navigator.loadResolvedContent(
+                content: record(), readerModeViewModel: nil, shouldLoad: { true },
+                didDispatchLoad: { XCTFail("The failed resolver must not dispatch") },
+                resolveURL: { throw CancellationError() })
+            XCTFail("An independent resolver failure must reach the caller")
+        } catch is CancellationError {
+            XCTAssertFalse(Task.isCancelled)
+        }
+    }
+
     func testTypedCancellationAfterHeldResolverCannotPublishLoadingOrHint() async throws {
         let navigator = WebViewNavigator(), model = ReaderModeViewModel(), content = record()
         content.isReaderModeByDefault = true

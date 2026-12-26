@@ -1209,17 +1209,19 @@ public extension WebViewNavigator {
         resolveURL: @MainActor () async throws -> URL?
     ) async throws {
         guard !Task.isCancelled else { return }
-        _ = try await loadResolvedContent(
-            content: content,
-            readerModeViewModel: readerModeViewModel,
-            shouldLoad: shouldLoad,
-            willDispatchLoad: willDispatchLoad,
-            didDispatchLoad: { _ in didDispatchLoad() },
-            resolveURL: {
-                let url = try await resolveURL()
-                return Task.isCancelled ? nil : url
-            }
-        )
+        do {
+            _ = try await loadResolvedContent(
+                content: content,
+                readerModeViewModel: readerModeViewModel,
+                shouldLoad: shouldLoad,
+                willDispatchLoad: willDispatchLoad,
+                didDispatchLoad: { _ in didDispatchLoad() },
+                resolveURL: resolveURL
+            )
+        } catch is CancellationError where Task.isCancelled {
+            // Retiring the presenting task is a normal end to a legacy load.
+            return
+        }
     }
 
     /// Shared execution path; the resolver permits deterministic suspension tests
