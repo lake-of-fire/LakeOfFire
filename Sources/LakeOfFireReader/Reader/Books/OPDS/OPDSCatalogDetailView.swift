@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct OPDSCatalogDetailView: View {
     let catalogURL: String
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel = OPDSCatalogDetailViewModel()
 
     var body: some View {
@@ -19,6 +20,16 @@ struct OPDSCatalogDetailView: View {
             }
         }
         .navigationTitle("Catalog Details")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                if #available(iOS 26, macOS 26, *) {
+                    Button(role: .close) { dismiss() }
+                        .tint(.primary)
+                } else {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
         .task(id: catalogURL) { await viewModel.load(catalogURL: catalogURL) }
         .refreshable { await viewModel.load(catalogURL: catalogURL) }
         .onDisappear { viewModel.cancel() }

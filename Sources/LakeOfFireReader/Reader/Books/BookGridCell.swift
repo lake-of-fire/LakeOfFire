@@ -132,12 +132,6 @@ fileprivate struct BookButtonStyle: ButtonStyle {
     }
 }
 
-struct BookDownloadIdentity: Equatable {
-    let url: URL?
-    let name: String
-    let mediaType: String?
-}
-
 struct BookGridCell: View {
     let imageURL: URL?
     let title: String
@@ -147,8 +141,7 @@ struct BookGridCell: View {
     let downloadMediaType: String?
     var onSelected: ((Bool) -> Void)? = nil
     
-    @State private var downloadable: Downloadable?
-    //    @StateObject private var viewModel = ReaderContentCellViewModel<C>()
+    @State private var prepared: (identity: BookDownloadIdentity, descriptor: Downloadable)?
     
     init(imageURL: URL?, title: String, author: String?, publicationYearText: String?, downloadURL: URL?, downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil) {
         self.imageURL = imageURL
@@ -163,21 +156,21 @@ struct BookGridCell: View {
     var body: some View {
         let download = BookDownloadIdentity(url: downloadURL, name: title, mediaType: downloadMediaType)
         VStack(alignment: .leading, spacing: 0) {
-            if let downloadable = downloadable {
-                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected, downloadable: downloadable)
+            if let prepared, prepared.identity == download {
+                DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected, downloadable: prepared.descriptor)
             } else {
                 BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected)
             }
         }
         .task(id: download) { @MainActor in
             guard !Task.isCancelled else { return }
-            downloadable = nil
+            prepared = nil
             guard let url = download.url else { return }
             let result = try? await ReaderFileManager.shared.downloadable(
                 url: url, name: download.name, mediaType: download.mediaType
             )
-            guard !Task.isCancelled else { return }
-            downloadable = result
+            guard !Task.isCancelled, let result else { return }
+            prepared = (identity: download, descriptor: result)
         }
     }
 }

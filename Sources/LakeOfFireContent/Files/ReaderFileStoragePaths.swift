@@ -30,13 +30,14 @@ enum ReaderFileStoragePaths {
         }
         let declaredEPUB = isDeclaredEPUB(mediaType)
         let encodedName = encodedPath.split(separator: "/", omittingEmptySubsequences: false).last
+        if declaredEPUB, (encodedName?.isEmpty ?? true) {
+            // The exact locator still owns a distinct slot when it has no basename.
+            return "download.epub"
+        }
         guard let name = encodedName.flatMap({ String($0).removingPercentEncoding }),
               !name.isEmpty, name != ".", name != "..",
               !name.contains("/"), !name.contains("\\"),
               !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
-            // An opaque EPUB endpoint can select the book even when its path
-            // has no usable basename. The exact URL still owns the slot.
-            if declaredEPUB { return "download.epub" }
             throw CocoaError(.fileWriteInvalidFileName)
         }
         // The declared format supplies the local extension for endpoints such

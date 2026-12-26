@@ -260,6 +260,28 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         }
     }
 
+    func testImportedStagedEPUBUsesItsFormatInsteadOfTheExtensionlessRemoteURL() async throws {
+        try await withFixture { f in
+            ReaderFileManager.fileDestinationProcessors = [{ @Sendable url in
+                url.pathExtension.lowercased() == "epub" ? RootRelativePath(path: "books") : nil
+            }]
+            let source = f.root.appendingPathComponent("staged.epub")
+            try self.write("staged EPUB payload", to: source)
+            let remote = try XCTUnwrap(URL(string: "https://example.com/download/42?signature=a%2Fb+%2523"))
+            let result = try await f.manager.importFile(fileURL: source, fromDownloadURL: remote)
+            let readerURL = try XCTUnwrap(result)
+            let destination = f.library.appendingPathComponent("books/staged.epub")
+            XCTAssertEqual(try Data(contentsOf: destination), Data("staged EPUB payload".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: f.library.appendingPathComponent("staged.epub").path))
+            let importedBytes = try await f.manager.read(fileURL: readerURL)
+            XCTAssertEqual(importedBytes, Data("staged EPUB payload".utf8))
+            f.realm.refresh()
+            let record = try XCTUnwrap(f.realm.objects(ContentFile.self).where { !$0.isDeleted }.first)
+            XCTAssertEqual(record.url, readerURL)
+            XCTAssertFalse(try self.journalGeneration(f, record: record).isEmpty)
+        }
+    }
+
     func testCatalogBasenameCollisionCannotClaimAnotherDownloadsBytes() async throws {
         try await withFixture { f in
             let legacy = f.library.appendingPathComponent("book.txt")

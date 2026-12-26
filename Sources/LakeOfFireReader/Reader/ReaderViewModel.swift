@@ -267,9 +267,15 @@ public class ReaderViewModel: NSObject, ObservableObject {
         )
     }()
     
+    /// The prewarmed shell must install the same built-ins as the mounted Reader.
+    @MainActor
+    public static var startupEBookShellUserScripts: [WebViewUserScript] {
+        builtInReaderScripts + ReaderWebMediaBridge.userScripts
+    }
+
     @MainActor
     public var allScripts: [WebViewUserScript] {
-        Self.builtInReaderScripts + ReaderWebMediaBridge.userScripts + systemScripts + webViewUserScripts
+        Self.startupEBookShellUserScripts + systemScripts + webViewUserScripts
     }
 
     @MainActor
