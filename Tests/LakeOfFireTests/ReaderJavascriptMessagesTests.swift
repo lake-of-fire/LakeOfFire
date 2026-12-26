@@ -178,6 +178,7 @@ final class ReaderJavascriptMessagesTests: XCTestCase {
 
         body["observedSegmentCount"] = NSNumber(value: 9_007_199_254_740_992.0)
         XCTAssertNil(FractionalCompletionMessage(body: body))
+    }
 
     func testFractionalCompletionBoundsDurablePositionInputs() throws {
         let valid = try XCTUnwrap(FractionalCompletionMessage(body: [
