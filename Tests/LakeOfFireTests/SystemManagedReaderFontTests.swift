@@ -3,7 +3,7 @@ import XCTest
 import WebKit
 import LakeOfFireFiles
 @testable import LakeOfFireReader
-import SwiftUIWebView
+@testable import SwiftUIWebView
 
 final class SystemManagedReaderFontTests: XCTestCase {
     @MainActor
