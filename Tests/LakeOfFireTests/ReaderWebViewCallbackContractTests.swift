@@ -2147,8 +2147,19 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertEqual(mode.currentRenderGenerationDescription(for: source), generation.uuidString)
         XCTAssertFalse(mode.handleRenderedReaderDocumentReady(pageURL: source, hasReaderContent: true,
                                                                renderGeneration: UUID()))
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation,
+            binding: caller.currentJavaScriptBindingToken, ownsDocument: { false }
+        ))
         XCTAssertTrue(mode.handleRenderedReaderDocumentReady(pageURL: source, hasReaderContent: true,
                                                               renderGeneration: generation))
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation
+        ), "One document can only finish the same render once")
+        XCTAssertTrue(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation,
+            binding: caller.currentJavaScriptBindingToken
+        ), "A replacement binding can report readiness for the previously settled render")
         XCTAssertEqual(mode.lastRenderedURL, source)
         XCTAssertNil(mode.pendingReaderModeURL)
         XCTAssertFalse(mode.isReaderModeLoading)
