@@ -569,7 +569,8 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                     // task. Its immutable WebKit receipt owns this publication.
                     guard ReaderDocumentMutationAdmission.acceptsEBookReadiness(
                         claimedURL: pageURL,
-                        frameMainDocumentURL: message.mainDocumentURL ?? message.requestURL,
+                        frameMainDocumentURL: message.mainDocumentURL,
+                        frameRequestURL: message.requestURL,
                         currentPageURL: readerViewModel.state.pageURL,
                         selectedContentURL: readerContent.pageURL,
                         isMainFrame: message.isMainFrame,

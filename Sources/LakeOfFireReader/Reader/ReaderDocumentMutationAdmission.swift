@@ -11,6 +11,7 @@ enum ReaderDocumentMutationAdmission {
     static func acceptsEBookReadiness<Binding: Equatable>(
         claimedURL: URL,
         frameMainDocumentURL: URL?,
+        frameRequestURL: URL? = nil,
         currentPageURL: URL,
         selectedContentURL: URL,
         isMainFrame: Bool,
@@ -23,6 +24,7 @@ enum ReaderDocumentMutationAdmission {
         return acceptsTopLevelDocument(
             claimedURL: claimedURL,
             frameMainDocumentURL: frameMainDocumentURL,
+            frameRequestURL: frameRequestURL,
             currentPageURL: currentPageURL,
             requiresMainFrame: true,
             isMainFrame: isMainFrame
