@@ -1255,14 +1255,24 @@ test('only a committed backward slide leaves the endcap with page-turn direction
 test('destroy retires the paginator even if its native slide bridge throws', async t => {
     const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     const previousWindow = globalThis.window
-    t.after(() => { globalThis.window = previousWindow })
+    const previousWebkit = globalThis.webkit
+    const previousScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    t.after(() => {
+        globalThis.window = previousWindow
+        globalThis.webkit = previousWebkit
+        if (previousScrollDocument === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument
+    })
+    document.__swiftUIWebViewNavigationScrollDocument = 'doc-destroy-throws'
     const messages = []
-    globalThis.window = { webkit: { messageHandlers: { ebookSlideController: {
+    const mockWebkit = { messageHandlers: { ebookSlideController: {
         postMessage(message) {
             messages.push(message)
             throw new Error('bridge detached')
         },
-    } } } }
+    } } }
+    globalThis.webkit = mockWebkit
+    globalThis.window = { document, webkit: mockWebkit }
 
     paginator.destroy()
     assert.equal(paginator.displayedIndex, null)
@@ -1280,14 +1290,25 @@ test('destroy settles any pending endcap handoff immediately without leaking a 5
     endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
     const bridgeMessages = []
     const prevWindow = globalThis.window
-    t.after(() => { globalThis.window = prevWindow })
-    globalThis.window = {
-        webkit: {
-            messageHandlers: {
-                ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
-                ebookNativeMarkReadState: { postMessage() {} },
-            },
+    const prevWebkit = globalThis.webkit
+    const prevScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    t.after(() => {
+        globalThis.window = prevWindow
+        globalThis.webkit = prevWebkit
+        if (prevScrollDocument === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = prevScrollDocument
+    })
+    document.__swiftUIWebViewNavigationScrollDocument = 'doc-destroy-endcap'
+    const mockWebkit = {
+        messageHandlers: {
+            ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
+            ebookNativeMarkReadState: { postMessage() {} },
         },
+    }
+    globalThis.webkit = mockWebkit
+    globalThis.window = {
+        document,
+        webkit: mockWebkit,
     }
 
     const turn = await paginator.preparePageTurn(-1)
@@ -1572,6 +1593,9 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalWindowDocument = globalThis.window?.document
+    const originalScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    document.__swiftUIWebViewNavigationScrollDocument = 'doc-native-slide-bypass'
     const messages = []
     const mockWebkit = {
         messageHandlers: {
@@ -1581,7 +1605,10 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
         },
     }
     globalThis.webkit = mockWebkit
-    if (globalThis.window) globalThis.window.webkit = mockWebkit
+    if (globalThis.window) {
+        globalThis.window.webkit = mockWebkit
+        globalThis.window.document = document
+    }
 
     const doc = makeLayoutDocument()
     doc.createRange = () => ({
@@ -1714,6 +1741,9 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalWindowDocument = globalThis.window?.document
+    const originalScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    document.__swiftUIWebViewNavigationScrollDocument = 'doc-complete-slide-throws'
     const messages = []
     const mockWebkit = {
         messageHandlers: {
@@ -1723,7 +1753,10 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
         },
     }
     globalThis.webkit = mockWebkit
-    if (globalThis.window) globalThis.window.webkit = mockWebkit
+    if (globalThis.window) {
+        globalThis.window.webkit = mockWebkit
+        globalThis.window.document = document
+    }
 
     const doc = makeLayoutDocument()
     doc.createRange = () => ({
@@ -1801,7 +1834,12 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit
-        if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
+        if (globalThis.window) {
+            globalThis.window.webkit = originalWindowWebkit
+            globalThis.window.document = originalWindowDocument
+        }
+        if (originalScrollDocument === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = originalScrollDocument
         document.createElement = originalCreateElement
         document.createRange = originalCreateRange
     }
@@ -1812,6 +1850,9 @@ test('preparePageTurn posts native begin before foregroundPageTurnActivity and c
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalWindowDocument = globalThis.window?.document
+    const originalScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+    document.__swiftUIWebViewNavigationScrollDocument = 'doc-prepare-before-activity'
     const events = []
     const mockWebkit = {
         messageHandlers: {
@@ -1821,7 +1862,10 @@ test('preparePageTurn posts native begin before foregroundPageTurnActivity and c
         },
     }
     globalThis.webkit = mockWebkit
-    if (globalThis.window) globalThis.window.webkit = mockWebkit
+    if (globalThis.window) {
+        globalThis.window.webkit = mockWebkit
+        globalThis.window.document = document
+    }
 
     const doc = makeLayoutDocument()
     doc.createRange = () => ({
