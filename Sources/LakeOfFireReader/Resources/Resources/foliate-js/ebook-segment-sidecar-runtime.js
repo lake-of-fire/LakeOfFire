@@ -160,6 +160,35 @@ export class ManabiLazySegmentMetadataMap extends Map {
     has(identifier) {
         return this.get(identifier) !== undefined;
     }
+
+    *entries() {
+        const keys = Array.from(super.keys());
+        for (const key of keys) {
+            const value = this.get(key);
+            if (value !== undefined) {
+                yield [key, value];
+            }
+        }
+    }
+
+    *values() {
+        for (const [, value] of this.entries()) {
+            yield value;
+        }
+    }
+
+    [Symbol.iterator]() {
+        return this.entries();
+    }
+
+    forEach(callback, thisArg) {
+        if (typeof callback !== 'function') {
+            throw new TypeError('Expected a callback function');
+        }
+        for (const [key, value] of this.entries()) {
+            Reflect.apply(callback, thisArg, [value, key, this]);
+        }
+    }
 }
 
 export class ManabiLazySegmentScopeMap extends Map {
