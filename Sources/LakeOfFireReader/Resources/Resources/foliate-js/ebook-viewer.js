@@ -11943,12 +11943,16 @@ class Reader {
         // Animate from the card the user saw to the visibility the HUD actually accepted.
         const fromHidden = typeof sourceNavHidden === 'boolean' ? sourceNavHidden : previousHidden;
         const toHidden = this.#liveNavigationHiddenState();
-        if (previousHidden === toHidden && fromHidden === toHidden && !this.#pendingSlideHighlights) {
-            return 'unchanged';
-        }
         const sequence = this.#relocateSequence;
         const doc = getPrimaryRendererContent(renderer)?.doc ?? null;
         if (!isDocumentLike(doc) || !doc.body) return 'unchanged';
+        // Native release drops the slide ID before the chapter finishes its
+        // animation frames. A following card can already show the destination.
+        // Retire the older chapter paint even when the HUD target did not move.
+        if (previousHidden === toHidden && fromHidden === toHidden && !this.#pendingSlideHighlights
+            && !doc.defaultView?.manabi_hasPendingEbookTrackingNavigationTransition?.()) {
+            return 'unchanged';
+        }
         doc.body.__manabiPendingEbookNavigationTransition = null;
         doc.body.__manabiPreviousNavigationHiddenDueToScroll = toHidden;
         doc.body.__manabiNavigationHiddenDueToScroll = toHidden;
