@@ -162,15 +162,29 @@ export class FixedLayout extends HTMLElement {
         return transaction
     }
     async #runNavigation(operation, options = {}) {
+        const signal = options?.signal
+        if (signal?.aborted) return fixedLayoutNonOwningResult('rendererNavigationAborted')
         const transaction = this.#beginNavigation(options)
         if (!transaction) {
             return fixedLayoutNonOwningResult('rendererNavigationInFlight', {
                 superseded: false,
             })
         }
+        const onAbort = () => {
+            if (this.#navigationTransaction === transaction) {
+                this.#cancelNavigation(transaction, 'rendererNavigationAborted')
+            }
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
         try {
+            // Starting a transaction can synchronously cancel its predecessor.
+            if (signal?.aborted) {
+                onAbort()
+                return fixedLayoutNonOwningResult('rendererNavigationAborted')
+            }
             return await operation(transaction)
         } finally {
+            signal?.removeEventListener('abort', onAbort)
             this.#finishNavigation(transaction)
         }
     }

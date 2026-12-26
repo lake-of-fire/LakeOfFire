@@ -191,19 +191,19 @@ export class View extends HTMLElement {
     navigateInternalLink = null
     lastLocation
     history = new History()
-    async #runRendererNavigation(operation) {
+    async #runRendererNavigation(operation, signal) {
         const renderer = this.renderer
         const openGeneration = this.#openGeneration
         if (!renderer) return rendererNavigationNotOwned('viewRendererUnavailable')
         return await runCurrentRendererNavigation({
             operation: () => operation(renderer),
-            isCurrent: () =>
-                this.renderer === renderer && this.#openGeneration === openGeneration,
+            isCurrent: () => !signal?.aborted
+                && this.renderer === renderer && this.#openGeneration === openGeneration,
         })
     }
-    async #navigateAndPush(operation, state) {
-        const result = await this.#runRendererNavigation(operation)
-        if (!rendererNavigationAccepted(result)) return false
+    async #navigateAndPush(operation, state, signal) {
+        const result = await this.#runRendererNavigation(operation, signal)
+        if (signal?.aborted || !rendererNavigationAccepted(result)) return false
         this.history.pushState(state)
         return true
     }
@@ -743,7 +743,8 @@ export class View extends HTMLElement {
         const [index, anchor] = this.#sectionProgress.getSection(frac)
         return await this.#navigateAndPush(
             renderer => renderer.goTo({ index, anchor }, options),
-            { fraction: frac }
+            { fraction: frac },
+            options?.signal
         )
     }
     async select(target, options = {}) {

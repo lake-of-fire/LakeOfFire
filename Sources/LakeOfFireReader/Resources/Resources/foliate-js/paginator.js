@@ -7105,13 +7105,20 @@ export class Paginator extends HTMLElement {
         return this.#locked || this.#directNavigationOwner !== null
     }
     async goTo(target, options = {}) {
+        const signal = options?.signal
+        if (signal?.aborted) return rendererNavigationNotOwned('rendererNavigationAborted')
         this.#cancelSlideInteraction()
+        if (signal?.aborted) return rendererNavigationNotOwned('rendererNavigationAborted')
         if (this.#destroyed || this.#locked) {
             return rendererNavigationNotOwned('rendererNavigationInFlight')
         }
         const owner = this.#beginDirectNavigation(options)
         if (!owner) return rendererNavigationNotOwned('rendererNavigationInFlight')
+        const onAbort = () => this.#cancelDirectNavigation(owner, 'rendererNavigationAborted')
+        signal?.addEventListener('abort', onAbort, { once: true })
         try {
+            // Starting an owner can synchronously cancel a predecessor.
+            if (signal?.aborted) onAbort()
             await this.#waitForNavigationBoundary(owner, owner.predecessorSettled)
             const resolved = await this.#waitForNavigationBoundary(owner, target)
             if (!Number.isInteger(resolved?.index) || !this.#canGoToIndex(resolved.index)) {
@@ -7127,6 +7134,7 @@ export class Paginator extends HTMLElement {
             }
             throw error
         } finally {
+            signal?.removeEventListener('abort', onAbort)
             this.#finishDirectNavigation(owner)
         }
     }

@@ -309,6 +309,38 @@ test('fixed layout lets ordinary navigation supersede a Book Action staging behi
     assert.equal(layout.currentIndex, 1)
 })
 
+test('aborting a held scrub release keeps the fixed-layout page without a successor', { timeout: 5000 }, async t => {
+    const entered = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    t.after(() => resume.resolve('late-beginning-page'))
+    const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, () => {
+        entered.resolve()
+        return resume.promise
+    })
+    const abort = new AbortController()
+    const navigation = layout.goTo({ index: 0 }, {
+        requireNavigationReceipt: true,
+        relocationID: 'scrub',
+        signal: abort.signal,
+    })
+    await entered.promise
+    abort.abort()
+    assert.deepEqual(await navigation, {
+        ignored: true, superseded: true, reason: 'rendererNavigationAborted',
+    })
+    assert.equal(layout.navigationInFlight, false)
+
+    resume.resolve('late-beginning-page')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(layout.currentIndex, 2)
+    assert.equal(endcap.visible, true)
+    assert.deepEqual(events, [])
+
+    assert.equal(await layout.goTo({ index: 1 }, { relocationID: 'ordinary' }), true)
+    assert.equal(layout.currentIndex, 1)
+    assert.equal(events.at(-1)[2], 'ordinary')
+})
+
 test('fixed layout rechecks ownership when leaving the endcap reenters navigation', async t => {
     const { layout, endcap, events } = await fixedLayoutEndcapFixture(t, async () => 'beginning-page')
     let successor

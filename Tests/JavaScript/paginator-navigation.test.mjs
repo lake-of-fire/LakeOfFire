@@ -1199,6 +1199,43 @@ async function paginatorEndcapFixture(t, loadBeginning) {
     return { paginator, endcap, events }
 }
 
+test('aborting a held scrub release fences paginator relocation without a successor', { timeout: 5000 }, async t => {
+    const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
+    endcap.visible = false
+    const entered = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    t.after(() => resume.resolve())
+    const scrollToAnchor = paginator.scrollToAnchor
+    let moved = false
+    paginator.scrollToAnchor = async (_anchor, _select, requireCurrent) => {
+        entered.resolve()
+        await resume.promise
+        requireCurrent?.()
+        moved = true
+    }
+    const abort = new AbortController()
+    const navigation = paginator.goTo({ index: 2, anchor: 0.5 }, {
+        requireNavigationReceipt: true,
+        relocationID: 'scrub',
+        signal: abort.signal,
+    })
+    await entered.promise
+    abort.abort()
+    assert.deepEqual(await navigation, { ignored: true, reason: 'rendererNavigationAborted' })
+    assert.equal(paginator.navigationInFlight, false)
+
+    resume.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(moved, false)
+    assert.equal(paginator.displayedIndex, 2)
+    assert.deepEqual(events, [])
+
+    paginator.scrollToAnchor = scrollToAnchor
+    assert.equal(await paginator.goTo({ index: 1, anchor: 0 }, { relocationID: 'ordinary' }), true)
+    assert.equal(paginator.displayedIndex, 1)
+    assert.deepEqual(events, [['relocate', 1, 'ordinary', false]])
+})
+
 test('closing Read Aloud during page measurement cannot redirect a later reflow', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     endcap.visible = false
@@ -1254,21 +1291,27 @@ test('only a committed backward slide leaves the endcap with page-turn direction
 
 test('destroy retires the paginator even if its native slide bridge throws', async t => {
     const { paginator } = await paginatorEndcapFixture(t, async () => 'beginning-document')
-    const previousWindow = globalThis.window
-    t.after(() => { globalThis.window = previousWindow })
+    const previousWebkit = globalThis.webkit
+    const previousScrollDocument = globalThis.document.__swiftUIWebViewNavigationScrollDocument
+    t.after(() => {
+        globalThis.webkit = previousWebkit
+        globalThis.document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument
+    })
     const messages = []
-    globalThis.window = { webkit: { messageHandlers: { ebookSlideController: {
+    globalThis.document.__swiftUIWebViewNavigationScrollDocument = 'destroy-throws'
+    globalThis.webkit = { messageHandlers: { ebookSlideController: {
         postMessage(message) {
             messages.push(message)
             throw new Error('bridge detached')
         },
-    } } } }
+    } } }
 
     paginator.destroy()
     assert.equal(paginator.displayedIndex, null)
     assert.deepEqual(paginator.getContents(), [])
     const afterDestroy = messages.length
     assert.ok(afterDestroy > 0)
+    assert.ok(messages.every(message => message.scrollDocument === 'destroy-throws'))
 
     paginator.destroy()
     assert.equal(messages.length, afterDestroy, 'repeat teardown cannot invalidate a later owner')
@@ -1279,14 +1322,17 @@ test('destroy settles any pending endcap handoff immediately without leaking a 5
     endcap.publication = new FakeNode()
     endcap.element = Object.assign(new FakeNode(), { ownerDocument: document })
     const bridgeMessages = []
-    const prevWindow = globalThis.window
-    t.after(() => { globalThis.window = prevWindow })
-    globalThis.window = {
-        webkit: {
-            messageHandlers: {
-                ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
-                ebookNativeMarkReadState: { postMessage() {} },
-            },
+    const previousWebkit = globalThis.webkit
+    const previousScrollDocument = globalThis.document.__swiftUIWebViewNavigationScrollDocument
+    t.after(() => {
+        globalThis.webkit = previousWebkit
+        globalThis.document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument
+    })
+    globalThis.document.__swiftUIWebViewNavigationScrollDocument = 'destroy-handoff'
+    globalThis.webkit = {
+        messageHandlers: {
+            ebookSlideController: { postMessage: message => bridgeMessages.push(message) },
+            ebookNativeMarkReadState: { postMessage() {} },
         },
     }
 
@@ -1299,6 +1345,7 @@ test('destroy settles any pending endcap handoff immediately without leaking a 5
     paginator.destroy()
     const settledBeforeInvalidate = bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled')
     assert.equal(settledBeforeInvalidate.length, 1, 'destroy must release pending endcap handoff immediately')
+    assert.ok(bridgeMessages.every(message => message.scrollDocument === 'destroy-handoff'))
     // A late pageTrackingDidPublish after destroy must not emit a duplicate settle.
     paginator.pageTrackingDidPublish(true)
     assert.equal(bridgeMessages.filter(m => m.action === 'endcapSlide' && m.phase === 'settled').length, 1)
@@ -1572,6 +1619,8 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalScrollDocument = globalThis.document.__swiftUIWebViewNavigationScrollDocument
+    globalThis.document.__swiftUIWebViewNavigationScrollDocument = 'native-slide-bridge'
     const messages = []
     const mockWebkit = {
         messageHandlers: {
@@ -1631,6 +1680,7 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
         assert.equal(turn.instant, undefined)
         const beginMsg = messages.find(m => m.action === 'begin')
         assert.ok(beginMsg, 'Expected single begin IPC message')
+        assert.equal(beginMsg.scrollDocument, 'native-slide-bridge')
         assert.equal(beginMsg.kind, 'sameSection')
         assert.equal(beginMsg.page, 1)
         assert.equal(beginMsg.targetPage, 2)
@@ -1703,6 +1753,7 @@ test('native ebookSlideController bridge bypasses DOM cloning, sends zero touch 
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit
+        globalThis.document.__swiftUIWebViewNavigationScrollDocument = originalScrollDocument
         if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
         document.createElement = originalCreateElement
         document.createRange = originalCreateRange
@@ -1714,6 +1765,8 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalScrollDocument = globalThis.document.__swiftUIWebViewNavigationScrollDocument
+    globalThis.document.__swiftUIWebViewNavigationScrollDocument = 'native-slide-failure'
     const messages = []
     const mockWebkit = {
         messageHandlers: {
@@ -1801,6 +1854,7 @@ test('completeNativeSlideTurn clears deferred swipe before rejecting when commit
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit
+        globalThis.document.__swiftUIWebViewNavigationScrollDocument = originalScrollDocument
         if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
         document.createElement = originalCreateElement
         document.createRange = originalCreateRange
@@ -1812,11 +1866,14 @@ test('preparePageTurn posts native begin before foregroundPageTurnActivity and c
     const originalCreateRange = document.createRange
     const originalWebkit = globalThis.webkit
     const originalWindowWebkit = globalThis.window?.webkit
+    const originalScrollDocument = globalThis.document.__swiftUIWebViewNavigationScrollDocument
+    globalThis.document.__swiftUIWebViewNavigationScrollDocument = 'native-slide-order'
     const events = []
+    const messages = []
     const mockWebkit = {
         messageHandlers: {
             ebookSlideController: {
-                postMessage(payload) { events.push(`bridge:${payload.action}`) },
+                postMessage(payload) { messages.push(payload); events.push(`bridge:${payload.action}`) },
             },
         },
     }
@@ -1868,9 +1925,11 @@ test('preparePageTurn posts native begin before foregroundPageTurnActivity and c
         assert.equal(events[0], 'bridge:begin')
         assert.equal(events[1], 'activity')
         assert.ok(events.includes('bridge:cancel'))
+        assert.ok(messages.every(message => message.scrollDocument === 'native-slide-order'))
     } finally {
         paginator.destroy()
         globalThis.webkit = originalWebkit
+        globalThis.document.__swiftUIWebViewNavigationScrollDocument = originalScrollDocument
         if (globalThis.window) globalThis.window.webkit = originalWindowWebkit
         document.createElement = originalCreateElement
         document.createRange = originalCreateRange

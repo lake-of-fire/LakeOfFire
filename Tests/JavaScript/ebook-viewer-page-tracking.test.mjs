@@ -1,3 +1,4 @@
+import { createReaderProgressScrubController } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/reader-progress-scrub.js'
 import * as restoreCoordination from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-restore-coordination.js'
 import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
 import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
@@ -257,6 +258,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
     }; Reader`, context)
     const reader = new Reader()
     context.reader = reader
+    context.createReaderProgressScrubController = createReaderProgressScrubController
     // Startup adapter for the actual shipping native scrub entrypoint.
     vm.runInContext(source.slice(source.indexOf('const readerProgressScrubDocuments = new WeakMap();'),
         source.indexOf('\nwindow.manabiTriggerReaderRelocateJump =')), context)
@@ -2436,6 +2438,51 @@ test('invalid scrub targets preserve a pending jump and a missing release cancel
     assert.equal(hud.endings[0].options.cancel, true)
     assert.equal(hud.endings[0].options.releaseFraction, null)
     assert.deepEqual(f.moves, [])
+})
+
+test('native Go To gestures on one sheet cannot release or retire each other', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    const api = f.context
+    assert.equal(api.manabiBeginReaderProgressScrub('sheet', 'a'), true)
+    assert.equal(api.manabiScheduleReaderFractionGoTo(0.4, 'sheet', 'a'), true)
+    assert.equal(api.manabiBeginReaderProgressScrub('sheet', 'b'), true)
+    const current = hud.scrubSession
+    assert.equal(api.manabiScheduleReaderFractionGoTo(0.7, 'sheet', 'b'), true)
+    assert.equal(api.manabiRetireReaderProgressScrub(['a']), false)
+    assert.equal(await api.manabiEndReaderProgressScrub(0.5, false, 'sheet', 'a'), false)
+    assert.equal(api.manabiScheduleReaderFractionGoTo(0.1, 'other', 'b'), false)
+    assert.equal(hud.scrubSession, current)
+    assert.deepEqual(f.fractionSchedulers[0].pending, [0.7, current])
+    assert.equal(await api.manabiEndReaderProgressScrub(0.8, false, 'sheet', 'b'), true)
+    assert.deepEqual(f.moves, ['fraction:0.8'])
+    assert.equal(hud.scrubSession, null)
+})
+
+test('Go To dismissal cancels a queued preview and blocks an undelivered owner', async () => {
+    const f = fixture({ deferFractionNavigation: true })
+    const hud = installProgressScrubHUD(f.reader)
+    const api = f.context
+    assert.equal(api.manabiScheduleReaderFractionGoTo(0.5, 'sheet', 'drag'), true)
+    assert.equal(api.manabiRetireReaderProgressScrub(['drag', 'queued']), true)
+    assert.equal(f.fractionSchedulers[0].pending, null)
+    assert.equal(hud.scrubSession, null)
+    assert.equal(api.manabiBeginReaderProgressScrub('sheet', 'queued'), false)
+    assert.equal(await api.manabiEndReaderProgressScrub(0.3, false, 'sheet', 'drag'), false)
+    assert.deepEqual(f.moves, [])
+})
+
+test('a discrete native Go To release requires no preview and rejects a failed navigation', async () => {
+    const f = fixture()
+    const hud = installProgressScrubHUD(f.reader)
+    const api = f.context
+    assert.equal(await api.manabiEndReaderProgressScrub(0.3, false, 'sheet', 'step'), true)
+    assert.deepEqual(f.moves, ['fraction:0.3'])
+    assert.equal(hud.endings.at(-1).options.releaseFraction, 0.3)
+    f.reader.view.goToFraction = async () => false
+    assert.equal(await api.manabiEndReaderProgressScrub(0.9, false, 'sheet', 'other'), false)
+    assert.equal(hud.endings.at(-1).options.cancel, true)
+    assert.equal(hud.endings.at(-1).options.releaseFraction, null)
 })
 
 test('a stale scrub owner cannot cancel or end its successor session', async () => {

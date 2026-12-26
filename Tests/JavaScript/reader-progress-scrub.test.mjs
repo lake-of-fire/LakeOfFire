@@ -55,6 +55,29 @@ test('a retired suspended release cannot finalize a newer scrub', async () => {
     assert.equal(f.controller.ownsPreview('second'), true);
 });
 
+test('a release with delayed HUD metrics records only the original scrub position', async () => {
+    const f = fixture();
+    const metrics = Promise.withResolvers();
+    f.hud._updateRendererSnapshotFromDetail = () => null;
+    f.hud._refreshRendererSnapshot = () => metrics.promise;
+    f.hud._updateSectionProgress = async () => {};
+
+    assert.equal(f.controller.schedule('sheet', 'drag', 0.4), true);
+    f.hud.currentLocationDescriptor = { fraction: 0.4 };
+    const release = f.controller.end('sheet', 'drag', 0.8);
+    const { relocationID, resolve } = f.navigations[0];
+    const relocation = f.hud.handleRelocate({ reason: 'navigation', relocationID, fraction: 0.8 });
+    resolve(true);
+    assert.equal(await release, true);
+    assert.equal(f.hud.scrubSession, null);
+    assert.deepEqual(f.hud.relocateStacks.back.map(entry => entry.fraction), [0.1]);
+
+    metrics.resolve(null);
+    await relocation;
+    assert.equal(f.hud.currentLocationDescriptor.fraction, 0.8);
+    assert.deepEqual(f.hud.relocateStacks.back.map(entry => entry.fraction), [0.1]);
+});
+
 test('late retirement only cancels the exact captured owners', () => {
     const f = fixture();
     f.controller.schedule('sheet', 'first', 0.4);

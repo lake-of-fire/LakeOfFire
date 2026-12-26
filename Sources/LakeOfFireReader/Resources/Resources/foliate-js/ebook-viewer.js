@@ -1,3 +1,4 @@
+import { createReaderProgressScrubController } from './reader-progress-scrub.js'
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
 import { committedNativeEbookSection, makeNativeEbookSource, nativeEbookRequest, normalizeEbookPackageSessionID } from './ebook-native-source-request.js'
 import { installEbookViewerInitialization } from './ebook-viewer-initialization.js'
@@ -17869,8 +17870,35 @@ const readerProgressScrubOwnerMatches = (reader, session, ownerID) => {
     return document?.reader === reader && document.view === reader?.view;
 };
 
-window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null) => {
-    if (readerJumpNumber(fraction) == null) return false;
+
+// Newer native sheets send both a sheet UUID and a distinct gesture UUID.
+// A discrete accessibility jump may arrive without a preceding preview.
+const nativeProgressScrub = createReaderProgressScrubController({
+    getReader: () => globalThis.reader,
+    schedulePreview(reader, fraction, session) {
+        markRestorePositionSaveUserInput('bridge.scheduleReaderFractionGoTo');
+        reader.scheduleGoToPageNumber?.cancel?.();
+        readerProgressScrubDocuments.set(session, { reader, view: reader.view });
+        reader.scheduleGoToFraction?.(fraction, session);
+    },
+    onRelease(cancel) {
+        markRestorePositionSaveUserInput(cancel ? 'bridge.endReaderProgressScrub.cancel' : 'bridge.endReaderProgressScrub.commit');
+        globalThis.reader?.scheduleGoToPageNumber?.cancel?.();
+    },
+    navigate: (view, fraction, relocationID, isCurrent, signal) => runWithNavigationIntent({
+        source: 'scrub-release', target: 'view.goToFraction', fraction,
+    }, () => isCurrent() ? view.goToFraction(fraction, {
+        requireNavigationReceipt: true, relocationID, signal,
+    }) : false),
+});
+
+window.manabiRetireReaderProgressScrub = ownerIDs =>
+    Array.isArray(ownerIDs) && nativeProgressScrub.retire(ownerIDs);
+
+window.manabiScheduleReaderFractionGoTo = (fraction, ownerID = null, gestureID = undefined) => {
+    const numeric = readerJumpNumber(fraction);
+    if (numeric == null) return false;
+    if (gestureID !== undefined) return nativeProgressScrub.schedule(ownerID, gestureID, numeric);
     const reader = globalThis.reader;
     const session = reader?.navHUD?.scrubSession ?? null;
     if (!reader || (session?.ownerID ?? null) !== ownerID) return false;
@@ -17893,7 +17921,12 @@ window.manabiCancelScheduledReaderFractionGoTo = (ownerID = null) => {
     return true;
 }
 
-window.manabiBeginReaderProgressScrub = (ownerID = null) => {
+window.manabiBeginReaderProgressScrub = (ownerID = null, gestureID = undefined) => {
+    if (gestureID !== undefined) {
+        if (!nativeProgressScrub.begin(ownerID, gestureID)) return false;
+        markRestorePositionSaveUserInput('bridge.beginReaderProgressScrub');
+        return true;
+    }
     const reader = globalThis.reader;
     const navHUD = reader?.navHUD;
     const currentSession = navHUD?.scrubSession ?? null;
@@ -17922,7 +17955,11 @@ window.manabiBeginReaderProgressScrub = (ownerID = null) => {
     return true;
 }
 
-window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null) => {
+window.manabiEndReaderProgressScrub = async (fraction, cancel = false, ownerID = null, gestureID = undefined) => {
+    if (gestureID !== undefined) {
+        const numeric = readerJumpNumber(fraction);
+        return nativeProgressScrub.end(ownerID, gestureID, numeric, cancel || numeric == null);
+    }
     const scrubReader = globalThis.reader;
     const navHUD = scrubReader?.navHUD;
     const session = navHUD?.scrubSession ?? null;

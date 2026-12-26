@@ -1,6 +1,6 @@
 // Native Go To previews and releases share one renderer-side owner. A retired
 // release may finish navigation, but cannot finalize a successor's HUD session.
-export const createReaderProgressScrubController = ({ getReader, navigate, onRelease }) => {
+export const createReaderProgressScrubController = ({ getReader, navigate, onRelease, schedulePreview }) => {
     const readers = new WeakMap();
     const stateFor = reader => {
         let state = readers.get(reader);
@@ -11,7 +11,9 @@ export const createReaderProgressScrubController = ({ getReader, navigate, onRel
         return state;
     };
     const isActive = (reader, state, active) => getReader() === reader
-        && state.active === active && reader.navHUD === active.hud && reader.view === active.view;
+        && state.active === active && reader.navHUD === active.hud && reader.view === active.view
+        && (!active.ready || active.hud.scrubSession === active.session
+            || (active.release != null && !active.hud.scrubSession));
     const cancelRelease = (active, release = active.release) => {
         if (!release) return;
         active.hud?.cancelExplicitRelocateHistoryMutation?.(release.receipt);
@@ -23,8 +25,9 @@ export const createReaderProgressScrubController = ({ getReader, navigate, onRel
         state.active = null;
         state.retired.add(active.ownerID);
         cancelRelease(active);
-        reader.scheduleGoToFraction?.cancel?.();
-        if (active.ready && reader.navHUD === active.hud) {
+        if (active.ready && reader.navHUD === active.hud && reader.view === active.view
+            && active.hud?.scrubSession === active.session) {
+            reader.scheduleGoToFraction?.cancel?.();
             const hud = active.hud;
             hud?.endProgressScrubSession?.(hud.getCurrentLocationDescriptor?.() ?? null, { cancel: true });
         }
@@ -51,6 +54,13 @@ export const createReaderProgressScrubController = ({ getReader, navigate, onRel
         }
         const hud = active.hud;
         hud?.beginProgressScrubSession?.(hud.getCurrentLocationDescriptor?.() ?? null);
+        if (!isActive(reader, state, active) || !hud?.scrubSession?.active) {
+            if (state.active === active) retireActive(reader, state);
+            return null;
+        }
+        active.session = hud.scrubSession;
+        active.session.ownerID = ownerID;
+        active.session.sheetID = sheetID;
         active.ready = true;
         return { reader, state, active };
     };
@@ -67,7 +77,9 @@ export const createReaderProgressScrubController = ({ getReader, navigate, onRel
         schedule(sheetID, ownerID, fraction) {
             const owner = begin(sheetID, ownerID);
             if (!owner || owner.active.release != null) return false;
-            owner.reader.scheduleGoToFraction?.(fraction, ownerID);
+            if (owner.active.hud.scrubSession !== owner.active.session) return false;
+            if (schedulePreview) schedulePreview(owner.reader, fraction, owner.active.session);
+            else owner.reader.scheduleGoToFraction?.(fraction, ownerID);
             return true;
         },
         retire(ownerIDs) {
@@ -95,33 +107,42 @@ export const createReaderProgressScrubController = ({ getReader, navigate, onRel
                 && active.release === release;
             onRelease?.(cancel);
             if (!isCurrent()) return false;
-            const numeric = Number(fraction);
+            const numeric = fraction == null || (typeof fraction === 'string' && !fraction.trim())
+                ? NaN : Number(fraction);
             const clamped = Number.isFinite(numeric) ? Math.max(0, Math.min(1, numeric)) : null;
-            const finalDescriptor = clamped != null
-                ? (hud?._descriptorFromFraction?.(clamped) ?? { fraction: clamped })
-                : (hud?.getCurrentLocationDescriptor?.() ?? null);
+            let committed = false;
             if (!cancel && clamped != null && view) {
-                release.receipt = hud?.requestExplicitRelocateHistoryMutation?.('scrub-release', null, signal);
+                // The active HUD session records the origin itself. Its
+                // receipt may reveal controls but must not push history again.
+                const source = hud?.scrubSession === active.session ? 'scrub-session-release' : 'scrub-release';
+                release.receipt = hud?.requestExplicitRelocateHistoryMutation?.(source);
             }
             try {
                 if (!cancel && clamped != null && view) {
                     const relocationID = release.receipt?.relocationID ?? null;
-                    const accepted = await navigate(view, clamped, relocationID, isCurrent, signal);
-                    if (accepted !== true) hud?.cancelExplicitRelocateHistoryMutation?.(release.receipt);
+                    committed = await navigate(view, clamped, relocationID, isCurrent, signal) === true;
+                    if (!committed) hud?.cancelExplicitRelocateHistoryMutation?.(release.receipt);
                 }
             } catch (error) {
                 hud?.cancelExplicitRelocateHistoryMutation?.(release.receipt);
                 throw error;
             } finally {
-                if (isCurrent()) {
-                    // Keep the owner until retirement so a late changed binding
-                    // can issue another release without reviving a retired owner.
-                    hud?.endProgressScrubSession?.(finalDescriptor, {
-                        cancel: !!cancel, releaseFraction: clamped,
+                if (isCurrent() && hud?.scrubSession === active.session) {
+                    const id = release.receipt?.relocationID;
+                    const confirmed = committed && id && view?.lastLocation?.relocationID === id;
+                    const page = confirmed && (view.isFixedLayout || view.renderer?.scrolled === true)
+                        ? hud._makeLocationDescriptor?.(view.lastLocation)
+                        : confirmed && view.renderer?.scrolled === false && hud.lastRelocateDetail?.relocationID === id
+                            ? hud.getCurrentLocationDescriptor() : null;
+                    const descriptor = committed
+                        ? (page ?? hud._descriptorFromFraction?.(clamped) ?? { fraction: clamped })
+                        : hud.getCurrentLocationDescriptor?.();
+                    hud.endProgressScrubSession?.(descriptor, {
+                        cancel: !committed, releaseFraction: committed ? clamped : null,
                     });
                 }
             }
-            return isCurrent();
+            return isCurrent() && (committed || !!cancel);
         },
     };
 };
