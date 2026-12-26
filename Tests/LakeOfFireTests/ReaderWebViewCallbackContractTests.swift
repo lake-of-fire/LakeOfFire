@@ -282,6 +282,30 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
 
+    func testBookTurnAvailabilitySurvivesChromeChangesButNotDocumentReplacement() {
+        let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
+        model.setEbookPageTurnStyles(["slide", "unknown", "instant", "slide"])
+        func update(hidden: Bool, left: Bool? = nil, right: Bool? = nil) {
+            model.setEbookNativeOverlayState(
+                percentLabel: "50%", navigationHidden: hidden, titleLocationLabel: "",
+                titleLocationVisible: false, bookTitleLabel: "", pagesLeftLabel: "", source: "test",
+                relocateBackEnabled: false, relocateForwardEnabled: false, canGoLeft: left, canGoRight: right
+            )
+        }
+        update(hidden: false, left: true, right: false)
+        update(hidden: true)
+        XCTAssertTrue(model.ebookNativeOverlayCanGoLeft)
+        XCTAssertFalse(model.ebookNativeOverlayCanGoRight)
+        XCTAssertEqual(model.ebookPageTurnStyles, ["instant", "slide"])
+        model.setEbookViewerLoadedProbeSummary(nil)
+        XCTAssertFalse(model.ebookNativeOverlayCanGoLeft)
+        XCTAssertTrue(model.ebookPageTurnStyles.isEmpty)
+        update(hidden: false, left: false, right: true)
+        XCTAssertTrue(model.ebookNativeOverlayCanGoRight)
+        model.clearEbookNativeOverlayState(source: "replaced")
+        XCTAssertFalse(model.ebookNativeOverlayCanGoRight)
+    }
+
     func testFontFamilyChangeIsTransientMarkReadInvalidation() {
         XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change"))
         XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change-child"))
