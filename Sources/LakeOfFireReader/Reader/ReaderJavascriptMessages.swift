@@ -223,6 +223,7 @@ public struct NativeLookupHitTargetsMessage {
     public let viewportLeft: Any?
     public let viewportTop: Any?
     public let visualViewportScale: Any?
+    public let bookReadingScope: [String: Any]?
 
     public init?(fromMessage message: WebViewMessage) {
         self.init(body: message.body)
@@ -245,6 +246,7 @@ public struct NativeLookupHitTargetsMessage {
         self.viewportLeft = payload["viewportLeft"]
         self.viewportTop = payload["viewportTop"]
         self.visualViewportScale = payload["visualViewportScale"]
+        self.bookReadingScope = payload["bookReadingScope"] as? [String: Any]
         self.targets = rawTargets.compactMap { target -> Target? in
             guard let elementID = target["elementId"] as? String, !elementID.isEmpty else { return nil }
             let rawRects = target["rects"] as? [[String: Any]] ?? []

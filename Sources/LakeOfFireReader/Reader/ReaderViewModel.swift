@@ -121,9 +121,14 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public var scriptCaller = WebViewScriptCaller()
     @Published private(set) var webViewUserScripts: [WebViewUserScript] = []
     private var systemScriptsProvider: (@MainActor () -> [WebViewUserScript])?
+    private var ebookSystemScriptsProvider: (@MainActor () -> [WebViewUserScript])?
     private lazy var systemScripts: [WebViewUserScript] = {
         defer { systemScriptsProvider = nil }
         return (systemScriptsProvider?() ?? []) + LibraryConfiguration.defaultSystemScripts
+    }()
+    private lazy var ebookSystemScripts: [WebViewUserScript] = {
+        defer { ebookSystemScriptsProvider = nil }
+        return ebookSystemScriptsProvider?() ?? []
     }()
     
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
@@ -147,6 +152,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
             || reason.hasPrefix("invalidation:renderer.relocate")
             || reason.hasPrefix("invalidation:renderer.goTo")
             || reason.hasPrefix("invalidation:chapter-pass-changed")
+            || reason.hasPrefix("invalidation:font-family-change")
             || reason.hasPrefix("invalidation:same-page")
             || reason.hasPrefix("invalidation:unspecified")
             || reason == "producer-unavailable"
@@ -278,6 +284,33 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @MainActor
     public var allScripts: [WebViewUserScript] {
         Self.startupEBookShellUserScripts + systemScripts + webViewUserScripts
+    }
+
+    @MainActor
+    public static func readerCoreUserScripts(systemScripts: [WebViewUserScript]) -> [WebViewUserScript] {
+        Self.startupEBookShellUserScripts + systemScripts + LibraryConfiguration.defaultSystemScripts
+    }
+
+    /// Returns scheme-scoped scripts without eagerly initializing web-only
+    /// bundles (`manabi-reader-main.bundle.js`, Readability) during cold ebook launch.
+    @MainActor
+    public func scripts(for domain: URL?) -> [WebViewUserScript] {
+        // Match the script's allowed scheme, not the file extension. A web
+        // URL ending in .epub can serve an HTML page or redirect elsewhere.
+        if domain?.scheme?.lowercased() == "ebook", hasEBookSystemScriptsProviderOrLoaded {
+            return Self.startupEBookShellUserScripts + ebookSystemScripts
+                + LibraryConfiguration.defaultSystemScripts + webViewUserScripts
+        }
+        return allScripts
+    }
+
+    @MainActor
+    private var hasEBookSystemScriptsProviderOrLoaded = false
+
+    @MainActor
+    public func registerEBookSystemScriptsProvider(_ provider: @escaping @MainActor () -> [WebViewUserScript]) {
+        ebookSystemScriptsProvider = provider
+        hasEBookSystemScriptsProviderOrLoaded = true
     }
 
     @MainActor
@@ -489,9 +522,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     public init(
         realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration,
-        systemScriptsProvider: @escaping @MainActor () -> [WebViewUserScript]
+        systemScriptsProvider: @escaping @MainActor () -> [WebViewUserScript],
+        ebookSystemScriptsProvider: (@MainActor () -> [WebViewUserScript])? = nil
     ) {
         self.systemScriptsProvider = systemScriptsProvider
+        self.ebookSystemScriptsProvider = ebookSystemScriptsProvider
+        self.hasEBookSystemScriptsProviderOrLoaded = ebookSystemScriptsProvider != nil
         super.init()
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
         Task { @RealmBackgroundActor [weak self, realmConfiguration] in
@@ -613,7 +649,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }
     
     @MainActor
-    private func refreshTitleInWebView(
+    public func refreshTitleInWebView(
         content: any ReaderContentProtocol,
         newState: WebViewState? = nil,
         requiring expectedBinding: WebViewScriptCaller.JavaScriptBindingToken? = nil
@@ -629,9 +665,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
                     """
                     (function() {
                         if (document.body?.classList.contains('readability-mode')) {
-                            const title = arguments.title
-                            if (typeof title === 'string' && document.title !== title) {
-                                document.title = title
+                            const __title = typeof title !== 'undefined' ? title : arguments?.title
+                            if (typeof __title === 'string' && document.title !== __title) {
+                                document.title = __title
                             }
                         }
                     })()

@@ -1259,17 +1259,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                         publish: { bindingToken, preparedOpen, initialRestore in
                             let defaults = UserDefaults.standard
                             let readerFontSize = defaults.object(forKey: "readerFontSize") as? Double ?? 16
-#if DEBUG
-                            let rawWritingDirection = defaults.string(
-                                forKey: "bookWritingDirectionSetting"
-                            ) ?? "original"
-                            let writingDirection = ["original", "horizontal", "vertical"]
-                                .contains(rawWritingDirection)
-                                ? rawWritingDirection
-                                : "original"
-#else
-                            let writingDirection = "original"
-#endif
+                            let writingDirection = EBookWritingDirectionPreference.resolvedRawValue(
+                                for: loaderURL,
+                                in: defaults
+                            )
                             let readerPresentationState: [String: any Sendable] = [
                                 "colorScheme": self.colorScheme == .dark ? "dark" : "light",
                                 "lightModeTheme": defaults.string(forKey: "lightModeTheme") ?? "white",
@@ -1294,6 +1287,20 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
+                            if let packageSessionID = preparedOpen?.packageSessionID {
+                                _ = readerModeViewModel.ebookInitialSectionPrewarmer?(
+                                    loaderURL,
+                                    packageSessionID,
+                                    initialRestore
+                                )
+                                if let nativeBootstrap = await readerModeViewModel.ebookNativeBootstrapProvider?(
+                                    loaderURL,
+                                    packageSessionID,
+                                    initialRestore
+                                ) {
+                                    loadArguments["nativeBootstrap"] = nativeBootstrap
+                                }
+                            }
                             dispatchedViewerLoad = true
                             let ready = try await caller.evaluateJavaScript(
                                 ReaderEBookInitialization.loadViewerScript,

@@ -681,7 +681,7 @@ func readerHeadingTextWithoutRuby(_ heading: SwiftSoup.Element?) -> String? {
     guard let copy = heading?.copy() as? SwiftSoup.Element else { return nil }
     // Annotations belong to the rendered heading, not its saved plain title.
     try? copy.select("rt, rp, rtc").remove()
-    return try? copy.text()
+    return try? copy.text(trimAndNormaliseWhitespace: false)
 }
 
 /// Keep prepared lookup identities and ruby when a snippet's saved title is
@@ -692,8 +692,11 @@ internal func updateSnippetReaderTitleIfNeeded(
     in document: SwiftSoup.Document,
     title: String
 ) throws -> Bool {
-    guard let heading = try document.getElementById("reader-title"),
-          readerHeadingTextWithoutRuby(heading) != title else { return false }
+    guard let heading = try document.getElementById("reader-title") else { return false }
+    if let preparedTitle = readerHeadingTextWithoutRuby(heading),
+       preparedTitle.trimmingCharacters(in: .newlines).utf8.elementsEqual(title.utf8) {
+        return false
+    }
     try heading.text(title)
     return true
 }
