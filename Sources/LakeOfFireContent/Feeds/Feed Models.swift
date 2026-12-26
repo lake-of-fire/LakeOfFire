@@ -543,12 +543,14 @@ public extension Feed {
         )
     }
 
+    /// Returns true only when the group transitions from unfollowed to followed.
+    @discardableResult
     public static func setFollowingStatusForFeedGroup(
         canonicalFeedURLKey: String,
         isFollowed: Bool,
         in realm: Realm,
         now: Date = Date()
-    ) throws {
+    ) throws -> Bool {
         let feeds = Array(realm.objects(Feed.self)
             .where { !$0.isDeleted }
         )
@@ -564,8 +566,14 @@ public extension Feed {
             isFollowed: isFollowed
         )
         let feedIDs = Set(plan.feedIDs)
+        var hasActiveFeed = false
+        var wasFollowing = false
 
         for feed in feeds where feedIDs.contains(feed.id) {
+            if !feed.isArchived {
+                hasActiveFeed = true
+                wasFollowing = wasFollowing || feed.isFollowed
+            }
             let followingOrdinal =
                 plan.followingOrdinal ?? feed.followingOrdinal
             guard feed.isFollowed != plan.isFollowed
@@ -581,6 +589,7 @@ public extension Feed {
                 at: now
             )
         }
+        return plan.isFollowed && hasActiveFeed && !wasFollowing
     }
 
     public static func setShowsUnseenBadge(

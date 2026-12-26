@@ -646,7 +646,7 @@ export class FixedLayout extends HTMLElement {
         // The later spine item ends the spread in either reading direction.
         return Math.max(this.#left?.index ?? -1, this.#right?.index ?? -1)
     }
-    #reportLocation(reason, relocationID = null) {
+    #reportLocation(reason, relocationID = null, pageTurnDirection = null) {
         const detail = {
             reason,
             range: null,
@@ -657,6 +657,7 @@ export class FixedLayout extends HTMLElement {
         if (typeof relocationID === 'string' && relocationID.length > 0) {
             detail.relocationID = relocationID
         }
+        if (pageTurnDirection) detail.pageTurnDirection = pageTurnDirection
         const container = this.#activeContainer
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
         if (this.#activeContainer === container && this.index === detail.index && !this.#destroyed) {
@@ -729,7 +730,7 @@ export class FixedLayout extends HTMLElement {
                 return fixedLayoutNonOwningResult(transaction.reason ?? 'fixedLayoutNavigationSuperseded')
             }
             this.#finishNavigation(transaction)
-            if (completed) this.#reportLocation(reason, transaction.relocationID)
+            if (completed) this.#reportLocation(reason, transaction.relocationID, transaction.pageTurnDirection)
             return completed
         }
 
@@ -796,7 +797,7 @@ export class FixedLayout extends HTMLElement {
             this.#activeContainer === committedContainer
             && this.index === committedSectionIndex
         ) {
-            this.#reportLocation(reason, transaction.relocationID)
+            this.#reportLocation(reason, transaction.relocationID, transaction.pageTurnDirection)
         }
         return true
     }
@@ -853,13 +854,14 @@ export class FixedLayout extends HTMLElement {
     }
     async next(_distance, options = {}) {
         return await this.#runNavigation(async transaction => {
+            transaction.pageTurnDirection = 'forward'
             if (!this.#isCurrentNavigation(transaction)) {
                 return fixedLayoutNonOwningResult(transaction.reason)
             }
             if (this.bookEndcap?.visible) return false
             if (this.#turnToSide(this.rtl ? 'left' : 'right')) {
                 this.#finishNavigation(transaction)
-                this.#reportLocation('page', transaction.relocationID)
+                this.#reportLocation('page', transaction.relocationID, transaction.pageTurnDirection)
                 return true
             }
             const targetIndex = this.#adjacentLinearSpreadIndex(1)
@@ -876,6 +878,7 @@ export class FixedLayout extends HTMLElement {
     }
     async prev(_distance, options = {}) {
         return await this.#runNavigation(async transaction => {
+            transaction.pageTurnDirection = 'backward'
             if (!this.#isCurrentNavigation(transaction)) {
                 return fixedLayoutNonOwningResult(transaction.reason)
             }
@@ -886,7 +889,7 @@ export class FixedLayout extends HTMLElement {
             }
             if (this.#turnToSide(this.rtl ? 'right' : 'left')) {
                 this.#finishNavigation(transaction)
-                this.#reportLocation('page', transaction.relocationID)
+                this.#reportLocation('page', transaction.relocationID, transaction.pageTurnDirection)
                 return true
             }
             const targetIndex = this.#adjacentLinearSpreadIndex(-1)
