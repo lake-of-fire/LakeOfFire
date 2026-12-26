@@ -84,6 +84,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
     @Published public private(set) var ebookViewerIsLoading = false
     @Published public private(set) var ebookViewerHasClearedLoading = false
     @Published public private(set) var ebookChromeInsetsResyncID: UInt64 = 0
+    @Published public private(set) var ebookPageTurnStyles: [String] = []
+    @Published public private(set) var ebookNativeOverlayCanGoLeft = false
+    @Published public private(set) var ebookNativeOverlayCanGoRight = false
     @Published public private(set) var ebookNativeOverlayPercentLabel: String = ""
     @Published public private(set) var ebookNativeOverlayNavigationHidden: Bool = false
     @Published public private(set) var ebookNativeOverlayTitleLocationLabel: String = ""
@@ -267,7 +270,6 @@ public class ReaderViewModel: NSObject, ObservableObject {
         )
     }()
     
-    /// The prewarmed shell must install the same built-ins as the mounted Reader.
     @MainActor
     public static var startupEBookShellUserScripts: [WebViewUserScript] {
         builtInReaderScripts + ReaderWebMediaBridge.userScripts
@@ -279,11 +281,19 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    public func setEbookPageTurnStyles(_ styles: [String]) {
+        let supported = ["instant", "slide"].filter { styles.contains($0) }
+        if ebookPageTurnStyles != supported { ebookPageTurnStyles = supported }
+    }
+
+    @MainActor
     public func setEbookViewerLoadedProbeSummary(_ summary: String?) {
         if ebookViewerLoadedProbeSummary != summary {
             ebookViewerLoadedProbeSummary = summary
         }
         if summary == nil {
+            setEbookPageTurnStyles([])
+            setEbookTurnAvailability(left: false, right: false)
             resetEbookViewerLoading()
             resetEbookNativeMarkReadStateForDocumentChange()
         }
@@ -326,8 +336,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
         pagesLeftLabel: String,
         source: String,
         relocateBackEnabled: Bool,
-        relocateForwardEnabled: Bool
+        relocateForwardEnabled: Bool,
+        canGoLeft: Bool? = nil,
+        canGoRight: Bool? = nil
     ) {
+        // Native chrome visibility changes do not carry a new renderer snapshot.
+        if let canGoLeft, let canGoRight { setEbookTurnAvailability(left: canGoLeft, right: canGoRight) }
         if ebookNativeOverlayPercentLabel != percentLabel {
             ebookNativeOverlayPercentLabel = percentLabel
         }
@@ -358,6 +372,12 @@ public class ReaderViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    private func setEbookTurnAvailability(left: Bool, right: Bool) {
+        if ebookNativeOverlayCanGoLeft != left { ebookNativeOverlayCanGoLeft = left }
+        if ebookNativeOverlayCanGoRight != right { ebookNativeOverlayCanGoRight = right }
+    }
+
+    @MainActor
     public func setEbookNativeOverlayPageState(
         currentPageNumber: Int?,
         totalPages: Int?
@@ -381,8 +401,11 @@ public class ReaderViewModel: NSObject, ObservableObject {
             pagesLeftLabel: "",
             source: source,
             relocateBackEnabled: false,
-            relocateForwardEnabled: false
+            relocateForwardEnabled: false,
+            canGoLeft: false,
+            canGoRight: false
         )
+        setEbookPageTurnStyles([])
         setEbookNativeOverlayPageState(currentPageNumber: nil, totalPages: nil)
         resetEbookViewerLoading()
         resetEbookNativeMarkReadStateForDocumentChange()

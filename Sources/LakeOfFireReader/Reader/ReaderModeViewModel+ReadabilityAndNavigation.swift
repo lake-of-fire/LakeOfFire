@@ -135,7 +135,8 @@ extension ReaderModeViewModel {
             ReaderArticleRenderTrace.record("Reader Metadata Write Start", url: url, generation: renderGeneration)
             defer { ReaderArticleRenderTrace.record("Reader Metadata Write End", url: url, generation: renderGeneration) }
             try await content.asyncWrite(
-                account: processingAccount.map { ($0.access, $0.snapshot) }
+                account: processingAccount.map { ($0.access, $0.snapshot) },
+                admittingMutation: selectionIsCurrent
             ) { _, content in
                 guard selectionIsCurrent(), !Task.isCancelled else { throw CancellationError() }
                 content.isReaderModeByDefault = true

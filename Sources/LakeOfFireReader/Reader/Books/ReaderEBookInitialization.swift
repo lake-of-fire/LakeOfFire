@@ -10,65 +10,77 @@ import Foundation
 /// cannot roll back an acknowledgment or neutral Article already committed.
 @MainActor
 enum ReaderEBookInitialization {
+    /// A retry can arrive before the acknowledgement crosses back to WebKit.
+    /// Only a fresh initialization or a different document may replace an active
+    /// attempt. Late cleanup must never retire its replacement.
     @MainActor
-    final class Attempts {
+    final class Attempts<Binding: Equatable> {
         private var latest: UUID?
+        private var activeOrCompletedBinding: Binding?
+        private var invitation: (binding: Binding, id: String)?
 
-        func begin() -> UUID {
+        // Repeated SwiftUI updates may announce the same document. A replacement
+        // binding (even at the same URL) must never accept the old receipt.
+        func invite(binding: Binding) -> String? {
+            guard activeOrCompletedBinding != binding else { return nil }
+            if let invitation, invitation.binding == binding { return invitation.id }
+            let id = UUID().uuidString
+            invitation = (binding, id)
+            return id
+        }
+
+        func accept(binding: Binding, hostID: String) -> UUID? {
+            guard let invitation, invitation.binding == binding, invitation.id == hostID else { return nil }
+            return begin(binding: binding, isRetry: true)
+        }
+
+        func begin(binding: Binding, isRetry: Bool) -> UUID? {
+            if isRetry, activeOrCompletedBinding == binding { return nil }
             let id = UUID()
             latest = id
+            activeOrCompletedBinding = binding
             return id
         }
 
         func isCurrent(_ id: UUID) -> Bool { latest == id }
 
-        func finish(_ id: UUID) {
-            if latest == id { invalidate() }
+        func finish(_ id: UUID, succeeded: Bool) {
+            guard isCurrent(id) else { return }
+            latest = nil
+            if !succeeded { activeOrCompletedBinding = nil }
         }
 
-        func invalidate() { latest = nil }
+        func invalidate() {
+            invitation = nil
+            latest = nil
+            activeOrCompletedBinding = nil
+        }
     }
 
-    /// Return one WebKit-bridgeable value after the renderer's own async
-    /// completion. Its promise may resolve without opening on supersession.
+    // The renderer may resolve a superseded promise without an error.
+    // A same-package replacement still has to match the exact load token.
     static let loadViewerScript = """
-        await window.loadEBook({
+        const opening = window.loadEBook({
             url,
             packageSessionID,
             layoutMode,
-            pageTurnStyle,
+            pageTurnStyle: typeof pageTurnStyle === 'undefined' ? undefined : pageTurnStyle,
             initialRestore,
             readerPresentationState,
-            nativeBootstrap
+            nativeBootstrap: typeof nativeBootstrap === 'undefined' ? null : nativeBootstrap
         });
-        return window.manabiLoadEBookReady === true
+        const token = window.manabiLoadEBookToken;
+        const result = await opening;
+        return token != null && window.manabiLoadEBookToken === token
+            && result?.superseded !== true
+            && window.manabiLoadEBookReady === true
             && window.manabiLoadEBookURL === url
             && window.manabiLoadEBookPackageSessionID === packageSessionID;
         """
 
-#if DEBUG
-    static let loadViewerScriptWithColdTrace = """
-        globalThis.__manabiColdTrace = true;
-        await window.loadEBook({
-            url,
-            packageSessionID,
-            layoutMode,
-            pageTurnStyle,
-            initialRestore,
-            readerPresentationState,
-            nativeBootstrap
-        });
-        const ready = window.manabiLoadEBookReady === true
-            && window.manabiLoadEBookURL === url
-            && window.manabiLoadEBookPackageSessionID === packageSessionID;
-        const p = globalThis.__manabiLoadEBookPerf || {};
-        const totalMs = typeof p.tStart === 'number' ? Math.round(performance.now() - p.tStart) : -1;
-        return {
-            ready,
-            perf: `loader=${p.loaderMs ?? -1}ms bookInit=${p.bookInitMs ?? -1}ms viewOpen=${p.viewOpenMs ?? -1}ms display=${p.displayMs ?? -1}ms total=${totalMs}ms`
-        };
-        """
-#endif
+    enum LoadError: Error {
+        case viewerDidNotOpen
+    }
 
     static func perform<Binding: Equatable & Sendable, Prepared: Sendable, Restore: Sendable>(
         receiptBinding: Binding?,
@@ -127,8 +139,4 @@ enum ReaderEBookInitialization {
         try validate()
         didFinish(prepared, .success(()))
     }
-}
-
-enum ReaderEBookInitializationError: Error {
-    case viewerDidNotOpen
 }

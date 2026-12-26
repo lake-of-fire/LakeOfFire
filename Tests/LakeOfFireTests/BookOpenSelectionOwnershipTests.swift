@@ -937,25 +937,79 @@ final class BookOpenSelectionOwnershipTests: XCTestCase {
     @MainActor
     func testRepeatedTapForTheSameEditorPickKeepsItsInFlightSelection() async throws {
         let viewModel = BookLibraryViewModel()
-        let publicationID = UUID()
+        let publication = LakeOfFireReader.Publication(title: "Book")
         let gate = BookOpenSelectionGate()
         var firstSelectionStayedCurrent = false
         var duplicateStarted = false
-        let first = try XCTUnwrap(viewModel.startOpenSelection(publicationID: publicationID) { selection in
+        let first = try XCTUnwrap(viewModel.startOpenSelection(for: publication) { selection in
             await gate.suspendIgnoringCancellation()
             firstSelectionStayedCurrent = viewModel.isCurrentOpenSelection(selection)
         })
         await gate.waitUntilSuspended()
-        let second = viewModel.startOpenSelection(publicationID: publicationID) { _ in
+        let second = viewModel.startOpenSelection(for: publication) { _ in
             duplicateStarted = true
         }
-        viewModel.cancelOpenSelection(for: UUID())
+        viewModel.cancelOpenSelection(for: LakeOfFireReader.Publication(title: "Different book"))
         await gate.release()
         await first.value
         await second?.value
 
         XCTAssertTrue(firstSelectionStayedCurrent)
         XCTAssertFalse(duplicateStarted)
+    }
+
+    @MainActor
+    func testRefreshAndRepeatedTapShareOneOpenForSameSignedResource() async throws {
+        let viewModel = BookLibraryViewModel()
+        let gate = BookOpenSelectionGate()
+        let url = URL(string: "https://catalog.example/book?token=a%2Fb")!
+        let original = LakeOfFireReader.Publication(title: "Book", downloadURL: url, downloadMediaType: "application/epub+zip")
+        let refreshed = LakeOfFireReader.Publication(title: "Book", downloadURL: url, downloadMediaType: "application/epub+zip")
+        XCTAssertNotEqual(original.id, refreshed.id)
+        var opens = 0
+        let first = try XCTUnwrap(viewModel.startOpenSelection(for: original) { selection in
+            await gate.suspendIgnoringCancellation()
+            XCTAssertTrue(viewModel.isCurrentOpenSelection(selection))
+            opens += 1
+        })
+        await gate.waitUntilSuspended()
+        viewModel.publicationFetcher = { _ in ([refreshed], nil) }
+        await viewModel.fetchEditorsPicks().value
+        let repeated = viewModel.startOpenSelection(for: refreshed) { _ in
+            XCTFail("Repeated tap started another open")
+        }
+        await gate.release()
+        await first.value
+        await repeated?.value
+        XCTAssertEqual(opens, 1)
+        let next = viewModel.startOpenSelection(for: refreshed) { _ in opens += 1 }
+        await next?.value
+        XCTAssertEqual(opens, 2)
+    }
+
+    @MainActor
+    func testRefreshRevokesOpenWhenResourceChangesOrDisappears() async throws {
+        let original = LakeOfFireReader.Publication(title: "Book", downloadURL: URL(string: "https://catalog.example/book?token=a"))
+        var rotated = original
+        rotated.downloadURL = URL(string: "https://catalog.example/book?token=b")
+        var retyped = original
+        retyped.downloadMediaType = "application/epub+zip"
+        var reattributed = original
+        reattributed.author = "Another author"
+        for refreshed in [[rotated], [retyped], [reattributed], []] {
+            let viewModel = BookLibraryViewModel()
+            let gate = BookOpenSelectionGate()
+            let task = try XCTUnwrap(viewModel.startOpenSelection(for: original) { selection in
+                await gate.suspendIgnoringCancellation()
+                XCTAssertFalse(viewModel.isCurrentOpenSelection(selection))
+            })
+            await gate.waitUntilSuspended()
+            viewModel.publicationFetcher = { _ in (refreshed, nil) }
+            await viewModel.fetchEditorsPicks().value
+            await gate.release()
+            await task.value
+            XCTAssertTrue(task.isCancelled)
+        }
     }
 
     @MainActor

@@ -138,7 +138,7 @@ fileprivate struct EditorsPicksView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: ReaderFileManager.driveAvailabilityDidChangeNotification, object: readerFileManager
-        )) { _ in
+        ).receive(on: DispatchQueue.main)) { _ in
             viewModel.cancelOpenSelection()
             driveGeneration = UUID()
         }
@@ -152,6 +152,7 @@ fileprivate struct EditorsPicksView: View {
 public struct BookLibraryView: View {
     @ObservedObject private var viewModel: BookLibraryViewModel
     private let showsInlineAddButton: Bool
+
     private let customMenuOptions: ((ContentFile) -> AnyView)?
 
     public init(
@@ -435,7 +436,11 @@ public class BookLibraryViewModel: ObservableObject {
     private var editorsPicksFetchTask: Task<Void, Never>?
     private var openSelectionGeneration: UInt64 = 0
     private var openSelectionTask: Task<Void, Never>?
-    private var activeOpenPublicationID: Publication.ID?
+    private var activeSelection: Publication.SelectionIdentity?
+
+    deinit {
+        editorsPicksFetchTask?.cancel()
+    }
 
     func localCopies(in manager: ReaderFileManager) -> BookLibraryLocalCopies? {
         guard let files = manager.files(ofTypes: fileTypes) else { return nil }
@@ -447,24 +452,28 @@ public class BookLibraryViewModel: ObservableObject {
 
     @discardableResult
     func startOpenSelection(
-        publicationID: Publication.ID? = nil,
+        for publication: Publication? = nil,
         _ operation: @escaping @MainActor (OpenSelection) async -> Void
     ) -> Task<Void, Never>? {
         guard !Task.isCancelled else { return nil }
-        if let publicationID, activeOpenPublicationID == publicationID { return openSelectionTask }
+        let identity = publication?.selectionIdentity
+        if let identity, activeSelection == identity, let openSelectionTask, !openSelectionTask.isCancelled {
+            return openSelectionTask
+        }
         openSelectionTask?.cancel()
+        activeSelection = identity
         openSelectionGeneration &+= 1
-        activeOpenPublicationID = publicationID
         let selection = OpenSelection(generation: openSelectionGeneration)
         let task = Task { @MainActor [weak self] in
-            guard let self, self.isCurrentOpenSelection(selection) else {
-                return
+            guard let self else { return }
+            defer {
+                if self.openSelectionGeneration == selection.generation {
+                    self.openSelectionTask = nil
+                    self.activeSelection = nil
+                }
             }
+            guard self.isCurrentOpenSelection(selection) else { return }
             await operation(selection)
-            if self.isCurrentOpenSelection(selection) {
-                self.openSelectionTask = nil
-                self.activeOpenPublicationID = nil
-            }
         }
         openSelectionTask = task
         return task
@@ -474,12 +483,12 @@ public class BookLibraryViewModel: ObservableObject {
         !Task.isCancelled && selection.generation == openSelectionGeneration
     }
 
-    func cancelOpenSelection(for publicationID: Publication.ID? = nil) {
-        if let publicationID, activeOpenPublicationID != publicationID { return }
+    func cancelOpenSelection(for publication: Publication? = nil) {
+        if let publication, activeSelection != publication.selectionIdentity { return }
         openSelectionGeneration &+= 1
         openSelectionTask?.cancel()
         openSelectionTask = nil
-        activeOpenPublicationID = nil
+        activeSelection = nil
     }
 
     func localContentSelectionBinding(_ selection: Binding<String?>) -> Binding<String?> {
@@ -537,29 +546,11 @@ public class BookLibraryViewModel: ObservableObject {
                 return
             }
 
-            if let activeID = self.activeOpenPublicationID {
-                let previous = self.editorsPicks.first(where: { $0.id == activeID })
-                let exactMatch = publications.first(where: { $0.id == activeID })
-                let contentMatch: Publication? = {
-                    guard let previous, exactMatch == nil else { return nil }
-                    return publications.first(where: {
-                        $0.title == previous.title
-                            && $0.author == previous.author
-                            && $0.publicationDate == previous.publicationDate
-                    && $0.publicationCivilYear == previous.publicationCivilYear
-                            && $0.coverURL == previous.coverURL
-                            && $0.downloadURL == previous.downloadURL
-                            && $0.summary == previous.summary
-                            && $0.downloadMediaType == previous.downloadMediaType
-                    })
-                }()
-                if let exactMatch, exactMatch == previous {
-                    // Unchanged publication with identical ID.
-                } else if let contentMatch {
-                    self.activeOpenPublicationID = contentMatch.id
-                } else {
-                    self.cancelOpenSelection(for: activeID)
-                }
+            // A fresh parse assigns new publication UUIDs. Keep a selection
+            // only while the exact signed resource and format are still offered.
+            if let active = self.activeSelection,
+               !publications.contains(where: { $0.selectionIdentity == active }) {
+                self.cancelOpenSelection()
             }
             self.editorsPicks = publications
             self.errorMessage = errorMessage.map { _ in
@@ -828,7 +819,7 @@ public class BookLibraryViewModel: ObservableObject {
             throw BookSelectionError.storageUnavailable
         }
         try await openDownloaded(
-            download: DownloadController.shared.downloadable(for: descriptor.id) ?? descriptor,
+            download: ReaderFileManager.currentDownload(descriptor),
             readerFileManager: readerFileManager,
             readerContent: readerContent,
             navigator: navigator,
@@ -911,5 +902,18 @@ public struct Publication: Identifiable, Hashable {
         guard let publicationDate else { return nil }
         if let publicationCivilYear { return String(publicationCivilYear) }
         return Calendar.current.dateComponents([.year], from: publicationDate).year.map { String($0) }
+    }
+
+    // A legacy local copy can be selected by author even without a remote URL.
+    struct SelectionIdentity: Equatable {
+        let download: BookDownloadIdentity
+        let author: String?
+    }
+
+    var selectionIdentity: SelectionIdentity {
+        SelectionIdentity(
+            download: BookDownloadIdentity(url: downloadURL, name: title, mediaType: downloadMediaType),
+            author: author
+        )
     }
 }

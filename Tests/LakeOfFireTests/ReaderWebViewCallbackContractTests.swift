@@ -288,6 +288,30 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
 @MainActor
 final class ReaderWebViewCallbackContractTests: XCTestCase {
 
+    func testBookTurnAvailabilitySurvivesChromeChangesButNotDocumentReplacement() {
+        let model = ReaderViewModel(realmConfiguration: makeReaderCallbackLibraryConfiguration(), systemScripts: [])
+        model.setEbookPageTurnStyles(["slide", "unknown", "instant", "slide"])
+        func update(hidden: Bool, left: Bool? = nil, right: Bool? = nil) {
+            model.setEbookNativeOverlayState(
+                percentLabel: "50%", navigationHidden: hidden, titleLocationLabel: "",
+                titleLocationVisible: false, bookTitleLabel: "", pagesLeftLabel: "", source: "test",
+                relocateBackEnabled: false, relocateForwardEnabled: false, canGoLeft: left, canGoRight: right
+            )
+        }
+        update(hidden: false, left: true, right: false)
+        update(hidden: true)
+        XCTAssertTrue(model.ebookNativeOverlayCanGoLeft)
+        XCTAssertFalse(model.ebookNativeOverlayCanGoRight)
+        XCTAssertEqual(model.ebookPageTurnStyles, ["instant", "slide"])
+        model.setEbookViewerLoadedProbeSummary(nil)
+        XCTAssertFalse(model.ebookNativeOverlayCanGoLeft)
+        XCTAssertTrue(model.ebookPageTurnStyles.isEmpty)
+        update(hidden: false, left: false, right: true)
+        XCTAssertTrue(model.ebookNativeOverlayCanGoRight)
+        model.clearEbookNativeOverlayState(source: "replaced")
+        XCTAssertFalse(model.ebookNativeOverlayCanGoRight)
+    }
+
     func testFontFamilyChangeIsTransientMarkReadInvalidation() {
         XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change"))
         XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change-child"))
@@ -2153,8 +2177,19 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertEqual(mode.currentRenderGenerationDescription(for: source), generation.uuidString)
         XCTAssertFalse(mode.handleRenderedReaderDocumentReady(pageURL: source, hasReaderContent: true,
                                                                renderGeneration: UUID()))
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation,
+            binding: caller.currentJavaScriptBindingToken, ownsDocument: { false }
+        ))
         XCTAssertTrue(mode.handleRenderedReaderDocumentReady(pageURL: source, hasReaderContent: true,
                                                               renderGeneration: generation))
+        XCTAssertFalse(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation
+        ), "One document can only finish the same render once")
+        XCTAssertTrue(mode.handleRenderedReaderDocumentReady(
+            pageURL: source, hasReaderContent: true, renderGeneration: generation,
+            binding: caller.currentJavaScriptBindingToken
+        ), "A replacement binding can report readiness for the previously settled render")
         XCTAssertEqual(mode.lastRenderedURL, source)
         XCTAssertNil(mode.pendingReaderModeURL)
         XCTAssertFalse(mode.isReaderModeLoading)
@@ -2580,10 +2615,10 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 } else {
                     let fence = try XCTUnwrap(fixture.readerContent.makeNativeContentCommitFence(for: url))
                     let navigator = fixture.handler.navigator
-                    try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
-                        shouldLoad: { true }, didDispatchLoad: { _ in
+                    _ = try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
+                        shouldLoad: { true }, didDispatchLoad: { receipt in
                             media.retainPlaybackForAutomaticRefresh(contentKey: record.compoundKey,
-                                navigator: navigator, contentIsCurrent: fence)
+                                contentLoadID: loadID, intent: receipt.issuedNavigationIdentity, contentIsCurrent: fence)
                         }, resolveURL: { url })
                 }
                 fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
@@ -2651,17 +2686,19 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         fixture.readerContent.preloadResolvedContent(record, for: url)
         try await fixture.readerContent.load(url: url)
         let media = fixture.handler.readerMediaPlayerViewModel
-        media.beginPlaybackContentLoad(contentKey: record.compoundKey, contentURL: url)
+        var state = WebViewState.empty
+        state.pageURL = url
+        try await media.onNavigationCommitted(content: record, newState: state)
         let loadID = media.currentContentLoadID
         XCTAssertTrue(media.presentAITTS(utterances: [
             ReaderTTSUtterance(sentenceIdentifier: "sentence", text: "日本語")], autoplay: false))
         media.registerPlaybackStart(contentKey: record.compoundKey, contentLoadID: loadID)
         let fence = try XCTUnwrap(fixture.readerContent.makeNativeContentCommitFence(for: url))
         let navigator = fixture.handler.navigator
-        try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
-            shouldLoad: { true }, didDispatchLoad: { _ in
+        _ = try await navigator.loadResolvedContent(content: record, readerModeViewModel: fixture.readerModeViewModel,
+            shouldLoad: { true }, didDispatchLoad: { receipt in
                 media.retainPlaybackForAutomaticRefresh(contentKey: record.compoundKey,
-                    navigator: navigator, contentIsCurrent: fence)
+                    contentLoadID: loadID, intent: receipt.issuedNavigationIdentity, contentIsCurrent: fence)
             }, resolveURL: { url })
         XCTAssertTrue(media.isAutomaticPlaybackRefresh(contentKey: record.compoundKey, navigator: navigator))
         let articleSelectionID = fixture.readerContent.currentSelectionID
@@ -2674,8 +2711,6 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertTrue(fixture.readerContent.validCachedContent === record)
         XCTAssertEqual(media.currentContentLoadID, loadID)
         XCTAssertTrue(media.isAutomaticPlaybackRefresh(contentKey: record.compoundKey, navigator: navigator))
-        var state = WebViewState.empty
-        state.pageURL = url
         fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
         try await fixture.handler.handleNavigationCommitted(state: state)
         XCTAssertEqual(media.currentContentLoadID, loadID)
@@ -2704,12 +2739,22 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             try await fixture.readerContent.load(url: url)
 
             let media = fixture.handler.readerMediaPlayerViewModel
-            XCTAssertTrue(media.prepareInitialRestoreRecordedAudio(
-                contentKey: record.compoundKey,
-                contentURL: url,
-                audioURLs: record.resolvedVoiceAudioURLs
-            ))
-            let restoredLoadID = media.currentContentLoadID
+            let navigator = fixture.handler.navigator
+            let initialLoadID = media.currentContentLoadID
+            let restoreAttempt = UUID()
+            let navigation = try await navigator.loadResolvedContent(
+                content: record, readerModeViewModel: fixture.readerModeViewModel, shouldLoad: { true },
+                didDispatchLoad: { receipt in
+                    media.requestRecordedAudioRestore(attempt: restoreAttempt, url: url, request: receipt)
+                }, resolveURL: { url }
+            )
+            guard case .issued = navigation else { return XCTFail("The restore navigation must be accepted") }
+            let staging = WebViewState.empty
+            fixture.handler.onDocumentContextInvalidated(state: staging, reason: .navigationCommitted)
+            try await fixture.handler.handleNavigationCommitted(state: staging)
+            XCTAssertEqual(media.currentContentLoadID, initialLoadID)
+            XCTAssertTrue(media.audioURLs.isEmpty)
+            XCTAssertFalse(media.isMediaPlayerPresented)
             if dismissBeforeCommit { media.closePlaybackPresentation() }
             var state = WebViewState.empty
             state.pageURL = url
@@ -2717,8 +2762,9 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             // Exercise the physical SwiftUIWebView callback boundary: invalidation
             // is delivered before the matching navigation commit.
             fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
-            XCTAssertEqual(media.currentContentLoadID, restoredLoadID)
-            XCTAssertEqual(media.audioURLs, [audioURL])
+            let restoredLoadID = media.currentContentLoadID
+            XCTAssertNotEqual(restoredLoadID, initialLoadID)
+            XCTAssertTrue(media.audioURLs.isEmpty)
             try await fixture.handler.handleNavigationCommitted(state: state)
 
             XCTAssertEqual(media.currentContentLoadID, restoredLoadID)
@@ -2749,16 +2795,15 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         fixture.readerContent.preloadResolvedContent(record, for: url)
         try await fixture.readerContent.load(url: url)
         let media = fixture.handler.readerMediaPlayerViewModel
-        media.beginPlaybackContentLoad(contentKey: record.compoundKey, contentURL: url)
+        var state = WebViewState.empty
+        state.pageURL = url
+        try await media.onNavigationCommitted(content: record, newState: state)
         let loadID = media.currentContentLoadID
         XCTAssertTrue(media.presentAITTS(utterances: [
             ReaderTTSUtterance(sentenceIdentifier: "sentence", text: "日本語")], autoplay: false))
         media.registerPlaybackStart(contentKey: record.compoundKey, contentLoadID: loadID)
         fixture.readerModeViewModel.beginReaderModeLoad(for: url)
         fixture.readerModeViewModel.expectSyntheticReaderLoaderCommit(for: url)
-        var state = WebViewState.empty
-        state.pageURL = url
-
         fixture.handler.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
         XCTAssertEqual(media.currentContentLoadID, loadID)
         XCTAssertTrue(media.isMediaPlayerPresented)
@@ -2784,13 +2829,13 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             fixture.readerContent.preloadResolvedContent(record, for: url)
             try await fixture.readerContent.load(url: url)
             let media = fixture.handler.readerMediaPlayerViewModel
-            media.beginPlaybackContentLoad(contentKey: record.compoundKey, contentURL: url)
+            var state = WebViewState.empty
+            state.pageURL = url
+            try await media.onNavigationCommitted(content: record, newState: state)
             let loadID = media.currentContentLoadID
             XCTAssertTrue(media.presentAITTS(utterances: [
                 ReaderTTSUtterance(sentenceIdentifier: "sentence", text: "日本語")], autoplay: false))
             media.registerPlaybackStart(contentKey: record.compoundKey, contentLoadID: loadID)
-            var state = WebViewState.empty
-            state.pageURL = url
             let replacement: HistoryRecord?
             if changesArticle {
                 let next = HistoryRecord()

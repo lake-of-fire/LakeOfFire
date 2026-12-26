@@ -143,7 +143,10 @@ struct BookGridCell: View {
     
     @State private var prepared: (identity: BookDownloadIdentity, descriptor: Downloadable)?
     
-    init(imageURL: URL?, title: String, author: String?, publicationYearText: String?, downloadURL: URL?, downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil) {
+    init(
+        imageURL: URL?, title: String, author: String?, publicationYearText: String?, downloadURL: URL?,
+        downloadMediaType: String? = nil, onSelected: ((Bool) -> Void)? = nil
+    ) {
         self.imageURL = imageURL
         self.title = title
         self.author = author
@@ -158,6 +161,7 @@ struct BookGridCell: View {
         VStack(alignment: .leading, spacing: 0) {
             if let prepared, prepared.identity == download {
                 DownloadableBookGridCell(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected, downloadable: prepared.descriptor)
+                    .id(download)
             } else {
                 BookGridCellContent(imageURL: imageURL, title: title, author: author, publicationYearText: publicationYearText, onSelected: onSelected)
             }

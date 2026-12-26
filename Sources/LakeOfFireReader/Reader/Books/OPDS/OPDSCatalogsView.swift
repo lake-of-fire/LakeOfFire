@@ -4,7 +4,6 @@ import LakeOfFireFiles
 import LakeOfFireContentUI
 import LakeOfFireContent
 import LakeOfFireCore
-import LakeOfFireOPDS
 import RealmSwift
 import RealmSwiftGaps
 
@@ -129,8 +128,8 @@ class OPDSCatalogsViewModel: ObservableObject {
         }
     }
     
-    func deleteCatalogs(at offsets: IndexSet) {
-        let catalogIDsToDelete = offsets.map { catalogs[$0].id }
+    func deleteCatalogs(ids catalogIDsToDelete: [UUID]) {
+        guard !catalogIDsToDelete.isEmpty else { return }
         Task { @RealmBackgroundActor [weak self] in
             do {
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
@@ -138,11 +137,12 @@ class OPDSCatalogsViewModel: ObservableObject {
                 )
                 await realm.asyncRefresh()
                 try await realm.asyncWritePreservingOwnership {
+                    let timestamp = Date()
                     for catalog in Array(
                         realm.objects(OPDSCatalog.self)
                             .where { $0.id.in(catalogIDsToDelete) }
                     ) {
-                        try catalog.softDelete()
+                        try catalog.softDelete(at: timestamp)
                     }
                 }
             } catch {
@@ -164,6 +164,7 @@ struct OPDSCatalogsView: View {
     @EnvironmentObject private var bookLibraryModalsModel: BookLibraryModalsModel
     
     var body: some View {
+        let catalogs = viewModel.catalogs
         List {
             if let errorMessage = viewModel.errorMessage {
                 Section {
@@ -174,21 +175,23 @@ struct OPDSCatalogsView: View {
                     }
                 }
             }
-            ForEach(Array(viewModel.catalogs.enumerated()), id: \.element.id) { index, catalog in
+            ForEach(catalogs) { catalog in
                 Button(catalog.title) {
                     showingCatalogDetail = catalog
                 }
 #if os(macOS)
                 .contextMenu {
                     Button(role: .destructive) {
-                        deleteCatalogs(at: IndexSet(integer: index))
+                        viewModel.deleteCatalogs(ids: [catalog.id])
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
                 }
 #endif
             }
-            .onDelete(perform: deleteCatalogs)
+            .onDelete { offsets in
+                viewModel.deleteCatalogs(ids: offsets.map { catalogs[$0].id })
+            }
         }
         .sheet(item: $showingCatalogDetail) { catalog in
             NavigationStack {
@@ -212,10 +215,6 @@ struct OPDSCatalogsView: View {
                 Button("Add") { bookLibraryModalsModel.showingAddCatalog = true }
             }
         }
-    }
-    
-    private func deleteCatalogs(at offsets: IndexSet) {
-        viewModel.deleteCatalogs(at: offsets)
     }
 }
 

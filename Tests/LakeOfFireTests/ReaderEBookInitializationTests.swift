@@ -209,9 +209,42 @@ final class ReaderEBookInitializationTests: XCTestCase {
         }
     }
 
+    func testOnlyInvitedDocumentCanStartAndDuplicateReceiptsCannotRestartIt() throws {
+        let attempts = ReaderEBookInitialization.Attempts<Binding>()
+        let original = try XCTUnwrap(attempts.invite(binding: .original))
+        XCTAssertEqual(attempts.invite(binding: .original), original)
+        XCTAssertNil(attempts.accept(binding: .otherWindow, hostID: original))
+        let replacement = try XCTUnwrap(attempts.invite(binding: .replacement))
+        XCTAssertNotEqual(original, replacement)
+        XCTAssertNil(attempts.accept(binding: .original, hostID: original))
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: original))
+        let attempt = try XCTUnwrap(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNil(attempts.invite(binding: .replacement))
+        attempts.finish(attempt, succeeded: true)
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        attempts.invalidate()
+        XCTAssertNil(attempts.accept(binding: .replacement, hostID: replacement))
+        XCTAssertNotEqual(attempts.invite(binding: .replacement), replacement)
+    }
+
+    func testRetriesRespectActiveCompletedFailedAndInvalidatedBindings() throws {
+        let attempts = ReaderEBookInitialization.Attempts<Binding>()
+        let first = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
+        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
+        attempts.finish(first, succeeded: false)
+        let retry = try XCTUnwrap(attempts.begin(binding: .original, isRetry: true))
+        attempts.finish(retry, succeeded: true)
+        XCTAssertNil(attempts.begin(binding: .original, isRetry: true))
+        let replacement = try XCTUnwrap(attempts.begin(binding: .replacement, isRetry: true))
+        attempts.invalidate()
+        XCTAssertFalse(attempts.isCurrent(replacement))
+        XCTAssertNotNil(attempts.begin(binding: .replacement, isRetry: true))
+    }
+
     func testSupersededSameBindingPublishCannotReportFailure() async throws {
-        let attempts = ReaderEBookInitialization.Attempts()
-        let original = attempts.begin()
+        let attempts = ReaderEBookInitialization.Attempts<Binding>()
+        let original = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
         let oldProbe = Probe(), gate = InitializationPause()
         oldProbe.pause = (.publish, gate)
         // A failure can follow suspension even when the upstream evaluation
@@ -224,11 +257,11 @@ final class ReaderEBookInitializationTests: XCTestCase {
             } catch {
                 XCTFail("Unexpected result: \(error)")
             }
-            attempts.finish(original)
+            attempts.finish(original, succeeded: false)
         }
         await gate.waitUntilReached()
         oldProbe.failureAfterPause = .publish
-        let replacement = attempts.begin()
+        let replacement = try XCTUnwrap(attempts.begin(binding: .original, isRetry: false))
         gate.resume()
         await old.value
         XCTAssertTrue(attempts.isCurrent(replacement))

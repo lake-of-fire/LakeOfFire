@@ -51,6 +51,7 @@ import {
 } from './ebook-document-frame-identity.js'
 import {
     PAGE_TURN_MOVEMENT_DISPOSITION,
+    nativeEBookSlideBridge,
     observedPageTurnMovementDisposition,
     pageTurnMovementDisposition,
 } from './page-turn-coordination.js'
@@ -6029,10 +6030,15 @@ const loadingVisualDelayMs = 200;
 const navSpinnerMaximumMs = 1200;
 const MANABI_DISPLAY_SETTLE_COVER_TIMEOUT_MS = 1500;
 
-const getNativeSlideControllerBridge = () => {
-    const handler = globalThis.webkit?.messageHandlers?.ebookSlideController;
-    return typeof handler?.postMessage === 'function' ? handler : null;
-};
+const getNativeSlideControllerBridge = nativeEBookSlideBridge;
+
+document.addEventListener('swiftUIWebViewNavigationScrollDocumentChanged', () => {
+    const reader = globalThis.reader;
+    const renderer = reader?.view?.renderer;
+    if (renderer?.pageTurnPreviewActive) renderer.cancelPageTurn?.();
+    reader?.resetNativeSlideStateDedupe?.();
+    reader?.notifyNativeSlideStateReady?.('documentOwnershipChanged');
+});
 
 window.manabiCompleteNativeSlideTurn = async (seq, committed, options = null) => {
     const reader = globalThis.reader;

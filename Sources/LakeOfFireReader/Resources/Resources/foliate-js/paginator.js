@@ -44,6 +44,7 @@ import {
 } from './page-turn-preview.js'
 import { installBookContentStyles } from './book-content-style.js'
 import { readerDocumentStartedAtMs } from './reader-document-clock.js'
+import { nativeEBookSlideBridge } from './page-turn-coordination.js'
 import { hasSingleMediaWithoutText } from './renderer-content.js'
 import { rendererNavigationNotOwned } from './renderer-navigation.js'
 import {
@@ -7795,7 +7796,7 @@ export class Paginator extends HTMLElement {
     }
     #nativeSlideBridge() {
         if (this.#isCacheWarmer || typeof window === 'undefined') return null
-        return window.webkit?.messageHandlers?.ebookSlideController ?? null
+        return nativeEBookSlideBridge()
     }
     #postNativeSlideControl(message) {
         // Local cleanup must finish if WebKit has already detached its handler.

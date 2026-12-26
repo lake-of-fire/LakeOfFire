@@ -1,16 +1,27 @@
 // The live paginator alone owns movement. Native presentation can disappear
 // at any time (including Instant and Reduce Motion) without completing a turn.
+export function nativeEBookSlideBridge(view = globalThis) {
+    const bridge = view.webkit?.messageHandlers?.ebookSlideController
+    const document = view.document
+    const scrollDocument = document?.__swiftUIWebViewNavigationScrollDocument
+    if (typeof bridge?.postMessage !== 'function' || typeof scrollDocument !== 'string' || !scrollDocument) return null
+    return {
+        postMessage(message) {
+            if (view.document !== document || document.__swiftUIWebViewNavigationScrollDocument !== scrollDocument) return
+            bridge.postMessage({ ...message, scrollDocument })
+        },
+    }
+}
+
 let pageTurnPresentationSequence = 0
 export function beginPageTurnPresentation(y, renderer) {
-    const bridge = globalThis.webkit?.messageHandlers?.ebookSlideController
-    const scrollDocument = document.__swiftUIWebViewNavigationScrollDocument
-    if (!bridge || !scrollDocument) return null
+    const bridge = nativeEBookSlideBridge()
+    if (!bridge) return null
     const id = String(++pageTurnPresentationSequence)
     const post = (phase, displacement, fingerY) => {
-        if (document.__swiftUIWebViewNavigationScrollDocument !== scrollDocument) return
         try {
             const offset = renderer?.pageDragPresentationOffset?.(displacement) ?? displacement
-            bridge.postMessage({ id, scrollDocument, phase, displacement: offset,
+            bridge.postMessage({ id, phase, displacement: offset,
                 y: fingerY / (globalThis.innerHeight || 1) })
         } catch {}
     }

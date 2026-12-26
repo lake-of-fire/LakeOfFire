@@ -24,6 +24,20 @@ fileprivate let blockedHosts = Set([
     "adservice.google.ca", "adservice.google.com", "adservice.google.jp",
 ])
 
+public enum ReaderNavigationInterception {
+    /// Native requests must apply the Reader host policy to every redirect.
+    public static func allowsRemoteRedirect(to url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return allowsHandler(for: url)
+    }
+
+    static func allowsHandler(for url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return true }
+        return !blockedHosts.contains(where: { host.contains($0) })
+    }
+}
+
 struct ReaderWebViewObscuredInsetResolver {
     static func resolve(
         obscuredInsets: EdgeInsets?,
@@ -150,26 +164,16 @@ final class ReaderWebViewHandler {
         }
         try requireCurrentCommit()
         if let urlChangeContext { try requireCurrentURLChange(urlChangeContext) }
-        // The owned blank stage replaces the physical renderer, but does not
-        // select content or consume the final article's playback admission.
-        if state.pageURL.absoluteString == "about:blank",
-           readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
-               contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator) {
-            return
-        }
         let navigationBinding = scriptCaller.currentJavaScriptBindingToken
         var loadedSelectionIsCurrent: (() -> Bool)?
         let isSyntheticReaderCommit = readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
             || (urlChangeContext == nil
                 && readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
-        // Owned about:blank staging is physical, not the final article commit.
-        let refreshCommitsCurrentArticle = state.pageURL.absoluteString != "about:blank"
-            && readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true
-        let isAutomaticPlaybackRefresh = !refreshCommitsCurrentArticle ? false
-            : readerMediaPlayerViewModel.consumeAutomaticPlaybackRefresh(
-                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
-        let startsNewPlaybackLoad = urlChangeContext == nil
-            && !isSyntheticReaderCommit && !isAutomaticPlaybackRefresh
+        let automaticRefresh = preservesPlaybackForRefresh(at: state.pageURL)
+        if state.pageURL.absoluteString == "about:blank",
+           automaticRefresh || readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            return
+        }
         if !isSyntheticReaderCommit {
             // A different committed document no longer owns an older render
             // overlay. The expected processed-HTML commit keeps it until its
@@ -224,7 +228,7 @@ final class ReaderWebViewHandler {
             try await readerMediaPlayerViewModel.onNavigationCommitted(
                 content: content,
                 newState: state,
-                startsNewDocument: startsNewPlaybackLoad
+                startsNewDocument: urlChangeContext == nil && !isSyntheticReaderCommit && !automaticRefresh
             )
             try requireCurrentCommit()
             guard ownsLoadedSelection(),
@@ -425,6 +429,14 @@ final class ReaderWebViewHandler {
         }
     }
 
+    private func preservesPlaybackForRefresh(at url: URL) -> Bool {
+        guard let content = readerContent.validCachedContent,
+              url.absoluteString == "about:blank" || content.url.matchesReaderURL(url) else { return false }
+        return readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
+            contentKey: content.compoundKey, navigator: navigator
+        )
+    }
+
     func onDocumentContextInvalidated(
         state: WebViewState,
         reason: WebViewDocumentContextInvalidationReason
@@ -438,19 +450,10 @@ final class ReaderWebViewHandler {
         let isExpectedReaderCommit = reason == .navigationCommitted
             && (readerModeViewModel.expectsSyntheticReaderLoaderCommit(for: state.pageURL)
                 || readerModeViewModel.isIssuedPreparedReaderDocument(for: state.pageURL, navigator: navigator))
-        // A physical replacement retires script work, but an owned internal
-        // rendering/refresh still belongs to the same article playback session.
-        let refreshKeepsCurrentArticle = (state.pageURL.absoluteString == "about:blank"
-            || readerContent.validCachedContent?.url.matchesReaderURL(state.pageURL) == true)
-            && readerMediaPlayerViewModel.isAutomaticPlaybackRefresh(
-                contentKey: readerContent.validCachedContent?.compoundKey, navigator: navigator)
-        let restoresInitialPlayback = reason == .navigationCommitted
-            && !isExpectedReaderCommit
-            && !refreshKeepsCurrentArticle
-            && readerMediaPlayerViewModel.preserveInitialRestoreForFirstDocumentCommit(at: state.pageURL)
         if reason == .navigationCommitted, !isExpectedReaderCommit,
-           !refreshKeepsCurrentArticle, !restoresInitialPlayback {
-            readerMediaPlayerViewModel.invalidatePlaybackForDocumentLoad()
+           !preservesPlaybackForRefresh(at: state.pageURL),
+           !readerMediaPlayerViewModel.ownsRestoreStagingPage(at: state.pageURL, navigator: navigator) {
+            readerMediaPlayerViewModel.beginCommittedPlaybackLoad(at: state.pageURL, navigator: navigator)
         }
         if !isExpectedReaderCommit {
             readerContent.isRenderingReaderHTML = false
@@ -571,6 +574,7 @@ public struct ReaderWebView: View {
     private var ebookURLSchemeHandler: EbookURLSchemeHandler { startupOwner.ebookURLSchemeHandler }
     @State private var defaultEBookPackageSessions = ReaderEBookServingSessionStore()
     @Environment(\.readerEBookPackageSessions) private var readerEBookPackageSessions
+    @Environment(\.readerWebViewDataStore) private var readerWebViewDataStore
     private var readerFileURLSchemeHandler: ReaderFileURLSchemeHandler { startupOwner.readerFileURLSchemeHandler }
     // SwiftUI can rebuild this value-type view while a navigation callback is
     // suspended. Keep one task owner across those rebuilds so a newer callback,
@@ -735,6 +739,9 @@ public struct ReaderWebView: View {
         let handler = makeHandler()
         let _ = callbackRelay.handler = handler
         let ebookURLSchemeHandler = configuredEBookURLSchemeHandler()
+        let defaultDataStore = WKWebsiteDataStore.default()
+        let websiteDataStore = readerWebViewDataStore ?? defaultDataStore
+        let canUseStartupPool = websiteDataStore === defaultDataStore
         let effectiveScriptDomain: URL? = {
             if readerViewModel.state.pageURL.absoluteString != "about:blank" {
                 return readerViewModel.state.pageURL
@@ -742,7 +749,7 @@ public struct ReaderWebView: View {
             if readerContent.pageURL.absoluteString != "about:blank" {
                 return readerContent.pageURL
             }
-            return startupOwner.startupTargetURL
+            return canUseStartupPool ? startupOwner.startupTargetURL : nil
         }()
         ReaderWebViewInternal(
             persistentWebViewID: persistentWebViewID,
@@ -772,9 +779,11 @@ public struct ReaderWebView: View {
             ebookURLSchemeHandler: ebookURLSchemeHandler,
             readerFileURLSchemeHandler: readerFileURLSchemeHandler,
             internalURLSchemeHandler: startupOwner.internalURLSchemeHandler,
-            webViewPrewarmer: startupOwner.webViewPrewarmer,
+            // The startup pool's preloaded WebView belongs to the default store.
+            webViewPrewarmer: canUseStartupPool ? startupOwner.webViewPrewarmer : nil,
             sharedReaderFontAsset: readerModeViewModel.sharedReaderFontAsset,
-            callbackRelay: callbackRelay
+            callbackRelay: callbackRelay,
+            websiteDataStore: websiteDataStore
         )
         .onAppear {
             bindEBookURLSchemeHandler(ebookURLSchemeHandler)
@@ -789,6 +798,8 @@ public struct ReaderWebView: View {
         .onDisappear {
             navigationTaskManager.cancelNavigationWork()
         }
+        // WebKit fixes this store when it creates the native view.
+        .id(ObjectIdentifier(websiteDataStore))
     }
 }
 
@@ -830,11 +841,15 @@ fileprivate struct ReaderWebViewInternal: View {
     var webViewPrewarmer: WebViewPrewarmer?
     let sharedReaderFontAsset: SharedReaderFontAsset?
     let callbackRelay: ReaderWebViewCallbackRelay
+    let websiteDataStore: WKWebsiteDataStore
 
     @State private var containerCornerRadii: EBookSlideCornerRadii?
     
     @Environment(\.webViewNavigator) private var navigator: WebViewNavigator
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readerNativeViewProvider) private var nativeViewProvider
+    @Environment(\.readerNavigationActionContextHandler) private var readerNavigationActionContextHandler
+    @Environment(\.readerNavigationActionHandler) private var readerNavigationActionHandler
 #if os(iOS)
     @Environment(\.layoutDirection) private var layoutDirection
 #endif
@@ -931,8 +946,21 @@ fileprivate struct ReaderWebViewInternal: View {
                     reason: reason
                 )
             },
+            onMainFrameDocument: nativeViewProvider?.navigationEvent,
             onURLChanged: { state in
                 callbackRelay.handler?.onURLChanged(state: state)
+            },
+            onNavigationAction: { action in
+                // Leave blocked requests to the coordinator so it settles the
+                // loading and navigation owner before a native handler acts.
+                guard ReaderNavigationInterception.allowsHandler(for: action.request.url) else { return nil }
+                if let readerNavigationActionContextHandler,
+                   let policy = await readerNavigationActionContextHandler(
+                       ReaderNavigationActionContext(action: action, websiteDataStore: websiteDataStore)
+                   ) {
+                    return policy
+                }
+                return await readerNavigationActionHandler?(action)
             },
             onScrollBottomStateChanged: onScrollBottomStateChanged,
             shouldSuppressNativeDownwardNavigationHide: shouldSuppressNativeDownwardNavigationHide,
@@ -941,6 +969,7 @@ fileprivate struct ReaderWebViewInternal: View {
             },
             hideNavigationDueToScroll: $hideNavigationDueToScroll,
             textSelection: $textSelection,
+            websiteDataStore: websiteDataStore,
             webViewPrewarmer: webViewPrewarmer
         )
         .background(usesThemedCanvas ? canvasBackgroundColor : .clear)
