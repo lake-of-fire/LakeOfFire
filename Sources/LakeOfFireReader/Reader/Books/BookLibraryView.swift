@@ -27,27 +27,15 @@ struct BookLibrarySheetsModifier: ViewModifier {
     @ObservedObject var bookLibraryModalsModel: BookLibraryModalsModel
     @AppStorage("errorMessage") private var errorMessage = ""
 
-    @StateObject private var opdsCatalogsViewModel = OPDSCatalogsViewModel()
-
     func body(content: Content) -> some View {
         content
-            .sheet(isPresented: $bookLibraryModalsModel.showingEbookCatalogs.gatedBy(isActive)) {
+            .sheet(isPresented: $bookLibraryModalsModel.showingEbookCatalogs.gatedBy(isActive), onDismiss: {
+                bookLibraryModalsModel.showingAddCatalog = false
+            }) {
                 if #available(iOS 16, macOS 13, *) {
-                    NavigationStack {
-                        OPDSCatalogsView()
-                    }
-#if os(macOS)
-                    .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
-#endif
-                    .sheet(isPresented: $bookLibraryModalsModel.showingAddCatalog) {
-                        AddCatalogView()
-#if os(macOS)
-                            .frame(minWidth: 380, idealWidth: 420, minHeight: 240, idealHeight: 280)
-#endif
-                    }
+                    BookLibraryCatalogsSheet(bookLibraryModalsModel: bookLibraryModalsModel)
                 }
             }
-            .environmentObject(opdsCatalogsViewModel)
             .background {
                 Color.clear
                     .fileImporter(isPresented: $bookLibraryModalsModel.isImportingBookFile, allowedContentTypes: ReaderFileManager.shared.readerContentMimeTypes) { result in
@@ -78,6 +66,31 @@ struct BookLibrarySheetsModifier: ViewModifier {
                         }
                     }
             }
+    }
+}
+
+@available(macOS 13.0, iOS 16.0, *)
+@MainActor
+private struct BookLibraryCatalogsSheet: View {
+    @ObservedObject var bookLibraryModalsModel: BookLibraryModalsModel
+    var onNavigateToReader: (() -> Void)? = nil
+    @StateObject private var viewModel = OPDSCatalogsViewModel()
+
+    var body: some View {
+        NavigationStack {
+            OPDSCatalogsView(onNavigateToReader: onNavigateToReader)
+        }
+#if os(macOS)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)
+#endif
+        .sheet(isPresented: $bookLibraryModalsModel.showingAddCatalog) {
+            AddCatalogView()
+#if os(macOS)
+                .frame(minWidth: 380, idealWidth: 420, minHeight: 240, idealHeight: 280)
+#endif
+        }
+        .environmentObject(viewModel)
+        .environmentObject(bookLibraryModalsModel)
     }
 }
 
@@ -157,6 +170,8 @@ public struct BookLibraryView: View {
     @EnvironmentObject private var readerFileManager: ReaderFileManager
 
     @StateObject private var readerContentListViewModel = ReaderContentListViewModel<ContentFile>()
+    @StateObject private var catalogModalsModel = BookLibraryModalsModel()
+    @State private var catalogNavigationAction: (() -> Void)?
     @AppStorage("BookLibraryView.editorsPicks.isExpanded") private var isEditorsPicksExpanded = true
     @State private var isMyBooksExpanded = true
 
@@ -275,6 +290,16 @@ public struct BookLibraryView: View {
                 }
             }
 
+            if viewModel.fileTypes.contains(.epub) || viewModel.fileTypes.contains(.epubZip) {
+                Button {
+                    catalogNavigationAction = viewModel.onNavigateToReader
+                    catalogModalsModel.showingEbookCatalogs = true
+                } label: {
+                    Label("Ebook Catalogs", systemImage: "books.vertical")
+                }
+                .accessibilityIdentifier("BookLibrary.EbookCatalogs")
+            }
+
             if #available(iOS 17, macOS 14.0, *) {
                 Section(isExpanded: $isEditorsPicksExpanded) {
                     EditorsPicksView(viewModel: viewModel)
@@ -322,6 +347,15 @@ public struct BookLibraryView: View {
 
     public var body: some View {
         list
+            .sheet(isPresented: $catalogModalsModel.showingEbookCatalogs, onDismiss: {
+                catalogModalsModel.showingAddCatalog = false
+                catalogNavigationAction = nil
+            }) {
+                BookLibraryCatalogsSheet(
+                    bookLibraryModalsModel: catalogModalsModel,
+                    onNavigateToReader: catalogNavigationAction
+                )
+            }
     }
     
     @MainActor
@@ -613,7 +647,8 @@ public class BookLibraryViewModel: ObservableObject {
                 downloadURL: acquisition?.url,
                 summary: publication.metadata.description ?? publication.metadata.subtitle,
                 downloadMediaType: acquisition?.mediaType,
-                publicationCivilYear: publication.metadata.publicationCivilYear
+                publicationCivilYear: publication.metadata.publicationCivilYear,
+                catalogIdentifier: publication.metadata.identifier
             )
         }
     }
@@ -632,50 +667,93 @@ public class BookLibraryViewModel: ObservableObject {
         from url: URL, session: URLSession = .shared, requiresEPUB: Bool = true,
         alternateFileTypes: [UTType]? = nil
     ) async -> ([Publication], String?) {
-        var nextURL = url
-        var visited = Set<URL>()
-        while true {
-            do {
-                try Task.checkCancellation()
-                let requestURL = catalogDocumentIdentity(nextURL)
-                guard visited.insert(requestURL).inserted else {
-                    return ([], "The catalog links back to a document that was already opened.")
-                }
-                let document = try await OPDSParser.parseURL(url: requestURL, session: session)
-                try Task.checkCancellation()
-                let documentURL = catalogDocumentIdentity(document.documentURL)
-                if documentURL != requestURL, !visited.insert(documentURL).inserted {
-                    return ([], "The catalog links back to a document that was already opened.")
-                }
-                if let mapped = mappedPublications(
-                    in: document, relativeTo: documentURL, requiresEPUB: requiresEPUB,
-                    alternateFileTypes: alternateFileTypes
-                ) {
-                    return (mapped, nil)
-                }
-                let isAllBooksLink: (LakeOfFireOPDS.Link) -> Bool = { $0.title?.hasPrefix("All Books") == true }
-                guard let feed = document.feed,
-                      let allBooksLink = feed.navigation.first(where: isAllBooksLink)
-                        ?? feed.groups.lazy.flatMap(\.navigation).first(where: isAllBooksLink) else {
-                    return ([], "No publications or navigable links found")
-                }
-                guard let allBooksURL = allBooksLink.url(relativeTo: documentURL) else {
-                    return ([], "Invalid 'All Books' URL")
-                }
-                nextURL = allBooksURL
-            } catch {
-                if Task.isCancelled || error is CancellationError { return ([], nil) }
-                return ([], "Failed to fetch data: \(error.localizedDescription)")
-            }
+        let result = await fetchCatalogPage(
+            .first(url), session: session, requiresEPUB: requiresEPUB, alternateFileTypes: alternateFileTypes
+        )
+        switch result {
+        case let .page(page): return (page.publications, nil)
+        case let .failure(message): return ([], message)
+        case .cycle: return ([], BookCatalogPageLoad.cycleMessage)
+        case .cancelled: return ([], nil)
         }
     }
 
-    private static func catalogDocumentIdentity(_ url: URL) -> URL {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
-        // Fragments address positions in one response; queries remain distinct
-        // catalog documents and are never stripped or reordered.
+    static func fetchCatalogPage(
+        _ request: BookCatalogPageRequest,
+        session: URLSession = .shared,
+        requiresEPUB: Bool = true,
+        alternateFileTypes: [UTType]? = nil
+    ) async -> BookCatalogPageLoad {
+        let isContinuation: Bool
+        var visited: Set<URL>
+        switch request {
+        case .first:
+            isContinuation = false
+            visited = []
+        case let .next(_, previousDocuments):
+            isContinuation = true
+            visited = previousDocuments
+        }
+
+        guard var requestURL = validatedCatalogDocumentURL(request.url) else {
+            return .failure("Invalid catalog URL")
+        }
+        do {
+            while true {
+                try Task.checkCancellation()
+                guard visited.insert(requestURL).inserted else { return .cycle }
+                let document = try await OPDSParser.parseURL(url: requestURL, session: session)
+                try Task.checkCancellation()
+                guard let documentURL = validatedCatalogDocumentURL(document.documentURL) else {
+                    return .failure("Invalid catalog URL")
+                }
+                if documentURL != requestURL, !visited.insert(documentURL).inserted {
+                    return .cycle
+                }
+
+                let publications = mappedPublications(
+                    in: document, relativeTo: documentURL, requiresEPUB: requiresEPUB,
+                    alternateFileTypes: alternateFileTypes
+                )
+                let nextURL = document.feed?.links.lazy
+                    .filter { $0.rels.contains(.next) }
+                    .compactMap { $0.url(relativeTo: documentURL).flatMap(validatedCatalogDocumentURL) }
+                    .first(where: { !visited.contains($0) })
+                if let publications {
+                    return .page(BookCatalogPage(publications: publications, nextURL: nextURL, visited: visited))
+                }
+                // A continuation owns exactly one response, including an empty page.
+                if isContinuation {
+                    return .page(BookCatalogPage(publications: [], nextURL: nextURL, visited: visited))
+                }
+
+                let isAllBooksLink: (LakeOfFireOPDS.Link) -> Bool = { $0.title?.hasPrefix("All Books") == true }
+                if let feed = document.feed,
+                   let allBooksLink = feed.navigation.first(where: isAllBooksLink)
+                    ?? feed.groups.lazy.flatMap(\.navigation).first(where: isAllBooksLink) {
+                    guard let url = allBooksLink.url(relativeTo: documentURL).flatMap(validatedCatalogDocumentURL) else {
+                        return .failure("Invalid 'All Books' URL")
+                    }
+                    requestURL = url
+                } else if let nextURL {
+                    return .page(BookCatalogPage(publications: [], nextURL: nextURL, visited: visited))
+                } else {
+                    return .failure("No publications or navigable links found")
+                }
+            }
+        } catch {
+            if Task.isCancelled || error is CancellationError { return .cancelled }
+            return .failure("Failed to fetch data: \(error.localizedDescription)")
+        }
+    }
+
+    static func validatedCatalogDocumentURL(_ url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else { return nil }
+        // Fragments address positions in one response. Preserve the query and its spelling.
         components.fragment = nil
-        return components.url ?? url
+        return components.url
     }
 
     @MainActor
@@ -827,6 +905,7 @@ public struct Publication: Identifiable, Hashable {
     public var hasContentAudio = false
     public var downloadMediaType: String?
     public var publicationCivilYear: Int? = nil
+    var catalogIdentifier: String? = nil
 
     var publicationYearText: String? {
         guard let publicationDate else { return nil }
