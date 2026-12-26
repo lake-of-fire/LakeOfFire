@@ -123,6 +123,7 @@ public class ReaderModeViewModel: ObservableObject {
     internal var swiftReadabilityProcessor: (@MainActor (String, URL, String?, Int) async -> String?)?
 #if DEBUG
     internal var readerDocumentDispatchedForTesting: (@MainActor () async -> Void)?
+    internal var readerModePropagationTaskScheduledForTesting: (@MainActor (Task<Void, Never>) -> Void)?
 #endif
 
     internal func waitForReaderModeRender(for url: URL) async {

@@ -25,6 +25,8 @@ extension ReaderModeViewModel {
     internal func showReadabilityContent(
         readerContent: ReaderContent,
         readabilityContent: String,
+        articleTitleSourceHTML: String,
+        propagationStorage: ReaderContentLoader.ReaderModePropagationStorage,
         renderToSelector: String?,
         in frameInfo: WKFrameInfo?,
         scriptCaller: WebViewScriptCaller,
@@ -57,6 +59,8 @@ extension ReaderModeViewModel {
         }
         // Keep the selection captured when this render began; a same-URL
         // replacement cannot grant an older HTML payload fresh authority.
+        let processingAccount = ReaderModeProcessingAccountContext.account
+        let preparedPropagation = readerContent.content.map { propagationStorage.capturingPrimary($0) } ?? propagationStorage
         let resolvedContent: (any ReaderContentProtocol)?
         do {
             resolvedContent = try await readerContent.getContent()
@@ -99,7 +103,8 @@ extension ReaderModeViewModel {
             && !url.isReaderFileURL
             && (content.content?.isEmpty ?? true)
         let resolvedStoredHTML = shouldStoreReaderHTML ? stripRuntimeReadabilityAssets(from: readabilityContent) : nil
-        let originalTitle = content.title
+        let capturedPropagation = preparedPropagation.capturingPrimary(content)
+        let originalTitle = capturedPropagation.capturedPrimaryTitle ?? content.title
         let repairsArticleTitle = !url.isSnippetURL && !url.isEBookURL && !url.isFileURL
             && !url.isNativeReaderView && !url.isReaderFileURL
         let resolvedTitleIfNeeded: String? = {
@@ -129,7 +134,6 @@ extension ReaderModeViewModel {
         if needsAsyncWrite {
             ReaderArticleRenderTrace.record("Reader Metadata Write Start", url: url, generation: renderGeneration)
             defer { ReaderArticleRenderTrace.record("Reader Metadata Write End", url: url, generation: renderGeneration) }
-            let processingAccount = ReaderModeProcessingAccountContext.account
             try await content.asyncWrite(
                 account: processingAccount.map { ($0.access, $0.snapshot) }
             ) { _, content in
@@ -588,18 +592,21 @@ extension ReaderModeViewModel {
                 }
                 // Repair saved article titles and update other copies after
                 // dispatch, so storage discovery never delays the render.
-                guard !url.isSnippetURL, selectionIsCurrent() else { return }
-                Task(priority: .utility) { @ReaderViewModelActor in
+                guard !url.isSnippetURL, originatingContentIsCurrent(), selectionIsCurrent(),
+                      !Task.isCancelled else { return }
+                let propagationTask = Task(priority: .utility) { @ReaderViewModelActor in
                     do {
                         try await propagateReaderModeDefaults(
                             for: url,
                             primaryKey: primaryRecordCompoundKey,
                             primaryClassName: primaryRecordClassName,
+                            storage: capturedPropagation,
                             readabilityHTML: readabilityContent,
                             fallbackTitle: titleForDisplay,
                             derivedTitle: derivedTitle,
                             originalTitle: originalTitle,
-                            repairsArticleTitle: repairsArticleTitle,
+                            articleTitleSourceHTML: repairsArticleTitle ? articleTitleSourceHTML : nil,
+                            processingAccount: processingAccount,
                             permitsCommit: selectionIsCurrent
                         )
                     } catch is CancellationError {
@@ -608,9 +615,11 @@ extension ReaderModeViewModel {
                         print("Reader metadata propagation failed: \(error.localizedDescription)")
                     }
                 }
-//                try await { @MainActor in
-//                    readerModeLoading(false)
-//                }()
+#if DEBUG
+                readerModePropagationTaskScheduledForTesting?(propagationTask)
+#else
+                _ = propagationTask
+#endif
             }()
         }()
 
