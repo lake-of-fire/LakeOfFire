@@ -434,51 +434,78 @@ extension Array where Element == LinkRelation {
 }
 
 enum OPDSLocalizedString {
+    private static let languageTagShape = try! NSRegularExpression(
+        pattern: #"\A(?:[a-z]{2,8}|[ix](?=-))(?:-[a-z0-9]{1,8})*\z"#
+    )
+
     static func resolve(
         from json: Any?,
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> String? {
-        if let string = json as? String {
-            return string
-        }
-        guard let map = json as? [String: Any] else {
-            return nil
-        }
-        let entries: [(key: String, normalized: String, primary: String, value: String)] = map
-            .compactMap { key, rawValue in
-                guard let value = rawValue as? String,
-                      !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return nil
-                }
-                let normalized = key.replacingOccurrences(of: "_", with: "-").lowercased()
-                let primary = normalized.split(separator: "-").first.map(String.init) ?? normalized
-                return (key: key, normalized: normalized, primary: primary, value: value)
-            }
-            .sorted { $0.key < $1.key }
+        if let string = json as? String { return string }
+        guard let map = json as? [String: Any] else { return nil }
 
-        guard !entries.isEmpty else {
-            return nil
-        }
-
-        var preferredTags: [String] = ["ja"]
-        preferredTags.append(contentsOf: preferredLanguages)
-        preferredTags.append("en")
-
-        for tag in preferredTags {
-            let normalizedTag = tag.replacingOccurrences(of: "_", with: "-").lowercased()
-            let primaryTag = normalizedTag.split(separator: "-").first.map(String.init) ?? normalizedTag
-            if let exact = entries.first(where: { $0.normalized == normalizedTag }) {
-                return exact.value
+        var translations: [String: String] = [:]
+        var ambiguousTags = Set<String>()
+        for (key, rawValue) in map {
+            let tag = normalizedTag(key)
+            guard let value = rawValue as? String,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  ambiguousTags.contains(tag) == false,
+                  languageTagShape.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)) != nil else {
+                continue
             }
-            if let primaryExact = entries.first(where: { $0.normalized == primaryTag }) {
-                return primaryExact.value
-            }
-            if let primaryPrefix = entries.first(where: { $0.primary == primaryTag }) {
-                return primaryPrefix.value
+            if translations.updateValue(value, forKey: tag) != nil {
+                translations.removeValue(forKey: tag)
+                ambiguousTags.insert(tag)
             }
         }
 
-        return entries.first?.value
+        let tags = translations.keys.sorted()
+        func regionalVariant(for range: String, preferredScript: Substring? = nil) -> String? {
+            let match = tags.first { tag in
+                guard tag.hasPrefix(range + "-") else { return false }
+                guard let preferredScript, let script = explicitScript(in: tag) else { return true }
+                return preferredScript == script
+            }
+            return match.flatMap { translations[$0] }
+        }
+        // Catalogs in Reader prefer Japanese, including Japanese regional variants.
+        if let japanese = translations["ja"] ?? regionalVariant(for: "ja") { return japanese }
+        let lookups = preferredLanguages.map { lookupRanges(for: $0) }
+        for range in lookups.joined() {
+            if let value = translations[range] { return value }
+        }
+        for ranges in lookups {
+            let script = ranges.first.flatMap { explicitScript(in: $0) }
+            for range in ranges {
+                if let value = regionalVariant(for: range, preferredScript: script) { return value }
+            }
+        }
+        return translations["en"] ?? regionalVariant(for: "en") ?? translations["und"]
+            ?? tags.first.flatMap { translations[$0] }
+    }
+
+    private static func normalizedTag(_ value: String) -> String {
+        value.replacingOccurrences(of: "_", with: "-").lowercased()
+    }
+
+    private static func explicitScript(in tag: String) -> Substring? {
+        let prefix = tag.range(of: #"\A[a-z]{2,8}(?:-[a-z]{3}){0,3}-[a-z]{4}(?=-|\z)"#,
+                               options: .regularExpression)
+        return prefix.map { tag[$0].suffix(4) }
+    }
+
+    private static func lookupRanges(for language: String) -> [String] {
+        var subtags = normalizedTag(language).split(separator: "-")
+        var ranges: [String] = []
+        while !subtags.isEmpty {
+            ranges.append(subtags.joined(separator: "-"))
+            subtags.removeLast()
+            // A terminal singleton cannot introduce an extension on its own.
+            while subtags.last?.count == 1 { subtags.removeLast() }
+        }
+        return ranges
     }
 }
 

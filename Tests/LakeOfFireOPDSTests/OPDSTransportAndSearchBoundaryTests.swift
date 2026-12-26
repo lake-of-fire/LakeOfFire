@@ -14,6 +14,82 @@ final class OPDSTransportAndSearchBoundaryTests: XCTestCase {
             selfType: type, baseURL: base)
     }
 
+    func testStandaloneOPDS2PublicationAcceptsLocalizedTitle() throws {
+        let json = #"""
+        {
+          "metadata": {"title": {"ja": "坊っちゃん"}, "subtitle": "A plain subtitle"},
+          "links": [{"href": "book.epub", "rel": "http://opds-spec.org/acquisition"}]
+        }
+        """#
+        let response = URLResponse(url: base, mimeType: "application/opds-publication+json",
+                                   expectedContentLength: -1, textEncodingName: nil)
+        let document = try OPDS2Parser.parse(jsonData: Data(json.utf8), url: base, response: response)
+        XCTAssertNil(document.feed)
+        XCTAssertEqual(document.publication?.metadata.title, "坊っちゃん")
+        XCTAssertEqual(document.publication?.metadata.subtitle, "A plain subtitle")
+    }
+
+    func testOPDS2LocalizedNamesStillRequireValidNestedLinks() {
+        let object: [String: Any] = [
+            "name": ["ja": "名前"],
+            "links": [["title": "Missing href"]],
+        ]
+        for field in ["author", "publisher", "subject"] {
+            let metadata: [String: Any] = ["title": "Book", field: object]
+            let catalog: [String: Any] = ["metadata": ["title": "Catalog"], "publications": [["metadata": metadata]]]
+            XCTAssertThrowsError(try OPDS2Parser.parse(jsonDict: catalog)) { error in
+                guard case OPDS2ParserError.invalidLink = error else {
+                    return XCTFail("Unexpected error for \(field): \(error)")
+                }
+            }
+        }
+    }
+
+    func testOPDS2LanguageLookupRetainsScriptRegionAndPriority() {
+        let variants = [
+            "zh-Hant-TW": "Taiwan",
+            "zh-Hant": "Traditional",
+            "zh-Hans": "Simplified",
+            "zh": "Chinese",
+            "en": "English",
+        ]
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["ZH-hant-TW-u-co-stroke"]), "Taiwan")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["zh-Hant-HK", "en"]), "Traditional")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["fr", "zh-Hans"]), "Simplified")
+    }
+
+    func testOPDS2LanguageLookupTriesPreferredRangesBeforeRegionalFallback() {
+        let variants = ["de": "Deutsch", "en-US": "American English"]
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["en-CA"]), "American English")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["en-Latn-CA"]), "American English")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["en-CA", "de-DE"]), "Deutsch")
+        let scripts = ["zh-Hans-CN": "Simplified", "zh-Hant-TW": "Traditional"]
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: scripts, preferredLanguages: ["zh-Hant-HK"]), "Traditional")
+        let fallback = ["zh-Hans": "Simplified", "und": "Fallback"]
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: fallback, preferredLanguages: ["zh-Hant-HK"]), "Fallback")
+    }
+
+    func testOPDS2LanguageDefaultsAreDeterministicAndKeepSpecialTags() {
+        var variants = ["FR": "Français", "de": "Deutsch", "UND": "Fallback"]
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["ja"]), "Fallback")
+        variants.removeValue(forKey: "UND")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: variants, preferredLanguages: ["ja"]), "Deutsch")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: ["i-Klingon": "tlhIngan Hol"], preferredLanguages: ["i-klingon"]),
+                       "tlhIngan Hol")
+        XCTAssertEqual(OPDSLocalizedString.resolve(from: ["x-reader": "Private"], preferredLanguages: ["x-reader"]),
+                       "Private")
+    }
+
+    func testOPDS2LocaleKeepsJapanesePreferenceAndIgnoresMalformedTranslations() {
+        XCTAssertEqual(OPDSLocalizedString.resolve(
+            from: ["ja-JP": "日本語", "en": "English"], preferredLanguages: ["en-US"]
+        ), "日本語")
+        XCTAssertEqual(OPDSLocalizedString.resolve(
+            from: ["ja": " ", "en": "English", "en--US": "Invalid"], preferredLanguages: ["ja"]
+        ), "English")
+        XCTAssertNil(OPDSLocalizedString.resolve(from: ["en": "One", "EN": "Ambiguous"], preferredLanguages: []))
+    }
+
     func testEmptySearchMediaTypeDoesNotTrapOrWinSelection() throws {
         let urls = "<Url type=\"\" template=\"wrong?q={searchTerms}\"/><Url type=\"application/atom+xml\" template=\"right?q={searchTerms}\"/>"
         XCTAssertEqual(try template(urls, type: ""), "https://opds-boundary.example/search/right?q={searchTerms}")

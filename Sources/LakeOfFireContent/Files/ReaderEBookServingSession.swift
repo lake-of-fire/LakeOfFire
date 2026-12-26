@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 
 public enum ReaderEBookServingError: Error, Equatable, Sendable {
     case invalidSource
@@ -20,6 +23,7 @@ public final class ReaderEBookServingPackage: Sendable {
     private let snapshot: ReaderEBookPackageSnapshot
     private let source: ReaderPackageEntrySource
     private let resources: [Data: ReaderEBookPackageFingerprint.Resource]
+    private let stylesheetPaths: Set<Data>
     fileprivate let fontObfuscation: ReaderEBookFontObfuscation
 
     public init(sourceURL: URL, snapshot: ReaderEBookPackageSnapshot,
@@ -68,6 +72,15 @@ public final class ReaderEBookServingPackage: Sendable {
             entries: entries, packageDocumentPath: selectedPath,
             readEntry: readCachedEntry
         )
+        let stylesheetPaths: Set<Data>
+        if let document = resources[Data(selectedPath.utf8)],
+           document.byteCount <= ReaderEBookStylesheetManifest.maximumDocumentBytes {
+            stylesheetPaths = try ReaderEBookStylesheetManifest.paths(
+                in: readCachedEntry(selectedPath), documentPath: selectedPath
+            )
+        } else {
+            stylesheetPaths = []
+        }
         var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
         var seenBootstrap = Set<String>()
         bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert($0).inserted }
@@ -95,6 +108,7 @@ public final class ReaderEBookServingPackage: Sendable {
         self.source = source
         self.entries = entries
         self.resources = resources
+        self.stylesheetPaths = stylesheetPaths
         self.preloadedBootstrapTexts = preloadedBootstrapTexts
     }
 
@@ -131,12 +145,18 @@ public final class ReaderEBookServingPackage: Sendable {
         return bytes
     }
 
-    fileprivate func metadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
+    fileprivate func metadata(
+        subpath: String, data: Data, nativeResource: Bool
+    ) throws -> ReaderPackageEntryResponseMetadata {
         try validate()
-        guard resources[Data(subpath.utf8)] != nil else {
+        let key = Data(subpath.utf8)
+        guard resources[key] != nil else {
             throw ReaderPackageEntrySourceError.entryNotFound
         }
-        return try source.mimeType(subpath: subpath, data: data)
+        let metadata = try source.mimeType(subpath: subpath, data: data)
+        guard nativeResource, metadata.mimeType == "application/octet-stream",
+              stylesheetPaths.contains(key) else { return metadata }
+        return ReaderPackageEntrySource.textResponseMetadata(mimeType: "text/css", data: data)
     }
 }
 
@@ -227,8 +247,18 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     }
 
     public func metadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
+        try responseMetadata(subpath: subpath, data: data, nativeResource: false)
+    }
+
+    public func nativeResourceMetadata(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
+        try responseMetadata(subpath: subpath, data: data, nativeResource: true)
+    }
+
+    private func responseMetadata(
+        subpath: String, data: Data, nativeResource: Bool
+    ) throws -> ReaderPackageEntryResponseMetadata {
         try validate()
-        let metadata = try package.metadata(subpath: subpath, data: data)
+        let metadata = try package.metadata(subpath: subpath, data: data, nativeResource: nativeResource)
         try validate()
         return metadata
     }
@@ -366,5 +396,117 @@ public struct ReaderEBookServingAccess: Sendable {
         guard binding.matches(store: store, generation: generation) else {
             throw ReaderEBookServingError.unavailableSession
         }
+    }
+}
+
+/// Only direct, namespaced items from the selected OPF can authorize native CSS.
+/// This parser has no authority over archive membership or raw resource reads.
+private final class ReaderEBookStylesheetManifest: NSObject, XMLParserDelegate {
+    static let maximumDocumentBytes: UInt64 = 1_048_576
+    private static let namespace = "http://www.idpf.org/2007/opf"
+
+    private let directory: [String]
+    private var depth = 0
+    private var elementCount = 0
+    private var manifestCount = 0
+    private var insideManifest = false
+    private var rejected = false
+    private var seen = Set<Data>()
+    private var stylesheets = Set<Data>()
+
+    private init(documentPath: String) {
+        directory = documentPath.split(separator: "/").dropLast().map(String.init)
+    }
+
+    static func paths(in data: Data, documentPath: String) throws -> Set<Data> {
+        try Task.checkCancellation()
+        guard UInt64(data.count) <= maximumDocumentBytes else { return [] }
+        let delegate = Self(documentPath: documentPath)
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        let parsed = parser.parse()
+        try Task.checkCancellation()
+        guard parsed, parser.parserError == nil, !delegate.rejected, delegate.manifestCount == 1 else { return [] }
+        return delegate.stylesheets
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                qualifiedName: String?, attributes: [String: String]) {
+        depth += 1
+        elementCount += 1
+        guard depth <= 64, elementCount <= 25_000, !Task.isCancelled else {
+            reject(parser)
+            return
+        }
+        if depth == 1 && (name != "package" || namespaceURI != Self.namespace) {
+            reject(parser)
+            return
+        }
+        if depth == 2, namespaceURI == Self.namespace, name == "manifest" {
+            manifestCount += 1
+            insideManifest = true
+        }
+        guard depth == 3, insideManifest, namespaceURI == Self.namespace, name == "item",
+              let href = attributes["href"], let path = localPath(href) else { return }
+        let key = Data(path.utf8)
+        guard seen.insert(key).inserted else {
+            stylesheets.remove(key)
+            return
+        }
+        if attributes["media-type"]?.lowercased() == "text/css" {
+            stylesheets.insert(key)
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        if depth == 2 { insideManifest = false }
+        depth -= 1
+    }
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        reject(parser)
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String,
+                publicID: String?, systemID: String?) {
+        reject(parser)
+    }
+
+    func parser(_ parser: XMLParser, resolveExternalEntityName name: String, systemID: String?) -> Data? {
+        reject(parser)
+        return nil
+    }
+
+    private func reject(_ parser: XMLParser) {
+        rejected = true
+        parser.abortParsing()
+    }
+
+    private func localPath(_ href: String) -> String? {
+        let trimmed = href.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n"))
+        let reference = trimmed.prefix { $0 != "?" && $0 != "#" }
+        guard !reference.isEmpty, !reference.hasPrefix("//"),
+              !reference.prefix(while: { $0 != "/" }).contains(":") else { return nil }
+        let absolute = reference.hasPrefix("/")
+        var components = absolute ? [] : directory
+        let path = absolute ? reference.dropFirst() : reference
+        for encoded in path.split(separator: "/", omittingEmptySubsequences: false) {
+            if encoded == "." { continue }
+            if encoded == ".." {
+                guard !components.isEmpty else { return nil }
+                components.removeLast()
+                continue
+            }
+            guard let component = String(encoded).removingPercentEncoding,
+                  !component.isEmpty, component != ".", component != "..",
+                  !component.contains("/"), !component.contains("\\"),
+                  !component.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+                return nil
+            }
+            components.append(component)
+        }
+        return components.isEmpty ? nil : components.joined(separator: "/")
     }
 }

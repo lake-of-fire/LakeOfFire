@@ -797,10 +797,14 @@ private enum EbookResolvedPackageSource: Sendable {
         case let .bound(lease): return try lease.readNativeResource(subpath: subpath)
         }
     }
-    func mimeType(subpath: String, data: Data) throws -> ReaderPackageEntryResponseMetadata {
+    func mimeType(
+        subpath: String, data: Data, nativeResource: Bool = false
+    ) throws -> ReaderPackageEntryResponseMetadata {
         switch self {
         case let .legacy(source): return try source.source.mimeType(subpath: subpath, data: data)
-        case let .bound(lease): return try lease.metadata(subpath: subpath, data: data)
+        case let .bound(lease):
+            if nativeResource { return try lease.nativeResourceMetadata(subpath: subpath, data: data) }
+            return try lease.metadata(subpath: subpath, data: data)
         }
     }
 }
@@ -1386,7 +1390,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     }
                     let metadata = try cachedSource.mimeType(
                         subpath: entryRequest.subpath,
-                        data: data
+                        data: data,
+                        nativeResource: pathBackedRequest != nil
                     )
                     let response = ebookHTTPResponse(
                         url: url,
@@ -1446,6 +1451,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                                 response: response,
                                 data: cachedAsset.data
                             )
+                        }()
+                    } else if EbookViewerAssetCache.validatedRelativeAssetPath(from: url) != nil,
+                              let response = HTTPURLResponse(
+                                  url: url, statusCode: 404, httpVersion: nil,
+                                  headerFields: ["Cache-Control": "no-store"]
+                              ) {
+                        await { @MainActor in
+                            self.finishActiveTask(urlSchemeTask, requiring: packageRead, response: response)
                         }()
                     } else {
                         await { @MainActor in

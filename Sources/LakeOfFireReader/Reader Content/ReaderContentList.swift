@@ -964,7 +964,12 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     }
 
     private var liveRow: some View {
-        VStack(spacing: 0) {
+        let accessibilityTitle = ReaderContentLoader.normalizedDisplayTitle(
+            content.title,
+            needsClipboardIndicator: content.needsClipboardIndicator
+        )
+        let rowOwnsAccessibilityLabel = !accessibilityTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
             if #available(iOS 16.0, *) {
                 rowContent(item: content)
                     .tag(content.compoundKey)
@@ -974,12 +979,13 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("ReaderContentRow.\(content.compoundKey)")
-                    .accessibilityLabel(
-                        ReaderContentLoader.normalizedDisplayTitle(
-                            content.title,
-                            needsClipboardIndicator: content.needsClipboardIndicator
-                        )
-                    )
+                    .modifier {
+                        if rowOwnsAccessibilityLabel {
+                            $0.accessibilityLabel(accessibilityTitle)
+                        } else {
+                            $0
+                        }
+                    }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction {
                         selectContent()
@@ -994,8 +1000,17 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                 .buttonStyle(.borderless)
                 .tint(.primary)
                 .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("ReaderContentRow.\(content.compoundKey)")
+                .modifier {
+                    if rowOwnsAccessibilityLabel {
+                        $0.accessibilityLabel(accessibilityTitle)
+                    } else {
+                        $0
+                    }
+                }
             }
         }
+        .environment(\.readerContentRowOwnsAccessibilityLabel, rowOwnsAccessibilityLabel)
         .id(content.compoundKey)
 #if os(iOS)
         .deleteDisabled((content as? any DeletableReaderContent) == nil || isDeleteBlockedByStatus)

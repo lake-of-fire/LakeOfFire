@@ -1323,6 +1323,88 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
             .map { ($0.recordName, $0.generation) })
     }
 
+    @RealmBackgroundActor
+    func testLocalOPMLDirectoryEditsKeepItsDownloadedCatalogSource() async throws {
+        let configuration = makeOPMLConfiguration()
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+        addTeardownBlock {
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
+        let manager = LibraryDataManager(observesChanges: false)
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-directory-edit-\(UUID().uuidString).opml")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let source = try XCTUnwrap(URL(string: "https://example.invalid/catalog.opml"))
+        let download = Downloadable(url: source, name: "Catalog", localDestination: fileURL)
+        let categoryID = UUID()
+        let directoryID = UUID()
+        let feedID = UUID()
+        let directoryRecord = "FeedDirectory.\(directoryID)"
+        let feedRecord = "Feed.\(feedID)"
+        func xml(directoryTitle: String) -> String {
+            """
+            <opml version="2.0"><head/><body>
+              <outline text="Category" uuid="\(categoryID)">
+                <outline text="\(directoryTitle)" uuid="\(directoryID)">
+                  <outline text="Feed" uuid="\(feedID)" type="rss" xmlUrl="https://example.invalid/feed.xml"/>
+                </outline>
+              </outline>
+            </body></opml>
+            """
+        }
+        try xml(directoryTitle: "Original").write(to: fileURL, atomically: true, encoding: .utf8)
+        try await manager.importOPML(fileURL: fileURL, fromDownload: download, realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        let category = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID))
+        let directory = try XCTUnwrap(realm.object(ofType: FeedDirectory.self, forPrimaryKey: directoryID))
+        let feed = try XCTUnwrap(realm.object(ofType: Feed.self, forPrimaryKey: feedID))
+        XCTAssertEqual(directory.opmlURL, source)
+        let originalJournal = opmlJournalGenerations(in: realm)
+
+        try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        XCTAssertEqual(directory.opmlURL, source)
+        XCTAssertEqual(opmlJournalGenerations(in: realm), originalJournal)
+
+        try xml(directoryTitle: "Edited").write(to: fileURL, atomically: true, encoding: .utf8)
+        try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        XCTAssertEqual(directory.title, "Edited")
+        XCTAssertEqual(category.opmlURL, source)
+        XCTAssertEqual(directory.opmlURL, source)
+        let editedJournal = opmlJournalGenerations(in: realm)
+        XCTAssertNotNil(editedJournal[directoryRecord])
+        XCTAssertNotEqual(editedJournal[directoryRecord], originalJournal[directoryRecord])
+        XCTAssertEqual(editedJournal[feedRecord], originalJournal[feedRecord])
+
+        try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        XCTAssertEqual(opmlJournalGenerations(in: realm), editedJournal)
+
+        let removedTreeXML = """
+        <opml version="2.0"><head/><body>
+          <outline text="Category" uuid="\(categoryID)"/>
+        </body></opml>
+        """
+        try removedTreeXML.write(to: fileURL, atomically: true, encoding: .utf8)
+        try await manager.importOPML(fileURL: fileURL, fromDownload: download, realmConfiguration: configuration)
+        await realm.asyncRefresh()
+        XCTAssertFalse(category.isDeleted)
+        XCTAssertTrue(directory.isDeleted)
+        XCTAssertTrue(feed.isDeleted)
+        let removalJournal = opmlJournalGenerations(in: realm)
+        XCTAssertNotNil(removalJournal[directoryRecord])
+        XCTAssertNotNil(removalJournal[feedRecord])
+        XCTAssertNotEqual(removalJournal[directoryRecord], editedJournal[directoryRecord])
+        XCTAssertNotEqual(removalJournal[feedRecord], editedJournal[feedRecord])
+    }
+
+    @RealmBackgroundActor
+    private func opmlJournalGenerations(in realm: Realm) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
+            .map { ($0.recordName, $0.generation) })
+    }
+
     private func makeOPMLConfiguration() -> Realm.Configuration {
         var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
         configuration.objectTypes = [

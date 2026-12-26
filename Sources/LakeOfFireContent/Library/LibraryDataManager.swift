@@ -1869,7 +1869,8 @@ public class LibraryDataManager: NSObject {
         if directory.opmlOwnerName != newOpmlOwnerName {
             return true
         }
-        if directory.opmlURL != downloadURL {
+        // A local import leaves the directory owned by its downloaded catalog.
+        if let downloadURL, directory.opmlURL != downloadURL {
             return true
         }
         let newIconURL = opmlEntry.attributeStringValue("iconUrl").flatMap(URL.init(string:))
@@ -1931,7 +1932,7 @@ public class LibraryDataManager: NSObject {
             directory.opmlOwnerName = newOpmlOwnerName
             didChange = true
         }
-        if directory.opmlURL != downloadURL {
+        if let downloadURL, directory.opmlURL != downloadURL {
             directory.opmlURL = downloadURL
             didChange = true
         }
