@@ -10,7 +10,7 @@ import { bookScopeKey } from './book-reading-state.js'
 import { PageMarkUndoOffer } from './ebook-page-undo.js'
 import { applyBookReadingProjection } from './book-reading-projection.js'
 import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
-import { processedSectionURLForHref } from './ebook-direct-section.js'
+import { processedSectionURLForHref, resolveEbookArchiveStylesheetPath } from './ebook-direct-section.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
 import { ebookProgressFractionForRelocate } from './ebook-reading-progress.js'
@@ -80,6 +80,9 @@ import {
     getPrimaryRendererContent,
     getPrimaryRendererContentIndex,
     hasSingleMediaWithoutText,
+    hasHTMLImageSource,
+    isHTMLImageSettled,
+    visibleHTMLImageResourceKey,
 } from './renderer-content.js'
 import {
     advanceCurrentRendererSection,
@@ -828,17 +831,6 @@ const makeReplaceText = ({
     return replaceText;
 };
 
-const resolveEpubRelativePath = (url, relativeTo) => {
-    try {
-        if (String(relativeTo || '').includes(':')) return new URL(url, relativeTo).href;
-        const root = 'https://invalid.invalid/';
-        const obj = new URL(url, root + relativeTo);
-        obj.search = '';
-        return decodeURI(obj.href.replace(root, ''));
-    } catch (_error) {
-        return url;
-    }
-};
 
 const inlineStyleTargetsRootWritingMode = (cssText) => {
     const stripped = String(cssText ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -892,11 +884,11 @@ const inlineStylesheetImports = async (
         lastIndex = match.index + match[0].length;
         const rawTarget = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? '').trim();
         const trailingMedia = (match[6] ?? '').trim();
-        if (!rawTarget || /^(?:https?:|data:|blob:)/i.test(rawTarget)) {
+        const resolvedImportHref = resolveEbookArchiveStylesheetPath(rawTarget, stylesheetHref);
+        if (!resolvedImportHref) {
             output += match[0];
             continue;
         }
-        const resolvedImportHref = resolveEpubRelativePath(rawTarget, stylesheetHref);
         if (visited.has(resolvedImportHref)) {
             continue;
         }
@@ -998,7 +990,10 @@ const computeRawSectionWritingDirectionFromText = async (
             bodyClasses.join(' '),
             doc.documentElement?.getAttribute?.('dir') ?? '',
             doc.body?.getAttribute?.('dir') ?? '',
-            rawStylesheetLinks.map(link => resolveEpubRelativePath(link.getAttribute('href') || '', href)).join('|'),
+            rawStylesheetLinks.map(link => {
+                const reference = link.getAttribute('href') || '';
+                return resolveEbookArchiveStylesheetPath(reference, href) ?? reference;
+            }).join('|'),
         ].join('\0')
         : null;
     if (resolvedStylesheetKey && rawSectionStylesheetWritingDirectionCache.has(resolvedStylesheetKey)) {
@@ -1072,10 +1067,8 @@ const computeRawSectionWritingDirectionFromText = async (
             if (signal?.aborted) return { aborted: true };
             const stylesheetHref = link.getAttribute('href');
             if (!stylesheetHref) return { skip: true };
-            if (/^(?:https?:|data:|blob:)/i.test(stylesheetHref)) {
-                return { external: true };
-            }
-            const resolvedHref = resolveEpubRelativePath(stylesheetHref, href);
+            const resolvedHref = resolveEbookArchiveStylesheetPath(stylesheetHref, href);
+            if (!resolvedHref) return { external: true };
             try {
                 const css = await loadText?.(resolvedHref, { signal });
                 if (signal?.aborted) return { aborted: true };
@@ -1510,13 +1503,7 @@ const visibleSVGImageReadiness = (image) => {
     const state = image.ownerDocument?.defaultView?.__manabiSVGImageReadiness?.stateFor?.(image);
     return state?.href === resourceKey ? state : null;
 };
-const hasHTMLImageSource = (image) => !!image.currentSrc
-    || image.hasAttribute('src') || image.hasAttribute('srcset');
-const visibleHTMLImageResourceKey = (image) => JSON.stringify({
-    currentSrc: image?.currentSrc || '',
-    src: image?.getAttribute?.('src') || '',
-    srcset: image?.getAttribute?.('srcset') || '',
-});
+
 const visibleImageFailureResourceKey = (image) => image?.localName === 'img'
     ? visibleHTMLImageResourceKey(image)
     : visibleSVGImageResourceKey(image);
@@ -1600,9 +1587,17 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
     });
     record.observer = observer;
     // MutationObserver attribute filters exclude namespaced XLink hrefs.
-    observer.observe(image, kind === 'html'
-        ? { attributes: true, attributeFilter: ['src', 'srcset'] }
-        : { attributes: true });
+    if (kind === 'html') {
+        const picture = image.parentElement?.localName === 'picture' ? image.parentElement : null;
+        observer.observe(picture ?? image, {
+            attributes: true,
+            attributeFilter: ['src', 'srcset', 'sizes', 'media', 'type'],
+            childList: picture !== null,
+            subtree: picture !== null,
+        });
+    } else {
+        observer.observe(image, { attributes: true });
+    }
     svgImageFailureRecoveryByDocument.set(doc, record);
     parent.append(status);
     doc.defaultView?.addEventListener?.('pagehide', () => removeSVGImageFailureRecovery(doc, record), { once: true });
@@ -1612,7 +1607,8 @@ const showSVGImageFailureRecovery = (doc, failure, reader) => {
 // Page readiness also applies to title pages and illustrations that have no lookup targets.
 // Inspect the displayed chapter's layout only when the visible segment probe is empty.
 const visibleUnsegmentedContentKind = (
-    doc, pendingVisibleSVGImages = [], failedVisibleSVGImages = [], failedVisibleHTMLImages = []
+    doc, pendingVisibleSVGImages = [], failedVisibleSVGImages = [], failedVisibleHTMLImages = [],
+    htmlImages = { pending: [], visible: null }
 ) => {
     const root = doc?.querySelector('[data-mnb-reader-content-root]')
         || doc?.getElementById('reader-content') || doc?.body || doc?.documentElement;
@@ -1759,6 +1755,7 @@ const visibleUnsegmentedContentKind = (
             }
             if (pendingImage) {
                 hasPendingVisibleImage = true;
+                htmlImages.pending.push(node);
                 continue;
             }
             if (node.localName === 'image' && node.namespaceURI === 'http://www.w3.org/2000/svg') {
@@ -1776,6 +1773,7 @@ const visibleUnsegmentedContentKind = (
                 pendingVisibleSVGImages.push(node);
                 continue;
             }
+            if (isImage) htmlImages.visible = { image: node, key: visibleHTMLImageResourceKey(node) };
             return 'media';
         }
     }
@@ -1791,15 +1789,18 @@ const visibleRenderableContentStateForDocument = (doc, visibleSegmentsResult = n
     const pendingVisibleSVGImages = [];
     const failedVisibleSVGImages = [];
     const failedVisibleHTMLImages = [];
+    const htmlImages = { pending: [], visible: null };
     const unsegmentedKind = textState.hasVisibleJapaneseText
         ? null : visibleUnsegmentedContentKind(
-            doc, pendingVisibleSVGImages, failedVisibleSVGImages, failedVisibleHTMLImages
+            doc, pendingVisibleSVGImages, failedVisibleSVGImages, failedVisibleHTMLImages, htmlImages
         );
     const hasVisibleMedia = unsegmentedKind === 'media';
     const hasVisibleRecovery = hasCurrentSVGImageFailureRecovery(doc, reader);
     return {
         ...textState,
         hasPendingVisibleImage: unsegmentedKind === 'pending-image',
+        pendingVisibleHTMLImages: htmlImages.pending,
+        visibleHTMLImage: htmlImages.visible,
         pendingVisibleSVGImages,
         visibleSVGImagesToObserve: [
             ...pendingVisibleSVGImages,
@@ -6257,6 +6258,7 @@ class Reader {
     #lifecycleGeneration = 0;
     #initialDisplayGeneration = 0;
     #didDisplaySequence = 0;
+    #didDisplayHTMLImageCleanup = null;
     #lastSlidePreviewEndedAtMs = 0;
     #slideCoverSuppressedLoadingIndicator = false;
     #listenerCleanups = new Set();
@@ -6514,6 +6516,7 @@ class Reader {
     close(reason = 'unspecified') {
         if (this.#closed) return false;
         this.#closed = true;
+        this.#retireDidDisplayHTMLImageObservers();
         this.#pendingReadAloudMarker = null;
         this.clearReadAloudSentence(this.#readAloudMarker?.owner);
         this.#snapshotPeekGeneration += 1;
@@ -12440,6 +12443,7 @@ class Reader {
     }
     async open(file, options = {}) {
         if (this.#closed) throw readerOpenSupersededError()
+        this.#retireDidDisplayHTMLImageObservers();
         this.#markAdvance.cancel();
         const lifecycleGeneration = ++this.#lifecycleGeneration
         this.#confirmedTurnAwaitingChapter = null;
@@ -14467,6 +14471,7 @@ class Reader {
         // Retire an outstanding display before the replacement iframe commits.
         // Document identity alone remains unchanged during that navigation gap.
         this.#didDisplaySequence += 1;
+        this.#retireDidDisplayHTMLImageObservers();
         // The outgoing chapter still owns the screen during iframe setup.
         // Withdraw tap subjects now and let the document/page change retire
         // its appearance, even if producer setup resamples it in between.
@@ -14481,7 +14486,12 @@ class Reader {
             this.#slideCoverSuppressedLoadingIndicator = true;
         }
     }
+    #retireDidDisplayHTMLImageObservers() {
+        this.#didDisplayHTMLImageCleanup?.();
+        this.#didDisplayHTMLImageCleanup = null;
+    }
     async #onDidDisplay(event = {}) {
+        this.#retireDidDisplayHTMLImageObservers();
         this.#slideCoverSuppressedLoadingIndicator = false;
         let resolveCoverSettle = null;
         let coverSettleTimeout = null;
@@ -14650,26 +14660,51 @@ class Reader {
                     this.setLoadingIndicator(false, reason, { paintCommitted: true });
                     markReaderRenderReady(reason);
                 }
+                if (!settled?.settled && reason === 'didDisplay.visible-image-settled') {
+                    sampleCurrentDisplay();
+                    observePendingHTMLImages();
+                    if (didDisplayVisibleContentState?.pendingVisibleHTMLImages?.length > 0) return;
+                }
                 finishCoverSettle();
                 this.#postNativeSlideStateReady('didDisplay.visible-image-settled');
             };
             displayDocument?.defaultView?.requestAnimationFrame?.(settleAtFrame);
         };
-        if (hasPendingVisibleImage) {
-            for (const image of displayDocument?.querySelectorAll?.('img') || []) {
-                if (image.complete && (
-                    image.naturalWidth > 0 || hasHTMLImageSource(image)
-                )) continue;
+        const observedHTMLImages = new Map();
+        this.#didDisplayHTMLImageCleanup = () => {
+            for (const cleanup of observedHTMLImages.values()) cleanup();
+        };
+        const observePendingHTMLImages = () => {
+            if (didDisplayVisibleContentState?.hasPendingVisibleImage !== true) return;
+            for (const image of didDisplayVisibleContentState?.pendingVisibleHTMLImages ?? []) {
+                if (observedHTMLImages.has(image)) continue;
                 attachedVisibleMediaObserver = true;
-                const onImageSettled = () => {
-                    image.removeEventListener('load', onImageSettled);
-                    image.removeEventListener('error', onImageSettled);
+                const window = displayDocument.defaultView;
+                const cleanup = () => {
+                    observedHTMLImages.delete(image);
+                    image.removeEventListener('load', onImageChange);
+                    image.removeEventListener('error', onImageChange);
+                    window?.removeEventListener?.('pagehide', cleanup);
+                };
+                const onImageChange = () => {
+                    if (!isCurrentDidDisplay() || image.ownerDocument !== displayDocument) {
+                        cleanup();
+                        return;
+                    }
+                    // A delayed event can belong to an earlier srcset candidate.
+                    if (!isHTMLImageSettled(image)) return;
+                    cleanup();
                     settleAfterImage('didDisplay.visible-image-settled');
                 };
-                image.addEventListener('load', onImageSettled, { once: true });
-                image.addEventListener('error', onImageSettled, { once: true });
+                observedHTMLImages.set(image, cleanup);
+                image.addEventListener('load', onImageChange);
+                image.addEventListener('error', onImageChange);
+                window?.addEventListener?.('pagehide', cleanup, { once: true });
+                onImageChange();
             }
-        } else if (didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
+        };
+        observePendingHTMLImages();
+        if (!hasPendingVisibleImage && didDisplayVisibleContentState?.hasTerminalVisibleHTMLImageFailure === true
             && didDisplayVisibleContentState.hasVisibleRecovery !== true) {
             armDeferredCoverSettle();
             settleAfterImage('didDisplay.visible-image-settled');
@@ -14786,7 +14821,7 @@ class Reader {
                 displayDocument.defaultView?.addEventListener?.('pagehide', cleanupDisplayedResourceListeners, { once: true });
             }
         }
-        const hasPendingVisibleMedia = (hasPendingVisibleImage || hasPendingVisibleSVGImage) && attachedVisibleMediaObserver;
+        let hasPendingVisibleMedia = (hasPendingVisibleImage || hasPendingVisibleSVGImage) && attachedVisibleMediaObserver;
         if (hasPendingVisibleMedia) {
             armDeferredCoverSettle();
         }
@@ -14822,6 +14857,7 @@ class Reader {
             if (tDidDisplayStart && globalThis.__manabiLoadEBookPerf) {
                 globalThis.__manabiLoadEBookPerf.ddAfterSampleMs = Math.round(performanceNowMs() - tDidDisplayStart);
             }
+            const sampledHTMLImage = didDisplayVisibleContentState.visibleHTMLImage;
             if (!waitedPostSettleFrame) {
                 await this.#waitForAnimationFrames(1);
             }
@@ -14830,8 +14866,22 @@ class Reader {
             // already found visible content. One animation-frame boundary is the
             // first opportunity for that final geometry to paint; a second frame
             // repeats the same full-document layout on large vertical sections.
-            if (sampledGeometryGeneration !== this.visiblePageCollectionGeneration) {
+            const imageChangedBeforePaint = sampledHTMLImage && (
+                !isHTMLImageSettled(sampledHTMLImage.image)
+                || sampledHTMLImage.image.naturalWidth <= 0
+                || sampledHTMLImage.key !== visibleHTMLImageResourceKey(sampledHTMLImage.image)
+            );
+            if (imageChangedBeforePaint) {
+                await this.#waitForAnimationFrames(1);
+                if (!isCurrentDidDisplay()) return;
+            }
+            if (imageChangedBeforePaint || sampledGeometryGeneration !== this.visiblePageCollectionGeneration) {
                 sampleCurrentDisplay();
+                observePendingHTMLImages();
+                if (didDisplayVisibleContentState?.pendingVisibleHTMLImages?.length > 0) {
+                    hasPendingVisibleMedia = true;
+                    armDeferredCoverSettle();
+                }
             }
             if (!isCurrentDidDisplay()) return;
             markLoadingPaintBoundary('after-frame-1-before-clear');

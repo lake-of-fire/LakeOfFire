@@ -748,8 +748,12 @@ public class ReaderModeViewModel: ObservableObject {
     }
 
     /// The OS may finish installing a managed font after the reader first paints.
-    public func refreshManagedFontsInSyntheticReaderDocument(scriptCaller: WebViewScriptCaller, pageURL: URL) async {
-        guard let binding = scriptCaller.currentJavaScriptBindingToken,
+    public func refreshManagedFontsInSyntheticReaderDocument(
+        scriptCaller: WebViewScriptCaller, pageURL: URL,
+        requiring expectedBinding: WebViewScriptCaller.JavaScriptBindingToken? = nil
+    ) async {
+        guard !Task.isCancelled, let binding = expectedBinding ?? scriptCaller.currentJavaScriptBindingToken,
+              binding == scriptCaller.currentJavaScriptBindingToken,
               binding == managedFontDocumentBinding else { return }
         await beginSharedFontInjection(scriptCaller: scriptCaller, pageURL: pageURL, requiring: binding)
     }
@@ -1009,15 +1013,19 @@ public class ReaderModeViewModel: ObservableObject {
             return
         }
         var embeddedFonts: [[String: any Sendable]] = []
+        var routedFaceCSS = ""
         var didResolveEmbeddedFonts = false
         if let managedAsset, managedResourcePreparation == "prepare",
            managedAsset.supportsFamily(readerFontFamilyName),
-           let stylesheet = Data(base64Encoded: blobPayload.base64CSS).flatMap({ String(data: $0, encoding: .utf8) }),
            let sourceURL = URL(string: "internal://local/?revision=\(sharedReaderFontRevisionPlaceholder)") {
-            let resources = await Task.detached(priority: .userInitiated) {
-                sharedReaderFontDocumentResources(asset: managedAsset, sourceURL: sourceURL, stylesheet: stylesheet)
+            let prepared = await Task.detached(priority: .userInitiated) {
+                (
+                    sharedReaderFontFaceCSS(for: sourceURL, asset: managedAsset) ?? "",
+                    sharedReaderFontDocumentResources(asset: managedAsset, sourceURL: sourceURL)
+                )
             }.value
-            embeddedFonts = resources.map { ["base64": $0.base64, "mimeType": $0.mimeType, "sourceURLs": $0.sourceURLs] }
+            routedFaceCSS = prepared.0
+            embeddedFonts = prepared.1.map { ["base64": $0.base64, "mimeType": $0.mimeType, "sourceURLs": $0.sourceURLs] }
             didResolveEmbeddedFonts = true
         }
         guard accountIsCurrent(), !Task.isCancelled,
@@ -1060,7 +1068,7 @@ public class ReaderModeViewModel: ObservableObject {
                 const previousResources = globalThis.manabiReaderManagedFontResources;
                 let resources = previousResources;
                 if (refreshEmbeddedFonts && resources?.revision !== revision) {
-                    resources = { revision, URLs: [], replacements: new Map() };
+                    resources = { revision, routedFaceCSS, URLs: [], replacements: new Map() };
                     for (const font of embeddedFonts) {
                         const raw = atob(font.base64);
                         const bytes = new Uint8Array(raw.length);
@@ -1074,6 +1082,7 @@ public class ReaderModeViewModel: ObservableObject {
                     }
                     globalThis.manabiReaderManagedFontResources = resources;
                 }
+                if (resources?.routedFaceCSS) cssTemplate += '\\n' + resources.routedFaceCSS;
                 for (const [source, url] of resources?.replacements ?? []) {
                     cssTemplate = cssTemplate.replaceAll(source, url);
                 }
@@ -1081,7 +1090,7 @@ public class ReaderModeViewModel: ObservableObject {
                 const css = cssTemplate.replaceAll("\(sharedReaderFontRevisionPlaceholder)", revision);
                 globalThis.manabiReaderFontCSSText = cssTemplate;
                 globalThis.manabiReaderFontCSSHash = stylesheetHash;
-                globalThis.manabiReaderFontInjectionMode = 'blob';
+                globalThis.manabiReaderFontInjectionMode = managedFontSource ? 'managed-blob' : 'blob';
                 const ensureReaderFontStyle = desiredFamily => {
                     if (!ownsInstallation()) return null;
                     let style = document.getElementById('mnb-custom-fonts-inline');
@@ -1220,7 +1229,9 @@ public class ReaderModeViewModel: ObservableObject {
                     "fontSourceID": sourceID,
                     "fontRevision": fontRevision,
                     "refreshEmbeddedFonts": didResolveEmbeddedFonts,
+                    "managedFontSource": managedAsset != nil,
                     "embeddedFonts": embeddedFonts,
+                    "routedFaceCSS": routedFaceCSS,
                     "horizontalFontFamily": horizontalFamily,
                     "verticalFontFamily": verticalFamily,
                     "horizontalFontCSSValue": "\(horizontalStack), system-ui",

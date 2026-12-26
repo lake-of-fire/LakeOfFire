@@ -297,7 +297,7 @@ private func sharedReaderFontHTTPResponse(
 
 /// Builds the same face definitions for the local scheme and generated pages.
 /// The source URL carries the current font availability revision.
-private func sharedReaderFontFaceCSS(
+public func sharedReaderFontFaceCSS(
     for sourceURL: URL, asset: SharedReaderFontAsset
 ) -> String? {
     guard let fontURL = sharedReaderFontFontURL(for: sourceURL, asset: asset) else { return nil }

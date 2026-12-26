@@ -28,3 +28,33 @@ export const prepareWritingDirectionStylesheets = async ({
         } catch (_error) {}
     }
 }
+
+
+// Archive entries and the base are literal ZIP names. Decode each URI path
+// component exactly once and never send a foreign reference to local storage.
+export const resolveEbookArchiveStylesheetPath = (href, base) => {
+    if (typeof href !== 'string' || typeof base !== 'string') return null
+    const reference = href.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').split(/[?#]/, 1)[0]
+    if (!reference || reference.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(reference)) return null
+    const absolute = reference.startsWith('/')
+    const components = absolute ? [] : base.split('/').slice(0, -1)
+    try {
+        for (const encoded of (absolute ? reference.slice(1) : reference).split('/')) {
+            if (encoded === '.') continue
+            if (encoded === '..') {
+                if (components.length === 0) return null
+                components.pop()
+                continue
+            }
+            const component = decodeURIComponent(encoded)
+            if (!component || component === '.' || component === '..' || /[\/\\\u0000-\u001f\u007f]/.test(component)) {
+                return null
+            }
+            components.push(component)
+        }
+        return components.length > 0 ? components.join('/') : null
+    } catch (error) {
+        if (error instanceof URIError) return null
+        throw error
+    }
+}
