@@ -1535,17 +1535,18 @@ public class LibraryDataManager: NSObject {
 //            let opmlTitle = opmlEntry.title ?? opmlEntry.text
             if category == nil, !(opmlEntry.attributes?.contains(where: { $0.name == "isUserScriptList" }) ?? false) {
                 if let uuid, let existingCategory = realm.object(ofType: FeedCategory.self, forPrimaryKey: uuid) {
-                    category = existingCategory
-                    let hasChanges = Self.hasChanges(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)
-                    if hasChanges {
-                        //                        if existingCategory.opmlURL == download?.url || existingCategory.isDeleted {
-//                        await realm.asyncRefresh()
-                        try await realm.asyncWritePreservingOwnership {
-                            try Self.applyAttributes(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)
+                    if existingCategory.opmlURL == download?.url || existingCategory.isDeleted {
+                        category = existingCategory
+                        let hasChanges = Self.hasChanges(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)
+                        if hasChanges {
+                            try await realm.asyncWritePreservingOwnership {
+                                try Self.applyAttributes(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)
+                            }
                         }
+                        importedCategories.append(existingCategory)
+                    } else {
+                        return (importedCategories, importedDirectories, importedFeeds, importedScripts)
                     }
-                    importedCategories.append(existingCategory)
-                    //                        }
                 } else if let uuid = uuid {
                     category = FeedCategory()
                     if let category = category {
@@ -1815,7 +1816,11 @@ public class LibraryDataManager: NSObject {
         if category.opmlOwnerName != newOpmlOwnerName {
             return true
         }
-        if let downloadURL, category.opmlURL != downloadURL {
+        if let downloadURL {
+            if category.opmlURL != downloadURL {
+                return true
+            }
+        } else if category.isDeleted && category.opmlURL != nil {
             return true
         }
         let newBackgroundImageURL = opmlEntry.attributeStringValue("backgroundImageUrl")
@@ -1851,8 +1856,13 @@ public class LibraryDataManager: NSObject {
             category.opmlOwnerName = newOpmlOwnerName
             didChange = true
         }
-        if let downloadURL, category.opmlURL != downloadURL {
-            category.opmlURL = downloadURL
+        if let downloadURL {
+            if category.opmlURL != downloadURL {
+                category.opmlURL = downloadURL
+                didChange = true
+            }
+        } else if category.isDeleted && category.opmlURL != nil {
+            category.opmlURL = nil
             didChange = true
         }
         if let newBackgroundImageURL = newBackgroundImageURL, let newURL = URL(string: newBackgroundImageURL), category.backgroundImageUrl != newURL {
