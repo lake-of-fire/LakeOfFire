@@ -624,7 +624,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: recentURL.path))
     }
 
-    func testSidecarStoreHonorsMemoryBudgetWhenDiskPersistenceFails() throws {
+    func testSidecarStoreRequiresDurablePublicationAndFallsBackInline() throws {
         let parentURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("manabi-sidecar-failure-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
@@ -635,19 +635,41 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             directoryURL: unusableDirectoryURL,
             totalByteLimit: 4,
             countLimit: 1,
-            diskByteLimit: 16,
+            diskByteLimit: 1024,
             diskCountLimit: 2
         )
 
-        let first = try XCTUnwrap(store.insert(Data("aaaa".utf8)))
-        let second = try XCTUnwrap(store.insert(Data("bbbb".utf8)))
-        let usage = store.memoryUsageForTesting()
-
-        XCTAssertLessThanOrEqual(usage.byteCount, 4)
-        XCTAssertLessThanOrEqual(usage.count, 1)
-        XCTAssertNil(store.entry(for: first.token))
-        XCTAssertEqual(store.entry(for: second.token)?.data, Data("bbbb".utf8))
+        XCTAssertNil(store.insert(Data("aaaa".utf8)))
+        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
         XCTAssertEqual(store.diskUsageForTesting().count, 0)
+        let payload = ebookIndexedSidecarPayload(1)
+        let publication = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
+        XCTAssertNil(publication.endpointURL)
+        XCTAssertNil(publication.signature)
+        let inline = try XCTUnwrap(publication.headDescriptor)
+        XCTAssertTrue(String(decoding: inline, as: UTF8.self).contains("mnb-segment-metadata"))
+        XCTAssertNotNil(inline.range(of: payload.segmentSidecar))
+    }
+
+    func testSidecarPublicationProtectsOutstandingDescriptorsUntilLeaseExpires() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = ReaderExternalSegmentSidecarStore(
+            directoryURL: directory, totalByteLimit: 1, diskByteLimit: 12, diskCountLimit: 2
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let a = Data("aaaaaa".utf8), b = Data("bbbbbb".utf8), c = Data("cccccc".utf8)
+        let first = try XCTUnwrap(store.insert(a))
+        let second = try XCTUnwrap(store.insert(b))
+        XCTAssertNil(store.insert(c))
+        XCTAssertEqual(store.entry(for: first.token)?.data, a)
+        XCTAssertEqual(store.entry(for: second.token)?.data, b)
+        let expired = directory.appendingPathComponent(first.token)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)],
+                                              ofItemAtPath: expired.path)
+        let third = try XCTUnwrap(store.insert(c))
+        XCTAssertNil(store.entry(for: first.token))
+        XCTAssertEqual(store.entry(for: second.token)?.data, b)
+        XCTAssertEqual(store.entry(for: third.token)?.data, c)
     }
 
     func testSidecarStorePrunesDuringLongLivedInsertSequenceWithoutDeletingCurrentFile() throws {
@@ -660,7 +682,8 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             totalByteLimit: 1,
             countLimit: 1,
             diskByteLimit: 12,
-            diskCountLimit: 2
+            diskCountLimit: 2,
+            descriptorLeaseDuration: 0
         )
 
         _ = try XCTUnwrap(store.insert(Data("aaaaaa".utf8)))
@@ -3998,6 +4021,24 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let oracleHTML = fastHTML.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
         XCTAssertTrue(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(fastHTML.utf8)))
         XCTAssertFalse(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(oracleHTML.utf8)))
+
+        // Exercise the synchronous and overlapping paths at the exact byte boundary.
+        for byteCount in [4095, 4096] {
+            let padding = String(repeating: " ", count: byteCount - fastHTML.utf8.count)
+            let padded = fastHTML.replacingOccurrences(of: "</head>", with: padding + "</head>")
+            let forced = padded.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
+            XCTAssertEqual(padded.utf8.count, byteCount)
+            XCTAssertTrue(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(padded.utf8)))
+            for input in [sidecar, Data(sidecar.dropLast())] {
+                let results = try [padded, forced].map { html in
+                    let doc = try SwiftSoup.parse(html, "", SwiftSoup.Parser.xmlParser())
+                    let proof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: doc))
+                    return proof.complete(documentHTML: Data(html.utf8), segmentSidecar: input)
+                        .isAuthoritativelyProcessed
+                }
+                XCTAssertEqual(results, [input == sidecar, input == sidecar])
+            }
+        }
 
         let fastDoc = try SwiftSoup.parse(fastHTML, "", SwiftSoup.Parser.xmlParser())
         let oracleDoc = try SwiftSoup.parse(oracleHTML, "", SwiftSoup.Parser.xmlParser())
