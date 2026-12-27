@@ -4187,13 +4187,14 @@ extension ReaderWebViewCallbackContractTests {
             allowedDomains: []
         )
         var webLoads = 0
+        var ebookLoads = 0
         let model = ReaderViewModel(
             realmConfiguration: makeReaderCallbackLibraryConfiguration(),
             systemScriptsProvider: {
                 webLoads += 1
                 return [webScript]
             },
-            ebookSystemScriptsProvider: { [ebookScript] }
+            ebookSystemScriptsProvider: { ebookLoads += 1; return [ebookScript] }
         )
 
         let ebookURL = URL(string: "ebook://ebook/load/local/Books/book.epub")!
@@ -4203,6 +4204,14 @@ extension ReaderWebViewCallbackContractTests {
 
         let chapter = URL(string: "ebook://ebook/processed-section?section=1")!
         XCTAssertTrue(model.scripts(for: chapter).contains(ebookScript))
+        XCTAssertEqual(webLoads, 0)
+        XCTAssertEqual(ebookLoads, 1)
+        XCTAssertEqual(ebookScripts, (ReaderViewModel.startupEBookShellUserScripts + [ebookScript]).map(\.source))
+        model.registerEBookSystemScriptsProvider { ebookLoads += 1; return [] }
+        XCTAssertEqual(ebookLoads, 1)
+        XCTAssertFalse(model.scripts(for: chapter).contains(ebookScript))
+        XCTAssertFalse(model.scripts(for: ebookURL).contains(ebookScript))
+        XCTAssertEqual(ebookLoads, 2)
         XCTAssertEqual(webLoads, 0)
 
         for domain in [URL(string: "https://example.com/download.epub"), nil,

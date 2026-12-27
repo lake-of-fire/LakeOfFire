@@ -126,11 +126,18 @@ public class ReaderViewModel: NSObject, ObservableObject {
         defer { systemScriptsProvider = nil }
         return (systemScriptsProvider?() ?? []) + LibraryConfiguration.defaultSystemScripts
     }()
-    private lazy var ebookSystemScripts: [WebViewUserScript] = {
-        defer { ebookSystemScriptsProvider = nil }
-        return ebookSystemScriptsProvider?() ?? []
-    }()
-    
+    private var cachedEbookSystemScripts: [WebViewUserScript]?
+
+    @MainActor
+    private func ebookScriptsIfConfigured() -> [WebViewUserScript]? {
+        if let cachedEbookSystemScripts { return cachedEbookSystemScripts }
+        guard let provider = ebookSystemScriptsProvider else { return nil }
+        ebookSystemScriptsProvider = nil
+        let scripts = provider()
+        cachedEbookSystemScripts = scripts
+        return scripts
+    }
+
     @AppStorage("lightModeTheme") private var lightModeTheme: LightModeTheme = .white
     @AppStorage("darkModeTheme") private var darkModeTheme: DarkModeTheme = .black
     @AppStorage("readerFontSize") private var readerFontSize: Double?
@@ -297,20 +304,16 @@ public class ReaderViewModel: NSObject, ObservableObject {
     public func scripts(for domain: URL?) -> [WebViewUserScript] {
         // Match the script's allowed scheme, not the file extension. A web
         // URL ending in .epub can serve an HTML page or redirect elsewhere.
-        if domain?.scheme?.lowercased() == "ebook", hasEBookSystemScriptsProviderOrLoaded {
-            return Self.startupEBookShellUserScripts + ebookSystemScripts
-                + LibraryConfiguration.defaultSystemScripts + webViewUserScripts
+        if domain?.scheme?.lowercased() == "ebook", let scripts = ebookScriptsIfConfigured() {
+            return Self.startupEBookShellUserScripts + scripts + webViewUserScripts
         }
         return allScripts
     }
 
     @MainActor
-    private var hasEBookSystemScriptsProviderOrLoaded = false
-
-    @MainActor
     public func registerEBookSystemScriptsProvider(_ provider: @escaping @MainActor () -> [WebViewUserScript]) {
         ebookSystemScriptsProvider = provider
-        hasEBookSystemScriptsProviderOrLoaded = true
+        cachedEbookSystemScripts = nil
     }
 
     @MainActor
@@ -527,7 +530,6 @@ public class ReaderViewModel: NSObject, ObservableObject {
     ) {
         self.systemScriptsProvider = systemScriptsProvider
         self.ebookSystemScriptsProvider = ebookSystemScriptsProvider
-        self.hasEBookSystemScriptsProviderOrLoaded = ebookSystemScriptsProvider != nil
         super.init()
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
         Task { @RealmBackgroundActor [weak self, realmConfiguration] in
