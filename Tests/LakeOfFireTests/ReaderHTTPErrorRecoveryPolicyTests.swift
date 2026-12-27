@@ -265,45 +265,23 @@ final class ReaderHTTPErrorRecoveryPolicyTests: XCTestCase {
         )
     }
 
-    func testLoadingOverlayHideDelayRespectsImmediateHideAndMinimumVisibleDuration() {
+    func testLoadingOverlayHideDelayPreservesMinimumVisibleDuration() {
         let minVisible: UInt64 = 250_000_000
-        let debounce: UInt64 = 45_000_000
-
-        XCTAssertEqual(
-            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
-                elapsedNanoseconds: 400_000_000,
-                minimumVisibleNanoseconds: minVisible,
-                hideDebounceNanoseconds: debounce,
-                hidesImmediately: true
-            ),
-            0
-        )
-        XCTAssertEqual(
-            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
-                elapsedNanoseconds: 400_000_000,
-                minimumVisibleNanoseconds: minVisible,
-                hideDebounceNanoseconds: debounce,
-                hidesImmediately: false
-            ),
-            debounce
-        )
-        XCTAssertEqual(
-            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
-                elapsedNanoseconds: 100_000_000,
-                minimumVisibleNanoseconds: minVisible,
-                hideDebounceNanoseconds: debounce,
-                hidesImmediately: true
-            ),
-            150_000_000
-        )
-        XCTAssertEqual(
-            ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
-                elapsedNanoseconds: 220_000_000,
-                minimumVisibleNanoseconds: minVisible,
-                hideDebounceNanoseconds: debounce,
-                hidesImmediately: false
-            ),
-            debounce
-        )
+        XCTAssertEqual(readerLoadingOverlayHideDelayNanoseconds(
+            elapsedNanoseconds: 400_000_000,
+            minimumVisibleNanoseconds: minVisible
+        ), 0)
+        XCTAssertEqual(readerLoadingOverlayHideDelayNanoseconds(
+            elapsedNanoseconds: 100_000_000,
+            minimumVisibleNanoseconds: minVisible
+        ), 150_000_000)
+        XCTAssertEqual(readerLoadingOverlayHideDelayNanoseconds(
+            elapsedNanoseconds: 220_000_000,
+            minimumVisibleNanoseconds: minVisible
+        ), 30_000_000)
+        XCTAssertEqual(readerLoadingOverlayHideDelayNanoseconds(
+            elapsedNanoseconds: minVisible,
+            minimumVisibleNanoseconds: minVisible
+        ), 0)
     }
 }

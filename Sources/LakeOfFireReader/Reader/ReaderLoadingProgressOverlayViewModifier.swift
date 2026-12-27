@@ -5,6 +5,15 @@ import LakeOfFireContentUI
 import LakeOfFireContent
 import LakeOfFireCore
 
+func readerLoadingOverlayHideDelayNanoseconds(
+    elapsedNanoseconds: UInt64,
+    minimumVisibleNanoseconds: UInt64
+) -> UInt64 {
+    minimumVisibleNanoseconds > elapsedNanoseconds
+        ? minimumVisibleNanoseconds - elapsedNanoseconds
+        : 0
+}
+
 public struct ReaderLoadingProgressOverlayViewModifier: ViewModifier {
     let isLoading: Bool
     let statusMessage: String?
@@ -195,9 +204,10 @@ private struct ReaderLoadingOverlay: View {
         let shownAt = visibleSince ?? Date()
         let elapsedSeconds = Date().timeIntervalSince(shownAt)
         let elapsedNanoseconds = UInt64(max(0, elapsedSeconds) * 1_000_000_000)
-        let remainingNanoseconds = minimumVisibleNanoseconds > elapsedNanoseconds
-            ? (minimumVisibleNanoseconds - elapsedNanoseconds)
-            : 0
+        let remainingNanoseconds = readerLoadingOverlayHideDelayNanoseconds(
+            elapsedNanoseconds: elapsedNanoseconds,
+            minimumVisibleNanoseconds: minimumVisibleNanoseconds
+        )
 
         hideVisibilityTask = Task { @MainActor in
             if remainingNanoseconds > 0 {
