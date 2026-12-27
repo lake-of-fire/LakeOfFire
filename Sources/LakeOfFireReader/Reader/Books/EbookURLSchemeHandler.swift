@@ -717,6 +717,35 @@ public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () 
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
 public typealias EbookSectionContextProvider = @Sendable () async -> (variant: EbookProcessingVariant, presentation: EbookSectionPresentation)
 public typealias EbookResponseTrackingStatusDecorator = @Sendable (URL, String, Data, EbookSectionPresentation?) async -> Data
+
+/// Only the sidecar sent with this response may supply its initial highlights.
+/// Two concurrent requests can have identical URLs and different editions.
+@_spi(ReaderProcessing)
+public enum EbookResponseTrackingContext {
+    @TaskLocal public static var segmentSidecar: Data?
+    @TaskLocal public static var directSectionLocation: String?
+
+    static func decorate(
+        payload: EbookProcessedSectionPayload,
+        contentURL: URL,
+        section: String,
+        presentation: EbookSectionPresentation?,
+        using decorator: EbookResponseTrackingStatusDecorator
+    ) async -> Data {
+        guard payload.isAuthoritativelyProcessed, !payload.segmentSidecar.isEmpty,
+              !Task.isCancelled else { return payload.documentHTML }
+        if let isCurrent = presentation?.initialPaintIsCurrent, !(await isCurrent()) {
+            return payload.documentHTML
+        }
+        let decorated = await $segmentSidecar.withValue(payload.segmentSidecar) {
+            await decorator(contentURL, section, payload.documentHTML, presentation)
+        }
+        if let isCurrent = presentation?.initialPaintIsCurrent, !(await isCurrent()) {
+            return payload.documentHTML
+        }
+        return Task.isCancelled ? payload.documentHTML : decorated
+    }
+}
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
 struct EbookProcessedSectionCacheProbeResult: Sendable {
@@ -1154,12 +1183,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                         packageSessionID: packageRead?.lease?.id
                     )
                     let cacheProbeStartedAt = Date()
-                    let cacheProbe = try await probeEbookProcessedSectionCache(
-                        reader: ebookProcessedTextCacheReader,
-                        contentURL: mainDocumentURL,
-                        location: sectionHref,
-                        contentFingerprint: processRequestKey.textFingerprint
-                    )
+                    let cacheProbe = try await EbookResponseTrackingContext.$directSectionLocation.withValue(isDirectSectionLoad ? sectionHref : nil) {
+                        try await probeEbookProcessedSectionCache(
+                            reader: ebookProcessedTextCacheReader,
+                            contentURL: mainDocumentURL,
+                            location: sectionHref,
+                            contentFingerprint: processRequestKey.textFingerprint
+                        )
+                    }
                     let cachedPayload = cacheProbe.payload
                     let cacheProbeOutcome = cacheProbe.outcome
                     let cacheProbeElapsedMs = Int(Date().timeIntervalSince(cacheProbeStartedAt) * 1000)
@@ -1177,6 +1208,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                                 sectionHref: sectionHref,
                                 sourceText: sourceText,
                                 isSpeculative: false,
+                                isDirectSectionLoad: isDirectSectionLoad,
                                 capturedRead: capturedRead,
                                 ebookProcessedTextCacheWriter: ebookProcessedTextCacheWriter,
                                 ebookForegroundSectionGate: ebookForegroundSectionGate,
@@ -1239,12 +1271,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     let responseDecorationStartedAt = Date()
                     let decoratedDocumentHTML: Data
                     let paintDecorateStartedAt = Date()
-                    if isDirectSectionLoad, let ebookResponseTrackingStatusDecorator {
-                        decoratedDocumentHTML = await ebookResponseTrackingStatusDecorator(
-                            mainDocumentURL,
-                            sectionHref,
-                            publishedSidecar.documentHTML,
-                            sectionPresentation
+                    if isDirectSectionLoad, publishedSidecar.canonicalSidecarByteCount > 0,
+                       let ebookResponseTrackingStatusDecorator {
+                        decoratedDocumentHTML = await EbookResponseTrackingContext.decorate(
+                            payload: processedPayload,
+                            contentURL: mainDocumentURL,
+                            section: sectionHref,
+                            presentation: sectionPresentation,
+                            using: ebookResponseTrackingStatusDecorator
                         )
                     } else {
                         decoratedDocumentHTML = publishedSidecar.documentHTML
@@ -1522,6 +1556,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         sectionHref: String,
         sourceText: String,
         isSpeculative: Bool,
+        isDirectSectionLoad: Bool = false,
         capturedRead: EbookCapturedPackageRead,
         ebookProcessedTextCacheWriter: EbookProcessedTextCacheWriter?,
         ebookForegroundSectionGate: EbookForegroundSectionGate?,
@@ -1549,13 +1584,17 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     processHTMLBytes: processHTMLBytes,
                     processHTML: processHTML
                 )
-                return try await processingActor.process(
-                    contentURL: mainDocumentURL,
-                    location: sectionHref,
-                    text: sourceText,
-                    contentFingerprint: key.textFingerprint,
-                    isCacheWarmer: false
-                )
+                return try await EbookResponseTrackingContext.$directSectionLocation.withValue(
+                    isDirectSectionLoad ? sectionHref : nil
+                ) {
+                    try await processingActor.process(
+                        contentURL: mainDocumentURL,
+                        location: sectionHref,
+                        text: sourceText,
+                        contentFingerprint: key.textFingerprint,
+                        isCacheWarmer: false
+                    )
+                }
             }
             if let ebookForegroundSectionGate {
                 return try await ebookForegroundSectionGate(runProcessing)
