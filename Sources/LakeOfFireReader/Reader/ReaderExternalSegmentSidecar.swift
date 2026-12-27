@@ -528,31 +528,7 @@ private func deeplyValidatesEbookProcessedSectionPayloadWithSentences(
 #endif
     guard payload.isAuthoritativelyProcessed else { return nil }
     if !payload.segmentSidecar.isEmpty {
-        // Overlap JSON sidecar decoding + structural validation + sidecar revision hash
-        // with single-pass UTF-8 HTML inspection on two cores.
-        // On any ambiguity or mismatch, fall through to SwiftSoup as the authoritative oracle.
-        final class PrevalidatedSidecarBox: @unchecked Sendable {
-            var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
-            var revisionHex: String = ""
-        }
-        let sidecarGroup: DispatchGroup?
-        let sidecarBox: PrevalidatedSidecarBox?
-        if payload.documentHTML.count >= 4096 {
-            let group = DispatchGroup()
-            let box = PrevalidatedSidecarBox()
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.revisionHex = String(fastStableHash(data: payload.segmentSidecar), radix: 16, uppercase: true)
-                box.result = prevalidatedReaderSegmentSidecarIdentityProjections(payload.segmentSidecar)
-                group.leave()
-            }
-            sidecarGroup = group
-            sidecarBox = box
-        } else {
-            sidecarGroup = nil
-            sidecarBox = nil
-        }
-        defer { sidecarGroup?.wait() }
+        let validation = SidecarValidation(payload.segmentSidecar, htmlBytes: payload.documentHTML.count)
 
         if let fast = fastInspectProcessedDocumentHTML(
             payload.documentHTML,
@@ -575,16 +551,9 @@ private func deeplyValidatesEbookProcessedSectionPayloadWithSentences(
 #if DEBUG
             let tAfterHTML = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
 #endif
-            let prevalidated: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
-            let revisionHex: String
-            if let sidecarGroup, let sidecarBox {
-                sidecarGroup.wait()
-                prevalidated = sidecarBox.result
-                revisionHex = sidecarBox.revisionHex
-            } else {
-                revisionHex = String(fastStableHash(data: payload.segmentSidecar), radix: 16, uppercase: true)
-                prevalidated = prevalidatedReaderSegmentSidecarIdentityProjections(payload.segmentSidecar)
-            }
+            let result = validation.value
+            let prevalidated = result.identity
+            let revisionHex = result.revisionHex
 #if DEBUG
             let tAfterSidecarWait = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
 #endif
@@ -1864,8 +1833,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     documentHTML: Data,
     segmentSidecar: Data,
     expectedSourceVisibleTextDigest: String?,
-    sidecarGroup: DispatchGroup? = nil,
-    sidecarBox: PrevalidatedSidecarBox? = nil,
+    validation: SidecarValidation,
     coldTrace: Bool = false,
     t0: CFAbsoluteTime = 0,
     tInspect: CFAbsoluteTime = 0
@@ -1926,22 +1894,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
         }
         return nil
     }
-    let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
-    if let sidecarGroup, let sidecarBox {
-        sidecarGroup.wait()
-        if let prevalidated = sidecarBox.result,
-           prevalidated.projections.count == fast.segmentIdentifiers.count,
-           prevalidated.projections.elementsEqual(fast.segmentIdentifiers, by: { $0.runtimeIdentifier == $1 }) {
-            resolvedProjections = prevalidated.projections
-        } else {
-            resolvedProjections = nil
-        }
-    } else {
-        resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
-            segmentSidecar,
-            generatedSegmentIdentifiers: fast.segmentIdentifiers
-        )
-    }
+    let resolvedProjections = validation.projections(matching: fast.segmentIdentifiers)
     guard !fast.segmentIdentifiers.isEmpty,
           fast.sentenceCount > 0,
           let projections = resolvedProjections,
@@ -1961,15 +1914,13 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
             || record.surfaceText != projection.surfaceText {
 #if DEBUG
             if coldTrace {
-                print("[COLD-PERF] proofFast.fallback reason=projectionMismatch idx=\(i) id=\(record.runtimeIdentifier) fastSurf=\(record.surfaceText.prefix(20)) sidecarSurf=\(projection.surfaceText.prefix(20)) fastPID=\(record.paragraphIdentifier ?? "nil") sidecarPID=\(projection.paragraphIdentifier)")
+                print("[COLD-PERF] proofFast.fallback reason=projectionMismatch idx=\(i)")
             }
 #endif
             return nil
         }
     }
-    let sidecarRevisionHex = sidecarBox?.revisionHex.isEmpty == false
-        ? sidecarBox!.revisionHex
-        : String(fastStableHash(data: segmentSidecar), radix: 16, uppercase: true)
+    let sidecarRevisionHex = validation.value.revisionHex
     let marker = readerPretransformedEbookOwnershipMarker(
         segmentSidecar: segmentSidecar,
         segmentCount: projections.count,
@@ -2020,9 +1971,48 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     return nil
 }
 
-private final class PrevalidatedSidecarBox: @unchecked Sendable {
-    var result: (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)?
-    var revisionHex: String = ""
+/// One validation per document. Only large chapters overlap the HTML scan,
+/// and concurrent background warmers share a bounded amount of extra work.
+private final class SidecarValidation: @unchecked Sendable {
+    typealias Identity = (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)
+    typealias Value = (identity: Identity?, revisionHex: String)
+    private static let slots = DispatchSemaphore(value: 2)
+    private let group = DispatchGroup()
+    // One writer before group.leave(). Every consumer waits before reading.
+    private var result: Value = (nil, "")
+
+    init(_ data: Data, htmlBytes: Int) {
+        guard !data.isEmpty else { return }
+        guard htmlBytes >= 4096, Self.slots.wait(timeout: .now()) == .success else {
+            result = Self.compute(data)
+            return
+        }
+        group.enter()
+        let foreground = Thread.isMainThread || Task.currentPriority >= .userInitiated
+        DispatchQueue.global(qos: foreground ? .userInitiated : .utility).async { [self] in
+            result = Self.compute(data)
+            Self.slots.signal()
+            group.leave()
+        }
+    }
+
+    private static func compute(_ data: Data) -> Value {
+        (prevalidatedReaderSegmentSidecarIdentityProjections(data),
+         String(fastStableHash(data: data), radix: 16, uppercase: true))
+    }
+
+    var value: Value {
+        group.wait()
+        return result
+    }
+
+    func projections(matching identifiers: [String]) -> [ReaderSegmentSidecarIdentityProjection]? {
+        guard let identity = value.identity,
+              identity.identifiers.count == identifiers.count,
+              identity.projections.elementsEqual(identifiers, by: { $0.runtimeIdentifier == $1 })
+        else { return nil }
+        return identity.projections
+    }
 }
 
 private func readerDocumentHTMLByInstallingOwnershipMarker(
@@ -2037,26 +2027,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     let coldTrace = false
     let t0: CFAbsoluteTime = 0
 #endif
-    // Overlap JSON sidecar decoding + structural validation + sidecar revision hash
-    // with HTML inspection.
-    let sidecarGroup: DispatchGroup?
-    let sidecarBox: PrevalidatedSidecarBox?
-    if !segmentSidecar.isEmpty && documentHTML.count >= 4096 {
-        let group = DispatchGroup()
-        let box = PrevalidatedSidecarBox()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            box.revisionHex = String(fastStableHash(data: segmentSidecar), radix: 16, uppercase: true)
-            box.result = prevalidatedReaderSegmentSidecarIdentityProjections(segmentSidecar)
-            group.leave()
-        }
-        sidecarGroup = group
-        sidecarBox = box
-    } else {
-        sidecarGroup = nil
-        sidecarBox = nil
-    }
-    defer { sidecarGroup?.wait() }
+    let validation = SidecarValidation(segmentSidecar, htmlBytes: documentHTML.count)
 
     // Fast single-pass UTF-8 verification avoiding full SwiftSoup parse (~190ms)
     // and DOM walk (~40ms) on clean freshly serialized chapters.
@@ -2072,8 +2043,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
             documentHTML: documentHTML,
             segmentSidecar: segmentSidecar,
             expectedSourceVisibleTextDigest: expectedSourceVisibleTextDigest,
-            sidecarGroup: sidecarGroup,
-            sidecarBox: sidecarBox,
+            validation: validation,
             coldTrace: coldTrace,
             t0: t0,
             tInspect: tInspect
@@ -2124,28 +2094,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
             verifiedDocumentSegmentIdentifiers: documentSegmentIdentifiers
         )
     }
-    let resolvedProjections: [ReaderSegmentSidecarIdentityProjection]?
-    if let sidecarGroup, let sidecarBox {
-        sidecarGroup.wait()
-        if let prevalidated = sidecarBox.result,
-           prevalidated.projections.count == documentSegmentIdentifiers.count {
-            let documentIdentifierSet = Set(documentSegmentIdentifiers)
-            if documentIdentifierSet.count == documentSegmentIdentifiers.count,
-               prevalidated.identifiers == documentIdentifierSet,
-               prevalidated.projections.map(\.runtimeIdentifier) == documentSegmentIdentifiers {
-                resolvedProjections = prevalidated.projections
-            } else {
-                resolvedProjections = nil
-            }
-        } else {
-            resolvedProjections = nil
-        }
-    } else {
-        resolvedProjections = validatedReaderSegmentSidecarIdentityProjections(
-            segmentSidecar,
-            generatedSegmentIdentifiers: documentSegmentIdentifiers
-        )
-    }
+    let resolvedProjections = validation.projections(matching: documentSegmentIdentifiers)
     guard !documentSegmentIdentifiers.isEmpty,
           let projections = resolvedProjections,
           readerSegmentSidecarProjectionsMatchInspection(projections, inspection: inspection),
@@ -2170,7 +2119,8 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
         segmentSidecar: segmentSidecar,
         segmentCount: projections.count,
         sentenceCount: inspection.sentenceCount,
-        coverageDigest: coverageDigest
+        coverageDigest: coverageDigest,
+        precomputedRevisionHex: validation.value.revisionHex
     )
 #if DEBUG
     let tBeforeInsert = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
@@ -4080,7 +4030,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     private static let lowNibbleMask: UInt8 = 0x0F
 
     private let lock = NSLock()
-    private let diskLock = NSLock()
+    // Readers share the app's private cache. Serialize pruning with the last-use
+    // timestamp that protects a newly published descriptor across store instances.
+    private static let diskLock = NSLock()
+    private static let maximumEntryBytes = 256 * 1024 * 1024
+    private let descriptorLeaseDuration: TimeInterval
     private let totalByteLimit: Int
     private let countLimit: Int
     private let diskByteLimit: Int
@@ -4088,7 +4042,6 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     private let maximumDiskAge: TimeInterval
     private let directoryURL: URL
     private var entries = [String: ReaderExternalSegmentSidecarEntry]()
-    private var durableTokens = Set<String>()
     private var tokensInAccessOrder = [String]()
     private var totalBytes = 0
 
@@ -4099,6 +4052,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         diskByteLimit: Int = 256 * 1024 * 1024,
         diskCountLimit: Int = 1_024,
         maximumDiskAge: TimeInterval = 90 * 24 * 60 * 60,
+        descriptorLeaseDuration: TimeInterval = 15 * 60,
         now: Date = Date()
     ) {
         self.directoryURL = directoryURL
@@ -4107,6 +4061,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         self.diskByteLimit = max(diskByteLimit, 1)
         self.diskCountLimit = max(diskCountLimit, 1)
         self.maximumDiskAge = max(maximumDiskAge, 0)
+        self.descriptorLeaseDuration = max(descriptorLeaseDuration, 0)
         try? FileManager.default.createDirectory(
             at: directoryURL,
             withIntermediateDirectories: true
@@ -4115,79 +4070,75 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
         try? resourceURL.setResourceValues(resourceValues)
+        Self.diskLock.lock()
         _ = pruneDiskCache(now: now)
+        Self.diskLock.unlock()
     }
 
     func insert(_ data: Data) -> (token: String, signature: String)? {
+        guard !data.isEmpty, data.count <= min(diskByteLimit, Self.maximumEntryBytes) else { return nil }
         let token = Self.contentToken(for: data)
         let signature = "sha256:\(data.count):\(token)"
         let entry = ReaderExternalSegmentSidecarEntry(data: data, signature: signature)
-        // An entry larger than both tiers could never be served while honoring
-        // either configured byte budget. Do not publish a dangling URL for it.
-        guard data.count <= totalByteLimit || data.count <= diskByteLimit else {
-            return nil
-        }
-        let isDurable = data.count <= diskByteLimit
-            && persistIfNeeded(data, token: token)
-
+        // A memory-only URL can disappear between delivery of HTML and WebKit's
+        // first request. Let the producer send inline metadata in that case.
+        guard persistIfNeeded(data, token: token) else { return nil }
         lock.lock()
-        insertIntoMemory(entry, token: token, isDurable: isDurable)
-        let isMemoryResident = entries[token] != nil
+        insertIntoMemory(entry, token: token)
         lock.unlock()
-        guard isDurable || isMemoryResident else { return nil }
         return (token, signature)
     }
 
     func entry(for token: String) -> ReaderExternalSegmentSidecarEntry? {
         guard Self.isValidToken(token) else { return nil }
+        let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
         lock.lock()
-        if let entry = entries[token] {
-            touch(token)
-            lock.unlock()
-            return entry
-        }
+        let cached = entries[token]
+        if cached != nil { touch(token) }
         lock.unlock()
 
-        let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
-        diskLock.lock()
-        let diskData = try? Data(contentsOf: fileURL, options: [.mappedIfSafe])
-        let dataIsValid = diskData.map { Self.contentToken(for: $0) == token }
-            ?? false
-        if dataIsValid {
-            touchDiskFile(fileURL)
+        Self.diskLock.lock()
+        if let cached {
+            _ = touchDiskFile(fileURL)
+            Self.diskLock.unlock()
+            return cached
         }
-        diskLock.unlock()
-        guard let data = diskData, dataIsValid else {
-            return nil
-        }
+        let diskData = validatedDiskData(at: fileURL, token: token)
+        if diskData != nil { _ = touchDiskFile(fileURL) }
+        Self.diskLock.unlock()
+        guard let data = diskData else { return nil }
         let entry = ReaderExternalSegmentSidecarEntry(
             data: data,
             signature: "sha256:\(data.count):\(token)"
         )
         lock.lock()
-        insertIntoMemory(entry, token: token, isDurable: true)
+        insertIntoMemory(entry, token: token)
         lock.unlock()
         return entry
     }
 
+    private func validatedDiskData(at url: URL, token: String) -> Data? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, let size = values.fileSize,
+              size > 0, size <= min(diskByteLimit, Self.maximumEntryBytes),
+              let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count == size, Self.contentToken(for: data) == token else { return nil }
+        return data
+    }
+
     private func persistIfNeeded(_ data: Data, token: String) -> Bool {
-        diskLock.lock()
-        defer { diskLock.unlock() }
+        Self.diskLock.lock()
+        defer { Self.diskLock.unlock() }
         let fileURL = directoryURL.appendingPathComponent(token, isDirectory: false)
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            if let storedData = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]),
-               Self.contentToken(for: storedData) == token {
-                touchDiskFile(fileURL)
-                return true
-            }
+        if validatedDiskData(at: fileURL, token: token) != nil {
+            return touchDiskFile(fileURL)
         }
         do {
             try data.write(to: fileURL, options: [.atomic])
             // Enforce the disk budget during long-lived reader sessions, not
             // only the next time this process constructs the store.
             guard pruneDiskCache(now: Date(), preserving: token) else {
-                // If older files cannot be removed, keep the configured disk
-                // bound authoritative and fall back to the bounded memory tier.
+                // Keep prior descriptors valid and the disk budget intact.
                 try? FileManager.default.removeItem(at: fileURL)
                 return false
             }
@@ -4199,16 +4150,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
 
     private func insertIntoMemory(
         _ entry: ReaderExternalSegmentSidecarEntry,
-        token: String,
-        isDurable: Bool
+        token: String
     ) {
+        guard entry.data.count <= totalByteLimit else { return }
         if let previous = entries.updateValue(entry, forKey: token) {
             totalBytes -= previous.data.count
-        }
-        if isDurable {
-            durableTokens.insert(token)
-        } else {
-            durableTokens.remove(token)
         }
         touch(token)
         totalBytes += entry.data.count
@@ -4222,14 +4168,7 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
 
     private func evictEntriesIfNeeded() {
         while entries.count > countLimit || totalBytes > totalByteLimit {
-            // Prefer evicting entries that can be reloaded from disk. If disk
-            // persistence failed, still evict the oldest in-memory entry so a
-            // disk-full or permission failure cannot disable the memory bound.
-            guard let index = tokensInAccessOrder.firstIndex(
-                where: durableTokens.contains
-            ) ?? tokensInAccessOrder.indices.first else { break }
-            let token = tokensInAccessOrder.remove(at: index)
-            durableTokens.remove(token)
+            let token = tokensInAccessOrder.removeFirst()
             if let removed = entries.removeValue(forKey: token) {
                 totalBytes -= removed.data.count
             }
@@ -4287,6 +4226,9 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         let oldestAllowedDate = now.addingTimeInterval(-maximumDiskAge)
         for entry in entries {
             guard entry.url.lastPathComponent != preservedToken else { continue }
+            // A newer read or publication renews the lease for all consumers.
+            if descriptorLeaseDuration > 0,
+               entry.lastUsedAt.addingTimeInterval(descriptorLeaseDuration) > now { continue }
             let isExpired = entry.lastUsedAt < oldestAllowedDate
             let isOverBudget = remainingCount > diskCountLimit || totalDiskBytes > diskByteLimit
             guard isExpired || isOverBudget else { continue }
@@ -4304,8 +4246,8 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
     }
 
     func diskUsageForTesting() -> (byteCount: Int, count: Int) {
-        diskLock.lock()
-        defer { diskLock.unlock() }
+        Self.diskLock.lock()
+        defer { Self.diskLock.unlock() }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: directoryURL,
@@ -4321,11 +4263,11 @@ final class ReaderExternalSegmentSidecarStore: @unchecked Sendable {
         }
     }
 
-    private func touchDiskFile(_ fileURL: URL) {
-        try? FileManager.default.setAttributes(
+    private func touchDiskFile(_ fileURL: URL) -> Bool {
+        (try? FileManager.default.setAttributes(
             [.modificationDate: Date()],
             ofItemAtPath: fileURL.path
-        )
+        )) != nil
     }
 
     private static func contentToken(for data: Data) -> String {
@@ -4571,24 +4513,7 @@ func externalizingCanonicalReaderSegmentSidecar(
     let payload: EbookProcessedSectionPayload
     if let split = splitCanonicalReaderSegmentSidecar(from: htmlBytes) {
         let fastPayload: EbookProcessedSectionPayload? = {
-            let sidecarGroup: DispatchGroup?
-            let sidecarBox: PrevalidatedSidecarBox?
-            if !split.segmentSidecar.isEmpty && split.documentHTML.count >= 4096 {
-                let group = DispatchGroup()
-                let box = PrevalidatedSidecarBox()
-                group.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    box.revisionHex = String(fastStableHash(data: split.segmentSidecar), radix: 16, uppercase: true)
-                    box.result = prevalidatedReaderSegmentSidecarIdentityProjections(split.segmentSidecar)
-                    group.leave()
-                }
-                sidecarGroup = group
-                sidecarBox = box
-            } else {
-                sidecarGroup = nil
-                sidecarBox = nil
-            }
-            defer { sidecarGroup?.wait() }
+            let validation = SidecarValidation(split.segmentSidecar, htmlBytes: split.documentHTML.count)
             guard let fast = fastInspectProcessedDocumentHTML(
                 split.documentHTML,
                 includeSourceVisibleTextDigest: false
@@ -4598,8 +4523,7 @@ func externalizingCanonicalReaderSegmentSidecar(
                 documentHTML: split.documentHTML,
                 segmentSidecar: split.segmentSidecar,
                 expectedSourceVisibleTextDigest: nil,
-                sidecarGroup: sidecarGroup,
-                sidecarBox: sidecarBox
+                validation: validation
             ) else {
                 return nil
             }
@@ -4631,7 +4555,8 @@ func externalizingCanonicalReaderSegmentSidecar(
     let published = publishingCanonicalReaderSegmentSidecar(
         payload,
         scheme: scheme,
-        store: store
+        store: store,
+        hasInlineOriginal: true
     )
     guard let descriptor = published.headDescriptor else {
         // Splitting removes the canonical inline sidecar before publication.
@@ -4825,10 +4750,26 @@ private func findASCIIInsensitiveTag(
     return nil
 }
 
+private func inlineCanonicalReaderSegmentSidecar(_ json: Data) -> Data {
+    var script = Data(#"<script id="mnb-segment-metadata" type="application/json" data-mnb-seg-meta="true">"#.utf8)
+    // The HTML tokenizer recognizes even a mixed-case closing tag inside JSON.
+    // Escape XML entities too, since an EPUB may be parsed as XHTML.
+    for byte in json {
+        switch byte {
+        case UInt8(ascii: "<"): script.append(contentsOf: #"\u003C"#.utf8)
+        case UInt8(ascii: "&"): script.append(contentsOf: #"\u0026"#.utf8)
+        default: script.append(byte)
+        }
+    }
+    script.append(contentsOf: "</script>".utf8)
+    return script
+}
+
 func publishingCanonicalReaderSegmentSidecar(
     _ payload: EbookProcessedSectionPayload,
     scheme: ReaderExternalSegmentSidecarScheme,
-    store: ReaderExternalSegmentSidecarStore = .shared
+    store: ReaderExternalSegmentSidecarStore = .shared,
+    hasInlineOriginal: Bool = false
 ) -> ReaderPublishedSegmentSidecar {
     guard !payload.segmentSidecar.isEmpty,
           ebookProcessedSectionPayloadHasDurableSegmentIdentities(payload) else {
@@ -4843,8 +4784,8 @@ func publishingCanonicalReaderSegmentSidecar(
     guard let stored = store.insert(payload.segmentSidecar) else {
         return ReaderPublishedSegmentSidecar(
             documentHTML: payload.documentHTML,
-            headDescriptor: nil,
-            canonicalSidecarByteCount: 0,
+            headDescriptor: hasInlineOriginal ? nil : inlineCanonicalReaderSegmentSidecar(payload.segmentSidecar),
+            canonicalSidecarByteCount: payload.segmentSidecar.count,
             signature: nil,
             endpointURL: nil
         )
