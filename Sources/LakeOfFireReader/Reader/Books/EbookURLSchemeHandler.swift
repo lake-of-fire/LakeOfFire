@@ -717,6 +717,34 @@ public typealias EbookForegroundSectionGate = @Sendable (@escaping @Sendable () 
 public typealias EbookSectionPresentationProvider = @Sendable () async -> EbookSectionPresentation
 public typealias EbookSectionContextProvider = @Sendable () async -> (variant: EbookProcessingVariant, presentation: EbookSectionPresentation)
 public typealias EbookResponseTrackingStatusDecorator = @Sendable (URL, String, Data, EbookSectionPresentation?) async -> Data
+
+/// Only the sidecar sent with this response may supply its initial highlights.
+/// Two concurrent requests can have identical URLs and different editions.
+@_spi(ReaderProcessing)
+public enum EbookResponseTrackingContext {
+    @TaskLocal public static var segmentSidecar: Data?
+
+    static func decorate(
+        payload: EbookProcessedSectionPayload,
+        contentURL: URL,
+        section: String,
+        presentation: EbookSectionPresentation?,
+        using decorator: EbookResponseTrackingStatusDecorator
+    ) async -> Data {
+        guard payload.isAuthoritativelyProcessed, !payload.segmentSidecar.isEmpty,
+              !Task.isCancelled else { return payload.documentHTML }
+        if let isCurrent = presentation?.initialPaintIsCurrent, !(await isCurrent()) {
+            return payload.documentHTML
+        }
+        let decorated = await $segmentSidecar.withValue(payload.segmentSidecar) {
+            await decorator(contentURL, section, payload.documentHTML, presentation)
+        }
+        if let isCurrent = presentation?.initialPaintIsCurrent, !(await isCurrent()) {
+            return payload.documentHTML
+        }
+        return Task.isCancelled ? payload.documentHTML : decorated
+    }
+}
 public typealias SharedFontCSSBase64Provider = @Sendable () async -> String?
 
 struct EbookProcessedSectionCacheProbeResult: Sendable {
@@ -1237,12 +1265,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                     let responseDecorationStartedAt = Date()
                     let decoratedDocumentHTML: Data
                     let paintDecorateStartedAt = Date()
-                    if isDirectSectionLoad, let ebookResponseTrackingStatusDecorator {
-                        decoratedDocumentHTML = await ebookResponseTrackingStatusDecorator(
-                            mainDocumentURL,
-                            sectionHref,
-                            publishedSidecar.documentHTML,
-                            sectionPresentation
+                    if isDirectSectionLoad, publishedSidecar.canonicalSidecarByteCount > 0,
+                       let ebookResponseTrackingStatusDecorator {
+                        decoratedDocumentHTML = await EbookResponseTrackingContext.decorate(
+                            payload: processedPayload,
+                            contentURL: mainDocumentURL,
+                            section: sectionHref,
+                            presentation: sectionPresentation,
+                            using: ebookResponseTrackingStatusDecorator
                         )
                     } else {
                         decoratedDocumentHTML = publishedSidecar.documentHTML
