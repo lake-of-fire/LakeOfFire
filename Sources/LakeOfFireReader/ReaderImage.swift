@@ -16,8 +16,14 @@ fileprivate extension URL {
 
 fileprivate let zipArchiveExtensions = ["zip", "epub"]
 
-fileprivate let readerImageProvider = CustomImageProvider { url in
-    guard url.scheme == "reader-file" && url.host == "file" else { return nil }
+private let isReaderPackageImageURL: @Sendable (URL) -> Bool = {
+    $0.scheme == "reader-file" && $0.host == "file"
+}
+
+// Package images already have a local source. Keep the decoded image in memory
+// without duplicating the original package entry in the on-disk image cache.
+fileprivate let readerImageProvider = CustomImageProvider(isLocalResource: isReaderPackageImageURL) { url in
+    guard isReaderPackageImageURL(url) else { return nil }
 
     guard let urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false),
           let subpathValue = urlComponents.queryItems?.first(where: { $0.name == "subpath" })?.value else { return nil }
