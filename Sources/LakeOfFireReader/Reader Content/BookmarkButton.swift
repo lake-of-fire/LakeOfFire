@@ -52,7 +52,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
 
     @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
     private var activeRealmCacheKey: String?
-    private var observationGeneration: UInt64 = 0
+    private(set) var observationGeneration: UInt64 = 0
     private var observationTask: Task<Void, Never>?
 
     init(
@@ -75,7 +75,30 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         onStateChange?(next)
     }
 
+    private var retriedStream = false
+
+    // A terminated publisher will never deliver another update. Reinstall
+    // once, preserving the current snapshot while the same store reopens.
+    // Repeated failures wait for a new consumer instead of spinning.
+    func observationEnded(generation: UInt64) {
+        guard observationGeneration == generation else { return }
+        observationGeneration &+= 1
+        observationTask?.cancel()
+        observationTask = nil
+        if retriedStream {
+            updateState(.failed)
+        } else {
+            retriedStream = true
+            startObservation()
+        }
+    }
+
     func ensureObservingCurrentConfiguration() {
+        retriedStream = false
+        startObservation()
+    }
+
+    private func startObservation() {
         let configurationProvider = self.configurationProvider
         let queue = self.queue
         let debounceInterval = self.debounceInterval
@@ -87,6 +110,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         guard activeRealmCacheKey != initialCacheKey || observationTask == nil else { return }
 
         let keyChanged = activeRealmCacheKey != initialCacheKey
+        if keyChanged { retriedStream = false }
         activeRealmCacheKey = initialCacheKey
         observationGeneration &+= 1
         let generation = observationGeneration
@@ -95,12 +119,9 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         }
 
         observationTask?.cancel()
-        let cancelPrevious = Task { @RealmBackgroundActor [weak self] in
-            self?.cancellables.removeAll()
-        }
         observationTask = Task { @RealmBackgroundActor [weak self] in
-            _ = await cancelPrevious.value
             guard let self, !Task.isCancelled else { return }
+            self.cancellables.removeAll()
             do {
                 let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
@@ -129,11 +150,14 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                 realm.objects(ObjectType.self)
                     .collectionPublisher
                     .subscribe(on: queue)
-                    .dropFirst()
                     .map { @Sendable _ in }
                     .debounceLeadingTrailing(for: debounceInterval, scheduler: queue)
                     .receive(on: queue)
-                    .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                    .sink(receiveCompletion: { @Sendable [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.observationEnded(generation: generation)
+                        }
+                    }, receiveValue: { @Sendable [weak self] _ in
                         Task { @RealmBackgroundActor [weak self] in
                             guard let self, !Task.isCancelled else { return }
                             do {
@@ -163,12 +187,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                                     projectSnapshot: projectSnapshot
                                 )
                             } catch {
-                                await MainActor.run { [weak self] in
-                                    guard let self, self.observationGeneration == generation else { return }
-                                    self.activeRealmCacheKey = nil
-                                    self.observationTask = nil
-                                    self.ensureObservingCurrentConfiguration()
-                                }
+                                await self.observationEnded(generation: generation)
                             }
                         }
                     })
@@ -179,9 +198,8 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                     expectedCacheKey: admittedCacheKey,
                     projectSnapshot: projectSnapshot
                 )
-            } catch is CancellationError {
-                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, self.observationGeneration == generation else { return }
                     self.activeRealmCacheKey = nil
@@ -202,12 +220,16 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
     ) async {
         // Notifications arrive on `queue`. Advance the actor's cached Realm
         // before deriving the projected snapshot.
-        realm.refresh()
+        if !realm.isInWriteTransaction { realm.refresh() }
         let snapshot = projectSnapshot(realm)
         await MainActor.run { [weak self] in
             guard let self,
                   self.observationGeneration == generation,
                   self.activeRealmCacheKey == expectedCacheKey else { return }
+            guard RealmBackgroundActor.shared.realmCacheKey(for: self.configurationProvider()) == expectedCacheKey else {
+                self.ensureObservingCurrentConfiguration()
+                return
+            }
             self.updateState(.loaded(cacheKey: expectedCacheKey, snapshot: snapshot))
         }
     }
@@ -245,7 +267,9 @@ public final class BookmarkStatusCache: ObservableObject {
                 if self.bookmarks != snapshot {
                     self.bookmarks = snapshot
                 }
-            case .idle, .failed:
+            case .failed:
+                self.bookmarks = []
+            case .idle:
                 break
             }
         }
