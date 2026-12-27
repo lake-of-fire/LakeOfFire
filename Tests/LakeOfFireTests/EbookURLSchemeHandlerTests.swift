@@ -633,20 +633,29 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         try Data("file".utf8).write(to: unusableDirectoryURL)
         let store = ReaderExternalSegmentSidecarStore(
             directoryURL: unusableDirectoryURL,
-            totalByteLimit: 4,
+            totalByteLimit: 1_024,
             countLimit: 1,
-            diskByteLimit: 16,
+            diskByteLimit: 4_096,
             diskCountLimit: 2
         )
 
-        let first = try XCTUnwrap(store.insert(Data("aaaa".utf8)))
-        let second = try XCTUnwrap(store.insert(Data("bbbb".utf8)))
-        let usage = store.memoryUsageForTesting()
+        let payload = ebookIndexedSidecarPayload(17)
+        let published = publishingCanonicalReaderSegmentSidecar(
+            payload,
+            scheme: .ebook,
+            store: store
+        )
+        let inlineFallback = try XCTUnwrap(published.headDescriptor)
 
-        XCTAssertLessThanOrEqual(usage.byteCount, 4)
-        XCTAssertLessThanOrEqual(usage.count, 1)
-        XCTAssertNil(store.entry(for: first.token))
-        XCTAssertEqual(store.entry(for: second.token)?.data, Data("bbbb".utf8))
+        XCTAssertNil(published.endpointURL)
+        XCTAssertNil(published.signature)
+        XCTAssertEqual(published.documentHTML, payload.documentHTML)
+        XCTAssertEqual(published.canonicalSidecarByteCount, payload.segmentSidecar.count)
+        XCTAssertTrue(inlineFallback.contains(Data("mnb-segment-metadata".utf8)))
+        XCTAssertTrue(inlineFallback.contains(payload.segmentSidecar))
+        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
+        XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
         XCTAssertEqual(store.diskUsageForTesting().count, 0)
     }
 
@@ -660,7 +669,8 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             totalByteLimit: 1,
             countLimit: 1,
             diskByteLimit: 12,
-            diskCountLimit: 2
+            diskCountLimit: 2,
+            descriptorLeaseDuration: 0
         )
 
         _ = try XCTUnwrap(store.insert(Data("aaaaaa".utf8)))
@@ -675,6 +685,44 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: directoryURL.appendingPathComponent(current.token).path
         ))
+    }
+
+    func testSidecarStoreRejectsNewDiskEntriesWhileRecentDescriptorsAreLeased() throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("manabi-sidecar-leased-budget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+        let store = ReaderExternalSegmentSidecarStore(
+            directoryURL: directoryURL,
+            totalByteLimit: 1,
+            countLimit: 1,
+            diskByteLimit: 12,
+            diskCountLimit: 2
+        )
+
+        let first = try XCTUnwrap(store.insert(Data("aaaaaa".utf8)))
+        let second = try XCTUnwrap(store.insert(Data("bbbbbb".utf8)))
+        XCTAssertNil(store.insert(Data("cccccc".utf8)))
+
+        let diskUsage = store.diskUsageForTesting()
+        XCTAssertEqual(diskUsage.byteCount, 12)
+        XCTAssertEqual(diskUsage.count, 2)
+        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
+
+        let restartedStore = ReaderExternalSegmentSidecarStore(
+            directoryURL: directoryURL,
+            totalByteLimit: 1,
+            countLimit: 1,
+            diskByteLimit: 12,
+            diskCountLimit: 2
+        )
+        XCTAssertEqual(restartedStore.entry(for: first.token)?.data, Data("aaaaaa".utf8))
+        XCTAssertEqual(restartedStore.entry(for: second.token)?.data, Data("bbbbbb".utf8))
+        XCTAssertEqual(restartedStore.diskUsageForTesting().byteCount, 12)
+        XCTAssertEqual(restartedStore.diskUsageForTesting().count, 2)
+        XCTAssertEqual(restartedStore.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(restartedStore.memoryUsageForTesting().count, 0)
     }
 
     func testSidecarStoreRejectsEntryThatCannotFitEitherTierWithoutPublishingURL() {
