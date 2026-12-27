@@ -262,6 +262,23 @@ final class EbookMetadataEnrichmentTests: XCTestCase {
     }
 
     @RealmBackgroundActor
+    func testRepeatedEPUBConfigurationKeepsOneHandlerPerStage() async throws {
+        try await withFixture { fixture in
+            EbookFileManager.configure()
+            let types = fixture.manager.readerContentMimeTypes
+            EbookFileManager.configure()
+            XCTAssertEqual(fixture.manager.readerContentMimeTypes, types)
+            XCTAssertEqual(ReaderFileManager.fileDestinationProcessors.count, 1)
+            XCTAssertEqual(ReaderFileManager.readerFileURLProcessors.count, 1)
+            XCTAssertEqual(Set(ReaderFileManager.fileEnrichmentProcessors.keys), ["epub"])
+            let handler = try XCTUnwrap(ReaderFileManager.readerFileURLProcessors.first)
+            let book = fixture.root.appendingPathComponent("book.epub")
+            let url = try await handler(book, "local/book.epub")
+            XCTAssertEqual(url?.absoluteString, "ebook://ebook/load/local/book.epub")
+        }
+    }
+
+    @RealmBackgroundActor
     func testCoverlessInventoryFinishesEnrichmentInsteadOfRetryingForever() async throws {
         try await withFixture { f in
             try self.writeEPUB(at: f.root.appendingPathComponent("coverless.epub"))
