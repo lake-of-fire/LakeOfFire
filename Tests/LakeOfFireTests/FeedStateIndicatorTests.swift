@@ -81,11 +81,19 @@ final class FeedStateIndicatorTests: XCTestCase {
         let replacement = cache.observationGeneration
         XCTAssertNotEqual(replacement, original)
         cache.observationEnded(generation: original)
+        // Other list cells attach while the retry is still starting.
+        cache.ensureObservingCurrentConfiguration()
+        cache.ensureObservingCurrentConfiguration()
         XCTAssertEqual(cache.observationGeneration, replacement)
         cache.observationEnded(generation: replacement)
         XCTAssertEqual(cache.stateSubject.value, .failed)
         cache.ensureObservingCurrentConfiguration()
         guard case .loading = cache.stateSubject.value else { return XCTFail("Expected fresh admission") }
+        let fresh = cache.observationGeneration
+        cache.observationEnded(generation: replacement)
+        XCTAssertEqual(cache.observationGeneration, fresh)
+        cache.observationEnded(generation: fresh)
+        guard case .loading = cache.stateSubject.value else { return XCTFail("Fresh admission gets its own retry") }
     }
 
     func testFirstEntryHasAudioUsesOnlyFirstFeedEntry() throws {
