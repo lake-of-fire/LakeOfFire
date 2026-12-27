@@ -299,7 +299,7 @@ final class ReviewReaderFileImportTests: XCTestCase {
 
         let installed = try await install(incomingFile, drive: drive)
         XCTAssertNotEqual(installed.standardizedFileURL, existing.standardizedFileURL)
-        XCTAssertLessThanOrEqual(installed.lastPathComponent.utf8.count, ReaderFileImportStorage.maxAPFSFilenameUTF8Bytes)
+        XCTAssertLessThanOrEqual(installed.lastPathComponent.utf8.count, 255)
         XCTAssertTrue(installed.lastPathComponent.hasSuffix(".epub"))
         XCTAssertEqual(try Data(contentsOf: existing), Data("existing epub".utf8))
         XCTAssertEqual(try Data(contentsOf: installed), Data("different epub".utf8))

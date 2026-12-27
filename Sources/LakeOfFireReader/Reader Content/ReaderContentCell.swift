@@ -1540,7 +1540,7 @@ public struct BookCoverImageView: View {
         return min(dimension, dimension * aspectRatio)
     }
 
-    private func imagePixelSize(for url: URL) async -> CGSize? {
+    func imagePixelSize(for url: URL) async -> CGSize? {
         await Task.detached(priority: .utility) {
             if url.isFileURL,
                let data = try? Data(contentsOf: url) {

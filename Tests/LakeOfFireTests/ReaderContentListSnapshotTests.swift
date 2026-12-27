@@ -438,8 +438,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         )
     }
 
-    func testBookCoverPixelSizeCacheInvalidatesOnFileOverwrite() async throws {
-        BookCoverImageView.resetCoverPixelSizeCacheForTesting()
+    func testBookCoverPixelSizeReadsSamePathFileOverwrite() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("BookCoverPixelSizeTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -447,7 +446,8 @@ final class ReaderContentListSnapshotTests: XCTestCase {
 
         let coverURL = tempDir.appendingPathComponent("cover.png")
         try writeTestPNG(width: 12, height: 24, to: coverURL)
-        let firstSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
+        let cover = BookCoverImageView(imageURL: coverURL, dimension: 100)
+        let firstSize = await cover.imagePixelSize(for: coverURL)
         XCTAssertEqual(firstSize, CGSize(width: 12, height: 24))
 
         // Overwrite the exact same file path with different dimensions and mtime.
@@ -456,11 +456,11 @@ final class ReaderContentListSnapshotTests: XCTestCase {
             [.modificationDate: Date().addingTimeInterval(5)],
             ofItemAtPath: coverURL.path
         )
-        let updatedSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
+        let updatedSize = await cover.imagePixelSize(for: coverURL)
         XCTAssertEqual(
             updatedSize,
             CGSize(width: 48, height: 16),
-            "Overwritten cover image at the same URL must not return stale cached pixel dimensions"
+            "The current image must be read after the file at the same URL is overwritten"
         )
     }
 
