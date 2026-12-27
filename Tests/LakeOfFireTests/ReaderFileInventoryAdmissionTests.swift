@@ -79,18 +79,11 @@ final class ReaderFileInventoryAdmissionTests: XCTestCase {
         let drive = try await CloudDrive(storage: .localDirectory(rootURL: library))
         manager.localDrive = drive
         let oldShared = ReaderFileManager.shared
-        let oldMapping = ReaderFileManager.readerFileURLProcessors
-        let oldProcessors = ReaderFileManager.fileProcessors
-        let oldEnrichment = ReaderFileManager.fileEnrichmentProcessors
+        let restoreProcessors = ReaderFileManager.isolateProcessorRegistryForTesting()
         ReaderFileManager.shared = manager
-        ReaderFileManager.readerFileURLProcessors = []
-        ReaderFileManager.fileProcessors = []
-        ReaderFileManager.fileEnrichmentProcessors = [:]
         defer {
             ReaderFileManager.shared = oldShared
-            ReaderFileManager.readerFileURLProcessors = oldMapping
-            ReaderFileManager.fileProcessors = oldProcessors
-            ReaderFileManager.fileEnrichmentProcessors = oldEnrichment
+            restoreProcessors()
         }
         do {
             try await body(Fixture(root: root, library: library, manager: manager,

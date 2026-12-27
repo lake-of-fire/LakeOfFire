@@ -313,13 +313,10 @@ public class ReaderFileManager: ObservableObject {
         }
     }
     
-#if DEBUG
-    /// Restoring the public arrays alone would lose the names used to replace
-    /// registrations. Limit this fixture to synchronous setup and capture.
-    @MainActor
-    public static func withEmptyProcessorRegistryForTesting<Result>(
-        _ body: () throws -> Result
-    ) rethrows -> Result {
+    /// Save the keys along with the callbacks. Restoring just the public
+    /// arrays turns named registrations into anonymous ones. Call the
+    /// returned closure in defer, after the fixture's queued work drains.
+    static func isolateProcessorRegistryForTesting() -> () -> Void {
         let saved = processorRegistryLock.withLock {
             let previous = (_fileDestinationProcessors, _readerFileURLProcessors,
                             _fileProcessors, _fileEnrichmentProcessors)
@@ -329,15 +326,26 @@ public class ReaderFileManager: ObservableObject {
             _fileEnrichmentProcessors = [:]
             return previous
         }
+        return {
+            processorRegistryLock.withLock {
+                (_fileDestinationProcessors, _readerFileURLProcessors,
+                 _fileProcessors, _fileEnrichmentProcessors) = saved
+            }
+        }
+    }
+
+#if DEBUG
+    @MainActor
+    public static func withEmptyProcessorRegistryForTesting<Result>(
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        let restoreProcessors = isolateProcessorRegistryForTesting()
         let manager = shared
         let types = manager.readerContentMimeTypes
         manager.readerContentMimeTypes = []
         defer {
             manager.readerContentMimeTypes = types
-            processorRegistryLock.withLock {
-                (_fileDestinationProcessors, _readerFileURLProcessors,
-                 _fileProcessors, _fileEnrichmentProcessors) = saved
-            }
+            restoreProcessors()
         }
         return try body()
     }
