@@ -1099,7 +1099,7 @@ final class LibraryExportPresentationTests: XCTestCase {
 
 #endif
 
-    func testSelectFeedAtomicallyUpdatesDestinationFeedAndNavigationPath() async throws {
+    func testSelectingCategoryAndFeedUpdatesDestinationAndNavigationPath() async throws {
         let configuration = makeLibraryRealmConfiguration()
         let previousLibraryConfiguration = LibraryDataManager.realmConfiguration
         let previousFeedConfiguration = ReaderContentLoader.feedEntryRealmConfiguration
@@ -1131,12 +1131,13 @@ final class LibraryExportPresentationTests: XCTestCase {
         }
 
         manager.selectedScript = script
-        manager.selectFeed(feed2, inCategory: cat2.id)
+        manager.showCategory(cat2.id)
+        manager.selectedFeed = feed2
 
         XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
         XCTAssertEqual(manager.selectedFeed?.id, feed2.id)
         XCTAssertNil(manager.selectedScript)
-        XCTAssertEqual(manager.navigationPath.count, 1)
+        XCTAssertEqual(manager.navigationPath.count, 0)
 
         try await manager.duplicate(
             feed: ThreadSafeReference(to: feed1),
@@ -1149,7 +1150,7 @@ final class LibraryExportPresentationTests: XCTestCase {
         XCTAssertNil(duplicated.directoryID)
         XCTAssertNil(duplicated.ordinal)
         XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
-        XCTAssertEqual(manager.navigationPath.count, 1)
+        XCTAssertEqual(manager.navigationPath.count, 0)
     }
 
     func testWebFeedButtonLibraryStateObservesFeedCategoryRenameWithoutLibraryConfigMutation() async throws {

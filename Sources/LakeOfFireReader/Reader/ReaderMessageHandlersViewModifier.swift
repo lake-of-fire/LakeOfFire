@@ -1566,7 +1566,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
         }
     }
 
-    private func handleNavigationVisibility(for result: FractionalCompletionMessage) {
+    func handleNavigationVisibility(for result: FractionalCompletionMessage) {
         let normalizedReason = result.reason.lowercased()
         let messageURL = result.mainDocumentURL ?? readerContent.pageURL
         let isEBookProgressMessage = messageURL.isEBookURL || readerContent.pageURL.isEBookURL

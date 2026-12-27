@@ -3789,7 +3789,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let combined = prefix + encoded
         let slice = combined[prefix.count...]
         let decodedArray = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
-        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(slice))
+        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(Array(slice)))
         XCTAssertEqual(decodedSlice.documentHTML, decodedArray.documentHTML)
         XCTAssertEqual(decodedSlice.segmentSidecar, decodedArray.segmentSidecar)
         XCTAssertEqual(decodedSlice.isAuthoritativelyProcessed, decodedArray.isAuthoritativelyProcessed)

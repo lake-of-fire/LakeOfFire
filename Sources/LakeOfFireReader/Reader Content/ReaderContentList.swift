@@ -453,7 +453,7 @@ enum ReaderContentSelectionDispatch {
     }
 }
 
-private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: ViewModifier {
+struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: ViewModifier {
     @ObservedObject var viewModel: ReaderContentListViewModel<C>
     @Binding var entrySelection: String?
     let enabled: Bool

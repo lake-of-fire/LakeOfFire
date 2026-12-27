@@ -384,7 +384,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         XCTAssertEqual(viewModel.filteredContents.count, 1)
     }
 
-    func testSelectionMatchesReaderURLRetainsCanonicalizedURLsAndRejectsInvalidated() throws {
+    func testSelectionRefreshRetainsCanonicalizedURLsAndClearsMissingRows() async throws {
         var config = Realm.Configuration()
         config.inMemoryIdentifier = UUID().uuidString
         config.objectTypes = [Bookmark.self]
@@ -403,39 +403,73 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         let viewModel = ReaderContentListViewModel(initialContents: [article, doomed], hasLoadedBefore: true)
         let articleID = article.compoundKey
         let doomedID = doomed.compoundKey
+        var selection: String? = articleID
+        let generation = UUID()
+        let selectionBinding = Binding<String?>(
+            get: { selection },
+            set: { selection = $0 }
+        )
 
-        XCTAssertEqual(
-            viewModel.selectionMatchesReaderURL(
-                articleID,
-                readerPageURL: URL(string: "https://example.com/article#section-2")!
+        XCTAssertNil(
+            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+                contents: viewModel.filteredContents,
+                readerPageURL: URL(string: "https://example.com/article#section-2")!,
+                isReaderProvisionallyNavigating: false,
+                selectedKey: articleID,
+                capturedGeneration: generation,
+                selection: selectionBinding,
+                currentGeneration: { generation }
             ),
-            true,
             "Fragment-canonicalized URLs that match via matchesReaderURL must retain selection"
         )
-        XCTAssertEqual(
-            viewModel.selectionMatchesReaderURL(
-                articleID,
-                readerPageURL: URL(string: "https://example.com/different")!
-            ),
-            false
-        )
-        XCTAssertNil(
-            viewModel.selectionMatchesReaderURL(
-                "missing-id",
-                readerPageURL: URL(string: "https://example.com/article")!
+        XCTAssertEqual(selection, articleID)
+
+        let mismatchedSelection = try XCTUnwrap(
+            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+                contents: viewModel.filteredContents,
+                readerPageURL: URL(string: "https://example.com/different")!,
+                isReaderProvisionallyNavigating: false,
+                selectedKey: articleID,
+                capturedGeneration: generation,
+                selection: selectionBinding,
+                currentGeneration: { generation }
             )
         )
+        try await mismatchedSelection.value
+        XCTAssertNil(selection, "A URL mismatch clears the active row selection")
 
+        selection = "missing-id"
+        let missingSelection = try XCTUnwrap(
+            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+                contents: viewModel.filteredContents,
+                readerPageURL: URL(string: "https://example.com/article")!,
+                isReaderProvisionallyNavigating: false,
+                selectedKey: "missing-id",
+                capturedGeneration: generation,
+                selection: selectionBinding,
+                currentGeneration: { generation }
+            )
+        )
+        try await missingSelection.value
+        XCTAssertNil(selection, "A selection for a missing row is cleared")
+
+        selection = doomedID
         try realm.write {
             realm.delete(doomed)
         }
-        XCTAssertEqual(
-            viewModel.selectionMatchesReaderURL(
-                doomedID,
-                readerPageURL: URL(string: "https://example.com/doomed")!
-            ),
-            false
+        let invalidatedSelection = try XCTUnwrap(
+            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+                contents: viewModel.filteredContents + [doomed],
+                readerPageURL: URL(string: "https://example.com/doomed")!,
+                isReaderProvisionallyNavigating: false,
+                selectedKey: doomedID,
+                capturedGeneration: generation,
+                selection: selectionBinding,
+                currentGeneration: { generation }
+            )
         )
+        try await invalidatedSelection.value
+        XCTAssertNil(selection, "An invalidated row selection is cleared")
     }
 
     func testBookCoverPixelSizeReadsSamePathFileOverwrite() async throws {
