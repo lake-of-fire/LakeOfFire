@@ -258,13 +258,79 @@ public class ReaderFileManager: ObservableObject {
         case index(reason: String, mimeType: String?)
     }
 
+    private static let processorRegistryLock = NSLock()
+    private static var _fileDestinationProcessors = [(id: String?, processor: (URL) async throws -> RootRelativePath?)]()
+    private static var _readerFileURLProcessors = [(id: String?, processor: @RealmBackgroundActor (URL, String) async throws -> URL?)]()
+    private static var _fileProcessors = [(id: String?, processor: @RealmBackgroundActor ([ContentFile]) async throws -> Void)]()
+    private static var _fileEnrichmentProcessors = [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>]()
+
     // TODO: Migrate to a 'plugin registry' architecture instead of all these callbacks
-    public static var fileDestinationProcessors = [(URL) async throws -> RootRelativePath?]()
-    public static var readerFileURLProcessors = [@RealmBackgroundActor (URL, String) async throws -> URL?]()
-    public static var fileProcessors = [@RealmBackgroundActor ([ContentFile]) async throws -> Void]()
+    public static var fileDestinationProcessors: [(URL) async throws -> RootRelativePath?] {
+        get { processorRegistryLock.withLock { _fileDestinationProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _fileDestinationProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
+    public static var readerFileURLProcessors: [@RealmBackgroundActor (URL, String) async throws -> URL?] {
+        get { processorRegistryLock.withLock { _readerFileURLProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _readerFileURLProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
+    public static var fileProcessors: [@RealmBackgroundActor ([ContentFile]) async throws -> Void] {
+        get { processorRegistryLock.withLock { _fileProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _fileProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
     /// Specialized processors return IDs whose enrichment must be retried. A
     /// generic metadata scan is not proof that an unavailable payload was parsed.
-    public static var fileEnrichmentProcessors = [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>]()
+    public static var fileEnrichmentProcessors: [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>] {
+        get { processorRegistryLock.withLock { _fileEnrichmentProcessors } }
+        set { processorRegistryLock.withLock { _fileEnrichmentProcessors = newValue } }
+    }
+
+    public static func registerFileDestinationProcessor(
+        id: String,
+        _ processor: @escaping (URL) async throws -> RootRelativePath?
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _fileDestinationProcessors.firstIndex(where: { $0.id == id }) {
+                _fileDestinationProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _fileDestinationProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerReaderFileURLProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor (URL, String) async throws -> URL?
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _readerFileURLProcessors.firstIndex(where: { $0.id == id }) {
+                _readerFileURLProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _readerFileURLProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerFileProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor ([ContentFile]) async throws -> Void
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _fileProcessors.firstIndex(where: { $0.id == id }) {
+                _fileProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _fileProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerFileEnrichmentProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>
+    ) {
+        processorRegistryLock.withLock {
+            _fileEnrichmentProcessors[id] = processor
+        }
+    }
     
     public static var shared = ReaderFileManager()
 
@@ -279,8 +345,20 @@ public class ReaderFileManager: ObservableObject {
         set { stateLock.withLock { _historyRealmConfigurationOverride = newValue } }
     }
     
+    private var _readerContentMimeTypes: [UTType] = [.plainText, .html, UTType(filenameExtension: "md") ?? UTType(importedAs: "net.daringfireball.markdown"), .zip]
     // TODO: Pull these from callbacks per above
-    public var readerContentMimeTypes: [UTType] = [.plainText, .html, UTType(filenameExtension: "md") ?? UTType(importedAs: "net.daringfireball.markdown"), .zip]
+    public var readerContentMimeTypes: [UTType] {
+        get { stateLock.withLock { _readerContentMimeTypes } }
+        set { stateLock.withLock { _readerContentMimeTypes = newValue } }
+    }
+
+    public func registerReaderContentMimeTypes(_ mimeTypes: [UTType]) {
+        stateLock.withLock {
+            for mimeType in mimeTypes where !_readerContentMimeTypes.contains(mimeType) {
+                _readerContentMimeTypes.append(mimeType)
+            }
+        }
+    }
     
     @MainActor @Published public var files: [ContentFile]?
     
@@ -289,6 +367,15 @@ public class ReaderFileManager: ObservableObject {
             ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
             && !$0.isDeleted
             && !$0.url.isEBookURL
+        }
+    }
+
+    /// Documents fallback on iOS 15 can open EPUBs even though the dedicated
+    /// Books category is only available starting with iOS 16.
+    @MainActor public var readerContentFilesIncludingEBooks: [ContentFile]? {
+        files?.filter {
+            ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
+            && !$0.isDeleted
         }
     }
 
@@ -558,14 +645,14 @@ public class ReaderFileManager: ObservableObject {
     @MainActor public func files(ofTypes types: [UTType]) -> [ContentFile]? {
         let allowedMimeTypes = Set(types.compactMap { $0.preferredMIMEType?.lowercased() })
         return files?.filter {
-            !$0.isDeleted && (
+            !$0.isInvalidated && !$0.isDeleted && (
                 allowedMimeTypes.contains($0.mimeType.lowercased())
                 || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension) == .markdown)
             )
         }
     }
     
-    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+    public static func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
         guard var components = URLComponents(url: contentURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
@@ -598,6 +685,10 @@ public class ReaderFileManager: ObservableObject {
         return nil
     }
 
+    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+        Self.canonicalReaderBackingURL(for: contentURL)
+    }
+
     @MainActor
     public func cloudDriveSyncStatus(forReaderBackingURL readerBackingURL: URL) async throws -> CloudDriveSyncStatus {
         let availability = try await evaluateAvailability(
@@ -622,7 +713,7 @@ public class ReaderFileManager: ObservableObject {
         }
         let status = (try? await cloudDriveSyncStatus(forReaderBackingURL: canonicalURL)) ?? .loadingStatus
         switch status {
-        case .cloudOnly:
+        case .cloudOnly, .downloading:
             return .blockedCloudOnly
         case .loadingStatus:
             return .blockedLoadingStatus

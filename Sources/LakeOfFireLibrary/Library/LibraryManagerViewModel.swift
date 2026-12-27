@@ -155,6 +155,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     private var exportOPMLTask: Task<Void, Never>?
     private var reprepareOPMLTask: Task<Void, Never>?
     private var exportOPMLGeneration = 0
+    private var libraryConfigurationRefreshTask: Task<Void, Never>?
+    private var libraryConfigurationRefreshGeneration: UInt64 = 0
     private var opmlExportUIRegistrations = Set<UUID>()
     private var opmlOwnerChangeSubscription: AnyCancellable?
     // Each successful generation has a readiness-checked file and immutable
@@ -195,6 +197,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showLibraryRoot() {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = nil
         selectedFeed = nil
         selectedScript = nil
@@ -203,6 +206,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showCategory(_ categoryID: UUID) {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = .category(categoryID)
         selectedScript = nil
         if selectedFeed?.categoryID != categoryID {
@@ -213,6 +217,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func showUserScripts() {
+        startObservingRealmIfNeeded()
         selectedSidebarDestination = .userScripts
         selectedFeed = nil
         navigationPath = NavigationPath()
@@ -288,6 +293,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             realm.objects(UserScript.self)
                 .collectionPublisher
                 .subscribe(on: libraryDataQueue)
+                .dropFirst()
                 .map { @Sendable _ in }
                 .debounceLeadingTrailing(for: .seconds(0.2), scheduler: RunLoop.main)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
@@ -304,22 +310,75 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: RunLoop.main)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        try await { @RealmBackgroundActor in
-                            let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
-                                realmConfiguration: realmConfiguration
-                            )
-                            let frozenLibraryConfiguration = libraryConfiguration.freeze()
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
-                                if self.isLibraryPresented {
-                                    self.objectWillChange.send()
-                                }
-                                self.libraryConfiguration = frozenLibraryConfiguration
-                            }
-                        }()
+                        self?.scheduleLibraryConfigurationRefresh()
                     }
                 })
                 .store(in: &cancellables)
+        }
+    }
+
+    @MainActor
+    private func scheduleLibraryConfigurationRefresh() {
+        libraryConfigurationRefreshGeneration &+= 1
+        let generation = libraryConfigurationRefreshGeneration
+        let realmConfiguration = self.realmConfiguration
+        let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
+        libraryConfigurationRefreshTask?.cancel()
+        libraryConfigurationRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let frozenLibraryConfiguration = try await { @RealmBackgroundActor in
+                    let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(
+                        for: realmConfiguration,
+                        storageAdmission: storageAdmission
+                    )
+                    bgRealm.refresh()
+                    try Task.checkCancellation()
+                    let liveConfigurations = Array(
+                        bgRealm.objects(LibraryConfiguration.self).where { !$0.isDeleted }
+                    ).sorted { lhs, rhs in
+                        if lhs.createdAt != rhs.createdAt {
+                            return lhs.createdAt < rhs.createdAt
+                        }
+                        return lhs.id.uuidString < rhs.id.uuidString
+                    }
+                    let resolvedConfiguration: LibraryConfiguration?
+                    if liveConfigurations.isEmpty {
+                        resolvedConfiguration = nil
+                    } else if liveConfigurations.count > 1
+                        || LibraryConfiguration.needsMembershipReconciliation(liveConfigurations[0], in: bgRealm) {
+                        resolvedConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(
+                            realmConfiguration: realmConfiguration
+                        )
+                    } else {
+                        resolvedConfiguration = liveConfigurations[0]
+                    }
+                    try Task.checkCancellation()
+                    guard storageAdmission.matchesCurrentStorageIdentity({
+                        RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                    }) else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
+                    return resolvedConfiguration?.freeze()
+                }()
+                guard !Task.isCancelled,
+                      self.libraryConfigurationRefreshGeneration == generation,
+                      storageAdmission.matchesCurrentStorageIdentity({
+                          RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                      }) else { return }
+#if os(macOS)
+                self.objectWillChange.send()
+#else
+                if self.isLibraryPresented {
+                    self.objectWillChange.send()
+                }
+#endif
+                self.libraryConfiguration = frozenLibraryConfiguration
+            } catch is CancellationError {
+                return
+            } catch {
+                debugPrint("Failed to refresh library configuration", error)
+            }
         }
     }
     
@@ -361,6 +420,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     func registerOPMLExportUI(_ registrationID: UUID) {
+        startObservingRealmIfNeeded()
         guard opmlExportUIRegistrations.insert(registrationID).inserted else { return }
         reprepareOPMLTask?.cancel()
         reprepareOPMLTask = nil
@@ -512,6 +572,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         ) else { return }
         try await { @MainActor in
             let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
                   let categoryID = newFeed.categoryID
             else { return }

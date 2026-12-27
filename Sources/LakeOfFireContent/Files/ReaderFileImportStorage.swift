@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SwiftCloudDrive
 import SwiftUtilities
@@ -7,6 +8,239 @@ import LakeOfFireCore
 /// decides whether an existing destination can be reused.
 @MainActor
 enum ReaderFileImportStorage {
+    private static let streamChunkSize = 64 * 1024
+    static let maxAPFSFilenameUTF8Bytes = 255
+
+    private final class ImportReadCoordination: @unchecked Sendable {
+        private static let coordinationQueue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "LakeOfFire.ReaderFileImportStorage.coordination"
+            queue.qualityOfService = .utility
+            queue.maxConcurrentOperationCount = 4
+            return queue
+        }()
+
+        private let lock = NSLock()
+        private var cancelled = false
+        private var activeCoordinator: NSFileCoordinator?
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func cancel() {
+            let coordinator: NSFileCoordinator? = lock.withLock {
+                cancelled = true
+                return activeCoordinator
+            }
+            coordinator?.cancel()
+        }
+
+        func checkCancellation() throws {
+            if isCancelled {
+                throw CancellationError()
+            }
+            try Task.checkCancellation()
+        }
+
+        private func coordinateReading<T: Sendable>(
+            urls: [URL],
+            _ body: @escaping @Sendable ([URL]) throws -> T
+        ) async throws -> T {
+            try checkCancellation()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let intents = urls.map { NSFileAccessIntent.readingIntent(with: $0, options: []) }
+                    let coordinator = NSFileCoordinator(filePresenter: nil)
+                    let alreadyCancelled: Bool = lock.withLock {
+                        if cancelled {
+                            return true
+                        }
+                        activeCoordinator = coordinator
+                        return false
+                    }
+                    if alreadyCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    coordinator.coordinate(with: intents, queue: Self.coordinationQueue) { coordinationError in
+                        self.lock.withLock {
+                            if self.activeCoordinator === coordinator {
+                                self.activeCoordinator = nil
+                            }
+                        }
+                        if let coordinationError {
+                            if self.isCancelled {
+                                continuation.resume(throwing: CancellationError())
+                            } else {
+                                continuation.resume(throwing: coordinationError)
+                            }
+                            return
+                        }
+                        do {
+                            try self.checkCancellation()
+                            let coordinatedURLs = intents.map(\.url)
+                            let value = try body(coordinatedURLs)
+                            try self.checkCancellation()
+                            continuation.resume(returning: value)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                    // Re-check cancellation after registering and starting coordination so a
+                    // cancellation racing the window before `coordinate(with:queue:)` still cancels.
+                    if isCancelled {
+                        coordinator.cancel()
+                    }
+                }
+            } onCancel: {
+                self.cancel()
+            }
+        }
+
+        func coordinateReading<T: Sendable>(
+            at url: URL,
+            _ body: @escaping @Sendable (URL) throws -> T
+        ) async throws -> T {
+            try await coordinateReading(urls: [url]) { coordinatedURLs in
+                try body(coordinatedURLs[0])
+            }
+        }
+
+        func coordinateReading<T: Sendable>(
+            at lhs: URL,
+            and rhs: URL,
+            _ body: @escaping @Sendable (URL, URL) throws -> T
+        ) async throws -> T {
+            try await coordinateReading(urls: [lhs, rhs]) { coordinatedURLs in
+                try body(coordinatedURLs[0], coordinatedURLs[1])
+            }
+        }
+    }
+
+    nonisolated static func collisionFilename(
+        baseName: String,
+        collisionHash: String,
+        collision: Int,
+        ext: String
+    ) -> String {
+        let suffix = collision == 1 ? "" : "-\(collision)"
+        let decoratedSuffix = " (\(collisionHash)\(suffix))\(ext)"
+        if baseName.utf8.count + decoratedSuffix.utf8.count <= maxAPFSFilenameUTF8Bytes {
+            return baseName + decoratedSuffix
+        }
+
+        let compactSuffix = "(\(collisionHash)\(suffix))\(ext)"
+        let maxBaseBytes = maxAPFSFilenameUTF8Bytes - decoratedSuffix.utf8.count
+        if maxBaseBytes > 0 {
+            let truncatedBase = truncateToUTF8ByteLimit(baseName, maxBytes: maxBaseBytes)
+            if !truncatedBase.isEmpty {
+                return truncatedBase + decoratedSuffix
+            }
+        }
+
+        if compactSuffix.utf8.count <= maxAPFSFilenameUTF8Bytes {
+            return compactSuffix
+        }
+
+        let tag = "(\(collisionHash)\(suffix))"
+        let remainingForExt = max(0, maxAPFSFilenameUTF8Bytes - tag.utf8.count)
+        let truncatedExt = truncateToUTF8ByteLimit(ext, maxBytes: remainingForExt)
+        let combined = tag + truncatedExt
+        return combined.utf8.count <= maxAPFSFilenameUTF8Bytes
+            ? combined
+            : truncateToUTF8ByteLimit(combined, maxBytes: maxAPFSFilenameUTF8Bytes)
+    }
+
+    private nonisolated static func truncateToUTF8ByteLimit(_ string: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        var result = ""
+        var byteCount = 0
+        for character in string {
+            let charBytes = String(character).utf8.count
+            if byteCount + charBytes > maxBytes {
+                break
+            }
+            result.append(character)
+            byteCount += charBytes
+        }
+        return result
+    }
+
+    private nonisolated static func readChunk(
+        from handle: FileHandle,
+        upTo maxCount: Int,
+        checkCancellation: () throws -> Void = { try Task.checkCancellation() }
+    ) throws -> Data {
+        var buffer = Data()
+        while buffer.count < maxCount {
+            try checkCancellation()
+            guard let chunk = try handle.read(upToCount: maxCount - buffer.count), !chunk.isEmpty else {
+                break
+            }
+            if buffer.isEmpty {
+                buffer = chunk
+            } else {
+                buffer.append(chunk)
+            }
+        }
+        return buffer
+    }
+
+    private nonisolated static func coordinatedFileSize(at url: URL) async throws -> Int64? {
+        let coordination = ImportReadCoordination()
+        return try await coordination.coordinateReading(at: url) { coordinatedURL in
+            let values = try coordinatedURL.resourceValues(forKeys: [.fileSizeKey])
+            return values.fileSize.map(Int64.init)
+        }
+    }
+
+    nonisolated static func streamingFileSHA256(at url: URL) async throws -> Data {
+        let coordination = ImportReadCoordination()
+        return try await coordination.coordinateReading(at: url) { coordinatedURL in
+            let handle = try FileHandle(forReadingFrom: coordinatedURL)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                try coordination.checkCancellation()
+                guard let chunk = try handle.read(upToCount: streamChunkSize), !chunk.isEmpty else {
+                    break
+                }
+                hasher.update(data: chunk)
+            }
+            return Data(hasher.finalize())
+        }
+    }
+
+    nonisolated static func streamingFilesEqual(at lhs: URL, and rhs: URL) async throws -> Bool {
+        let coordination = ImportReadCoordination()
+        return try await coordination.coordinateReading(at: lhs, and: rhs) { coordinatedLHS, coordinatedRHS in
+            let lhsHandle = try FileHandle(forReadingFrom: coordinatedLHS)
+            defer { try? lhsHandle.close() }
+            let rhsHandle = try FileHandle(forReadingFrom: coordinatedRHS)
+            defer { try? rhsHandle.close() }
+            while true {
+                try coordination.checkCancellation()
+                let lhsChunk = try readChunk(
+                    from: lhsHandle,
+                    upTo: streamChunkSize,
+                    checkCancellation: coordination.checkCancellation
+                )
+                let rhsChunk = try readChunk(
+                    from: rhsHandle,
+                    upTo: streamChunkSize,
+                    checkCancellation: coordination.checkCancellation
+                )
+                if lhsChunk != rhsChunk {
+                    return false
+                }
+                if lhsChunk.isEmpty {
+                    return true
+                }
+            }
+        }
+    }
+
     static func install(fileURL: URL, targetDirectory: RootRelativePath, drive: CloudDrive) async throws -> RootRelativePath {
         // The managed library owns real file/directory entries. Importing a
         // symlink would retain authority over data outside the selected drive.
@@ -20,7 +254,9 @@ enum ReaderFileImportStorage {
         guard let sourceIsDirectory = sourceValues.isDirectory else {
             throw CocoaError(.fileReadUnknown)
         }
-        var originData: Data?
+        var cachedSourceFileSize: Int64?
+        var hasReadSourceFileSize = false
+        var sourceDigest: Data?
         var collisionHash: String?
         var collision = 0
         let baseName = fileURL.deletingPathExtension().lastPathComponent
@@ -30,24 +266,24 @@ enum ReaderFileImportStorage {
         // is a name collision, while a parent link must never escape the drive.
         let validatedTargetDirectory = try targetDirectory.directoryURL(forRoot: drive.rootDirectory)
 
-        func sourceIdentity() async throws -> Data {
-            if let originData { return originData }
-            let data: Data
+        func sourceIdentityDigest() async throws -> Data {
+            if let sourceDigest { return sourceDigest }
+            let digest: Data
             if sourceIsDirectory {
                 let work = Task.detached(priority: .utility) {
                     try fileURL.packageManifestDigest()
                 }
-                data = try await withTaskCancellationHandler {
+                digest = try await withTaskCancellationHandler {
                     try await work.value
                 } onCancel: {
                     work.cancel()
                 }
             } else {
-                data = try await CoordinatedFileManager().contentsOfFile(coordinatingAccessAt: fileURL)
+                digest = try await streamingFileSHA256(at: fileURL)
             }
             try Task.checkCancellation()
-            originData = data
-            return data
+            sourceDigest = digest
+            return digest
         }
 
         func existingMatches(_ path: RootRelativePath, at destination: URL) async throws -> Bool {
@@ -65,8 +301,8 @@ enum ReaderFileImportStorage {
             let destinationIsDirectory = try await drive.directoryExists(at: path)
             if destinationIsDirectory != sourceIsDirectory { return false }
 
-            let source = try await sourceIdentity()
             if sourceIsDirectory {
+                let source = try await sourceIdentityDigest()
                 let work = Task.detached(priority: .utility) {
                     try destination.packageManifestDigest()
                 }
@@ -78,7 +314,18 @@ enum ReaderFileImportStorage {
                 try Task.checkCancellation()
                 return digest == source
             }
-            return try await drive.readFile(at: path) == source
+
+            if !hasReadSourceFileSize {
+                cachedSourceFileSize = try await coordinatedFileSize(at: fileURL)
+                hasReadSourceFileSize = true
+            }
+            if let sourceFileSize = cachedSourceFileSize,
+               let destinationFileSize = try await coordinatedFileSize(at: destination),
+               sourceFileSize != destinationFileSize {
+                return false
+            }
+
+            return try await streamingFilesEqual(at: fileURL, and: destination)
         }
 
         while true {
@@ -113,25 +360,19 @@ enum ReaderFileImportStorage {
                 }
             }
             if collisionHash == nil {
-                let identity = try await sourceIdentity()
-                collisionHash = String(format: "%02X", stableHash(data: identity)).prefix(6).uppercased()
+                let digest = try await sourceIdentityDigest()
+                collisionHash = digest.prefix(3).map { String(format: "%02X", $0) }.joined()
             }
             guard collision < Int.max else { throw CocoaError(.fileWriteFileExists) }
             collision += 1
-            let counter = collision == 1 ? "" : "-\(collision)"
-            let suffix = " (" + (collisionHash ?? "") + counter + ")" + ext
-            // A valid source filename can already occupy the entire filesystem
-            // component limit. Reserve space for the collision identity and
-            // extension before appending them, including on repeated collisions.
-            var remainingBytes = 255 - suffix.utf8.count
-            guard remainingBytes >= 0 else { throw CocoaError(.fileWriteInvalidFileName) }
-            let stem = baseName.prefix { character in
-                let bytes = character.utf8.count
-                guard bytes <= remainingBytes else { return false }
-                remainingBytes -= bytes
-                return true
-            }
-            candidate = targetDirectory.appending(String(stem) + suffix)
+            candidate = targetDirectory.appending(
+                Self.collisionFilename(
+                    baseName: baseName,
+                    collisionHash: collisionHash ?? "",
+                    collision: collision,
+                    ext: ext
+                )
+            )
         }
     }
 }

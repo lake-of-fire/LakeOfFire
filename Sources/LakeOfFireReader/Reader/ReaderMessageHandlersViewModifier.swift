@@ -869,7 +869,12 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                       ), let content = try? await contentForWindowURL(windowURL, source: "readabilityFramePing"),
                       receipt.isCurrent(), !content.isInvalidated,
                       readerViewModel.scriptCaller === receipt.caller else { return }
-                if receipt.caller.addMultiTargetFrame(message.frameInfo, uuid: uuid) {
+                let previousFrame = receipt.caller.frame(forUUID: uuid)
+                let frameIdentityChanged = previousFrame == nil
+                    || previousFrame?.isMainFrame != message.frameInfo.isMainFrame
+                    || previousFrame?.request.url != message.frameInfo.request.url
+                let registrationChanged = receipt.caller.addMultiTargetFrame(message.frameInfo, uuid: uuid)
+                if registrationChanged && frameIdentityChanged {
                     readerViewModel.refreshSettingsInWebView(
                         content: content, reason: "readability-frame-ping",
                         documentIsCurrent: receipt.isCurrent
@@ -1279,6 +1284,7 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             var loadArguments: [String: any Sendable] = [
                                 "url": loaderURL.absoluteString,
                                 "layoutMode": defaults.string(forKey: "ebookViewerLayout") ?? "paginated",
+                                "pageTurnStyle": defaults.string(forKey: "ebookPageTurnStyle") ?? "slide",
                                 "readerPresentationState": readerPresentationState,
                                 "packageSessionID":
                                     preparedOpen?.packageSessionID ?? NSNull(),
@@ -1288,8 +1294,12 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             )
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
+                            var initialSectionPrewarmTask: Task<EBookNativeSectionPrewarmResult, Error>?
+                            defer {
+                                initialSectionPrewarmTask?.cancel()
+                            }
                             if let packageSessionID = preparedOpen?.packageSessionID {
-                                _ = readerModeViewModel.ebookInitialSectionPrewarmer?(
+                                initialSectionPrewarmTask = readerModeViewModel.ebookInitialSectionPrewarmer?(
                                     loaderURL,
                                     packageSessionID,
                                     initialRestore
@@ -1579,7 +1589,10 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
            normalizedReason == "live-scroll" {
             let previousProgress = lastNonEBookReaderProgress
             lastNonEBookReaderProgress = (messageURL, result.fractionalCompletion)
-            if let previousProgress,
+            if !readerContent.isReaderProvisionallyNavigating,
+               !readerContent.isRenderingReaderHTML,
+               !readerModeViewModel.isReaderModeLoading,
+               let previousProgress,
                previousProgress.url == messageURL,
                previousProgress.fractionalCompletion != result.fractionalCompletion {
                 let isForwardProgress = result.fractionalCompletion > previousProgress.fractionalCompletion
