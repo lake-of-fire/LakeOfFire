@@ -581,6 +581,23 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
+    func testDocumentsUsePathExtensionsAndKeepBooksOnlyInFallback() throws {
+        let manager = ReaderFileManager()
+        let book = ContentFile()
+        book.url = try XCTUnwrap(URL(string: "ebook://ebook/load/local/Books/Book.epub"))
+        book.mimeType = "application/epub+zip"
+        let note = ContentFile()
+        note.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/notes.md?q=1#intro"))
+        let photo = ContentFile()
+        photo.url = try XCTUnwrap(URL(string: "reader-file://file/load/local/photo.jpg?name=notes.md"))
+        photo.mimeType = "image/jpeg"
+        manager.files = [book, note, photo]
+        XCTAssertEqual(manager.readerContentFiles?.map(\.url), [note.url])
+        XCTAssertEqual(manager.readerContentFilesIncludingEBooks?.map(\.url), [book.url, note.url])
+        book.isDeleted = true
+        XCTAssertEqual(manager.readerContentFilesIncludingEBooks?.map(\.url), [note.url])
+    }
+
     func testDocumentsSnapshotSkipsInvalidatedInventoryEntries() async throws {
         try await withFixture { f in
             let record = try self.indexedDeletionRecord(f)

@@ -373,19 +373,22 @@ public class ReaderFileManager: ObservableObject {
     @MainActor @Published public var files: [ContentFile]?
     
     @MainActor public var readerContentFiles: [ContentFile]? {
-        return files?.filter {
-            !$0.isInvalidated && !$0.isDeleted
-            && ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
-            && !$0.url.isEBookURL
-        }
+        documents(includingEBooks: false)
     }
 
-    /// Documents fallback on iOS 15 can open EPUBs even though the dedicated
-    /// Books category is only available starting with iOS 16.
+    /// iOS 15 has no separate Books destination. EPUBs are readable there
+    /// even though they are not a supported text ingestion format.
     @MainActor public var readerContentFilesIncludingEBooks: [ContentFile]? {
-        files?.filter {
-            !$0.isInvalidated && !$0.isDeleted
-            && ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
+        documents(includingEBooks: true)
+    }
+
+    @MainActor private func documents(includingEBooks: Bool) -> [ContentFile]? {
+        files?.filter { file in
+            guard !file.isInvalidated, !file.isDeleted else { return false }
+            if file.url.isEBookURL { return includingEBooks }
+            return ReaderContentLoader.supportsReaderContent(
+                mimeType: file.mimeType, pathExtension: file.url.pathExtension
+            )
         }
     }
     
@@ -667,7 +670,7 @@ public class ReaderFileManager: ObservableObject {
         return files?.filter {
             !$0.isInvalidated && !$0.isDeleted && (
                 allowedMimeTypes.contains($0.mimeType.lowercased())
-                || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension) == .markdown)
+                || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.pathExtension) == .markdown)
             )
         }
     }
