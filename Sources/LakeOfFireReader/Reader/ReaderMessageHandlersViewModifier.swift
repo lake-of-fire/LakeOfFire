@@ -1289,12 +1289,12 @@ internal final class ReaderMessageHandlers: ObservableObject, Identifiable {
                             loadArguments["initialRestore"] =
                                 initialRestoreRequest?.javaScriptArgument ?? NSNull()
                             if let packageSessionID = preparedOpen?.packageSessionID {
-                                _ = readerModeViewModel.ebookInitialSectionPrewarmer?(
+                                _ = self.readerModeViewModel.ebookInitialSectionPrewarmer?(
                                     loaderURL,
                                     packageSessionID,
                                     initialRestore
                                 )
-                                if let nativeBootstrap = await readerModeViewModel.ebookNativeBootstrapProvider?(
+                                if let nativeBootstrap = await self.readerModeViewModel.ebookNativeBootstrapProvider?(
                                     loaderURL,
                                     packageSessionID,
                                     initialRestore
