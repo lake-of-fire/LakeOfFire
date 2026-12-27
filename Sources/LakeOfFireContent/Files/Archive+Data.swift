@@ -119,6 +119,13 @@ public struct ReaderPackageEntrySource: Sendable {
     private let kind: Kind
     private let limits: ReaderPackageResourceLimits
 
+    fileprivate var backingURL: URL {
+        switch kind {
+        case .directory(let rootURL): return rootURL
+        case .archive(let fileURL): return fileURL
+        }
+    }
+
     public init(
         localURL: URL,
         limits: ReaderPackageResourceLimits = .default
@@ -600,9 +607,26 @@ public actor ReaderPackageEntrySourceCache {
             self.fontObfuscation = fontObfuscation
         }
 
+        public func validateGeneration() throws {
+            try Task.checkCancellation()
+            let token = try ReaderPackageEntrySourceCache.freshnessToken(for: source.backingURL)
+            guard generationID == ReaderPackageEntrySourceCache.generationID(for: token) else {
+                throw ReaderEBookPackageSnapshotError.sourceChanged
+            }
+        }
+
+        public func readEntry(subpath: String) throws -> Data {
+            try validateGeneration()
+            let data = try source.readEntry(subpath: subpath)
+            try validateGeneration()
+            return data
+        }
+
         public func readNativeResource(subpath: String) throws -> Data {
-            let rawBytes = try source.readEntry(subpath: subpath)
-            return try fontObfuscation.decode(rawBytes, subpath: subpath)
+            let rawBytes = try readEntry(subpath: subpath)
+            let decoded = try fontObfuscation.decode(rawBytes, subpath: subpath)
+            try validateGeneration()
+            return decoded
         }
     }
 
@@ -659,10 +683,11 @@ public actor ReaderPackageEntrySourceCache {
         let source = try Self.preparedSource(for: localURL)
         let entries = try source.enumerateEntries()
         let generationID = Self.generationID(for: freshnessToken)
+        let captured = CachedSource(source: source, entries: entries, generationID: generationID)
         let fontObfuscation: ReaderEBookFontObfuscation
         do {
             fontObfuscation = try ReaderEBookFontObfuscation.prepare(
-                entries: entries, packageDocumentPath: nil, readEntry: source.readEntry(subpath:)
+                entries: entries, packageDocumentPath: nil, readEntry: captured.readEntry(subpath:)
             )
         } catch is CancellationError { throw CancellationError() }
         catch {
@@ -670,7 +695,7 @@ public actor ReaderPackageEntrySourceCache {
             // whose raw resource reads previously succeeded.
             fontObfuscation = .empty
         }
-        try Task.checkCancellation()
+        try captured.validateGeneration()
         store(
             CacheRecord(
                 source: source,
@@ -763,6 +788,9 @@ public actor ReaderPackageEntrySourceCache {
 
     private static func freshnessToken(for localURL: URL) throws -> String {
         let standardizedURL = localURL.standardizedFileURL
+        if let fileVersion = try ReaderEBookPackageSnapshot.sourceVersionToken(at: standardizedURL) {
+            return "\(standardizedURL.path)|\(fileVersion)"
+        }
         let values = try standardizedURL.resourceValues(forKeys: [
             .contentModificationDateKey,
             .fileSizeKey,

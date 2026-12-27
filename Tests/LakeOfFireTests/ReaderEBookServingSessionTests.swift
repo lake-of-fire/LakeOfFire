@@ -411,6 +411,27 @@ final class ReaderEBookServingSessionTests: XCTestCase {
     }
 
 #if DEBUG
+    func testCapturedArchiveRejectsSameSizeReplacementWithRestoredTimestamp() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
+        try bytes("Original").write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+        var components = try XCTUnwrap(URLComponents(url: sourceURL, resolvingAgainstBaseURL: false))
+        components.queryItems = [URLQueryItem(name: "diagnosticLocalFilePath", value: url.path)]
+        let readerURL = try XCTUnwrap(components.url)
+        let cache = ReaderPackageEntrySourceCache(), manager = ReaderFileManager()
+        let first = try await cache.cachedSource(forPackageURL: readerURL, readerFileManager: manager)
+        let chapter = "OPS/chapter.xhtml"
+        XCTAssertEqual(try first.readEntry(subpath: chapter), Data("Original".utf8))
+        try bytes("Replaced").write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        XCTAssertThrowsError(try first.readEntry(subpath: chapter))
+        XCTAssertThrowsError(try first.readNativeResource(subpath: chapter))
+        let next = try await cache.cachedSource(forPackageURL: readerURL, readerFileManager: manager)
+        XCTAssertNotEqual(first.generationID, next.generationID)
+        XCTAssertEqual(try next.readEntry(subpath: chapter), Data("Replaced".utf8))
+    }
+
     func testLegacyCacheOwnsFontDecoderAndKeepsRawSourceReads() async throws {
         let plain = Data(repeating: 0x42, count: 1200), raw = xorFont(plain, key: idpfTestKey)
         let archive = fontArchive(encryption: encryptionDocument(encryptionReference("OPS/font.otf")),
