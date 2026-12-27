@@ -1136,6 +1136,8 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
 
         // Active slide preview must also cause commitNativeChainedTurn to refuse as busy.
         let nativeBegin
+        const previousScrollDocument = document.__swiftUIWebViewNavigationScrollDocument
+        document.__swiftUIWebViewNavigationScrollDocument = 'doc-chained-turn-busy'
         globalThis.webkit = { messageHandlers: { ebookSlideController: {
             postMessage(message) { if (message.action === 'begin') nativeBegin = message },
         } } }
@@ -1151,6 +1153,8 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal(previewBusy.reason, 'busy')
         activeTurn.cancel()
         delete globalThis.webkit
+        if (previousScrollDocument === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument
 
         const committed = await paginator.commitNativeChainedTurn({ sectionIndex: 0, targetPage: 2, direction: 1 })
         assert.equal(committed.ok, true)
@@ -1208,6 +1212,8 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         // Native and JS sequence numbers do not share a clock. A jump
         // acknowledged twice across a JS turn's creation is still older.
         let jsSeq
+        const previousScrollDocument2 = document.__swiftUIWebViewNavigationScrollDocument
+        document.__swiftUIWebViewNavigationScrollDocument = 'doc-js-seq-superseded'
         globalThis.webkit = { messageHandlers: { ebookSlideController: {
             postMessage(message) { if (message.action === 'begin') jsSeq = message.seq },
         } } }
@@ -1226,6 +1232,8 @@ test('commitNativeChainedTurn refuses while bookEndcap is visible, includes snap
         assert.equal((await paginator.completeNativeSlideTurn(jsSeq, true)).moved, true)
         assert.equal(paginator.isNativeSlideTurnSupersededByLiveJump(-11), false)
         delete globalThis.webkit
+        if (previousScrollDocument2 === undefined) delete document.__swiftUIWebViewNavigationScrollDocument
+        else document.__swiftUIWebViewNavigationScrollDocument = previousScrollDocument2
 
         // Cross-chapter chained commit succeeding must report moved: true and updated sectionIndex.
         failCh3Load = true

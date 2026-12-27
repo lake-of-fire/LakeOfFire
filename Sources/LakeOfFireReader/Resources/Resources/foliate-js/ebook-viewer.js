@@ -67,6 +67,7 @@ import {
     captureReaderArticleProducerOwner,
     carryReaderArticleProducerOwner,
     observeReaderArticleProducerReadiness,
+    readerArticleProducerIsOptional,
     readerArticleProducerOwnerIsCurrent,
 } from './reader-producer-evidence.js'
 import { resetReaderTransientState } from './reader-transient-state.js'
@@ -226,36 +227,85 @@ const manabiEscapedExampleSentenceHTML = (text) => {
 // The current compact schema derives examples from sidecar tuples on demand. This avoids
 // serializing the same sentence facts twice and keeps sentence HTML assembly off the initial
 // render path.
-const manabiSentenceArchiveEntryFromSidecarSegments = (segments) => {
+const manabiResolveSelectedIdentity = (selectedLexicon, selectedEntryID, jmdictEntryIDs, jmnedictEntryIDs) => {
+    const validID = Number.isSafeInteger(selectedEntryID) && selectedEntryID > 0 ? selectedEntryID : null;
+    if (selectedLexicon === 'jmdict' && validID !== null && jmdictEntryIDs.includes(validID)) {
+        return { selectedLexicon: 'jmdict', selectedEntryID: validID };
+    }
+    if (selectedLexicon === 'jmnedict' && validID !== null && jmnedictEntryIDs.includes(validID)) {
+        return { selectedLexicon: 'jmnedict', selectedEntryID: validID };
+    }
+    return { selectedLexicon: null, selectedEntryID: null };
+};
+
+const manabiSentenceArchiveEntryFromSidecarSegments = (sentenceID, segments) => {
+    if (Array.isArray(sentenceID)) {
+        segments = sentenceID;
+        sentenceID = segments[0]?.sentenceID ?? null;
+    }
     let text = '';
     const sentenceJMDictIDs = [];
     const sentenceJMDictIDSet = new Set();
     const vocabularyCandidateGroups = [];
     const archiveSegments = [];
     for (const segment of segments) {
-        text += segment.x || segment.s || segment.ns || '';
+        if (!segment) continue;
+        const primarySearchString = segment.s || segment.ns || '';
+        const displayText = segment.x || primarySearchString;
+        const scopeText = segment.scopeText ?? displayText;
+        text += scopeText;
         const jmdictEntryIDs = manabiSidecarNumberArray(segment.j);
         const jmnedictEntryIDs = manabiSidecarNumberArray(segment.n);
-        const primaryEntryID = jmdictEntryIDs[0];
-        if (Number.isFinite(primaryEntryID) && !sentenceJMDictIDSet.has(primaryEntryID)) {
+        const semanticSelection = manabiResolveSelectedIdentity(
+            segment.selectedLexicon,
+            segment.selectedEntryID,
+            jmdictEntryIDs,
+            jmnedictEntryIDs
+        );
+        const primaryEntryID = semanticSelection.selectedLexicon === 'jmdict'
+            ? semanticSelection.selectedEntryID
+            : segment?.requiresCommittedDictionarySelection === true
+                ? null
+                : semanticSelection.selectedLexicon === 'jmnedict'
+                    ? null
+                    : jmdictEntryIDs[0];
+        if (Number.isSafeInteger(primaryEntryID) && !sentenceJMDictIDSet.has(primaryEntryID)) {
             sentenceJMDictIDSet.add(primaryEntryID);
             sentenceJMDictIDs.push(primaryEntryID);
         }
-        if (jmdictEntryIDs.length > 0 || jmnedictEntryIDs.length > 0) {
+        if (semanticSelection.selectedLexicon === 'jmdict' && semanticSelection.selectedEntryID !== null) {
+            vocabularyCandidateGroups.push({
+                jmdictEntryIds: [semanticSelection.selectedEntryID],
+                jmnedictEntryIds: [],
+            });
+        } else if (semanticSelection.selectedLexicon === 'jmnedict' && semanticSelection.selectedEntryID !== null) {
+            vocabularyCandidateGroups.push({
+                jmdictEntryIds: [],
+                jmnedictEntryIds: [semanticSelection.selectedEntryID],
+            });
+        } else if (segment?.requiresCommittedDictionarySelection !== true
+            && (jmdictEntryIDs.length > 0 || jmnedictEntryIDs.length > 0)) {
             vocabularyCandidateGroups.push({
                 jmdictEntryIds: jmdictEntryIDs,
-                // Preserve both typed alternative sets. Primary selection is a
-                // native policy; the sidecar must not erase dictionary identity.
                 jmnedictEntryIds: jmnedictEntryIDs,
             });
         }
-        const segmentIdentifier = segment.sid || '';
-        if (segmentIdentifier) {
+        const stableSegmentID = typeof segment.sid === 'string' && segment.sid.length > 0
+            ? segment.sid
+            : null;
+        if (stableSegmentID) {
             archiveSegments.push({
                 jmdictEntryIds: jmdictEntryIDs,
                 jmnedictEntryIds: jmnedictEntryIDs,
-                searchString: segment.s || segment.ns || '',
-                segmentIdentifier,
+                selectedEntryID: semanticSelection.selectedEntryID,
+                selectedLexicon: semanticSelection.selectedLexicon,
+                searchString: primarySearchString,
+                displayText,
+                scopeText,
+                runtimeElementID: typeof segment.i === 'string' && segment.i.length > 0 ? segment.i : null,
+                stableSegmentID,
+                segmentIdentifier: stableSegmentID,
+                sentenceIdentifier: sentenceID ?? segment.sentenceID ?? null,
             });
         }
     }
@@ -266,12 +316,79 @@ const manabiSentenceArchiveEntryFromSidecarSegments = (segments) => {
         segment.exampleSentenceJMDictIDs = sentenceJMDictIDs;
     }
     return {
+        text,
         sentenceHTML,
         sentenceJMDictIDs,
         vocabularyCandidateGroups,
         segments: archiveSegments,
     };
 };
+
+class ManabiLazySentenceArchiveMap extends Map {
+    constructor(segmentIDsBySentenceID, byID) {
+        super();
+        this.segmentIDsBySentenceID = segmentIDsBySentenceID;
+        this.byID = byID;
+    }
+
+    get size() {
+        return this.segmentIDsBySentenceID?.size ?? super.size;
+    }
+
+    has(sentenceID) {
+        return super.has(sentenceID) || (this.segmentIDsBySentenceID?.has(sentenceID) === true);
+    }
+
+    get(sentenceID) {
+        const cachedEntry = super.get(sentenceID);
+        if (cachedEntry !== undefined) return cachedEntry;
+        const sentenceSegmentIDs = this.segmentIDsBySentenceID?.get(sentenceID);
+        if (!Array.isArray(sentenceSegmentIDs) || sentenceSegmentIDs.length === 0) return undefined;
+        const sentenceSegments = sentenceSegmentIDs
+            .map(segmentID => this.byID.get(segmentID) ?? null)
+            .filter(Boolean);
+        if (sentenceSegments.length === 0) return undefined;
+        const entry = manabiSentenceArchiveEntryFromSidecarSegments(sentenceID, sentenceSegments);
+        super.set(sentenceID, entry);
+        return entry;
+    }
+
+    *keys() {
+        if (this.segmentIDsBySentenceID) {
+            yield* this.segmentIDsBySentenceID.keys();
+            return;
+        }
+        yield* super.keys();
+    }
+
+    *entries() {
+        for (const sentenceID of this.keys()) {
+            const entry = this.get(sentenceID);
+            if (entry !== undefined) {
+                yield [sentenceID, entry];
+            }
+        }
+    }
+
+    *values() {
+        for (const [, entry] of this.entries()) {
+            yield entry;
+        }
+    }
+
+    [Symbol.iterator]() {
+        return this.entries();
+    }
+
+    forEach(callback, thisArg) {
+        if (typeof callback !== 'function') {
+            throw new TypeError('Expected a callback function');
+        }
+        for (const [sentenceID, entry] of this.entries()) {
+            Reflect.apply(callback, thisArg, [entry, sentenceID, this]);
+        }
+    }
+}
 
 const directSegmentMetadataBootstrap = (doc) => {
     if (!doc) return emptySegmentMetadataBootstrap();
@@ -295,7 +412,6 @@ const directSegmentMetadataBootstrap = (doc) => {
     }
     const idsByEntryID = new Map();
     const segments = [];
-    const sentenceArchive = new Map();
     let payload = sidecarPayloads[0] ?? null;
     if (!payload && sidecarTexts[0]) {
         try {
@@ -315,22 +431,7 @@ const directSegmentMetadataBootstrap = (doc) => {
     );
     const tableHasEntryIDs = (table) => table?.some?.(entryIDs => entryIDs?.some?.(Number.isFinite) === true) === true;
     const hasEntryIDs = tableHasEntryIDs(byID.tables?.j) || tableHasEntryIDs(byID.tables?.n);
-    // Keep the existing Map contract while moving sentence string assembly to the lookup that
-    // requests it. The segment index above makes each materialization sentence-local.
-    const cachedSentenceArchiveEntry = sentenceArchive.get.bind(sentenceArchive);
-    sentenceArchive.get = (sentenceID) => {
-        const cachedEntry = cachedSentenceArchiveEntry(sentenceID);
-        if (cachedEntry) return cachedEntry;
-        const sentenceSegmentIDs = segmentIDsBySentenceID.get(sentenceID);
-        if (!Array.isArray(sentenceSegmentIDs) || sentenceSegmentIDs.length === 0) return undefined;
-        const sentenceSegments = sentenceSegmentIDs
-            .map(segmentID => byID.get(segmentID) ?? null)
-            .filter(Boolean);
-        if (sentenceSegments.length === 0) return undefined;
-        const entry = manabiSentenceArchiveEntryFromSidecarSegments(sentenceSegments);
-        sentenceArchive.set(sentenceID, entry);
-        return entry;
-    };
+    const sentenceArchive = new ManabiLazySentenceArchiveMap(segmentIDsBySentenceID, byID);
     doc.__manabiFoliateSegmentMetadataParserVersion = manabiSegmentSidecarParserVersion;
     doc.__manabiFoliateSegmentMetadataSignature = sidecarSignature;
     doc.__manabiFoliateSegmentMetadataByID = byID;
@@ -2580,9 +2681,10 @@ const injectBodyDatasetAttributes = (html, attributes) => {
     let bodyTag = bodyTagMatch[0];
     for (const [key, value] of entries) {
         const escapedValue = escapeAttributeValue(value);
-        const attributePattern = new RegExp(`\\s${key}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]*))?`, 'ig');
+        const escapedKey = String(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const attributePattern = new RegExp(`\\s${escapedKey}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s/>]*))?`, 'ig');
         bodyTag = bodyTag.replace(attributePattern, '');
-        bodyTag = bodyTag.replace(/>$/, ` ${key}="${escapedValue}">`);
+        bodyTag = bodyTag.replace(/\s*(\/?>)$/, (_, close) => ` ${key}="${escapedValue}"${close}`);
     }
     return html.slice(0, bodyTagMatch.index) + bodyTag + html.slice(bodyTagMatch.index + bodyTagMatch[0].length);
 };
@@ -9285,7 +9387,7 @@ class Reader {
         const hasStates = pageTrackingStates.length > 0;
         const completionAction = this.completionAction;
         const producerReady = this.#markReadProducerReadiness?.ready
-            ?? (globalThis.manabiArticleProducer == null);
+            ?? readerArticleProducerIsOptional();
         const mayShowPage = !this.#closed && !this.bookEndcap?.visible
             && (!this.bookReadingRuntime || this.bookReadingRuntime.state.ready)
             && document.body?.dataset?.mnbMarkReadButtonsVisible !== 'false';

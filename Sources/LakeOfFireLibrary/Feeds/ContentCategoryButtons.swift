@@ -48,12 +48,12 @@ class ContentCategoryButtonsViewModel: ObservableObject {
 
     @RealmBackgroundActor
     private var cancellables = Set<AnyCancellable>()
-    
+
     init(realmConfiguration: Realm.Configuration = LibraryDataManager.realmConfiguration) {
         self.realmConfiguration = realmConfiguration
         Task { @RealmBackgroundActor [weak self] in
             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: realmConfiguration)
-            
+
             realm.objects(LibraryConfiguration.self)
                 .collectionPublisher
                 .subscribe(on: libraryDataQueue)
@@ -63,7 +63,7 @@ class ContentCategoryButtonsViewModel: ObservableObject {
                     Task { @RealmBackgroundActor [weak self] in
                         let libraryConfiguration = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: realmConfiguration)
                         let libraryConfigurationID = libraryConfiguration.id
-                        
+
                         try await { @MainActor [weak self] in
                             guard let self else { return }
                             let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
@@ -72,7 +72,7 @@ class ContentCategoryButtonsViewModel: ObservableObject {
                     }
                 })
                 .store(in: &cancellables)
- 
+
             realm.objects(FeedCategory.self)
                 .collectionPublisher
                 .subscribe(on: libraryDataQueue)
@@ -93,48 +93,52 @@ public struct ContentCategoryButtons: View {
     @Binding var categorySelection: String?
 //    var font = Font.title3
     var isCompact = false
-    
+
     @StateObject private var viewModel = ContentCategoryButtonsViewModel()
-    
+
     @ScaledMetric(relativeTo: .headline) private var minWidth: CGFloat = 190
-    
+
 //    private var gridColumns = [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
     private var gridColumns: [GridItem] {
         get {
             [GridItem(.adaptive(minimum: minWidth))] //, maximum: maxWidth))]
         }
     }
-    
+
     public var body: some View {
-        if let categories = viewModel.libraryConfiguration?.getActiveCategories() {
-            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 8) {
+        let categories: [FeedCategory] = {
+            if let libraryConfiguration = viewModel.libraryConfiguration, !libraryConfiguration.isInvalidated {
+                return libraryConfiguration.getActiveCategories() ?? []
+            }
+            return []
+        }()
+        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 8) {
 #if DEBUG
-                MangaCategoryButton(
-                    categorySelection: $categorySelection,
-//                    font: font,
-                    isCompact: isCompact
-                )
+            MangaCategoryButton(
+                categorySelection: $categorySelection,
+//                font: font,
+                isCompact: isCompact
+            )
 #endif
-                
-                BooksCategoryButton(
+
+            BooksCategoryButton(
+                categorySelection: $categorySelection,
+//                font: font,
+                isCompact: isCompact
+            )
+
+            ForEach(categories) { category in
+                FeedCategoryButton(
+                    category: category,
+                    feedSelection: $feedSelection,
                     categorySelection: $categorySelection,
 //                    font: font,
                     isCompact: isCompact
                 )
-                
-                ForEach(categories) { category in
-                    FeedCategoryButton(
-                        category: category,
-                        feedSelection: $feedSelection,
-                        categorySelection: $categorySelection,
-//                        font: font,
-                        isCompact: isCompact
-                    )
-                }
             }
         }
     }
-    
+
     public init(
         feedSelection: Binding<String?>,
         categorySelection: Binding<String?>,
@@ -153,7 +157,7 @@ public struct MangaCategoryButton: View {
     @Binding var categorySelection: String?
 //    var font = Font.title3
     var isCompact = false
-    
+
     public var body: some View {
         CategoryCardButton(action: {
             withAnimation {
@@ -168,7 +172,7 @@ public struct MangaCategoryButton: View {
             )
         }
     }
-    
+
     public init(
         categorySelection: Binding<String?>,
 //        font: Font = Font.title3,
@@ -185,7 +189,7 @@ public struct BooksCategoryButton: View {
     @Binding var categorySelection: String?
 //    var font = Font.title3
     var isCompact = false
-    
+
     public var body: some View {
         CategoryCardButton(action: {
             withAnimation {
@@ -195,7 +199,7 @@ public struct BooksCategoryButton: View {
             FeedCategoryButtonLabel(title: "Books", backgroundImageURL: URL(string: "https://reader.manabi.io/static/reader/category_images/books.jpg")!, /*font: font,*/ isCompact: isCompact)
         }
     }
-    
+
     public init(
         categorySelection: Binding<String?>,
 //        font: Font = Font.title3,
@@ -213,7 +217,7 @@ public struct FeedCategoryButton: View {
     @Binding var categorySelection: String?
 //    var font = Font.title3
     var isCompact = false
-    
+
     public var body: some View {
         CategoryCardButton(action: {
             forceCategorySelection(
@@ -230,7 +234,7 @@ public struct FeedCategoryButton: View {
             )
         }
     }
-    
+
     public init(category: FeedCategory, feedSelection: Binding<String?>, categorySelection: Binding<String?>, /*font: Font = Font.title3,*/ isCompact: Bool) {
         self.category = category
         _feedSelection = feedSelection
@@ -299,21 +303,21 @@ public struct FeedCategoryButtonLabel: View {
     var isCompact = false
     var showEditingDisabled: Bool = false
     private let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-    
+
 #if os(iOS)
     @ScaledMetric(relativeTo: .largeTitle) private var scaledCategoryHeight: CGFloat = 46
 #else
     @ScaledMetric(relativeTo: .largeTitle) private var scaledCategoryHeight: CGFloat = 46
 #endif
-    
+
 #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 #endif
-    
+
     private var titleToDisplay: String {
         return title.isEmpty ? "Untitled" : title
     }
-    
+
     public var body: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -351,7 +355,7 @@ public struct FeedCategoryButtonLabel: View {
         .clipShape(cardShape)
         .multilineTextAlignment(.leading)
     }
-    
+
     public init(
         title: String,
         backgroundImageURL: URL,

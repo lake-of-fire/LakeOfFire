@@ -636,12 +636,17 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
         )
     }
 
-    public init(initialContents contents: [C], sortOrder: ReaderContentSortOrder? = nil) {
+    public init(
+        initialContents contents: [C],
+        sortOrder: ReaderContentSortOrder? = nil,
+        hasLoadedBefore: Bool = false
+    ) {
         let initialContents = Array(Self.sortedContents(contents, sortOrder: sortOrder).prefix(10_000))
         filteredContentSnapshot = FilteredContentSnapshot(
             contents: initialContents,
             ids: initialContents.map(\.compoundKey)
         )
+        self.hasLoadedBefore = hasLoadedBefore
     }
 
     @Published private var filteredContentSnapshot: FilteredContentSnapshot

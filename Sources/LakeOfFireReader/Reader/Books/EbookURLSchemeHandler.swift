@@ -590,7 +590,13 @@ fileprivate actor EBookLoadingActor {
         }()
         let data: Data
         if shouldEnablePageTurnInteractionDiagnostic || shouldEnableProgressAdmissionDiagnostic {
-            var html = try String(contentsOfFile: viewerHtmlPath, encoding: .utf8)
+            let baseHTMLData = try EbookViewerAssetCache.shared.viewerHTMLAsset()?.data
+            var html: String
+            if let baseHTMLData, let decoded = String(data: baseHTMLData, encoding: .utf8) {
+                html = decoded
+            } else {
+                html = try String(contentsOfFile: viewerHtmlPath, encoding: .utf8)
+            }
             let diagnosticPayload = """
             <script>
             (function() {
@@ -787,7 +793,7 @@ private enum EbookResolvedPackageSource: Sendable {
     }
     func readEntry(subpath: String) throws -> Data {
         switch self {
-        case let .legacy(source): return try source.source.readEntry(subpath: subpath)
+        case let .legacy(source): return try source.readEntry(subpath: subpath)
         case let .bound(lease): return try lease.readCachedEntry(subpath: subpath)
         }
     }
@@ -797,11 +803,9 @@ private enum EbookResolvedPackageSource: Sendable {
         case let .bound(lease): return try lease.readNativeResource(subpath: subpath)
         }
     }
-    func mimeType(
-        subpath: String, data: Data, nativeResource: Bool = false
-    ) throws -> ReaderPackageEntryResponseMetadata {
+    func mimeType(subpath: String, data: Data, nativeResource: Bool = false) throws -> ReaderPackageEntryResponseMetadata {
         switch self {
-        case let .legacy(source): return try source.source.mimeType(subpath: subpath, data: data)
+        case let .legacy(source): return try source.mimeType(subpath: subpath, data: data)
         case let .bound(lease):
             if nativeResource { return try lease.nativeResourceMetadata(subpath: subpath, data: data) }
             return try lease.metadata(subpath: subpath, data: data)
@@ -852,6 +856,8 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     public static let readerEbookScriptWebPath = EbookViewerAssetCache.readerEbookScriptWebPath
+    public static let readerEbookLookupScriptWebPath = EbookViewerAssetCache.readerEbookLookupScriptWebPath
+    public static let readerEbookManualReadScriptWebPath = EbookViewerAssetCache.readerEbookManualReadScriptWebPath
     public static let readerVerticalWritingScriptWebPath = EbookViewerAssetCache.readerVerticalWritingScriptWebPath
     public static var viewerAssetSessionToken: String { EbookViewerAssetCache.sessionAssetToken }
     public static let vendorTippyWebPath = EbookViewerAssetCache.vendorTippyWebPath

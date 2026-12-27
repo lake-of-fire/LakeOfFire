@@ -14,7 +14,6 @@ public final class InternalURLSchemeHandler: NSObject, WKURLSchemeHandler {
         <!doctype html>
         <meta name="color-scheme" content="light dark">
         """.utf8)
-
     enum CustomSchemeHandlerError: Error {
         case notFound
     }
@@ -70,8 +69,8 @@ public final class InternalURLSchemeHandler: NSObject, WKURLSchemeHandler {
             failActiveTask(urlSchemeTask)
             return
         }
-        // Cached content is installed after this document commits. Declare its
-        // supported color schemes before WebKit can paint the initial canvas.
+        // The cached article is installed after this document commits. Opt in
+        // to dark mode before the document can paint WebKit's default canvas.
         let data = isReaderLoader ? Self.readerLoaderHTML : Data()
         let response = URLResponse(
             url: url,

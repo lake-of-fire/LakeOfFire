@@ -12,21 +12,23 @@ export const isPackageMediaURL = value => {
     }
 };
 
-export const hydratePackageMedia = async ({
+const hydrate = async ({
     document: doc = globalThis.document,
     fetch: fetchResource = globalThis.fetch,
     createObjectURL = blob => globalThis.URL.createObjectURL(blob),
     revokeObjectURL = url => globalThis.URL.revokeObjectURL(url),
     addPageHideListener = listener =>
-        globalThis.addEventListener?.('pagehide', listener, { once: true }),
-} = {}) => {
+        (doc?.defaultView ?? globalThis).addEventListener?.('pagehide', listener, { once: true }),
+} = {}, session = {}) => {
     if (!doc?.querySelectorAll || !fetchResource) return [];
 
     const objectURLPromises = new Map();
     const ownedObjectURLs = new Set();
-    let closed = false;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
     addPageHideListener?.(() => {
-        closed = true;
+        if (session.closed) return;
+        session.closed = true;
+        controller?.abort();
         for (const objectURL of ownedObjectURLs) revokeObjectURL(objectURL);
         ownedObjectURLs.clear();
     });
@@ -37,18 +39,25 @@ export const hydratePackageMedia = async ({
         const resourceURL = url.href;
         let promise = objectURLPromises.get(resourceURL);
         if (!promise) {
-            promise = fetchResource(resourceURL)
+            promise = fetchResource(resourceURL, { signal: controller?.signal })
                 .then(response => {
+                    // A scheme handler can still deliver a response after cancellation.
+                    if (session.closed) return null;
                     if (!response.ok) {
                         throw new Error(`Failed to load ebook media: ${response.status}`);
                     }
                     return response.blob();
                 })
+                .catch(error => {
+                    // Aborting a chapter can reject either the request or the body read.
+                    if (session.closed) return null;
+                    throw error;
+                })
                 .then(blob => {
-                    if (closed) return null;
+                    if (session.closed) return null;
                     const objectURL = createObjectURL(blob);
                     ownedObjectURLs.add(objectURL);
-                    if (closed) {
+                    if (session.closed) {
                         ownedObjectURLs.delete(objectURL);
                         revokeObjectURL(objectURL);
                         return null;
@@ -60,12 +69,15 @@ export const hydratePackageMedia = async ({
         return promise.then(objectURL => objectURL === null ? null : `${objectURL}${fragment}`);
     };
 
+    // A media subtree can be adopted by another document while remaining connected.
+    const isCurrentElement = element => element.isConnected !== false
+        && (!element.ownerDocument || element.ownerDocument === doc);
     const mediaOwner = element => element.matches?.('audio, video')
-        ? element : element.closest?.('audio, video');
+        ? element : element.closest?.('audio, video')
     const workItems = Array.from(doc.querySelectorAll(mediaSourceSelector), element => {
         const sourceURL = element.src;
         if (!isPackageMediaURL(sourceURL)) return { element, sourceURL };
-        const owningMedia = mediaOwner(element);
+        const owningMedia = mediaOwner(element)
         return { element, sourceURL, owningMedia };
     });
     const ownerGroups = new Map();
@@ -73,7 +85,7 @@ export const hydratePackageMedia = async ({
         if (!item.owningMedia) continue;
         let group = ownerGroups.get(item.owningMedia);
         if (!group) {
-            group = { remaining: 0, published: new Map(), expectedSource: item.owningMedia.src };
+            group = { remaining: 0, published: new Map(), expectedSource: item.owningMedia.src }
             ownerGroups.set(item.owningMedia, group);
         }
         group.remaining++;
@@ -82,34 +94,33 @@ export const hydratePackageMedia = async ({
 
     const outcomes = await Promise.allSettled(workItems.map(async item => {
         try {
-            if (!isPackageMediaURL(item.sourceURL)) return false;
+            if (session.closed || !isPackageMediaURL(item.sourceURL)) return false;
             const objectURL = await objectURLFor(item.sourceURL);
             // A closed/replaced document or explicitly changed media source does
             // not inherit a late response from its former package capability.
-            if (closed || objectURL === null || item.element.isConnected === false
+            if (session.closed || objectURL === null || !isCurrentElement(item.element)
                 || item.element.src !== item.sourceURL
                 || mediaOwner(item.element) !== item.owningMedia
-                || (item.ownerGroup && (item.owningMedia.isConnected === false
-                    || item.owningMedia.src !== item.ownerGroup.expectedSource))) return false;
+                || (item.ownerGroup && (!isCurrentElement(item.owningMedia)
+                    || item.owningMedia.src !== item.ownerGroup.expectedSource))) return false
             item.element.src = objectURL;
             if (item.ownerGroup) {
-                item.ownerGroup.published.set(item.element, objectURL);
-                if (item.element === item.owningMedia) item.ownerGroup.expectedSource = objectURL;
+                item.ownerGroup.published.set(item.element, objectURL)
+                if (item.element === item.owningMedia) item.ownerGroup.expectedSource = objectURL
             }
             return true;
         } finally {
             if (item.ownerGroup) {
-                item.ownerGroup.remaining--;
-                const group = item.ownerGroup;
-                // A settled sibling must not reload a replaced or detached owner,
-                // or media whose hydrated sources have since moved/changed.
-                if (group.remaining === 0 && !closed
-                    && item.owningMedia.isConnected !== false
+                const group = item.ownerGroup
+                group.remaining--
+                // Confirm that a hydrated source still belongs to the same live owner.
+                if (group.remaining === 0 && !session.closed
+                    && isCurrentElement(item.owningMedia)
                     && item.owningMedia.src === group.expectedSource
                     && Array.from(group.published).some(([element, url]) =>
-                        element.isConnected !== false && element.src === url
+                        isCurrentElement(element) && element.src === url
                         && mediaOwner(element) === item.owningMedia)) {
-                    item.owningMedia.load?.();
+                    item.owningMedia.load?.()
                 }
             }
         }
@@ -122,24 +133,28 @@ export const hydratePackageMedia = async ({
     return outcomes.map(outcome => outcome.value);
 };
 
-export const installPackageMediaHydration = ({
+export const hydratePackageMedia = options => hydrate(options);
+
+export const installPackageMediaHydration = async ({
     document: doc = globalThis.document,
     ...options
 } = {}) => {
-    if (doc?.documentElement?.dataset) {
-        doc.documentElement.dataset.mnbPackageMediaState = 'loading';
-    }
-    return hydratePackageMedia({ document: doc, ...options }).then(results => {
-        if (doc?.documentElement?.dataset) {
-            doc.documentElement.dataset.mnbPackageMediaState = 'ready';
+    const root = doc?.documentElement;
+    const session = { closed: false };
+    const publish = state => {
+        if (!session.closed && root?.dataset && root === doc.documentElement) {
+            root.dataset.mnbPackageMediaState = state;
         }
+    };
+    publish('loading');
+    try {
+        const results = await hydrate({ document: doc, ...options }, session);
+        publish('ready');
         return results;
-    }).catch(error => {
-        if (doc?.documentElement?.dataset) {
-            doc.documentElement.dataset.mnbPackageMediaState = 'error';
-        }
+    } catch (error) {
+        publish('error');
         throw error;
-    });
+    }
 };
 
 if (globalThis.document) {

@@ -9,6 +9,7 @@ root => {
     root.dataset.mnbFontReady = '1';
     root.dataset.mnbReaderRenderReady = '1';
     if (document.body) document.body.dataset.mnbReaderRenderReady = '1';
+    root.dispatchEvent(new Event('manabi-reader-font-first-paint-settled'));
 }
 """#
 
@@ -25,7 +26,8 @@ struct ReaderDocStateUserScript {
     try {
         const fontRoot = document.documentElement;
         if (fontRoot?.dataset.mnbFontFirstPaint === 'pending') {
-            setTimeout(() => (\(releaseManagedReaderFontFirstPaintJavaScript))(fontRoot), 1500);
+            const deadline = setTimeout(() => (\(releaseManagedReaderFontFirstPaintJavaScript))(fontRoot), 1500);
+            fontRoot.addEventListener('manabi-reader-font-first-paint-settled', () => clearTimeout(deadline), { once: true });
         }
         const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.readerDocState;
         if (!handler || typeof handler.postMessage !== "function") { return; }
@@ -75,6 +77,8 @@ struct ReaderDocStateUserScript {
             const hasReaderContent = !!readerContent || !!foliateView;
             const hasRenderReadyMarker = html?.dataset?.mnbReaderRenderReady === '1'
                 || body?.dataset?.mnbReaderRenderReady === '1';
+            const fontPending = html?.dataset?.mnbFontPending === '1'
+                || html?.dataset?.mnbFontFirstPaint === 'pending';
             return {
                 href: window.location.href,
                 elapsedMs: rounded(bootstrapNow() - bootstrapStartedAt),
@@ -82,10 +86,8 @@ struct ReaderDocStateUserScript {
                 hasBody: !!body,
                 hasReaderContent,
                 hasRenderReadyMarker,
-                fontPending: (html?.dataset?.mnbFontPending ?? null) === '1',
-                hasReaderRenderReady: hasRenderReadyMarker
-                    && hasReaderContent
-                    && (html?.dataset?.mnbFontPending ?? null) !== '1',
+                fontPending,
+                hasReaderRenderReady: hasRenderReadyMarker && hasReaderContent && !fontPending,
                 readerRenderGeneration:
                     html?.dataset?.mnbReaderRenderGeneration
                     ?? body?.dataset?.mnbReaderRenderGeneration
@@ -150,7 +152,7 @@ struct ReaderDocStateUserScript {
             if (document.documentElement) {
                 observer.observe(document.documentElement, {
                     attributes: true,
-                    attributeFilter: ["data-mnb-font-pending"]
+                    attributeFilter: ["data-mnb-font-pending", "data-mnb-font-first-paint"]
                 });
             }
             // A renderer can finish before this document-end script installs
@@ -175,7 +177,8 @@ struct ReaderDocStateUserScript {
                 attributeFilter: [
                     "data-mnb-reader-render-ready",
                     "data-mnb-reader-render-generation",
-                    "data-mnb-font-pending"
+                    "data-mnb-font-pending",
+                    "data-mnb-font-first-paint"
                 ]
             });
         }

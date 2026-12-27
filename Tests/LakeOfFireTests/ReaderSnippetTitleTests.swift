@@ -54,6 +54,21 @@ final class ReaderSnippetTitleTests: XCTestCase {
         XCTAssertNil(ReaderContentLoader.readerLoaderURL(for: dataURL))
     }
 
+    func testTextToHTMLPreservesMixedPreContentAndAuthoredReadings() {
+        for html in [
+            "前文<pre>猫 &amp; 犬</pre>後書き",
+            "<body><pre>一行目<br>二行目</pre>末尾</body>",
+            "<pre><ruby>猫<rt>ねこ</rt></ruby>と犬</pre>",
+        ] {
+            XCTAssertEqual(ReaderContentLoader.textToHTML(html), html)
+            let pasted = ReaderContentLoader.normalizeIngestedText(html, source: .paste)
+            XCTAssertEqual(pasted.format, .html)
+            XCTAssertEqual(pasted.html, html)
+        }
+        XCTAssertEqual(ReaderContentLoader.textToHTML("<pre>猫\n犬</pre>\n"),
+                       "<html><body>猫<br>犬</body></html>")
+    }
+
     func testTextToHTMLEscapesPlainTextAndPreBlocksWithoutMisclassifyingHeadMarkup() throws {
         let escapedPlain = ReaderContentLoader.textToHTML("3 < 5 & 7 > 2\nA <B\n猫")
         XCTAssertEqual(escapedPlain, "<html><body>3 &lt; 5 &amp; 7 &gt; 2<br>A &lt;B<br>猫</body></html>")

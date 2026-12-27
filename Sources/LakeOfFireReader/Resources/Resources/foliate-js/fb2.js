@@ -336,6 +336,14 @@ export const makeFB2 = async (blob) => {
         }
     }).filter(item => item)
 
+    const escapeCSSString = value => String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, '\\d ')
+        .replace(/\n/g, '\\a ')
+        .replace(/\f/g, '\\c ')
+        .replace(/\0/g, '\\fffd ')
+
     book.resolveHref = href => {
         if (!href || typeof href !== 'string') return null
         const [a, b] = href.split('#')
@@ -349,7 +357,7 @@ export const makeFB2 = async (blob) => {
             return {
                 index,
                 anchor: b != null && b !== ''
-                    ? doc => doc.querySelector(`[${dataID}="${b}"]`)
+                    ? doc => doc.querySelector(`[${dataID}="${escapeCSSString(b)}"]`)
                     : null,
             }
         }
@@ -359,7 +367,7 @@ export const makeFB2 = async (blob) => {
             : null
     }
     book.splitTOCHref = href => href?.split('#')?.map(x => Number(x)) ?? []
-    book.getTOCFragment = (doc, id) => doc.querySelector(`[${dataID}="${id}"]`)
+    book.getTOCFragment = (doc, id) => doc.querySelector(`[${dataID}="${escapeCSSString(id)}"]`)
 
     book.destroy = () => {
         for (const url of urls) URL.revokeObjectURL(url)

@@ -288,6 +288,19 @@ test('makeFB2 resolveHref validates numeric TOC indices and known internal fragm
         assert.equal(tocResolved.index, 0)
         assert.equal(typeof tocResolved.anchor, 'function')
 
+        // Runtime CSS attribute escaping in both resolveHref anchor and getTOCFragment
+        const queryDoc = { querySelector: sel => sel }
+        const escapedTOCResolved = book.resolveHref('0#1"foo\\bar')
+        assert.equal(escapedTOCResolved.index, 0)
+        assert.equal(
+            escapedTOCResolved.anchor(queryDoc),
+            '[data-foliate-id="1\\"foo\\\\bar"]'
+        )
+        assert.equal(
+            book.getTOCFragment(queryDoc, '0"foo\\bar\nline'),
+            '[data-foliate-id="0\\"foo\\\\bar\\a line"]'
+        )
+
         // Valid internal fragment ID in second body (section index 1)
         const internalResolved = book.resolveHref('#note-1')
         assert.equal(internalResolved.index, 1)
