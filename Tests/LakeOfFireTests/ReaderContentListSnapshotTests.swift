@@ -389,7 +389,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         config.inMemoryIdentifier = UUID().uuidString
         config.objectTypes = [Bookmark.self]
 
-        let realm = try Realm(configuration: config)
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
         let article = Bookmark()
         article.url = URL(string: "https://example.com/article")!
         article.updateCompoundKey()
@@ -411,7 +411,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         )
 
         XCTAssertNil(
-            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+            ReaderContentSelectionDispatch.refresh(
                 contents: viewModel.filteredContents,
                 readerPageURL: URL(string: "https://example.com/article#section-2")!,
                 isReaderProvisionallyNavigating: false,
@@ -425,7 +425,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         XCTAssertEqual(selection, articleID)
 
         let mismatchedSelection = try XCTUnwrap(
-            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+            ReaderContentSelectionDispatch.refresh(
                 contents: viewModel.filteredContents,
                 readerPageURL: URL(string: "https://example.com/different")!,
                 isReaderProvisionallyNavigating: false,
@@ -440,7 +440,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
 
         selection = "missing-id"
         let missingSelection = try XCTUnwrap(
-            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+            ReaderContentSelectionDispatch.refresh(
                 contents: viewModel.filteredContents,
                 readerPageURL: URL(string: "https://example.com/article")!,
                 isReaderProvisionallyNavigating: false,
@@ -458,7 +458,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
             realm.delete(doomed)
         }
         let invalidatedSelection = try XCTUnwrap(
-            ReaderContentSelectionSyncModifier<Bookmark>.refresh(
+            ReaderContentSelectionDispatch.refresh(
                 contents: viewModel.filteredContents + [doomed],
                 readerPageURL: URL(string: "https://example.com/doomed")!,
                 isReaderProvisionallyNavigating: false,

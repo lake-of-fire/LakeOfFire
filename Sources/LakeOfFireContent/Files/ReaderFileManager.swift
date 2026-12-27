@@ -706,7 +706,7 @@ public class ReaderFileManager: ObservableObject {
         }
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
         switch status {
-        case .cloudOnly: throw ReaderFileDeleteError.blockedCloudOnly
+        case .cloudOnly, .downloading: throw ReaderFileDeleteError.blockedCloudOnly
         case .loadingStatus: throw ReaderFileDeleteError.blockedLoadingStatus
         default: break
         }
