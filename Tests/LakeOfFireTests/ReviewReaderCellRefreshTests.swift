@@ -34,6 +34,22 @@ private final class ReaderCellImageGate {
     }
 }
 
+private actor ReaderCellProgressRetryProbe {
+    private var calls = 0
+
+    func fetch() throws -> (Float, Bool)? {
+        calls += 1
+        if calls == 1 { throw ReaderCellProgressRetryError.transient }
+        return (0.4, false)
+    }
+
+    func callCount() -> Int { calls }
+}
+
+private enum ReaderCellProgressRetryError: Error {
+    case transient
+}
+
 @MainActor
 final class ReviewReaderCellRefreshTests: XCTestCase {
     private func item(_ name: String) -> ContentFile {
@@ -172,6 +188,29 @@ final class ReviewReaderCellRefreshTests: XCTestCase {
         XCTAssertEqual(model.title, "current")
         XCTAssertEqual(model.author, "Author")
         XCTAssertEqual(model.imageURL, file.imageUrl)
+        XCTAssertTrue(model.hasLoadedDisplayState)
+    }
+
+    func testTransientProgressFailureAllowsSameRowRetry() async throws {
+        let file = item("progress-retry")
+        file.readerContentKind = .readerContent
+        let realm = try await managedRealm([file])
+        defer { withExtendedLifetime(realm) {} }
+        let probe = ReaderCellProgressRetryProbe()
+        let model = ReaderContentCellViewModel<ContentFile>(
+            readingProgressLoader: { _ in try await probe.fetch() }
+        )
+
+        do {
+            try await model.load(item: file, includeSource: false)
+            XCTFail("Expected the first reading-progress request to fail")
+        } catch is ReaderCellProgressRetryError {
+        }
+
+        try await model.load(item: file, includeSource: false)
+        let callCount = await probe.callCount()
+        XCTAssertEqual(callCount, 2)
+        XCTAssertEqual(model.readingProgress, 0.4)
         XCTAssertTrue(model.hasLoadedDisplayState)
     }
 
