@@ -50,7 +50,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
     private let projectSnapshot: @RealmBackgroundActor @Sendable (Realm) -> Snapshot
     private let onError: (@Sendable (Error) -> Void)?
 
-    @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
+    @RealmBackgroundActor private var subscription: (generation: UInt64, token: AnyCancellable)?
     private var activeRealmCacheKey: String?
     private(set) var observationGeneration: UInt64 = 0
     private var observationTask: Task<Void, Never>?
@@ -86,19 +86,23 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         observationTask?.cancel()
         observationTask = nil
         if retriedStream {
+            // A failed refresh can end an otherwise live publisher. Only
+            // release that generation, even if a new consumer opens first.
+            Task { @RealmBackgroundActor [weak self] in
+                guard let self, self.subscription?.generation == generation else { return }
+                self.subscription = nil
+            }
             updateState(.failed)
         } else {
-            retriedStream = true
-            startObservation()
+            startObservation(retrying: true)
         }
     }
 
     func ensureObservingCurrentConfiguration() {
-        retriedStream = false
-        startObservation()
+        startObservation(retrying: false)
     }
 
-    private func startObservation() {
+    private func startObservation(retrying: Bool) {
         let configurationProvider = self.configurationProvider
         let queue = self.queue
         let debounceInterval = self.debounceInterval
@@ -110,7 +114,8 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         guard activeRealmCacheKey != initialCacheKey || observationTask == nil else { return }
 
         let keyChanged = activeRealmCacheKey != initialCacheKey
-        if keyChanged { retriedStream = false }
+        // Repeated reads from cells sharing a stream cannot rearm its retry.
+        retriedStream = retrying && !keyChanged
         activeRealmCacheKey = initialCacheKey
         observationGeneration &+= 1
         let generation = observationGeneration
@@ -121,7 +126,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
         observationTask?.cancel()
         observationTask = Task { @RealmBackgroundActor [weak self] in
             guard let self, !Task.isCancelled else { return }
-            self.cancellables.removeAll()
+            self.subscription = nil
             do {
                 let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
                 let realm = try await RealmBackgroundActor.shared.cachedRealm(
@@ -146,8 +151,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                 }
                 guard stillCurrent, !Task.isCancelled else { return }
 
-                self.cancellables.removeAll()
-                realm.objects(ObjectType.self)
+                let token = realm.objects(ObjectType.self)
                     .collectionPublisher
                     .subscribe(on: queue)
                     .map { @Sendable _ in }
@@ -159,7 +163,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                         }
                     }, receiveValue: { @Sendable [weak self] _ in
                         Task { @RealmBackgroundActor [weak self] in
-                            guard let self, !Task.isCancelled else { return }
+                            guard let self, self.subscription?.generation == generation, !Task.isCancelled else { return }
                             do {
                                 guard admission.matchesCurrentStorageIdentity({
                                     RealmBackgroundActor.shared.realmCacheKey(for: configuration)
@@ -180,6 +184,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                                     storageAdmission: admission
                                 )
                                 try Task.checkCancellation()
+                                guard self.subscription?.generation == generation else { return }
                                 await self.refresh(
                                     from: realm,
                                     generation: generation,
@@ -191,7 +196,7 @@ final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatab
                             }
                         }
                     })
-                    .store(in: &self.cancellables)
+                self.subscription = (generation, token)
                 await self.refresh(
                     from: realm,
                     generation: generation,
