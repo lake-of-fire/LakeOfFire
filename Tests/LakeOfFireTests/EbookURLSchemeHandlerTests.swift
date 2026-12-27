@@ -4049,6 +4049,22 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(fastPayload.isAuthoritativelyProcessed)
         XCTAssertEqual(fastPayload.isAuthoritativelyProcessed, oraclePayload.isAuthoritativelyProcessed)
 
+        // Reuse the sidecar work only within one invocation. Reopening cached
+        // bytes still checks the revision and ownership against the parsed DOM.
+        let marked = oraclePayload.documentHTML
+        XCTAssertNotNil(revalidatedReaderProcessingPayload(documentHTML: marked, segmentSidecar: sidecar))
+        var changedRevision = sidecar
+        changedRevision.append(0x20) // Valid JSON with the same identity projection.
+        XCTAssertNil(revalidatedReaderProcessingPayload(documentHTML: marked, segmentSidecar: changedRevision))
+        let changedSurface = String(decoding: marked, as: UTF8.self)
+            .replacingOccurrences(of: "天気", with: "雨天")
+        XCTAssertNil(revalidatedReaderProcessingPayload(
+            documentHTML: Data(changedSurface.utf8), segmentSidecar: sidecar
+        ))
+        XCTAssertFalse(oracleProof.complete(
+            documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar
+        ).isAuthoritativelyProcessed)
+
         let fastMarkerDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
         let oracleMarkerDoc = try SwiftSoup.parse(String(decoding: oraclePayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
         let markerSelector = "meta[name=mnb-pretransformed-ebook-sidecar]"
