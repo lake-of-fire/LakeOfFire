@@ -564,6 +564,32 @@ extension ReaderFileLibraryBoundaryTests {
         }
     }
 
+    func testDownloadingFileCannotBeRemovedOrTombstoned() async throws {
+        try await withFixture { f in
+            let url = f.library.appendingPathComponent("delete.txt")
+            try self.write("original bytes", to: url)
+            let record = try self.indexedDeletionRecord(f)
+            let generation = try self.journalGeneration(f, record: record)
+            do {
+                try await f.manager.delete(readerFileURL: record.url, statusLoader: { _ in .downloading })
+                XCTFail("A download in flight must block removal")
+            } catch ReaderFileDeleteError.blockedCloudOnly {}
+            f.realm.refresh()
+            XCTAssertFalse(record.isDeleted)
+            XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "original bytes")
+        }
+    }
+
+    func testDocumentsSnapshotSkipsInvalidatedInventoryEntries() async throws {
+        try await withFixture { f in
+            let record = try self.indexedDeletionRecord(f)
+            f.realm.invalidate()
+            XCTAssertTrue(record.isInvalidated)
+            XCTAssertEqual(f.manager.readerContentFiles?.count, 0)
+        }
+    }
+
     func testCancelledAvailabilityCannotDeleteOrJournalAFile() async throws {
         try await withFixture { f in
             let url = f.library.appendingPathComponent("delete.txt")

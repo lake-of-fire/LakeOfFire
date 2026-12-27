@@ -258,14 +258,110 @@ public class ReaderFileManager: ObservableObject {
         case index(reason: String, mimeType: String?)
     }
 
-    // TODO: Migrate to a 'plugin registry' architecture instead of all these callbacks
-    public static var fileDestinationProcessors = [(URL) async throws -> RootRelativePath?]()
-    public static var readerFileURLProcessors = [@RealmBackgroundActor (URL, String) async throws -> URL?]()
-    public static var fileProcessors = [@RealmBackgroundActor ([ContentFile]) async throws -> Void]()
+    private static let processorRegistryLock = NSLock()
+    private static var _fileDestinationProcessors = [(id: String?, processor: (URL) async throws -> RootRelativePath?)]()
+    private static var _readerFileURLProcessors = [(id: String?, processor: @RealmBackgroundActor (URL, String) async throws -> URL?)]()
+    private static var _fileProcessors = [(id: String?, processor: @RealmBackgroundActor ([ContentFile]) async throws -> Void)]()
+    private static var _fileEnrichmentProcessors = [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>]()
+
+    // Return snapshots so no lock is held while invoking a processor.
+    public static var fileDestinationProcessors: [(URL) async throws -> RootRelativePath?] {
+        get { processorRegistryLock.withLock { _fileDestinationProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _fileDestinationProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
+    public static var readerFileURLProcessors: [@RealmBackgroundActor (URL, String) async throws -> URL?] {
+        get { processorRegistryLock.withLock { _readerFileURLProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _readerFileURLProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
+    public static var fileProcessors: [@RealmBackgroundActor ([ContentFile]) async throws -> Void] {
+        get { processorRegistryLock.withLock { _fileProcessors.map(\.processor) } }
+        set { processorRegistryLock.withLock { _fileProcessors = newValue.map { (id: nil, processor: $0) } } }
+    }
     /// Specialized processors return IDs whose enrichment must be retried. A
     /// generic metadata scan is not proof that an unavailable payload was parsed.
-    public static var fileEnrichmentProcessors = [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>]()
-    
+    public static var fileEnrichmentProcessors: [String: @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>] {
+        get { processorRegistryLock.withLock { _fileEnrichmentProcessors } }
+        set { processorRegistryLock.withLock { _fileEnrichmentProcessors = newValue } }
+    }
+
+    public static func registerFileDestinationProcessor(
+        id: String,
+        _ processor: @escaping (URL) async throws -> RootRelativePath?
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _fileDestinationProcessors.firstIndex(where: { $0.id == id }) {
+                _fileDestinationProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _fileDestinationProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerReaderFileURLProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor (URL, String) async throws -> URL?
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _readerFileURLProcessors.firstIndex(where: { $0.id == id }) {
+                _readerFileURLProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _readerFileURLProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerFileProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor ([ContentFile]) async throws -> Void
+    ) {
+        processorRegistryLock.withLock {
+            if let existingIndex = _fileProcessors.firstIndex(where: { $0.id == id }) {
+                _fileProcessors[existingIndex] = (id: id, processor: processor)
+            } else {
+                _fileProcessors.append((id: id, processor: processor))
+            }
+        }
+    }
+
+    public static func registerFileEnrichmentProcessor(
+        id: String,
+        _ processor: @escaping @RealmBackgroundActor ([ContentFile]) async throws -> Set<String>
+    ) {
+        processorRegistryLock.withLock {
+            _fileEnrichmentProcessors[id] = processor
+        }
+    }
+
+#if DEBUG
+    /// Restoring the public arrays alone would lose the names used to replace
+    /// registrations. Limit this fixture to synchronous setup and capture.
+    @MainActor
+    public static func withEmptyProcessorRegistryForTesting<Result>(
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        let saved = processorRegistryLock.withLock {
+            let previous = (_fileDestinationProcessors, _readerFileURLProcessors,
+                            _fileProcessors, _fileEnrichmentProcessors)
+            _fileDestinationProcessors = []
+            _readerFileURLProcessors = []
+            _fileProcessors = []
+            _fileEnrichmentProcessors = [:]
+            return previous
+        }
+        let manager = shared
+        let types = manager.readerContentMimeTypes
+        manager.readerContentMimeTypes = []
+        defer {
+            manager.readerContentMimeTypes = types
+            processorRegistryLock.withLock {
+                (_fileDestinationProcessors, _readerFileURLProcessors,
+                 _fileProcessors, _fileEnrichmentProcessors) = saved
+            }
+        }
+        return try body()
+    }
+#endif
+
     public static var shared = ReaderFileManager()
 
     private let stateLock = NSLock()
@@ -278,16 +374,28 @@ public class ReaderFileManager: ObservableObject {
         get { stateLock.withLock { _historyRealmConfigurationOverride } }
         set { stateLock.withLock { _historyRealmConfigurationOverride = newValue } }
     }
-    
+
+    private var _readerContentMimeTypes: [UTType] = [.plainText, .html, UTType(filenameExtension: "md") ?? UTType(importedAs: "net.daringfireball.markdown"), .zip]
     // TODO: Pull these from callbacks per above
-    public var readerContentMimeTypes: [UTType] = [.plainText, .html, UTType(filenameExtension: "md") ?? UTType(importedAs: "net.daringfireball.markdown"), .zip]
+    public var readerContentMimeTypes: [UTType] {
+        get { stateLock.withLock { _readerContentMimeTypes } }
+        set { stateLock.withLock { _readerContentMimeTypes = newValue } }
+    }
+
+    public func registerReaderContentMimeTypes(_ mimeTypes: [UTType]) {
+        stateLock.withLock {
+            for mimeType in mimeTypes where !_readerContentMimeTypes.contains(mimeType) {
+                _readerContentMimeTypes.append(mimeType)
+            }
+        }
+    }
     
     @MainActor @Published public var files: [ContentFile]?
     
     @MainActor public var readerContentFiles: [ContentFile]? {
         return files?.filter {
-            ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
-            && !$0.isDeleted
+            !$0.isInvalidated && !$0.isDeleted
+            && ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
             && !$0.url.isEBookURL
         }
     }
@@ -622,7 +730,7 @@ public class ReaderFileManager: ObservableObject {
         }
         let status = (try? await cloudDriveSyncStatus(forReaderBackingURL: canonicalURL)) ?? .loadingStatus
         switch status {
-        case .cloudOnly:
+        case .cloudOnly, .downloading:
             return .blockedCloudOnly
         case .loadingStatus:
             return .blockedLoadingStatus
@@ -706,7 +814,7 @@ public class ReaderFileManager: ObservableObject {
         }
         try validateDeletionSelection(pathContext, drive: drive, selection: selection)
         switch status {
-        case .cloudOnly: throw ReaderFileDeleteError.blockedCloudOnly
+        case .cloudOnly, .downloading: throw ReaderFileDeleteError.blockedCloudOnly
         case .loadingStatus: throw ReaderFileDeleteError.blockedLoadingStatus
         default: break
         }
@@ -1868,9 +1976,10 @@ public class ReaderFileManager: ObservableObject {
             try await fileProcessor(readyFiles)
             if let selection { try self.validateMetadataRefreshSelection(selection) }
         }
-        for key in Self.fileEnrichmentProcessors.keys.sorted() {
+        let enrichmentProcessors = Self.fileEnrichmentProcessors
+        for key in enrichmentProcessors.keys.sorted() {
             try Task.checkCancellation()
-            guard let processor = Self.fileEnrichmentProcessors[key] else { continue }
+            guard let processor = enrichmentProcessors[key] else { continue }
             if let selection { try self.validateMetadataRefreshSelection(selection) }
             deferredIDs.formUnion(try await processor(readyFiles))
             if let selection { try self.validateMetadataRefreshSelection(selection) }

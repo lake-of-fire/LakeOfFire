@@ -284,6 +284,48 @@ final class ReviewReaderFileImportTests: XCTestCase {
         XCTAssertEqual(reusedCollision.standardizedFileURL, collided.standardizedFileURL)
     }
 
+    func testReimportFindsLegacyNumberedCollisionWithoutReplacingEditedCopy() async throws {
+        let (incoming, library, drive) = try await fixture()
+        let bytes = Data(repeating: 0x41, count: 65_536 + 27)
+        let source = incoming.appendingPathComponent("book.epub")
+        let original = library.appendingPathComponent("book.epub")
+        // Pre-streaming Reader formatted the first six hex digits of the low
+        // 32 bits of stableHash(data:). This fixture spans two read chunks.
+        let edited = library.appendingPathComponent("book (F17D88).epub")
+        let prior = library.appendingPathComponent("book (F17D88-2).epub")
+        try bytes.write(to: source)
+        try bytes.write(to: prior)
+        try Data("original".utf8).write(to: original)
+        try Data("edited".utf8).write(to: edited)
+
+        let reused = try await install(source, drive: drive)
+        XCTAssertEqual(reused.standardizedFileURL, prior.standardizedFileURL)
+        XCTAssertEqual(try Data(contentsOf: edited), Data("edited".utf8))
+        XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: library.appendingPathComponent("book (CF0697).epub").path))
+    }
+
+    func testNewCollisionSkipsVacantLegacyNameAndReusesCurrentName() async throws {
+        let (incoming, library, drive) = try await fixture()
+        let source = incoming.appendingPathComponent("book.epub")
+        try Data(repeating: 0x41, count: 65_536 + 27).write(to: source)
+        try Data("original".utf8).write(to: library.appendingPathComponent("book.epub"))
+        let installed = try await install(source, drive: drive)
+        XCTAssertEqual(installed.lastPathComponent, "book (CF0697).epub")
+        let reused = try await install(source, drive: drive)
+        XCTAssertEqual(reused.standardizedFileURL, installed.standardizedFileURL)
+    }
+
+    func testLongExtensionKeepsCollisionTagAndCompleteCharacters() {
+        let ext = "." + String(repeating: "あ", count: 84)
+        let name = ReaderFileImportStorage.collisionFilename(
+            baseName: "x", collisionHash: "ABCDEF", collision: 2, ext: ext
+        )
+        XCTAssertLessThanOrEqual(name.utf8.count, ReaderFileImportStorage.maxAPFSFilenameUTF8Bytes)
+        XCTAssertTrue(name.hasPrefix("(ABCDEF-2)."))
+        XCTAssertTrue(name.hasSuffix("あ"))
+    }
+
     func testCollisionFilenameTruncatesLongJapaneseBaseNameWithinAPFSByteLimit() async throws {
         let (incoming, library, drive) = try await fixture()
         // 82 Japanese characters = 246 UTF-8 bytes; + ".epub" (5 bytes) = 251 bytes (valid on APFS),
