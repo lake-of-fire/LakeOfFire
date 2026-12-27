@@ -1243,18 +1243,23 @@ final class SyncMutationBoundaryTests: XCTestCase {
         let previousVisit = history.lastVisitedAt
         let model = ReaderViewModel(realmConfiguration: configuration, systemScripts: [])
         var state = WebViewState.empty
-        state.pageURL = try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: history.url))
-
-        try await model.onNavigationCommitted(content: history, newState: state)
-        try await realm.asyncRefresh()
-        XCTAssertEqual(history.lastVisitedAt, previousVisit)
-        XCTAssertNil(pendingMutation(for: history, in: realm))
+        for transport in [
+            try XCTUnwrap(ReaderContentLoader.readerLoaderURL(for: history.url)),
+            try XCTUnwrap(URL(string: "internal://other/load/reader")),
+            try XCTUnwrap(URL(string: "internal://local/LOAD/reader/invalid"))
+        ] {
+            state.pageURL = transport
+            try await model.onNavigationCommitted(content: history, newState: state)
+            try await realm.asyncRefresh()
+            XCTAssertEqual(history.lastVisitedAt, previousVisit)
+            XCTAssertNil(pendingMutation(for: history, in: realm))
+        }
 
         state.pageURL = history.url
         try await model.onNavigationCommitted(content: history, newState: state)
         try await realm.asyncRefresh()
         XCTAssertGreaterThan(history.lastVisitedAt, previousVisit)
-        XCTAssertNotNil(pendingMutation(for: history, in: realm))
+        XCTAssertEqual(pendingMutation(for: history, in: realm)?.changedAt, history.lastVisitedAt)
     }
 
     @MainActor

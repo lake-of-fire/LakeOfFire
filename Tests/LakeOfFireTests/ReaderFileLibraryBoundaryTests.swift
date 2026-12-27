@@ -587,6 +587,7 @@ extension ReaderFileLibraryBoundaryTests {
             f.realm.invalidate()
             XCTAssertTrue(record.isInvalidated)
             XCTAssertEqual(f.manager.readerContentFiles?.count, 0)
+            XCTAssertEqual(f.manager.files(ofTypes: [.plainText])?.count, 0)
             XCTAssertEqual(f.manager.readerContentFilesIncludingEBooks?.count, 0)
         }
     }
