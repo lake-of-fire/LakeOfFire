@@ -117,6 +117,18 @@ public final class EbookReaderProcessingCompletionProof: @unchecked Sendable {
         documentHTML: Data,
         segmentSidecar: Data
     ) -> EbookProcessedSectionPayload {
+        complete(documentHTML: documentHTML, segmentSidecar: segmentSidecar, afterFastInspection: nil)
+    }
+
+    fileprivate func complete(
+        documentHTML: Data, afterFastInspection validation: SidecarValidation
+    ) -> EbookProcessedSectionPayload {
+        complete(documentHTML: documentHTML, segmentSidecar: validation.data, afterFastInspection: validation)
+    }
+
+    private func complete(
+        documentHTML: Data, segmentSidecar: Data, afterFastInspection validation: SidecarValidation?
+    ) -> EbookProcessedSectionPayload {
         lock.lock()
         guard !wasConsumed else {
             lock.unlock()
@@ -130,7 +142,8 @@ public final class EbookReaderProcessingCompletionProof: @unchecked Sendable {
         guard let markedDocumentHTML = readerDocumentHTMLByInstallingOwnershipMarker(
             documentHTML,
             segmentSidecar: segmentSidecar,
-            expectedSourceVisibleTextDigest: sourceVisibleTextDigest
+            expectedSourceVisibleTextDigest: sourceVisibleTextDigest,
+            afterFastInspection: validation
         ) else {
             return EbookProcessedSectionPayload(
                 documentHTML: documentHTML,
@@ -527,9 +540,8 @@ private func deeplyValidatesEbookProcessedSectionPayloadWithSentences(
     let t0 = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
 #endif
     guard payload.isAuthoritativelyProcessed else { return nil }
+    let validation = SidecarValidation(payload.segmentSidecar, htmlBytes: payload.documentHTML.count)
     if !payload.segmentSidecar.isEmpty {
-        let validation = SidecarValidation(payload.segmentSidecar, htmlBytes: payload.documentHTML.count)
-
         if let fast = fastInspectProcessedDocumentHTML(
             payload.documentHTML,
             allowTransportMarker: true,
@@ -611,7 +623,7 @@ private func deeplyValidatesEbookProcessedSectionPayloadWithSentences(
           let marker = inspection.transportMarkers.first,
           readerPretransformedEbookTransportMarkerIsValid(
               marker,
-              segmentSidecar: payload.segmentSidecar,
+              validation: validation,
               inspection: inspection,
               documentSegmentIdentifiers: documentSegmentIdentifiers
           ) else {
@@ -1976,12 +1988,14 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
 private final class SidecarValidation: @unchecked Sendable {
     typealias Identity = (projections: [ReaderSegmentSidecarIdentityProjection], identifiers: Set<String>)
     typealias Value = (identity: Identity?, revisionHex: String)
+    let data: Data
     private static let slots = DispatchSemaphore(value: 2)
     private let group = DispatchGroup()
     // One writer before group.leave(). Every consumer waits before reading.
     private var result: Value = (nil, "")
 
     init(_ data: Data, htmlBytes: Int) {
+        self.data = data
         guard !data.isEmpty else { return }
         guard htmlBytes >= 4096, Self.slots.wait(timeout: .now()) == .success else {
             result = Self.compute(data)
@@ -2018,7 +2032,8 @@ private final class SidecarValidation: @unchecked Sendable {
 private func readerDocumentHTMLByInstallingOwnershipMarker(
     _ documentHTML: Data,
     segmentSidecar: Data,
-    expectedSourceVisibleTextDigest: String
+    expectedSourceVisibleTextDigest: String,
+    afterFastInspection previous: SidecarValidation?
 ) -> Data? {
 #if DEBUG
     let coldTrace = ProcessInfo.processInfo.environment["MANABI_COLD_TRACE"] == "1"
@@ -2027,12 +2042,12 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     let coldTrace = false
     let t0: CFAbsoluteTime = 0
 #endif
-    let validation = SidecarValidation(segmentSidecar, htmlBytes: documentHTML.count)
+    let validation = previous ?? SidecarValidation(segmentSidecar, htmlBytes: documentHTML.count)
 
     // Fast single-pass UTF-8 verification avoiding full SwiftSoup parse (~190ms)
     // and DOM walk (~40ms) on clean freshly serialized chapters.
     // On ANY mismatch or ambiguity, fall through to SwiftSoup as the authoritative oracle.
-    if let fast = fastInspectProcessedDocumentHTML(documentHTML) {
+    if previous == nil, let fast = fastInspectProcessedDocumentHTML(documentHTML) {
 #if DEBUG
         let tInspect = coldTrace ? CFAbsoluteTimeGetCurrent() : 0
 #else
@@ -2088,8 +2103,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
                 coverageDigest: coverageDigest
             ),
             into: documentHTML,
-            segmentSidecar: segmentSidecar,
-            expectsSegments: false,
+            validation: validation,
             verifiedInspection: inspection,
             verifiedDocumentSegmentIdentifiers: documentSegmentIdentifiers
         )
@@ -2106,7 +2120,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
        let existingMarker = existingMarkers.first,
        readerPretransformedEbookTransportMarkerIsValid(
            existingMarker,
-           segmentSidecar: segmentSidecar,
+           validation: validation,
            inspection: inspection,
            documentSegmentIdentifiers: documentSegmentIdentifiers,
            prevalidatedProjections: projections
@@ -2128,8 +2142,7 @@ private func readerDocumentHTMLByInstallingOwnershipMarker(
     let marked = readerDocumentHTMLByInsertingOwnershipMarker(
         marker,
         into: documentHTML,
-        segmentSidecar: segmentSidecar,
-        expectsSegments: true,
+        validation: validation,
         verifiedInspection: inspection,
         verifiedDocumentSegmentIdentifiers: documentSegmentIdentifiers,
         verifiedProjections: projections
@@ -2203,12 +2216,12 @@ private func openingElementTagStart(named expectedName: String, in html: Data) -
 private func readerDocumentHTMLByInsertingOwnershipMarker(
     _ marker: Data,
     into documentHTML: Data,
-    segmentSidecar: Data,
-    expectsSegments: Bool,
+    validation: SidecarValidation,
     verifiedInspection: ReaderDocumentInspection? = nil,
     verifiedDocumentSegmentIdentifiers: [String]? = nil,
     verifiedProjections: [ReaderSegmentSidecarIdentityProjection]? = nil
 ) -> Data? {
+    let expectsSegments = !validation.data.isEmpty
     guard let insertionIndex = readerOwnershipMarkerInsertionIndex(in: documentHTML) else {
         return nil
     }
@@ -2240,7 +2253,7 @@ private func readerDocumentHTMLByInsertingOwnershipMarker(
                 let markerIsValid = expectsSegments
                     ? readerPretransformedEbookTransportMarkerIsValid(
                         installedMarker,
-                        segmentSidecar: segmentSidecar,
+                        validation: validation,
                         inspection: verifiedInspection,
                         documentSegmentIdentifiers: verifiedDocumentSegmentIdentifiers,
                         prevalidatedProjections: verifiedProjections
@@ -2270,7 +2283,7 @@ private func readerDocumentHTMLByInsertingOwnershipMarker(
     let markerIsValid = expectsSegments
         ? readerPretransformedEbookTransportMarkerIsValid(
             installedMarker,
-            segmentSidecar: segmentSidecar,
+            validation: validation,
             inspection: markedInspection,
             documentSegmentIdentifiers: markedIdentifiers
         )
@@ -3015,7 +3028,7 @@ private func readerPretransformedEbookTransportMarkers(
 
 private func readerPretransformedEbookTransportMarkerIsValid(
     _ marker: Element,
-    segmentSidecar: Data,
+    validation: SidecarValidation,
     inspection: ReaderDocumentInspection,
     documentSegmentIdentifiers: [String],
     prevalidatedProjections: [ReaderSegmentSidecarIdentityProjection]? = nil
@@ -3029,7 +3042,7 @@ private func readerPretransformedEbookTransportMarkerIsValid(
           (try? marker.attr(ReaderPretransformedEbookSidecarContract.coverageDigestAttribute))
             == coverageDigest,
           (try? marker.attr("data-mnb-sidecar-revision"))
-            == String(stableHash(data: segmentSidecar), radix: 16, uppercase: true),
+            == validation.value.revisionHex,
           let segmentCountValue = try? marker.attr("data-mnb-sidecar-segment-count"),
           let segmentCount = exactPositiveDecimalInteger(segmentCountValue),
           segmentCount == documentSegmentIdentifiers.count,
@@ -3042,10 +3055,7 @@ private func readerPretransformedEbookTransportMarkerIsValid(
     if let prevalidatedProjections {
         return prevalidatedProjections.count == segmentCount
     }
-    guard let projections = validatedReaderSegmentSidecarIdentityProjections(
-              segmentSidecar,
-              generatedSegmentIdentifiers: documentSegmentIdentifiers
-          ),
+    guard let projections = validation.projections(matching: documentSegmentIdentifiers),
           projections.count == segmentCount else {
         return false
     }
@@ -3931,23 +3941,6 @@ private func prevalidatedReaderSegmentSidecarIdentityProjections(
     return (projections, identifiers)
 }
 
-private func validatedReaderSegmentSidecarIdentityProjections(
-    _ sidecar: Data,
-    generatedSegmentIdentifiers: [String]
-) -> [ReaderSegmentSidecarIdentityProjection]? {
-    guard let prevalidated = prevalidatedReaderSegmentSidecarIdentityProjections(sidecar),
-          prevalidated.projections.count == generatedSegmentIdentifiers.count else {
-        return nil
-    }
-    let documentIdentifierSet = Set(generatedSegmentIdentifiers)
-    guard documentIdentifierSet.count == generatedSegmentIdentifiers.count,
-          prevalidated.identifiers == documentIdentifierSet,
-          prevalidated.projections.map(\.runtimeIdentifier) == generatedSegmentIdentifiers else {
-        return nil
-    }
-    return prevalidated.projections
-}
-
 private let maximumExactJSONInteger = 9_007_199_254_740_991
 
 private func exactNonnegativeJSONInteger(_ value: Any?) -> Int? {
@@ -4512,8 +4505,8 @@ func externalizingCanonicalReaderSegmentSidecar(
     // On any ambiguity or mismatch, fall through to the SwiftSoup oracle below.
     let payload: EbookProcessedSectionPayload
     if let split = splitCanonicalReaderSegmentSidecar(from: htmlBytes) {
+        let validation = SidecarValidation(split.segmentSidecar, htmlBytes: split.documentHTML.count)
         let fastPayload: EbookProcessedSectionPayload? = {
-            let validation = SidecarValidation(split.segmentSidecar, htmlBytes: split.documentHTML.count)
             guard let fast = fastInspectProcessedDocumentHTML(
                 split.documentHTML,
                 includeSourceVisibleTextDigest: false
@@ -4539,10 +4532,7 @@ func externalizingCanonicalReaderSegmentSidecar(
                   let completionProof = EbookReaderProcessingCompletionProof(
                     sourceDocument: sourceDocument
                   ) {
-            payload = completionProof.complete(
-                documentHTML: split.documentHTML,
-                segmentSidecar: split.segmentSidecar
-            )
+            payload = completionProof.complete(documentHTML: split.documentHTML, afterFastInspection: validation)
         } else {
             return inline
         }

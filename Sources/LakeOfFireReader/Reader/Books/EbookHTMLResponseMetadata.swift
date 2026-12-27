@@ -59,6 +59,17 @@ public struct EbookSectionPresentation: Equatable, Sendable {
     public let bodyAttributes: [String: String]
     public let bodyStyleProperties: [String: String]
 
+    // The ephemeral response guard is never serialized into the document
+    // or included in the presentation revision.
+    @_spi(ReaderProcessing)
+    public var initialPaintIsCurrent: (@MainActor @Sendable () -> Bool)?
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.schemaVersion == rhs.schemaVersion && lhs.revision == rhs.revision
+            && lhs.bodyAttributes == rhs.bodyAttributes
+            && lhs.bodyStyleProperties == rhs.bodyStyleProperties
+    }
+
     public init(
         schemaVersion: Int = EbookSectionPresentation.currentSchemaVersion,
         revision: String,

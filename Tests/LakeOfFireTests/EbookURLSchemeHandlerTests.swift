@@ -83,6 +83,59 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         ["!m", 0, NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), NSNull(), 0, 0, 0]
     }
 
+    @MainActor
+    func testInitialPaintRejectsInvalidationBeforeAndDuringDecoration() async throws {
+        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/book.epub"))
+        let payload = try currentSchemaPayload(tuple: currentSchemaBaseTuple + [NSNull(), 1])
+        @MainActor final class Guard {
+            var current = false
+            var calls = 0
+        }
+        let state = Guard()
+        var presentation = EbookSectionPresentation(revision: "one", bodyAttributes: [:], bodyStyleProperties: [:])
+        presentation.initialPaintIsCurrent = { state.current }
+        for current in [false, true] {
+            state.current = current
+            let result = await EbookResponseTrackingContext.decorate(
+                payload: payload, contentURL: url, section: "chapter", presentation: presentation
+            ) { _, _, _, _ in
+                await MainActor.run {
+                    state.calls += 1
+                    state.current = false
+                }
+                return Data("stale".utf8)
+            }
+            XCTAssertEqual(result, payload.documentHTML)
+            XCTAssertEqual(state.calls, current ? 1 : 0)
+        }
+    }
+
+    func testInitialPaintUsesOnlyThisResponsesAuthoritativeSidecar() async throws {
+        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/book.epub"))
+        let first = try currentSchemaPayload(tuple: currentSchemaBaseTuple + [NSNull(), 1])
+        let second = try currentSchemaPayload(tuple: currentSchemaBaseTuple + [0, 1])
+        XCTAssertNotEqual(first.segmentSidecar, second.segmentSidecar)
+        let fallback = EbookProcessedSectionPayload(
+            documentHTML: first.documentHTML, segmentSidecar: first.segmentSidecar
+        )
+        @Sendable func decorate(_ payload: EbookProcessedSectionPayload) async -> Data {
+            await EbookResponseTrackingContext.decorate(
+                payload: payload, contentURL: url, section: "chapter.xhtml",
+                presentation: nil
+            ) { _, _, _, _ in
+                await Task.yield()
+                return EbookResponseTrackingContext.segmentSidecar ?? Data()
+            }
+        }
+        async let a = decorate(first)
+        async let b = decorate(second)
+        let results = await (a, b, decorate(fallback))
+        XCTAssertEqual(results.0, first.segmentSidecar)
+        XCTAssertEqual(results.1, second.segmentSidecar)
+        XCTAssertEqual(results.2, first.documentHTML)
+        XCTAssertNil(EbookResponseTrackingContext.segmentSidecar)
+    }
+
     func testCurrentSchemaSidecarAcceptsScopeTextAndOptionalResolution() throws {
         let suffixes: [[Any]] = [[NSNull(), 1], [0, 1], [0, NSNull()], [NSNull(), NSNull()]]
         for suffix in suffixes {
@@ -4048,6 +4101,22 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let oraclePayload = oracleProof.complete(documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar)
         XCTAssertTrue(fastPayload.isAuthoritativelyProcessed)
         XCTAssertEqual(fastPayload.isAuthoritativelyProcessed, oraclePayload.isAuthoritativelyProcessed)
+
+        // Reuse the sidecar work only within one invocation. Reopening cached
+        // bytes still checks the revision and ownership against the parsed DOM.
+        let marked = oraclePayload.documentHTML
+        XCTAssertNotNil(revalidatedReaderProcessingPayload(documentHTML: marked, segmentSidecar: sidecar))
+        var changedRevision = sidecar
+        changedRevision.append(0x20) // Valid JSON with the same identity projection.
+        XCTAssertNil(revalidatedReaderProcessingPayload(documentHTML: marked, segmentSidecar: changedRevision))
+        let changedSurface = String(decoding: marked, as: UTF8.self)
+            .replacingOccurrences(of: "天気", with: "雨天")
+        XCTAssertNil(revalidatedReaderProcessingPayload(
+            documentHTML: Data(changedSurface.utf8), segmentSidecar: sidecar
+        ))
+        XCTAssertFalse(oracleProof.complete(
+            documentHTML: Data(oracleHTML.utf8), segmentSidecar: sidecar
+        ).isAuthoritativelyProcessed)
 
         let fastMarkerDoc = try SwiftSoup.parse(String(decoding: fastPayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
         let oracleMarkerDoc = try SwiftSoup.parse(String(decoding: oraclePayload.documentHTML, as: UTF8.self), "", SwiftSoup.Parser.xmlParser())
