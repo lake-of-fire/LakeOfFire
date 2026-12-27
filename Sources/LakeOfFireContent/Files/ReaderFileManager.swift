@@ -313,6 +313,36 @@ public class ReaderFileManager: ObservableObject {
         }
     }
     
+#if DEBUG
+    /// Restoring the public arrays alone would lose the names used to replace
+    /// registrations. Limit this fixture to synchronous setup and capture.
+    @MainActor
+    public static func withEmptyProcessorRegistryForTesting<Result>(
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        let saved = processorRegistryLock.withLock {
+            let previous = (_fileDestinationProcessors, _readerFileURLProcessors,
+                            _fileProcessors, _fileEnrichmentProcessors)
+            _fileDestinationProcessors = []
+            _readerFileURLProcessors = []
+            _fileProcessors = []
+            _fileEnrichmentProcessors = [:]
+            return previous
+        }
+        let manager = shared
+        let types = manager.readerContentMimeTypes
+        manager.readerContentMimeTypes = []
+        defer {
+            manager.readerContentMimeTypes = types
+            processorRegistryLock.withLock {
+                (_fileDestinationProcessors, _readerFileURLProcessors,
+                 _fileProcessors, _fileEnrichmentProcessors) = saved
+            }
+        }
+        return try body()
+    }
+#endif
+
     public static var shared = ReaderFileManager()
 
     private let stateLock = NSLock()
@@ -344,8 +374,8 @@ public class ReaderFileManager: ObservableObject {
     
     @MainActor public var readerContentFiles: [ContentFile]? {
         return files?.filter {
-            ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
-            && !$0.isDeleted
+            !$0.isInvalidated && !$0.isDeleted
+            && ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
             && !$0.url.isEBookURL
         }
     }
@@ -354,8 +384,8 @@ public class ReaderFileManager: ObservableObject {
     /// Books category is only available starting with iOS 16.
     @MainActor public var readerContentFilesIncludingEBooks: [ContentFile]? {
         files?.filter {
-            ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
-            && !$0.isDeleted
+            !$0.isInvalidated && !$0.isDeleted
+            && ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension)
         }
     }
     
