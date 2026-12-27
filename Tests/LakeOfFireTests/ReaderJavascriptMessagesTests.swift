@@ -81,14 +81,24 @@ final class ReaderJavascriptMessagesTests: XCTestCase {
     }
 
     func testFractionalCompletionRejectsNonfiniteOrNonnumericCompletion() {
+        XCTAssertNotNil(FractionalCompletionMessage(body: [
+            "fractionalCompletion": 0.5,
+            "cfi": "epubcfi(/6/2)",
+            "reason": "scroll",
+        ]))
         for invalidCompletion: Any in [Double.nan, Double.infinity, NSNumber(value: true), "0.5"] {
             XCTAssertNil(FractionalCompletionMessage(body: [
                 "fractionalCompletion": invalidCompletion,
+                "cfi": "epubcfi(/6/2)",
+                "reason": "scroll",
             ]))
         }
     }
     func testFractionalCompletionRejectsMalformedOptionalMeasurements() {
         let base: [String: Any] = [
+            "fractionalCompletion": 0.5,
+            "cfi": "epubcfi(/6/2)",
+            "reason": "scroll",
         ]
         let integerFields = [
             "sectionIndex", "currentPageNumber", "totalPages", "visibleSegmentCount", "observedSegmentCount",
