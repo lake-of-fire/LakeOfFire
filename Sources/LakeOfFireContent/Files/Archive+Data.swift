@@ -630,12 +630,26 @@ public actor ReaderPackageEntrySourceCache {
         // A captured legacy generation must not borrow replacement bytes or
         // decoder metadata after waiting outside the cache actor. Preserve the
         // immutable-package/root-observation contract used by cache lookup.
-        private func validateGeneration() throws {
+        public func validateGeneration() throws {
             try Task.checkCancellation()
             let token = try ReaderPackageEntrySourceCache.freshnessToken(for: source.backingURL)
             guard generationID == ReaderPackageEntrySourceCache.generationID(for: token) else {
                 throw ReaderEBookPackageSnapshotError.sourceChanged
             }
+        }
+
+        /// A destructive library action also needs to detect child changes
+        /// in a directory package whose root observation stayed unchanged.
+        public func validatedBookRevision() throws -> String {
+            try validateGeneration()
+            if try ReaderEBookPackageSnapshot.sourceVersionToken(at: source.backingURL) != nil {
+                return generationID
+            }
+            guard let version = try ReaderEBookPackageSnapshot.candidateVersionToken(at: source.backingURL) else {
+                throw ReaderEBookPackageSnapshotError.sourceChanged
+            }
+            try validateGeneration()
+            return version
         }
 
         public func readEntry(subpath: String) throws -> Data {
@@ -834,6 +848,9 @@ public actor ReaderPackageEntrySourceCache {
 
     private static func freshnessToken(for localURL: URL) throws -> String {
         let standardizedURL = localURL.standardizedFileURL
+        if let fileVersion = try ReaderEBookPackageSnapshot.sourceVersionToken(at: standardizedURL) {
+            return "\(standardizedURL.path)|\(fileVersion)"
+        }
         let values = try standardizedURL.resourceValues(forKeys: [
             .contentModificationDateKey,
             .fileSizeKey,
