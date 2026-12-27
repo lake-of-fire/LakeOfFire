@@ -28,21 +28,11 @@ final class EbookMetadataEnrichmentTests: XCTestCase {
         manager.historyRealmConfigurationOverride = configuration
         manager.localDrive = try await CloudDrive(storage: .localDirectory(rootURL: root))
         let oldManager = ReaderFileManager.shared
-        let oldDestinations = ReaderFileManager.fileDestinationProcessors
-        let oldURLs = ReaderFileManager.readerFileURLProcessors
-        let oldProcessors = ReaderFileManager.fileProcessors
-        let oldEnrichment = ReaderFileManager.fileEnrichmentProcessors
+        let restoreProcessors = ReaderFileManager.isolateProcessorRegistryForTesting()
         ReaderFileManager.shared = manager
-        ReaderFileManager.fileDestinationProcessors = []
-        ReaderFileManager.readerFileURLProcessors = []
-        ReaderFileManager.fileProcessors = []
-        ReaderFileManager.fileEnrichmentProcessors = [:]
         defer {
             ReaderFileManager.shared = oldManager
-            ReaderFileManager.fileDestinationProcessors = oldDestinations
-            ReaderFileManager.readerFileURLProcessors = oldURLs
-            ReaderFileManager.fileProcessors = oldProcessors
-            ReaderFileManager.fileEnrichmentProcessors = oldEnrichment
+            restoreProcessors()
             try? FileManager.default.removeItem(at: root)
         }
         let fixture = Fixture(root: root, manager: manager, configuration: configuration, realm: realm)
