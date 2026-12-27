@@ -430,6 +430,19 @@ public extension Feed {
         set { entryContentKindRawValue = newValue.rawValue }
     }
 
+    // Older catalogs and persisted onboarding selections use the original URLs.
+    // Only alias these exact subscriptions, leaving custom feeds untouched.
+    fileprivate static func currentFeedAddress(_ address: String) -> String {
+        switch address {
+        case "http://feeds.cnn.co.jp/rss/cnn/cnn.rdf": return "https://feeds.cnn.co.jp/rss/cnn/cnn.rdf"
+        case "http://nippon.com/ja/feed/": return "https://www.nippon.com/list/feed/rss_ja"
+        case "http://feeds.rocketnews24.com/rocketnews24": return "https://rocketnews24.com/feed/"
+        case "https://casabrutus.com/feed/": return "https://casabrutus.com/feed"
+        case "http://feeds.gizmodo.jp/rss/gizmodo/index.xml": return "https://www.gizmodo.jp/feed/index.xml"
+        default: return address
+        }
+    }
+
     public static func canonicalFollowingFeedURLKey(for url: URL) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
@@ -444,7 +457,7 @@ public extension Feed {
             components.port = nil
         }
 
-        return components.url?.absoluteString ?? url.absoluteString
+        return currentFeedAddress(components.url?.absoluteString ?? url.absoluteString)
     }
 
     public var canonicalFollowingFeedURLKey: String {
@@ -1516,6 +1529,7 @@ fileprivate func getRssData(
     lastFetchedModifiedAt: Date?,
     allowNotModified: Bool = true
 ) async throws -> FeedFetchResult {
+    let rssUrl = URL(string: Feed.currentFeedAddress(rssUrl.absoluteString)) ?? rssUrl
     let shouldLogNiponica = isNiponicaFeedURL(rssUrl)
     if shouldLogNiponica {
         logNiponica(
@@ -1646,6 +1660,18 @@ fileprivate func collapseRubyTags(doc: SwiftSoup.Document, restrictToReaderConte
         try rubyTag.before(surface)
         try rubyTag.remove()
     }
+}
+
+// Tokyo Sports publishes a teaser at the tracking URL. Its public
+// “続きを読む” link replaces that query with the first article page.
+func rssReadingURL(_ url: URL) -> URL {
+    guard url.host?.lowercased() == "www.tokyo-sports.co.jp",
+          url.path.range(of: #"^/articles/-/[0-9]+$"#, options: .regularExpression) != nil,
+          var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          let query = parts.queryItems, !query.isEmpty,
+          query.allSatisfy({ $0.name.hasPrefix("utm_") }) else { return url }
+    parts.query = "page=1"
+    return parts.url ?? url
 }
 
 private func isUsableFeedArticleURL(_ url: URL) -> Bool {
@@ -1857,11 +1883,12 @@ private struct RSSFeedEntrySnapshot: Sendable {
 
     init?(item: RSSFeedItem, documentURL: URL) {
         guard let link = item.link?.trimmingCharacters(in: .whitespacesAndNewlines), !link.isEmpty,
-              let url = URL(string: link, relativeTo: documentURL)?.absoluteURL
+              let resolvedURL = URL(string: link, relativeTo: documentURL)?.absoluteURL
                 ?? link.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)
                     .flatMap({ URL(string: $0, relativeTo: documentURL)?.absoluteURL }),
-              isUsableFeedArticleURL(url) else { return nil }
+              isUsableFeedArticleURL(resolvedURL) else { return nil }
 
+        let url = rssReadingURL(resolvedURL)
         let imageURL = rssImageURL(for: item, documentURL: documentURL)
         let rawContent = item.content?.contentEncoded ?? item.description
         let subtitlesURL = resolveRSSItemURL(
