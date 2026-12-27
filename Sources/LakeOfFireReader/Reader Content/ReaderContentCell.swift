@@ -134,6 +134,72 @@ private func usableReaderContentSourceIconURL(_ url: URL?) -> URL? {
     return url
 }
 
+private let openedHistoryURLCacheQueue = DispatchQueue(label: "OpenedHistoryURLCacheQueue")
+
+/// Shared unfiltered `HistoryRecord` observer projecting canonical opened URLs.
+/// Replaces per-cell filtered Realm observers so scrolling lists share one
+/// Realm subscription with downstream per-URL coalescing and account-switch
+/// resubscription.
+@MainActor
+final class OpenedHistoryURLCache {
+    static let shared = OpenedHistoryURLCache()
+
+    private let projectionCache: RealmCollectionProjectionCache<HistoryRecord, Set<String>>
+
+    init() {
+        projectionCache = RealmCollectionProjectionCache(
+            queue: openedHistoryURLCacheQueue,
+            debounceInterval: .seconds(0.15),
+            configurationProvider: { ReaderContentLoader.historyRealmConfiguration },
+            projectSnapshot: { realm in
+                var canonicalURLs = Set<String>()
+                for record in realm.objects(HistoryRecord.self).where({ !$0.isDeleted }) {
+                    canonicalURLs.insert(HistoryRecord.canonicalHistoryURL(for: record.url).absoluteString)
+                }
+                return canonicalURLs
+            },
+            onError: { error in
+                debugPrint("Failed to observe opened history URLs", error)
+            }
+        )
+    }
+
+    func ensureObservingCurrentConfiguration() {
+        projectionCache.ensureObservingCurrentConfiguration()
+    }
+
+    func currentHistoryState(for itemURL: URL) -> ReaderContentCellHistoryState {
+        ensureObservingCurrentConfiguration()
+        let canonicalKey = HistoryRecord.canonicalHistoryURL(for: itemURL).absoluteString
+        switch projectionCache.stateSubject.value {
+        case .idle, .loading:
+            return .loading
+        case .failed:
+            return .unread
+        case let .loaded(_, canonicalURLs):
+            return canonicalURLs.contains(canonicalKey) ? .read : .unread
+        }
+    }
+
+    func historyStatePublisher(for itemURL: URL) -> AnyPublisher<ReaderContentCellHistoryState, Never> {
+        ensureObservingCurrentConfiguration()
+        let canonicalKey = HistoryRecord.canonicalHistoryURL(for: itemURL).absoluteString
+        return projectionCache.stateSubject
+            .map { state -> ReaderContentCellHistoryState in
+                switch state {
+                case .idle, .loading:
+                    return .loading
+                case .failed:
+                    return .unread
+                case let .loaded(_, canonicalURLs):
+                    return canonicalURLs.contains(canonicalKey) ? .read : .unread
+                }
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+}
+
 private struct ReaderContentCellDisplayOwner: Equatable, Sendable {
     let storageScope: String
     let compoundKey: String
@@ -182,51 +248,27 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
         self.readingProgressLoader = readingProgressLoader
     }
 
-    func observeHistory(for itemURL: URL) async throws {
+    func observeHistory(
+        for itemURL: URL,
+        cache: OpenedHistoryURLCache = .shared
+    ) async throws {
         try Task.checkCancellation()
-        if historyState != .loading {
-            historyState = .loading
+        let initialState = cache.currentHistoryState(for: itemURL)
+        if historyState != initialState {
+            historyState = initialState
         }
 
-        let historyRealm = try await RealmWriteExecutionProtection.open(
-            configuration: ReaderContentLoader.historyRealmConfiguration
-        )
-        try Task.checkCancellation()
-        let historyRecords = HistoryRecord.openedRecords(
-            matching: itemURL,
-            in: historyRealm
-        )
-
-        let historyStatePublisher = historyRecords
-            .collectionPublisher(keyPaths: ["isDeleted", "url"])
-            .map { records in
-                records.isEmpty
-                    ? ReaderContentCellHistoryState.unread
-                    : ReaderContentCellHistoryState.read
+        let historyStatePublisher = cache.historyStatePublisher(for: itemURL)
+        let historyStates = AsyncStream<ReaderContentCellHistoryState> { continuation in
+            let cancellable = historyStatePublisher.sink { state in
+                continuation.yield(state)
             }
-            .removeDuplicates()
-
-        let historyStates = AsyncThrowingStream<ReaderContentCellHistoryState, Error> {
-            continuation in
-            let cancellable = historyStatePublisher.sink(
-                receiveCompletion: { completion in
-                    switch completion {
-                    case .finished:
-                        continuation.finish()
-                    case let .failure(error):
-                        continuation.finish(throwing: error)
-                    }
-                },
-                receiveValue: { state in
-                    continuation.yield(state)
-                }
-            )
             continuation.onTermination = { _ in
                 cancellable.cancel()
             }
         }
 
-        for try await nextState in historyStates {
+        for await nextState in historyStates {
             try Task.checkCancellation()
             guard historyState != nextState else { continue }
             historyState = nextState
@@ -1283,7 +1325,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
         )) {
             try? await viewModel.load(item: item, includeSource: appearance.includeSource)
         }
-        .task(id: "\(item.compoundKey)|\(item.url.absoluteString)") {
+        .task(id: "\(item.compoundKey)|\(item.url.absoluteString)|\(ReaderContentLoader.historyRealmConfigurationGeneration)") {
             do {
                 try await viewModel.observeHistory(for: item.url)
             } catch is CancellationError {

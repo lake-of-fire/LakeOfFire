@@ -66,6 +66,28 @@ final class FeedStateIndicatorTests: XCTestCase {
         return try body()
     }
 
+    @MainActor
+    func testEndedProjectionRecoversOnceAndIgnoresStaleCompletion() throws {
+        let configuration = makeConfiguration()
+        let cache = RealmCollectionProjectionCache<HistoryRecord, Int>(
+            queue: DispatchQueue(label: "history-projection-retry"),
+            debounceInterval: .milliseconds(1),
+            configurationProvider: { configuration },
+            projectSnapshot: { $0.objects(HistoryRecord.self).count }
+        )
+        cache.ensureObservingCurrentConfiguration()
+        let original = cache.observationGeneration
+        cache.observationEnded(generation: original)
+        let replacement = cache.observationGeneration
+        XCTAssertNotEqual(replacement, original)
+        cache.observationEnded(generation: original)
+        XCTAssertEqual(cache.observationGeneration, replacement)
+        cache.observationEnded(generation: replacement)
+        XCTAssertEqual(cache.stateSubject.value, .failed)
+        cache.ensureObservingCurrentConfiguration()
+        guard case .loading = cache.stateSubject.value else { return XCTFail("Expected fresh admission") }
+    }
+
     func testFirstEntryHasAudioUsesOnlyFirstFeedEntry() throws {
         let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 

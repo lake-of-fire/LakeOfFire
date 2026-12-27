@@ -29,59 +29,254 @@ fileprivate struct BookmarkMenuLabel: View {
     }
 }
 
-let bookmarksQueue = DispatchQueue(label: "BookmarksQueue")
+/// Shared unfiltered Realm collection observer projecting immutable snapshots onto `@MainActor`.
+/// Handles newly created Realm files (`:missing` -> `<inode>`), storage replacement resubscription,
+/// and open-failure recovery without leaving consumers stuck in `.loading`.
+@MainActor
+final class RealmCollectionProjectionCache<ObjectType: Object, Snapshot: Equatable & Sendable> {
+    enum State: Equatable {
+        case idle
+        case loading(cacheKey: String)
+        case loaded(cacheKey: String, snapshot: Snapshot)
+        case failed
+    }
 
-public final class BookmarkStatusCache: ObservableObject {
-    public static let shared = BookmarkStatusCache()
+    let stateSubject = CurrentValueSubject<State, Never>(.idle)
+    var onStateChange: (@MainActor (State) -> Void)?
 
-    @Published private var bookmarks: Set<ReaderBookmarkIdentity> = []
+    private let queue: DispatchQueue
+    private let debounceInterval: DispatchQueue.SchedulerTimeType.Stride
+    private let configurationProvider: @Sendable () -> Realm.Configuration
+    private let projectSnapshot: @RealmBackgroundActor @Sendable (Realm) -> Snapshot
+    private let onError: (@Sendable (Error) -> Void)?
 
     @RealmBackgroundActor private var cancellables = Set<AnyCancellable>()
-    private var hasStartedObservation = false
+    private var activeRealmCacheKey: String?
+    private(set) var observationGeneration: UInt64 = 0
+    private var observationTask: Task<Void, Never>?
 
-    init() { }
+    init(
+        queue: DispatchQueue,
+        debounceInterval: DispatchQueue.SchedulerTimeType.Stride,
+        configurationProvider: @escaping @Sendable () -> Realm.Configuration,
+        projectSnapshot: @escaping @RealmBackgroundActor @Sendable (Realm) -> Snapshot,
+        onError: (@Sendable (Error) -> Void)? = nil
+    ) {
+        self.queue = queue
+        self.debounceInterval = debounceInterval
+        self.configurationProvider = configurationProvider
+        self.projectSnapshot = projectSnapshot
+        self.onError = onError
+    }
 
-    func startIfNeeded() {
-        guard !hasStartedObservation else { return }
-        hasStartedObservation = true
-        Task { @RealmBackgroundActor [weak self] in
-            guard let self else { return }
+    private func updateState(_ next: State) {
+        guard stateSubject.value != next else { return }
+        stateSubject.send(next)
+        onStateChange?(next)
+    }
+
+    private var retriedStream = false
+
+    // A terminated publisher will never deliver another update. Reinstall
+    // once, preserving the current snapshot while the same store reopens.
+    // Repeated failures wait for a new consumer instead of spinning.
+    func observationEnded(generation: UInt64) {
+        guard observationGeneration == generation else { return }
+        observationGeneration &+= 1
+        observationTask?.cancel()
+        observationTask = nil
+        if retriedStream {
+            updateState(.failed)
+        } else {
+            retriedStream = true
+            startObservation()
+        }
+    }
+
+    func ensureObservingCurrentConfiguration() {
+        retriedStream = false
+        startObservation()
+    }
+
+    private func startObservation() {
+        let configurationProvider = self.configurationProvider
+        let queue = self.queue
+        let debounceInterval = self.debounceInterval
+        let projectSnapshot = self.projectSnapshot
+        let onError = self.onError
+
+        let configuration = configurationProvider()
+        let initialCacheKey = RealmBackgroundActor.shared.realmCacheKey(for: configuration)
+        guard activeRealmCacheKey != initialCacheKey || observationTask == nil else { return }
+
+        let keyChanged = activeRealmCacheKey != initialCacheKey
+        if keyChanged { retriedStream = false }
+        activeRealmCacheKey = initialCacheKey
+        observationGeneration &+= 1
+        let generation = observationGeneration
+        if keyChanged || stateSubject.value == .idle || stateSubject.value == .failed {
+            updateState(.loading(cacheKey: initialCacheKey))
+        }
+
+        observationTask?.cancel()
+        observationTask = Task { @RealmBackgroundActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.cancellables.removeAll()
             do {
-                let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
-                realm.objects(Bookmark.self)
-                    .collectionPublisher(keyPaths: ["compoundKey", "url", "htmlContent", "content", "isDeleted"])
-                    .subscribe(on: bookmarksQueue)
+                let admission = RealmBackgroundActor.shared.captureStorageAdmission(for: configuration)
+                let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                    for: configuration,
+                    storageAdmission: admission
+                )
+                try Task.checkCancellation()
+                // Capture the post-open cache key so a newly created Realm file's
+                // `:missing` -> `<inode>` transition updates `activeRealmCacheKey`
+                // and matches subsequent notification checks.
+                let admittedCacheKey = RealmBackgroundActor.shared.realmCacheKey(for: configuration)
+                guard admission.matchesCurrentStorageIdentity({ admittedCacheKey }) else {
+                    throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                }
+                let stillCurrent = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.observationGeneration == generation else { return false }
+                    self.activeRealmCacheKey = admittedCacheKey
+                    if case .loading = self.stateSubject.value {
+                        self.updateState(.loading(cacheKey: admittedCacheKey))
+                    }
+                    return true
+                }
+                guard stillCurrent, !Task.isCancelled else { return }
+
+                self.cancellables.removeAll()
+                realm.objects(ObjectType.self)
+                    .collectionPublisher
+                    .subscribe(on: queue)
                     .map { @Sendable _ in }
-                    .debounceLeadingTrailing(for: .seconds(0.2), scheduler: bookmarksQueue)
-                    .receive(on: bookmarksQueue)
-                    .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                    .debounceLeadingTrailing(for: debounceInterval, scheduler: queue)
+                    .receive(on: queue)
+                    .sink(receiveCompletion: { @Sendable [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.observationEnded(generation: generation)
+                        }
+                    }, receiveValue: { @Sendable [weak self] _ in
                         Task { @RealmBackgroundActor [weak self] in
-                            guard let self else { return }
-                            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.bookmarkRealmConfiguration)
-                            await self.refresh(from: realm)
+                            guard let self, !Task.isCancelled else { return }
+                            do {
+                                guard admission.matchesCurrentStorageIdentity({
+                                    RealmBackgroundActor.shared.realmCacheKey(for: configuration)
+                                }),
+                                RealmBackgroundActor.shared.realmCacheKey(
+                                    for: configurationProvider()
+                                ) == admittedCacheKey else {
+                                    await MainActor.run { [weak self] in
+                                        guard let self, self.observationGeneration == generation else { return }
+                                        self.activeRealmCacheKey = nil
+                                        self.observationTask = nil
+                                        self.ensureObservingCurrentConfiguration()
+                                    }
+                                    return
+                                }
+                                let realm = try await RealmBackgroundActor.shared.cachedRealm(
+                                    for: configuration,
+                                    storageAdmission: admission
+                                )
+                                try Task.checkCancellation()
+                                await self.refresh(
+                                    from: realm,
+                                    generation: generation,
+                                    expectedCacheKey: admittedCacheKey,
+                                    projectSnapshot: projectSnapshot
+                                )
+                            } catch {
+                                await self.observationEnded(generation: generation)
+                            }
                         }
                     })
-                    .store(in: &cancellables)
-                await self.refresh(from: realm)
+                    .store(in: &self.cancellables)
+                await self.refresh(
+                    from: realm,
+                    generation: generation,
+                    expectedCacheKey: admittedCacheKey,
+                    projectSnapshot: projectSnapshot
+                )
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    self?.hasStartedObservation = false
+                    guard let self, self.observationGeneration == generation else { return }
+                    self.activeRealmCacheKey = nil
+                    self.observationTask = nil
+                    self.updateState(.failed)
                 }
-                print(error)
+                onError?(error)
             }
         }
     }
 
     @RealmBackgroundActor
-    private func refresh(from realm: Realm) async {
-        // Notifications arrive on bookmarksQueue. Advance the actor's cached
-        // Realm before deriving identities, including edits to a snippet body.
+    private func refresh(
+        from realm: Realm,
+        generation: UInt64,
+        expectedCacheKey: String,
+        projectSnapshot: @RealmBackgroundActor (Realm) -> Snapshot
+    ) async {
+        // Notifications arrive on `queue`. Advance the actor's cached Realm
+        // before deriving the projected snapshot.
         if !realm.isInWriteTransaction { realm.refresh() }
-        let keys = Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map { ReaderBookmarkIdentity($0) })
+        let snapshot = projectSnapshot(realm)
         await MainActor.run { [weak self] in
-            guard let self, bookmarks != keys else { return }
-            bookmarks = keys
+            guard let self,
+                  self.observationGeneration == generation,
+                  self.activeRealmCacheKey == expectedCacheKey else { return }
+            guard RealmBackgroundActor.shared.realmCacheKey(for: self.configurationProvider()) == expectedCacheKey else {
+                self.ensureObservingCurrentConfiguration()
+                return
+            }
+            self.updateState(.loaded(cacheKey: expectedCacheKey, snapshot: snapshot))
         }
+    }
+}
+
+let bookmarksQueue = DispatchQueue(label: "BookmarksQueue")
+
+@MainActor
+public final class BookmarkStatusCache: ObservableObject {
+    public static let shared = BookmarkStatusCache()
+
+    @Published private var bookmarks: Set<ReaderBookmarkIdentity> = []
+    private let projectionCache: RealmCollectionProjectionCache<Bookmark, Set<ReaderBookmarkIdentity>>
+
+    init() {
+        projectionCache = RealmCollectionProjectionCache(
+            queue: bookmarksQueue,
+            debounceInterval: .seconds(0.2),
+            configurationProvider: { ReaderContentLoader.bookmarkRealmConfiguration },
+            projectSnapshot: { realm in
+                Set(realm.objects(Bookmark.self).where { !$0.isDeleted }.map { ReaderBookmarkIdentity($0) })
+            },
+            onError: { error in
+                print(error)
+            }
+        )
+        projectionCache.onStateChange = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .loading:
+                if !self.bookmarks.isEmpty {
+                    self.bookmarks = []
+                }
+            case let .loaded(_, snapshot):
+                if self.bookmarks != snapshot {
+                    self.bookmarks = snapshot
+                }
+            case .failed:
+                self.bookmarks = []
+            case .idle:
+                break
+            }
+        }
+    }
+
+    public func startIfNeeded() {
+        projectionCache.ensureObservingCurrentConfiguration()
     }
 
     public func isBookmarked(_ readerContent: any ReaderContentProtocol) -> Bool {
@@ -219,7 +414,7 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
         }
         .onChange(of: actionContentKey) { _ in actionPresentation.retire() }
         .onDisappear { actionPresentation.retire() }
-        .task { @MainActor in
+        .task(id: ReaderContentLoader.bookmarkRealmConfigurationGeneration) { @MainActor in
             bookmarkStatusCache.startIfNeeded()
         }
     }
