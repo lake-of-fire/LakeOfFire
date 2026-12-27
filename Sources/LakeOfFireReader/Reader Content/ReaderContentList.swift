@@ -126,6 +126,10 @@ public class ReaderContentListModalsModel: ObservableObject {
     @Published var deleteDialog: ReaderContentListDeleteDialog?
     private(set) var deleteDialogGeneration = UUID()
 
+    public var hasActiveDeleteDialog: Bool {
+        deleteDialog != nil
+    }
+
     public init() { }
 
     public func presentDeleteConfirmation(for items: [any DeletableReaderContent]) {
