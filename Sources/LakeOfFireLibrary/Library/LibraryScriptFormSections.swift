@@ -330,8 +330,12 @@ struct LibraryScriptFormSections: View {
     
     @State private var webState = WebViewState.empty
     @StateObject private var webNavigator = WebViewNavigator()
-    @StateObject private var webViewModel: ReaderViewModel
-    @StateObject private var readerModeViewModel: ReaderViewModel
+    @StateObject private var previewWebNavigator = WebViewNavigator()
+    @StateObject private var readerContent = ReaderContent()
+    @StateObject private var readerViewModel: ReaderViewModel
+    @StateObject private var readerModeViewModel = ReaderModeViewModel()
+    @StateObject private var readerLocationBarViewModel = ReaderLocationBarViewModel()
+    @StateObject private var readerMediaPlayerViewModel = ReaderMediaPlayerViewModel()
     
     @AppStorage("LibraryScriptFormSections.isPreviewReaderMode") private var isPreviewReaderMode = true
     @AppStorage("LibraryScriptFormSections.isWordWrapping") private var isWordWrapping = true
@@ -344,10 +348,7 @@ struct LibraryScriptFormSections: View {
         _viewModel = StateObject(wrappedValue: LibraryScriptFormSectionsViewModel(
             realmConfiguration: configuration
         ))
-        _webViewModel = StateObject(wrappedValue: ReaderViewModel(
-            realmConfiguration: configuration, systemScripts: []
-        ))
-        _readerModeViewModel = StateObject(wrappedValue: ReaderViewModel(
+        _readerViewModel = StateObject(wrappedValue: ReaderViewModel(
             realmConfiguration: configuration, systemScripts: []
         ))
     }
@@ -514,7 +515,13 @@ struct LibraryScriptFormSections: View {
                             forceReaderModeWhenAvailable: false,
                             /*persistentWebViewID: "library-script-preview-\(script.id.uuidString)",*/
                             bounces: false)
+                        .environmentObject(readerContent)
+                        .environmentObject(readerViewModel)
                         .environmentObject(readerModeViewModel)
+                        .environmentObject(readerLocationBarViewModel)
+                        .environmentObject(readerMediaPlayerViewModel)
+                        .environmentObject(readerViewModel.scriptCaller)
+                        .environment(\.webViewNavigator, previewWebNavigator)
                     } else {
                         WebView(
                             config: WebViewConfig(userScripts: [script.getWebViewUserScript()].compactMap { $0 }),
@@ -553,8 +560,8 @@ struct LibraryScriptFormSections: View {
             if webState.pageURL != url || forceRefresh {
                 webNavigator.load(URLRequest(url: url))
             }
-            if readerModeViewModel.state.pageURL != url || forceRefresh {
-                readerModeViewModel.navigator?.load(URLRequest(url: url))
+            if readerContent.pageURL != url || forceRefresh {
+                previewWebNavigator.load(URLRequest(url: url))
             }
         }
     }

@@ -301,22 +301,7 @@ public struct LibraryManagerView: View {
         .navigationSplitViewStyle(.balanced)
         .onChange(of: viewModel.selectedSidebarDestination) { destination in
             Task { @MainActor in
-                viewModel.navigationPath = NavigationPath()
-                switch destination {
-                case .none:
-                    viewModel.selectedFeed = nil
-                    viewModel.selectedScript = nil
-                    compactColumn = .sidebar
-                case .some(.userScripts):
-                    viewModel.selectedFeed = nil
-                    compactColumn = .detail
-                case .some(.category(let categoryID)):
-                    viewModel.selectedScript = nil
-                    if viewModel.selectedFeed?.categoryID != categoryID {
-                        viewModel.selectedFeed = nil
-                    }
-                    compactColumn = .detail
-                }
+                handleSidebarDestinationChange(destination)
             }
         }
         .onChange(of: viewModel.selectedFeed) { feed in
@@ -351,6 +336,7 @@ public struct LibraryManagerView: View {
             }
         }
         .task { @MainActor in
+            viewModel.startObservingRealmIfNeeded()
             columnVisibility = .all
             if viewModel.selectedFeed != nil || viewModel.selectedScript != nil {
                 syncDetailNavigationPath()
@@ -360,6 +346,35 @@ public struct LibraryManagerView: View {
             } else {
                 compactColumn = .detail
             }
+        }
+    }
+
+    @MainActor
+    private func handleSidebarDestinationChange(_ destination: LibrarySidebarDestination?) {
+        viewModel.navigationPath = NavigationPath()
+        switch destination {
+        case .none:
+            viewModel.selectedFeed = nil
+            viewModel.selectedScript = nil
+            compactColumn = .sidebar
+        case .some(.userScripts):
+            viewModel.selectedFeed = nil
+            compactColumn = .detail
+        case .some(.category(let categoryID)):
+            viewModel.selectedScript = nil
+            let keepsSelectedFeed: Bool
+            if let feed = viewModel.selectedFeed, !feed.isInvalidated {
+                keepsSelectedFeed = feed.categoryID == categoryID
+            } else {
+                keepsSelectedFeed = false
+            }
+            if keepsSelectedFeed {
+                syncDetailNavigationPath()
+            } else {
+                viewModel.navigationPath = NavigationPath()
+                viewModel.selectedFeed = nil
+            }
+            compactColumn = .detail
         }
     }
 
@@ -476,9 +491,9 @@ public struct LibraryManagerView: View {
 
     private func syncDetailNavigationPath() {
         var path = NavigationPath()
-        if let feed = viewModel.selectedFeed {
+        if let feed = viewModel.selectedFeed, !feed.isInvalidated {
             path.append(feed)
-        } else if let script = viewModel.selectedScript {
+        } else if let script = viewModel.selectedScript, !script.isInvalidated {
             path.append(script)
         }
         viewModel.navigationPath = path

@@ -99,15 +99,13 @@ struct LibraryManagerSheetModifier: ViewModifier {
         func body(content: Content) -> some View {
             content
                 .sheet(isPresented: $libraryViewModel.isLibraryPresented.gatedBy(isActive)) {
-                    if #available(iOS 16.4, macOS 13.1, *) {
-                        LibraryManagerView()
+                    LibraryManagerView()
 #if os(iOS)
-                            .presentationDragIndicator(.visible)
+                        .presentationDragIndicator(.visible)
 #endif
 #if os(macOS)
-                            .frame(minWidth: 650, minHeight: 500)
+                        .frame(minWidth: 650, minHeight: 500)
 #endif
-                    }
                 }
         }
     }
@@ -216,6 +214,17 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    public func selectFeed(_ feed: Feed, inCategory categoryID: UUID) {
+        startObservingRealmIfNeeded()
+        selectedSidebarDestination = .category(categoryID)
+        selectedScript = nil
+        selectedFeed = feed
+        var path = NavigationPath()
+        path.append(feed)
+        navigationPath = path
+    }
+
+    @MainActor
     public func showUserScripts() {
         startObservingRealmIfNeeded()
         selectedSidebarDestination = .userScripts
@@ -247,7 +256,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func startObservingRealmIfNeeded() {
+    func startObservingRealmIfNeeded() {
         guard observesRealm, !hasStartedRealmObservation else { return }
         hasStartedRealmObservation = true
         let realmConfiguration = self.realmConfiguration
@@ -557,8 +566,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                   !category.isDeleted,
                   let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
                   !feed.isDeleted, feed.categoryID == categoryID else { return }
-            showCategory(categoryID)
-            selectedFeed = feed
+            selectFeed(feed, inCategory: categoryID)
         }()
     }
     
@@ -576,8 +584,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
                   let categoryID = newFeed.categoryID
             else { return }
-            showCategory(categoryID)
-            selectedFeed = newFeed
+            selectFeed(newFeed, inCategory: categoryID)
         }()
     }
 }
