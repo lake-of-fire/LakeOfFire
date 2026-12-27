@@ -3098,7 +3098,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(roundTripped))
     }
 
-    func testFastInspectRejectsUppercaseXMLAttributeNamesAndMatchesSwiftSoupOracle() throws {
+    func testXMLAttributeCaseMatchesSwiftSoupOracle() throws {
         let sidecar = try JSONSerialization.data(withJSONObject: [
             "v": ReaderCompactSegmentSidecarSchema.currentVersion,
             "t": [
@@ -3120,10 +3120,14 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
         </html>
         """
-        XCTAssertTrue(
-            fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(validXMLChapter.utf8)),
-            "Lowercase XML attributes must remain on the fast path"
+        let validXMLDocument = try SwiftSoup.parse(validXMLChapter, "", SwiftSoup.Parser.xmlParser())
+        let validProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: validXMLDocument))
+        let validPayload = validProof.complete(
+            documentHTML: Data(validXMLChapter.utf8),
+            segmentSidecar: sidecar
         )
+        XCTAssertTrue(validPayload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(validPayload))
 
         let uppercaseCases: [(label: String, html: String)] = [
             (
@@ -3180,10 +3184,6 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
 
         for testCase in uppercaseCases {
             let xmlData = Data(testCase.html.utf8)
-            XCTAssertFalse(
-                fastInspectProcessedDocumentHTMLDidMatchForTesting(xmlData),
-                "XML mode must bail out to SwiftSoup for uppercase \(testCase.label) attribute"
-            )
             // Verify end-to-end proof completion matches SwiftSoup's case-sensitive XML parser oracle.
             let oracleHTML = testCase.html.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
             let xmlDoc = try SwiftSoup.parse(testCase.html, "", SwiftSoup.Parser.xmlParser())
@@ -4038,7 +4038,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(restoredPreloaded["OPS/text/ch1.xhtml"])
     }
 
-    func testFastInspectMatchesSwiftSoupOracleWithMTElement() throws {
+    func testProcessingProofMatchesSwiftSoupOracleWithMTElement() throws {
         let sidecar = try JSONSerialization.data(withJSONObject: [
             "v": ReaderCompactSegmentSidecarSchema.currentVersion,
             "t": [
@@ -4057,9 +4057,6 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         </html>
         """
         let oracleHTML = fastHTML.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
-        XCTAssertTrue(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(fastHTML.utf8)))
-        XCTAssertFalse(fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(oracleHTML.utf8)))
-
         let fastDoc = try SwiftSoup.parse(fastHTML, "", SwiftSoup.Parser.xmlParser())
         let oracleDoc = try SwiftSoup.parse(oracleHTML, "", SwiftSoup.Parser.xmlParser())
         let fastProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: fastDoc))
