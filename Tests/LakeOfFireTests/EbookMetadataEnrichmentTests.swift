@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import UniformTypeIdentifiers
 import ZIPFoundation
 import RealmSwift
 import RealmSwiftGaps
@@ -326,6 +327,30 @@ final class EbookMetadataEnrichmentTests: XCTestCase {
             XCTAssertFalse(first.isPhysicalMedia)
             XCTAssertEqual(second.title, "Coverless title")
             XCTAssertTrue(second.isPhysicalMedia)
+        }
+    }
+
+    @RealmBackgroundActor
+    func testConfigureRegistersEPUBProcessorsOnce() async throws {
+        try await withFixture { f in
+            EbookFileManager.configure()
+            EbookFileManager.configure()
+
+            let types: [UTType] = [.epub, .epubZip, .directory]
+            for type in types {
+                XCTAssertEqual(f.manager.readerContentMimeTypes.filter { $0 == type }.count, 1)
+            }
+            XCTAssertEqual(ReaderFileManager.fileDestinationProcessors.count, 1)
+            XCTAssertEqual(ReaderFileManager.readerFileURLProcessors.count, 1)
+            XCTAssertNotNil(ReaderFileManager.fileEnrichmentProcessors["epub"])
+
+            let book = f.root.appendingPathComponent("book.epub")
+            let destination = try XCTUnwrap(ReaderFileManager.fileDestinationProcessors.first)
+            let readerURL = try XCTUnwrap(ReaderFileManager.readerFileURLProcessors.first)
+            let path = try await destination(book)
+            let url = try await readerURL(book, "local/Books/book.epub")
+            XCTAssertEqual(path?.path, "Books")
+            XCTAssertEqual(url?.absoluteString, "ebook://ebook/load/local/Books/book.epub")
         }
     }
 
