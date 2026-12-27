@@ -174,8 +174,10 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     }
     
     public func getCategories(includingDeleted: Bool = false) -> [FeedCategory]? {
-        guard let realm else {
-            print("Warning: Unexpectedly unmanaged object")
+        guard !isInvalidated, let realm else {
+            if !isInvalidated {
+                print("Warning: Unexpectedly unmanaged object")
+            }
             return nil
         }
         let categories = categoryIDs.compactMap { realm.object(ofType: FeedCategory.self, forPrimaryKey: $0) }
@@ -186,11 +188,51 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
     }
     
     public func getUserScripts() -> [UserScript]? {
-        guard let realm else {
-            print("Warning: Unexpectedly unmanaged object")
+        guard !isInvalidated, let realm else {
+            if !isInvalidated {
+                print("Warning: Unexpectedly unmanaged object")
+            }
             return nil
         }
         return userScriptIDs.compactMap { realm.object(ofType: UserScript.self, forPrimaryKey: $0) } .filter { !$0.isDeleted }
+    }
+
+    @RealmBackgroundActor
+    public static func needsMembershipReconciliation(
+        _ primary: LibraryConfiguration,
+        in realm: Realm
+    ) -> Bool {
+        var seenCategoryIDs = Set<UUID>()
+        for id in primary.categoryIDs {
+            if !seenCategoryIDs.insert(id).inserted {
+                return true
+            }
+            if let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: id),
+               category.isDeleted || category.isArchived {
+                return true
+            }
+        }
+        for category in realm.objects(FeedCategory.self).where({ !$0.isDeleted && !$0.isArchived }) {
+            if !seenCategoryIDs.contains(category.id) {
+                return true
+            }
+        }
+        var seenScriptIDs = Set<UUID>()
+        for id in primary.userScriptIDs {
+            if !seenScriptIDs.insert(id).inserted {
+                return true
+            }
+            if let script = realm.object(ofType: UserScript.self, forPrimaryKey: id),
+               script.isDeleted {
+                return true
+            }
+        }
+        for script in realm.objects(UserScript.self).where({ !$0.isDeleted }) {
+            if !seenScriptIDs.contains(script.id) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Reconciles current script membership while the caller owns this Realm's
@@ -1609,12 +1651,17 @@ public class LibraryDataManager: NSObject {
     }
 
     static func decodedScriptDomains(from entry: OPMLEntry) throws -> [String] {
-        try (entry.attributeStringValue("allowedDomains")?.split(separator: ",") ?? []).map {
-            guard let domain = $0.removingPercentEncoding else {
+        var seen = Set<String>()
+        var result = [String]()
+        for rawDomain in entry.attributeStringValue("allowedDomains")?.split(separator: ",") ?? [] {
+            guard let domain = rawDomain.removingPercentEncoding else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            return domain
+            if seen.insert(domain).inserted {
+                result.append(domain)
+            }
         }
+        return result
     }
 
     static func applyScriptDomains(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) throws {

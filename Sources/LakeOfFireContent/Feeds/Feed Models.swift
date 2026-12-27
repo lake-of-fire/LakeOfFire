@@ -1442,12 +1442,31 @@ func parseManabiAtomCollections(from data: Data) -> [ParsedFeedEntryCollection] 
     return parserDelegate.collections
 }
 
+fileprivate let feedHTTPDateFormatterLock = NSLock()
 fileprivate let feedHTTPDateFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
     formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
     return formatter
+}()
+
+fileprivate func formatFeedHTTPDate(_ date: Date) -> String {
+    feedHTTPDateFormatterLock.lock()
+    defer { feedHTTPDateFormatterLock.unlock() }
+    return feedHTTPDateFormatter.string(from: date)
+}
+
+fileprivate func parseFeedHTTPDate(_ string: String) -> Date? {
+    feedHTTPDateFormatterLock.lock()
+    defer { feedHTTPDateFormatterLock.unlock() }
+    return feedHTTPDateFormatter.date(from: string)
+}
+
+fileprivate let sharedFeedURLSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    return URLSession(configuration: configuration)
 }()
 
 #if DEBUG
@@ -1460,9 +1479,7 @@ fileprivate func makeFeedSession() -> URLSession {
         return makeFeedSessionOverrideForTesting()
     }
 #endif
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-    return URLSession(configuration: configuration)
+    return sharedFeedURLSession
 }
 
 fileprivate func makeFeedRequest(
@@ -1482,7 +1499,7 @@ fileprivate func makeFeedRequest(
     }
     if let lastFetchedModifiedAt {
         request.setValue(
-            feedHTTPDateFormatter.string(from: lastFetchedModifiedAt),
+            formatFeedHTTPDate(lastFetchedModifiedAt),
             forHTTPHeaderField: "If-Modified-Since"
         )
     }
@@ -1496,7 +1513,7 @@ fileprivate func feedFetchMetadata(from response: URLResponse) -> FeedFetchMetad
     let etag = httpResponse.value(forHTTPHeaderField: "Etag")
         ?? httpResponse.value(forHTTPHeaderField: "ETag")
     let lastModifiedAt = httpResponse.value(forHTTPHeaderField: "Last-Modified")
-        .flatMap { feedHTTPDateFormatter.date(from: $0) }
+        .flatMap { parseFeedHTTPDate($0) }
     return FeedFetchMetadata(etag: etag, lastModifiedAt: lastModifiedAt)
 }
 
@@ -1553,12 +1570,12 @@ fileprivate func getRssData(
     }
 
     // A range validator does not describe the whole feed even if the
-    // server accidentally reports 200 or 304.
-    guard headHTTPResponse.value(forHTTPHeaderField: "Content-Range") == nil else {
-        throw FeedError.downloadFailed
-    }
-    // An unsupported HEAD describes an error representation, not the feed.
-    let headMetadata = isSuccessfulFeedRefreshStatus(headHTTPResponse.statusCode)
+    // server accidentally reports 200 or 304. Fall back to a full GET.
+    let isPartialHead = headHTTPResponse.statusCode == 206
+        || headHTTPResponse.value(forHTTPHeaderField: "Content-Range") != nil
+    // An unsupported or partial HEAD describes an error or partial
+    // representation, not the whole feed.
+    let headMetadata = (!isPartialHead && isSuccessfulFeedRefreshStatus(headHTTPResponse.statusCode))
         ? feedFetchMetadata(from: headHTTPResponse)
         : FeedFetchMetadata(etag: nil, lastModifiedAt: nil)
     if shouldLogNiponica {
@@ -1566,9 +1583,10 @@ fileprivate func getRssData(
             "stage=feedFetch.http.head rssURL=\(rssUrl.absoluteString) status=\(headHTTPResponse.statusCode) contentType=\(headHTTPResponse.value(forHTTPHeaderField: "Content-Type") ?? "nil") contentLength=\(headHTTPResponse.value(forHTTPHeaderField: "Content-Length") ?? "nil") etag=\(headMetadata.etag ?? "nil") lastModifiedAt=\(headMetadata.lastModifiedAt?.description ?? "nil")"
         )
     }
-    switch headHTTPResponse.statusCode {
-    case 405, 501:
-        // Some feed endpoints implement GET but not HEAD.
+    switch isPartialHead ? 206 : headHTTPResponse.statusCode {
+    case 405, 501, 206:
+        // Some feed endpoints implement GET but not HEAD, or answer HEAD
+        // with a partial response that cannot validate a complete body.
         break
     case 304:
         if allowNotModified {
@@ -2058,6 +2076,7 @@ public extension Feed {
                 feedEntry.audioSubtitlesRoleRawValue = audioSubtitlesURL != nil ? AudioSubtitlesRole.content.rawValue : nil
                 feedEntry.redditTranslationsUrl = redditTranslationsUrl
                 feedEntry.redditTranslationsTitle = redditTranslationsTitle
+                feedEntry.updateCompoundKey()
                 return feedEntry
             }
             guard atomItems.isEmpty || !feedEntries.isEmpty else { throw FeedError.parserFailed }

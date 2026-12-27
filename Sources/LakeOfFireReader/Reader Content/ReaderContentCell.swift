@@ -911,6 +911,21 @@ public struct ReaderContentCell<C: ReaderContentProtocol & ObjectKeyIdentifiable
     }
 }
 
+/// Keeps `@EnvironmentObject ReaderContentListModalsModel` isolated inside the
+/// lazily evaluated `Menu` so scrolling cells never subscribe to modal state.
+private struct ReaderContentCellDeleteMenuButton: View {
+    let deletable: any DeletableReaderContent
+    @EnvironmentObject private var readerContentListModalsModel: ReaderContentListModalsModel
+
+    var body: some View {
+        Button(role: .destructive) {
+            readerContentListModalsModel.presentDeleteConfirmation(for: [deletable])
+        } label: {
+            Label(deletable.deleteActionTitle, systemImage: "trash")
+        }
+    }
+}
+
 /// Keeps Realm observation at the cell boundary so nested builders use one resolved object.
 private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentifiable>: View {
     let item: C
@@ -920,7 +935,6 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
 
     static var buttonSize: CGFloat { 26 }
 
-    @EnvironmentObject private var readerContentListModalsModel: ReaderContentListModalsModel
     @Environment(\.readerContentCellStyle) private var readerContentCellStyle
     @Environment(\.readerContentCellReadingProgressRevision) private var readingProgressRevision
     @Environment(\.readerContentCellAnnotationStatusLoader) private var readerContentCellAnnotationStatusLoader
@@ -1393,11 +1407,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
         }
         if let deletable {
             Divider()
-            Button(role: .destructive) {
-                readerContentListModalsModel.presentDeleteConfirmation(for: [deletable])
-            } label: {
-                Label(deletable.deleteActionTitle, systemImage: "trash")
-            }
+            ReaderContentCellDeleteMenuButton(deletable: deletable)
         }
     }
 
@@ -1559,6 +1569,8 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
     }
 
     var body: some View {
+        let needsHistoryObservation = !usesCompactControlSize && appearance.showsNewBadge
+        let needsAnnotationObservation = !usesCompactControlSize
         Group {
             if usesCompactControlSize {
                 compactLayout
@@ -1587,7 +1599,11 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
                 readingProgressRevision: readingProgressRevision
             )
         }
-        .task(id: "\(item.compoundKey)|\(item.url.absoluteString)|\(ReaderContentLoader.historyRealmConfigurationGeneration)") {
+        .task(id: needsHistoryObservation
+            ? "\(item.compoundKey)|\(item.url.absoluteString)|\(ReaderContentLoader.historyRealmConfigurationGeneration)"
+            : ""
+        ) {
+            guard needsHistoryObservation else { return }
             do {
                 try await viewModel.observeHistory(for: item.url)
             } catch is CancellationError {
@@ -1595,13 +1611,21 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
                 debugPrint("Failed to observe reader-content history", error)
             }
         }
-        .task(id: ReaderContentCellLoadIdentity(item: item, includesSource: false)) {
+        .task(id: needsAnnotationObservation
+            ? ReaderContentCellLoadIdentity(item: item, includesSource: false)
+            : nil
+        ) {
+            guard needsAnnotationObservation else { return }
             let url = item.url
             let contentID = item.compoundKey
             await observeReaderContentCellAnnotationStatus(
                 updates: { readerContentCellAnnotationStatusUpdates?(url, contentID) },
                 initialStatus: { await readerContentCellAnnotationStatusLoader(url, contentID) },
-                publish: { annotationStatus = $0 }
+                publish: { nextStatus in
+                    if annotationStatus != nextStatus {
+                        annotationStatus = nextStatus
+                    }
+                }
             )
         }
     }

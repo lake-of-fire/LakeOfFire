@@ -400,6 +400,15 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
+    /// Documents fallback on iOS 15 can open EPUBs even though the dedicated
+    /// Books category is only available starting with iOS 16.
+    @MainActor public var readerContentFilesIncludingEBooks: [ContentFile]? {
+        files?.filter {
+            !$0.isInvalidated && !$0.isDeleted
+            && ($0.url.isEBookURL || ReaderContentLoader.supportsReaderContent(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension))
+        }
+    }
+
     private var _hasInitializedUbiquityContainerIdentifier = false
     private var hasInitializedUbiquityContainerIdentifier: Bool {
         get { stateLock.withLock { _hasInitializedUbiquityContainerIdentifier } }
@@ -666,14 +675,14 @@ public class ReaderFileManager: ObservableObject {
     @MainActor public func files(ofTypes types: [UTType]) -> [ContentFile]? {
         let allowedMimeTypes = Set(types.compactMap { $0.preferredMIMEType?.lowercased() })
         return files?.filter {
-            !$0.isDeleted && (
+            !$0.isInvalidated && !$0.isDeleted && (
                 allowedMimeTypes.contains($0.mimeType.lowercased())
                 || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.lakePathExtension) == .markdown)
             )
         }
     }
     
-    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+    public static func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
         guard var components = URLComponents(url: contentURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
@@ -704,6 +713,10 @@ public class ReaderFileManager: ObservableObject {
             return components.url
         }
         return nil
+    }
+
+    public func canonicalReaderBackingURL(for contentURL: URL) -> URL? {
+        Self.canonicalReaderBackingURL(for: contentURL)
     }
 
     @MainActor

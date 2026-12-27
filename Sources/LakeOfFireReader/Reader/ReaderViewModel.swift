@@ -589,6 +589,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
+        guard !newState.pageURL.isReaderURLLoaderURL else { return }
         if let historyRecord = content as? HistoryRecord {
             try Task.checkCancellation()
             guard let contentRef = ReaderContentLoader.ContentReference(content: historyRecord) else { return }
@@ -606,8 +607,9 @@ public class ReaderViewModel: NSObject, ObservableObject {
                     try Task.checkCancellation()
                     guard let content = realm.resolve(historyRef),
                           !content.isDeleted, content.url == historyURL else { return }
-                    content.lastVisitedAt = Date()
-                    try content.refreshChangeMetadataThrowing(explicitlyModified: true)
+                    let timestamp = Date()
+                    content.lastVisitedAt = timestamp
+                    try content.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
                 }
             }()
         }
