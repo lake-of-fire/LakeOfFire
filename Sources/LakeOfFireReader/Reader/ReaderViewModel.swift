@@ -589,7 +589,7 @@ public class ReaderViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func onNavigationCommitted(content: any ReaderContentProtocol, newState: WebViewState) async throws {
-        guard !newState.pageURL.isReaderURLLoaderURL else { return }
+        guard !newState.pageURL.isInternalReaderLoadingURL else { return }
         if let historyRecord = content as? HistoryRecord {
             try Task.checkCancellation()
             guard let contentRef = ReaderContentLoader.ContentReference(content: historyRecord) else { return }
