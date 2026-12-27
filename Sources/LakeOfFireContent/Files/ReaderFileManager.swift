@@ -403,12 +403,13 @@ public class ReaderFileManager: ObservableObject {
     }
 
     @MainActor private func documents(includingEBooks: Bool) -> [ContentFile]? {
-        files?.filter { file in
+        guard let files else { return nil }
+        return files.filter { (file: ContentFile) -> Bool in
             guard !file.isInvalidated, !file.isDeleted else { return false }
-            if file.url.isEBookURL { return includingEBooks }
-            return ReaderContentLoader.supportsReaderContent(
-                mimeType: file.mimeType, pathExtension: file.url.pathExtension
-            )
+            let url = file.url
+            if url.isEBookURL { return includingEBooks }
+            let suffix = (url.path as NSString).pathExtension
+            return ReaderContentLoader.supportsReaderContent(mimeType: file.mimeType, pathExtension: suffix)
         }
     }
 
@@ -677,11 +678,13 @@ public class ReaderFileManager: ObservableObject {
     
     @MainActor public func files(ofTypes types: [UTType]) -> [ContentFile]? {
         let allowedMimeTypes = Set(types.compactMap { $0.preferredMIMEType?.lowercased() })
-        return files?.filter {
-            !$0.isInvalidated && !$0.isDeleted && (
-                allowedMimeTypes.contains($0.mimeType.lowercased())
-                || (allowedMimeTypes.contains("text/markdown") && ReaderContentLoader.detectFileFormat(mimeType: $0.mimeType, pathExtension: $0.url.pathExtension) == .markdown)
-            )
+        guard let files else { return nil }
+        return files.filter { (file: ContentFile) -> Bool in
+            guard !file.isInvalidated, !file.isDeleted else { return false }
+            if allowedMimeTypes.contains(file.mimeType.lowercased()) { return true }
+            guard allowedMimeTypes.contains("text/markdown") else { return false }
+            let suffix = (file.url.path as NSString).pathExtension
+            return ReaderContentLoader.detectFileFormat(mimeType: file.mimeType, pathExtension: suffix) == .markdown
         }
     }
     
