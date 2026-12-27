@@ -460,7 +460,9 @@ struct LibraryCategoriesView: View {
     @ViewBuilder var userLibraryView: some View {
         let categories = (viewModel.userLibraryCategories ?? []).filter { !$0.isInvalidated }
         let displayedCategoryIDs = categories.map(\.id)
-        ForEach(categories) { category in
+        ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
+            let previousEditableIndex = categories[..<index].lastIndex(where: \.isUserEditable)
+            let nextEditableIndex = categories[(index + 1)...].firstIndex(where: \.isUserEditable)
             NavigationLink(value: LibrarySidebarDestination.category(category.id)) {
                 FeedCategoryButtonLabel(
                     title: category.title,
@@ -488,6 +490,36 @@ struct LibraryCategoriesView: View {
                 }
             }
             .contextMenu {
+#if os(macOS)
+                if category.isUserEditable {
+                    if let previousEditableIndex {
+                        Button {
+                            _ = viewModel.moveCategories(
+                                fromOffsets: IndexSet(integer: index),
+                                toOffset: previousEditableIndex,
+                                displayedCategoryIDs: displayedCategoryIDs
+                            )
+                        } label: {
+                            Label("Move Up", systemImage: "arrow.up")
+                        }
+                    }
+                    if let nextEditableIndex {
+                        Button {
+                            _ = viewModel.moveCategories(
+                                fromOffsets: IndexSet(integer: index),
+                                toOffset: nextEditableIndex + 1,
+                                displayedCategoryIDs: displayedCategoryIDs
+                            )
+                        } label: {
+                            Label("Move Down", systemImage: "arrow.down")
+                        }
+                    }
+                    if (previousEditableIndex != nil || nextEditableIndex != nil),
+                       viewModel.showDeleteButton(category: category) {
+                        Divider()
+                    }
+                }
+#endif
                 if viewModel.showDeleteButton(category: category) {
                     Button(role: .destructive) {
                         libraryWriteTask("Failed to remove library category") {
@@ -530,7 +562,9 @@ struct LibraryCategoriesView: View {
     @ViewBuilder var archiveView: some View {
         let categories = (viewModel.archivedCategories ?? []).filter { !$0.isInvalidated }
         let displayedCategoryIDs = categories.map(\.id)
-        ForEach(categories) { category in
+        ForEach(Array(categories.enumerated()), id: \.element.id) { index, category in
+            let previousEditableIndex = categories[..<index].lastIndex(where: \.isUserEditable)
+            let nextEditableIndex = categories[(index + 1)...].firstIndex(where: \.isUserEditable)
             NavigationLink(value: LibrarySidebarDestination.category(category.id)) {
                 FeedCategoryButtonLabel(title: category.title, backgroundImageURL: category.backgroundImageUrl, isCompact: true)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

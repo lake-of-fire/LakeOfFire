@@ -395,8 +395,8 @@ public func ebookTextProcessor(
                 )
             }
             try Task.checkCancellation()
-            let transformedDocumentHTML = Data(html.utf8)
-            if transformedDocumentHTML != payload.documentHTML {
+            if !html.utf8.elementsEqual(payload.documentHTML) {
+                let transformedDocumentHTML = Data(html.utf8)
                 // A downstream transform has no morphology coverage proof for
                 // text it may have introduced. Preserve the sidecar only as
                 // nonauthoritative diagnostic data and require reprocessing.

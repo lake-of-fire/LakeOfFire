@@ -262,6 +262,9 @@ public class ReaderContent: ObservableObject {
     private func receiveNativeContentTarget(_ url: URL) {
         let resolvedURL = ReaderContentLoader.getContentURL(fromLoaderURL: url) ?? url
         guard !ignoresTransientBlank(resolvedURL) else { return }
+        if let content, content.isInvalidated || content.isDeleted {
+            cachedContentLifetime?.withdraw()
+        }
         guard nativeContentURL?.matchesReaderURL(resolvedURL) != true
             || !nativeContentLifetime.permitsCommit() else { return }
         nativeContentLifetime.withdraw()
@@ -566,7 +569,7 @@ public class ReaderContent: ObservableObject {
                     try Task.checkCancellation()
                     guard handoff?.permitsCapture != false else { throw CancellationError() }
                 }
-                if let currentContent = content, !currentContent.isInvalidated,
+                if let currentContent = validCachedContent,
                    matchesResolvedContentURL(currentContent.url, resolvedContentURL: resolvedContentURL),
                    pageURL != displayURL {
                     pageURL = displayURL
@@ -585,7 +588,7 @@ public class ReaderContent: ObservableObject {
         // Keep completed readers valid, but still retire any unrelated task.
         if handoff?.isPending != true, loadingTask == nil, selectionLifetime.permitsCommit(),
            !transcriptPayloadChanged,
-           let existingContent = content, !existingContent.isInvalidated,
+           let existingContent = validCachedContent,
            matchesResolvedContentURL(existingContent.url, resolvedContentURL: resolvedContentURL),
            matchesResolvedContentURL(pageURL, resolvedContentURL: displayURL) {
             if pageURL != displayURL {
@@ -643,7 +646,7 @@ public class ReaderContent: ObservableObject {
             try validatePublication()
 
             if !transcriptPayloadChanged,
-               let existingContent = content, !existingContent.isInvalidated,
+               let existingContent = validCachedContent,
                matchesResolvedContentURL(existingContent.url, resolvedContentURL: resolvedContentURL) {
                 let pageAlreadyMatchesDisplay = matchesResolvedContentURL(
                     pageURL, resolvedContentURL: displayURL

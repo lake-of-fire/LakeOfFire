@@ -94,9 +94,13 @@ private struct ReaderLoadingOverlay: View {
         var showVisibilityTask: Task<Void, Never>?
         var hideVisibilityTask: Task<Void, Never>?
         var visibleSince: Date?
+        var latestHidesImmediately = false
         var statusDisplayGeneration = 0
 
-        init(visibleSince: Date?) { self.visibleSince = visibleSince }
+        init(visibleSince: Date?, latestHidesImmediately: Bool = false) {
+            self.visibleSince = visibleSince
+            self.latestHidesImmediately = latestHidesImmediately
+        }
 
         deinit {
             showWorkItem?.cancel()
@@ -146,10 +150,11 @@ private struct ReaderLoadingOverlay: View {
         _isVisible = State(initialValue: initiallyVisible)
         _latestIsLoading = State(initialValue: isLoading)
         _latestStatusMessage = State(initialValue: statusMessage)
-        _scheduler = StateObject(wrappedValue: OverlayScheduler(visibleSince: initiallyVisible ? Date() : nil))
+        _scheduler = StateObject(wrappedValue: OverlayScheduler(visibleSince: initiallyVisible ? Date() : nil, latestHidesImmediately: hidesImmediately))
     }
 
     var body: some View {
+        let _ = { scheduler.latestHidesImmediately = hidesImmediately }()
         ZStack {
             Rectangle()
                 .fill(overlayColor)
@@ -159,7 +164,7 @@ private struct ReaderLoadingOverlay: View {
                 Group {
                     if let message = displayedMessage, !message.isEmpty {
                         Text(message)
-                            .font(.callout)
+                            .font(.footnote)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                             .opacity(isShowingStatus ? 1 : 0)
@@ -189,8 +194,9 @@ private struct ReaderLoadingOverlay: View {
             syncStatusDisplay()
         }
         .onChange(of: hidesImmediately) { immediate in
+            scheduler.latestHidesImmediately = immediate
             guard immediate, !latestIsLoading, isVisible else { return }
-            syncVisibility()
+            syncVisibility(hidesImmediately: true)
         }
         .onChange(of: showsImmediately) { immediate in
             // Navigation can take over an already pending background load.
@@ -230,7 +236,7 @@ private struct ReaderLoadingOverlay: View {
     }
 
     @MainActor
-    private func syncVisibility() {
+    private func syncVisibility(hidesImmediately overrideHidesImmediately: Bool? = nil) {
         scheduler.cancelVisibilityWork()
 
         if latestIsLoading {
@@ -260,11 +266,12 @@ private struct ReaderLoadingOverlay: View {
         let shownAt = scheduler.visibleSince ?? Date()
         let elapsedSeconds = Date().timeIntervalSince(shownAt)
         let elapsedNanoseconds = UInt64(max(0, elapsedSeconds) * 1_000_000_000)
+        let effectiveHidesImmediately = overrideHidesImmediately ?? (hidesImmediately || scheduler.latestHidesImmediately)
         let hideDelayNanoseconds = ReaderLoadingOverlayTimingPolicy.hideDelayNanoseconds(
             elapsedNanoseconds: elapsedNanoseconds,
             minimumVisibleNanoseconds: minimumVisibleNanoseconds,
             hideDebounceNanoseconds: hideDebounceNanoseconds,
-            hidesImmediately: hidesImmediately
+            hidesImmediately: effectiveHidesImmediately
         )
 
         if hideDelayNanoseconds == 0 {
@@ -315,7 +322,7 @@ private struct ReaderLoadingOverlay: View {
             let sameMessage = displayedMessage == message
             displayedMessage = message
 
-            if sameMessage && isShowingStatus {
+            if sameMessage && (isShowingStatus || scheduler.showWorkItem != nil) {
                 return
             }
 

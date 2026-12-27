@@ -466,7 +466,8 @@ public func sharedReaderFontResponse(
                 url: requestURL,
                 statusCode: 404,
                 contentType: "text/plain",
-                textEncodingName: "utf-8"
+                textEncodingName: "utf-8",
+                extraHeaders: ["Cache-Control": "no-store"]
             )
             return SharedReaderFontServedResponse(response: response, data: Data())
         }
@@ -528,7 +529,8 @@ public func sharedReaderFontResponse(
                 url: requestURL,
                 statusCode: 404,
                 contentType: "text/plain",
-                textEncodingName: "utf-8"
+                textEncodingName: "utf-8",
+                extraHeaders: ["Cache-Control": "no-store"]
             )
             return SharedReaderFontServedResponse(response: response, data: Data())
         }

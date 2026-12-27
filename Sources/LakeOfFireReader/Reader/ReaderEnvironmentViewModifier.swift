@@ -101,14 +101,30 @@ fileprivate struct ReaderFileManagerModifier: ViewModifier {
 #endif
                 if isUIFixtureOpen {
                     NSLog("ReaderTestStartup stage=fileManagerInitializeFixtureBegin")
+                } else if let launchRevealGate = ReaderFileManager.waitForStartupLaunchReveal {
+                    await launchRevealGate()
+                    guard !Task.isCancelled else { return }
                 }
                 do {
+                    let hasStartupGate = ReaderFileManager.waitForStartupInventoryAdmission != nil
                     try await ReaderFileManager.shared.initializeShared(
                         ubiquityContainerIdentifier: ubiquityContainerIdentifier,
-                        refreshInventory: !isUIFixtureOpen
+                        refreshInventory: !isUIFixtureOpen && !hasStartupGate
                     )
                     if isUIFixtureOpen {
                         NSLog("ReaderTestStartup stage=fileManagerInitializeComplete")
+                    }
+                    if !isUIFixtureOpen, let gate = ReaderFileManager.waitForStartupInventoryAdmission {
+                        await gate()
+                        try Task.checkCancellation()
+                        if ReaderFileManager.shared.cloudDrive != nil {
+                            try await ReaderFileManager.shared.refreshAllFilesMetadata()
+                        } else {
+                            try await ReaderFileManager.shared.initializeShared(
+                                ubiquityContainerIdentifier: ubiquityContainerIdentifier,
+                                refreshInventory: true
+                            )
+                        }
                     }
                 } catch {
                     if isUIFixtureOpen {

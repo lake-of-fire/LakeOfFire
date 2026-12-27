@@ -188,6 +188,9 @@ let package = Package(
                 .product(name: "SwiftUtilities", package: "SwiftUtilities"),
                 .product(name: "ZIPFoundation", package: "ZipFoundation"),
             ],
+            exclude: [
+                "Resources/Resources/PDFJSWeb",
+            ],
             resources: [
                 .copy("Resources/"),
             ]
@@ -228,7 +231,6 @@ let package = Package(
                 "LakeOfFireContent",
                 "LakeOfFireCore",
                 "LakeOfFireLibrary",
-                "LakeOfFire",
                 "LakeOfFireReader",
                 "LakeOfFireWeb",
                 "LakeOfFireOPDS",

@@ -1739,7 +1739,13 @@ public struct ReaderContentLoader {
         var match: (any ReaderContentProtocol)?
         let (html, text) = pasteboardImportStrings()
         
-        if let text, let url = URL(string: text), url.absoluteString == text, url.scheme != nil, url.host != nil {
+        if let text,
+           let url = URL(string: text),
+           url.absoluteString == text,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let host = url.host,
+           !host.isEmpty {
             match = try await load(url: url, persist: true, countsAsHistoryVisit: true,
                 source: "ReaderContentLoader.loadPasteboard", storage: storage)
         } else if let payload = preferredPasteboardPayload(html: html, text: text) {

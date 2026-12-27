@@ -421,6 +421,12 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
+    /// Optional app-supplied startup hooks so cold launch reveals the first
+    /// frame and finishes initial CloudKit dataset admission before disk/iCloud
+    /// inventory scanning begins.
+    public static var waitForStartupLaunchReveal: (@Sendable () async -> Void)?
+    public static var waitForStartupInventoryAdmission: (@Sendable () async -> Void)?
+
     private var _hasInitializedUbiquityContainerIdentifier = false
     private var hasInitializedUbiquityContainerIdentifier: Bool {
         get { stateLock.withLock { _hasInitializedUbiquityContainerIdentifier } }
@@ -1894,7 +1900,7 @@ public class ReaderFileManager: ObservableObject {
                                 format: "url == %@",
                                 readerFileURL.absoluteString as CVarArg
                             )
-                        ).first {
+                        ).sorted(byKeyPath: "isDeleted", ascending: true).first {
                             try Task.checkCancellation()
                             if try setMetadata(
                                 fileURL: readerFileURL,
@@ -2457,14 +2463,17 @@ public class ReaderFileManager: ObservableObject {
         }
         try Task.checkCancellation()
         let name = url.lastPathComponent
-        if name.hasPrefix(".") && name.hasSuffix(".icloud") { return .notLocal }
+        let isPlaceholder = name.hasPrefix(".") && name.hasSuffix(".icloud")
         guard let values = try? url.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemIsDownloadingKey,
             .ubiquitousItemIsUploadingKey,
             .ubiquitousItemDownloadingStatusKey,
         ]) else {
-            return .current
+            return isPlaceholder ? .notLocal : .current
+        }
+        if isPlaceholder {
+            return values.ubiquitousItemIsDownloading == true ? .downloading : .notLocal
         }
         if values.isUbiquitousItem == true {
             if values.ubiquitousItemIsUploading == true {

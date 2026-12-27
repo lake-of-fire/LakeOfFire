@@ -1256,6 +1256,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             onContentSelectedSynchronously: onContentSelectedSynchronously,
             onContentAppear: onContentAppear
         )
+        .disablingSelectionSync()
     }
 
     private var onRequestDeleteSingle: (@MainActor (C) async throws -> Void)? {
@@ -1567,6 +1568,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                     readerContentListModalsModel.presentDeleteConfirmation(for: selected)
                 }
             } label: {
+#if os(iOS)
                 if #available(iOS 26, *), allowEditing {
                     Image(systemName: "trash")
                         .font(.system(size: 24, weight: .regular, design: .rounded))
@@ -1583,8 +1585,13 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 } else {
                     Label("Delete", systemImage: "trash")
                 }
+#else
+                Label("Delete", systemImage: "trash")
+#endif
             }
+#if os(iOS)
             .buttonStyle(.plain)
+#endif
             .disabled(isDeletionToolbarButtonDisabled)
             .opacity(isDeletionToolbarButtonDisabled ? 0.45 : 1)
         }
@@ -2136,7 +2143,7 @@ public extension ReaderContentList where SupplementarySections == EmptyView {
 }
 
 public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
-    @ObservedObject private var viewModel = ReaderContentListViewModel<C>()
+    @ObservedObject private var viewModel: ReaderContentListViewModel<C>
     @Binding var entrySelection: String?
     var contentSortAscending = false
     let includeSource: Bool
@@ -2146,6 +2153,13 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
     let onContentSelected: ((C) -> Void)?
     let onContentSelectedSynchronously: ((C) -> Void)?
     let onContentAppear: ((C) -> Void)?
+    private var selectionSyncEnabled = true
+
+    public func disablingSelectionSync() -> Self {
+        var copy = self
+        copy.selectionSyncEnabled = false
+        return copy
+    }
 
     public var body: some View {
         ReaderContentInnerListItems(
@@ -2165,7 +2179,7 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
         .readerContentSelectionSync(
             viewModel: viewModel,
             entrySelection: $entrySelection,
-            enabled: true,
+            enabled: selectionSyncEnabled,
             onSelection: onContentSelected,
             onSynchronousSelection: onContentSelectedSynchronously
         )
@@ -2192,7 +2206,7 @@ public struct ReaderContentListItems<C: ReaderContentProtocol>: View {
         onContentSelectedSynchronously: ((C) -> Void)? = nil,
         onContentAppear: ((C) -> Void)? = nil
     ) {
-        self.viewModel = viewModel
+        _viewModel = ObservedObject(wrappedValue: viewModel)
         _entrySelection = entrySelection
         self.contentSortAscending = contentSortAscending
         self.includeSource = includeSource

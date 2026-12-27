@@ -225,12 +225,17 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
     @ObservedObject private var libraryState = WebFeedButtonLibraryState.shared
     
     public var body: some View {
-        let rssURLs = Array(readerContent.rssURLs)
-        let rssTitles = Array(readerContent.rssTitles)
+        let rssURLs = readerContent.isInvalidated ? [] : Array(readerContent.rssURLs)
+        let rssTitles = readerContent.isInvalidated ? [] : Array(readerContent.rssTitles)
 
         Menu {
             Group {
-                if let feed = libraryState.feed(matching: rssURLs), !feed.isDeleted, let category = feed.getCategory() {
+                if let feed = libraryState.feed(matching: rssURLs),
+                   !feed.isInvalidated,
+                   !feed.isDeleted,
+                   let category = feed.getCategory(),
+                   !category.isInvalidated,
+                   !category.isDeleted {
                     Button("Edit Feed in Library…") {
                         guard !feed.isInvalidated, !feed.isDeleted,
                               !category.isInvalidated, !category.isDeleted else { return }

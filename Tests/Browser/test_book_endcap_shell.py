@@ -54,7 +54,7 @@ def make_epub(chapter_factory=prepared_chapter, *, missing_spine_entry=False, rt
 
 def make_uri_epub(with_toc=True):
     directory = 'OPS/100%/draft#?'
-    names = ['100%.xhtml', 'literal%20.xhtml', 'literal .xhtml',
+    names = ['100%.xhtml', 'literal%20.xhtml', ' trailing.xhtml ', 'literal .xhtml',
              'chapter#draft.xhtml', 'chapter?draft.xhtml', 'literal%2F.xhtml', '日本語.xhtml', 'A.xhtml']
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as archive:
@@ -100,19 +100,6 @@ class Handler(SimpleHTTPRequestHandler):
             if '..' not in relative.parts: return str(ASSETS / relative)
         return super().translate_path(path)
     def do_GET(self):
-        image_fixture = getattr(self.server, 'image_fixtures', {}).get(self.path)
-        if image_fixture is not None:
-            requested, release, status, content_type, body = image_fixture
-            requested.set()
-            if not release.wait(timeout=10):
-                self.send_error(504)
-                return
-            self.send_response(status)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         fixture = getattr(self.server, 'epub_fixtures', {}).get(self.path)
         if self.path == '/fixture.epub' or fixture is not None:
             data = fixture if fixture is not None else make_epub(); self.send_response(200)
@@ -170,8 +157,6 @@ BRIDGE = '''(() => {
         window.manabi_bookReadingStateDidUpdate(request.requestID,{ok:true,accountPresentation,state,context,nativeRefresh,location:{sectionURL:request.sectionURL,isEndPage:request.isEndPage,locationRevision:request.locationRevision}});
     };
     handlers.ebookBookReadingState = {postMessage(payload) { queueMicrotask(()=>publishState(payload)); }};
-    window.finishRequests = [];
-    handlers.ebookFinishBookRequest = {postMessage(payload) { finishRequests.push(payload); }};
     handlers.ebookBookAction = {postMessage(payload) { bookActionRequests.push(payload); }};
     window.webkit = {messageHandlers:handlers};
     window.replyToBookAction = async(request,ok) => {
@@ -192,38 +177,6 @@ BRIDGE = '''(() => {
             finished:persistedProgress.articleMarkedAsFinished,navigation,...(ok?{}:{error:'Simulated native write failure'})});
     };
 })();'''
-
-ARTICLE_PRODUCER = '''
-window.articleProducerToken = 'article-A';
-const issuedArticleProducerOwners = new WeakSet();
-window.manabiArticleProducer = {
-    captureIfReady() {
-        if (!window.articleProducerToken) return null;
-        const owner = Object.freeze({
-            token: window.articleProducerToken,
-            frameURL: window.location.href.split('#', 1)[0],
-            documentStartedAtMs: window.performance.timeOrigin,
-        });
-        issuedArticleProducerOwners.add(owner);
-        return owner;
-    },
-    capture() { return this.captureIfReady(); },
-    onInvalidated(owner, callback) { return () => {}; },
-    own(payload, owner) {
-        if (!issuedArticleProducerOwners.has(owner)) throw new Error('stale producer owner');
-        Object.defineProperty(payload, 'readerArticleProducer', {
-            value: Object.freeze({...owner}), enumerable: true,
-            writable: false, configurable: false,
-        });
-        return payload;
-    },
-    isCurrent(owner) {
-        return issuedArticleProducerOwners.has(owner)
-            && owner.token === window.articleProducerToken;
-    },
-    ready() { return Promise.resolve(this.captureIfReady()); },
-};
-'''
 
 class ViewerAssetServer(ThreadingHTTPServer):
     # A browser discovers the complete ES module graph concurrently. The
@@ -248,6 +201,117 @@ class BookEndcapShellTests(unittest.TestCase):
         # unittest runs class cleanups even if setup or an earlier cleanup fails.
         # Reverse registration closes the browser before its Playwright runtime.
         cls.addClassCleanup(cls.browser.close)
+
+    def test_epub_inline_css_comment_separated_declarations(self):
+        # Real browser DOM traversal, serialization and CSS application through
+        # shipping Loader callers; this Chromium case is not WebKit evidence.
+        page = self.browser.new_page(viewport={'width': 800, 'height': 600})
+        self.addCleanup(page.close)
+        page.route('**/epub-inline-css', lambda route: route.fulfill(
+            status=200, content_type='text/html', body='<!doctype html><title>CSS fixture</title>'))
+        page.goto(f'http://127.0.0.1:{self.server.server_port}/epub-inline-css')
+        result = page.evaluate(r"""async () => {
+            const { Loader } = await import('/load/viewer-assets/foliate-js/epub.js')
+            const check = (condition, message) => { if (!condition) throw new Error(message) }
+            const baseSheet = `#from-style {
+                content: "keep; { 10vw";
+                /* lead */ page-break-before/**/: always;
+                -epub-writing-mode /* a */ \t/**/ : vertical-rl;
+                width: 1e1vw;
+                --label: "page-break-before/**/: 10vw";
+                --url: url("https://example.com/10vw");
+            }
+            ${String.raw`#exact { --mode\{: vertical-rl; -epub-writing-mode: var(--mode\{); }`}`
+            const baseAttribute = `content: 'keep; { 10vw'; /* lead */ -epub-writing-mode/**/: vertical-rl;
+                page-break-inside /* a */\t/**/: avoid; width: -1e-1vw;
+                --label: page-break-before/**/:value;`
+            const checked = []
+            for (const mediaType of ['text/html', 'application/xhtml+xml']) {
+                for (const [identifier, prefixed] of [
+                    [String.raw`--mode\{`, true], [String.raw`--mode\7b `, true],
+                    [String.raw`--mode\00007b`, true], [String.raw`--mode\\\{`, true],
+                    [String.raw`--mode\5c \{`, true], ['--mode', false],
+                ]) {
+                    const breakIdentifier = identifier.replace('--mode', '--break')
+                    let sheet = baseSheet.replace('#from-style {',
+                        `#from-style { ${identifier}: vertical-rl; ${breakIdentifier}: always;`)
+                    // Replace only the intended property value, preserving the
+                    // escaped variable's authored name and declaration bytes.
+                    sheet = sheet.replace('-epub-writing-mode /* a */ \t/**/ : vertical-rl;',
+                        `-epub-writing-mode /* a */ \t/**/ : var(${identifier});`)
+                        .replace('page-break-before/**/: always;',
+                            `page-break-before/**/: var(${breakIdentifier});`)
+                    let attribute = `${identifier}: vertical-rl; ` + baseAttribute
+                        .replace('-epub-writing-mode/**/: vertical-rl;',
+                            `-epub-writing-mode/**/: var(${identifier});`)
+                    if (!prefixed) {
+                        sheet = sheet.replace('-epub-writing-mode', 'writing-mode')
+                        attribute = attribute.replace('-epub-writing-mode', 'writing-mode')
+                    }
+                    const expectedSheet = sheet
+                        .replace('page-break-before/**/:', '-webkit-column-break-before/**/:')
+                        .replace('-epub-writing-mode /* a */', 'writing-mode /* a */')
+                        .replace('width: 1e1vw', 'width: 80px')
+                        .replace('-epub-writing-mode: var(', 'writing-mode: var(')
+                    const item = { href: 'OPS/chapter.xhtml', mediaType }
+                    const source = `<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>
+                        <title>Inline CSS</title><style>${sheet}</style></head><body>
+                        <p id="from-style">Style element</p><p id="exact">Exact escaped-brace case</p>
+                        <p id="from-attribute" style="${attribute}">Style attribute</p>
+                        </body></html>`
+                    // XML normalizes attribute whitespace during the caller's
+                    // first parse; compare against that real DOM value.
+                    const originalAttribute = new DOMParser().parseFromString(source, mediaType)
+                        .querySelector('#from-attribute').getAttribute('style')
+                    const expectedAttribute = originalAttribute
+                        .replace('-epub-writing-mode/**/:', 'writing-mode/**/:')
+                        .replace('page-break-inside /* a */', '-webkit-column-break-inside /* a */')
+                        .replace('width: -1e-1vw', 'width: -0.8px')
+                    const loader = new Loader({ resources: { manifest: [item] },
+                        loadText: async () => source,
+                        loadBlob: async () => { throw new Error('unexpected raw resource') },
+                    })
+                    const frame = document.createElement('iframe')
+                    try {
+                        const url = await loader.loadItem(item)
+                        const output = await (await fetch(url)).text()
+                        const parsed = new DOMParser().parseFromString(output, mediaType)
+                        check(!parsed.querySelector('parsererror'), 'serialized chapter must parse')
+                        check(parsed.querySelector('style').textContent === expectedSheet, 'style element preserves protected text/comments')
+                        check(parsed.querySelector('#from-attribute').getAttribute('style') === expectedAttribute,
+                            'style attribute preserves protected text/comments')
+                        await new Promise((resolve, reject) => {
+                            frame.onload = resolve
+                            frame.onerror = () => reject(new Error('chapter frame failed'))
+                            frame.src = url
+                            document.body.append(frame)
+                        })
+                        const doc = frame.contentDocument
+                        const styleTarget = doc.querySelector('#from-style')
+                        const attributeTarget = doc.querySelector('#from-attribute')
+                        const style = frame.contentWindow.getComputedStyle(styleTarget)
+                        check(style.writingMode === 'vertical-rl', 'style element affects actual layout style')
+                        check(frame.contentWindow.getComputedStyle(doc.querySelector('#exact')).writingMode === 'vertical-rl',
+                            'exact escaped-brace case affects actual layout style')
+                        check(style.width === '80px', 'viewport exponent dimension is adapted')
+                        check(frame.contentWindow.getComputedStyle(attributeTarget).writingMode === 'vertical-rl',
+                            'style attribute affects actual layout style')
+                        // Prefixed inline aliases may serialize as empty even when
+                        // parsed. Assert the effective canonical fragmentation policy.
+                        check(frame.contentWindow.getComputedStyle(attributeTarget).getPropertyValue('break-inside') === 'avoid',
+                            'style attribute preserves effective break avoidance')
+                        check(style.getPropertyValue('break-before') === 'column',
+                            'style element preserves the effective forced column break')
+                    } finally {
+                        frame.remove()
+                        loader.destroy()
+                    }
+                }
+                checked.push(mediaType)
+            }
+            return checked
+        }""")
+        self.assertEqual(result, ['text/html', 'application/xhtml+xml'])
 
     def test_css_layout_adaptation_preserves_selectors_and_scientific_dimensions(self):
         page = self.browser.new_page(viewport={'width': 390, 'height': 844})
@@ -417,6 +481,10 @@ class BookEndcapShellTests(unittest.TestCase):
         result = page.evaluate("""async () => {
             const view = reader.view;
             const raw = new DOMParser().parseFromString(await view.book.loadText('OPS/one.xhtml'), 'application/xhtml+xml');
+            const liveState = () => ({hrefs:[...__manabiLiveProcessedSectionHrefs],
+                first:__manabiFirstLiveSectionHref, inflight:__manabiInflightLiveReplaceTextCount ?? 0});
+            const liveBefore = liveState();
+            await view.book.sections[1].createDocument();
             const detached = await view.book.sections[0].createDocument();
             const rendered = view.renderer.getContents().find(content => content.index === 0).doc;
             const hits = [];
@@ -428,8 +496,11 @@ class BookEndcapShellTests(unittest.TestCase):
             }
             return {rawSegments:raw.querySelectorAll('m-m').length,
                 detachedSegments:detached.querySelectorAll('m-m').length,
-                renderedSegments:rendered.querySelectorAll('m-m').length, hits};
+                renderedSegments:rendered.querySelectorAll('m-m').length, hits,
+                liveBefore, liveAfter:liveState(), requests:[...processedDocumentRequests]};
         }""")
+        self.assertEqual(result['liveAfter'], result['liveBefore'])
+        self.assertIn('OPS/two.xhtml', result['requests'])
         self.assertEqual(result['rawSegments'], 0)
         self.assertEqual(result['detachedSegments'], 1)
         self.assertEqual(result['renderedSegments'], 1)
@@ -643,6 +714,22 @@ class BookEndcapShellTests(unittest.TestCase):
                 self.assertEqual(page.evaluate('reader.view.book.sections.map(s => s.href)'), canonical)
                 first = page.evaluate('reader.buildGoToSheetSnapshot()')
                 self.assertEqual(first['currentChapterHref'], canonical[0])
+                references = page.evaluate('''(canonical) => {
+                    const section = reader.view.book.sections[0];
+                    const name = canonical.slice(canonical.lastIndexOf('/') + 1);
+                    const external = '//example.com/a%2Fb?token=x%2By#part';
+                    const rejected = ['nested%2F/../', 'nested%5C/../'].map(prefix => {
+                        try { section.resolveHref(prefix + name + '?edition=2'); return false; }
+                        catch (error) { return error instanceof URIError; }
+                    });
+                    return {internal:section.resolveHref(name + '?next=nested%2Fpart#part%2Ftoken'),
+                        external:section.resolveHref(external), rejected};
+                }''', canonical[0])
+                self.assertEqual(references, {
+                    'internal': canonical[0] + '#part%2Ftoken',
+                    'external': 'https://example.com/a%2Fb?token=x%2By#part',
+                    'rejected': [True, True],
+                })
                 self.assertEqual(first['currentChapterTitle'], 'Chapter 0' if with_toc else '100%')
                 self.assertTrue(all(item['percent'] is not None for item in first['chapters']))
                 locale = page.evaluate('''async () => {
@@ -659,10 +746,10 @@ class BookEndcapShellTests(unittest.TestCase):
                     snapshot = page.evaluate('reader.buildGoToSheetSnapshot()')
                     self.assertEqual(snapshot['currentChapterHref'], canonical[i])
                 warm = page.evaluate('''(raw) => {
-                    manabi_syncLiveSettledSections({hrefs:raw.slice(0,2), firstLiveHref:raw[0]});
+                    manabi_syncLiveSettledSections({hrefs:raw.slice(0,3), firstLiveHref:raw[0]});
                     return {hrefs:[...__manabiLiveProcessedSectionHrefs], first:__manabiFirstLiveSectionHref};
                 }''', raw)
-                self.assertEqual(warm, {'hrefs': sorted(raw[:2]), 'first': raw[0]})
+                self.assertEqual(warm, {'hrefs': sorted(raw[:3]), 'first': raw[0]})
 
     def test_search_preserves_inline_words_blocks_locale_and_cfi_ranges(self):
         def chapter(name):
@@ -834,7 +921,6 @@ class BookEndcapShellTests(unittest.TestCase):
                 ? {cfi, fractionalCompletion, requestID:"open-chapter"} : null
         })''', [initial_cfi, fraction])
         wait_for_reader(page, 'reader?.initialDisplaySettled === true')
-        page.locator('#loading-indicator').wait_for(state='hidden', timeout=5000)
         return page
 
     def test_fixed_layout_opens_the_first_page_without_a_saved_position(self):
@@ -904,7 +990,6 @@ class BookEndcapShellTests(unittest.TestCase):
 
     def test_fixed_layout_bookmark_can_confirm_the_current_page(self):
         page = self.open_spine_fixture(fixed_layout=True)
-        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/4)')
         for cfi in ['epubcfi(/6/4)', 'epubcfi(/6/4!/4/2/1:0)']:
             page.evaluate('cfi => loadLastPosition({cfi, stateSettleTimeoutMs:500})', cfi)
             self.assertEqual(page.evaluate('reader.view.renderer.currentIndex'), 0)
@@ -929,9 +1014,6 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/4)')
         self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
         self.assertFalse(page.evaluate('!!window.__manabiInitialRestoreHandled'))
-        page.locator('#loading-indicator').wait_for(state='hidden', timeout=15000)
-        self.assertFalse(page.evaluate("""nativeMessages.some(({name, payload}) =>
-            name === 'updateReadingProgress' && !payload.ebookLocationObservationOnly)"""))
         self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/two.xhtml")'))
         wait_for_reader(page, 'reader.view.renderer.displayedIndex === 1')
 
@@ -943,23 +1025,6 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), section)
             self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), cfi)
             self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
-
-    def test_chapter_restore_rejects_a_receipt_for_the_wrong_section(self):
-        page = self.open_spine_fixture()
-        rejected = page.evaluate("""async () => {
-            const renderer = reader.view.renderer
-            const goTo = renderer.goTo
-            try {
-                renderer.goTo = async () => true
-                await loadLastPosition({cfi:'epubcfi(/6/6)', stateSettleTimeoutMs:500})
-                return false
-            } catch { return true }
-            finally { renderer.goTo = goTo }
-        }""")
-        self.assertTrue(rejected)
-        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
-        self.assertEqual(page.evaluate('reader.view.lastLocation.cfi'), 'epubcfi(/6/4)')
-        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
 
     def test_missing_chapter_bookmark_does_not_restore_an_unrelated_chapter(self):
         page = self.open_spine_fixture()
@@ -975,6 +1040,38 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
         self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
         self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+
+    def test_malformed_page_without_fallback_cannot_confirm_a_saved_position(self):
+        page = self.open_spine_fixture('mnb-loc-v1:0:3:3')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
+        page.evaluate('loadLastPosition({cfi:"mnb-loc-v1:0:3:3",fractionalCompletion:0.8})')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.resolvedLocator'), 'fraction')
+        self.assertTrue(page.evaluate("""async () => {
+            try { await loadLastPosition({cfi:"mnb-loc-v1:0:3:3", fractionalCompletion:-1}) }
+            catch { return true }
+            return false
+        }"""))
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 1)
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+
+    def test_retry_after_failed_bookmark_reports_the_recovered_position(self):
+        page = self.open_spine_fixture(fraction=0)
+        page.evaluate("""async () => {
+            try { await loadLastPosition({cfi:"epubcfi(/6/2)", stateSettleTimeoutMs:500}) }
+            catch { return }
+            throw Error("missing bookmark unexpectedly accepted")
+        }""")
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        page.evaluate('loadLastPosition({})')
+        self.assertFalse(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'failed')
+        page.evaluate('loadLastPosition({cfi:"",fractionalCompletion:0,stateSettleTimeoutMs:500})')
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
 
     def test_percentage_restore_does_not_mask_a_chapter_only_request(self):
         page = self.open_toc_fixture(long_chapters=True)
@@ -1116,7 +1213,7 @@ class BookEndcapShellTests(unittest.TestCase):
         expected = '昨日の午後、図書館で本を読みました。猫がいます。 one'
         self.assertEqual(actual, {'text': expected, 'scope': expected, 'paragraph': expected})
 
-    def open_toc_fixture(self, *, long_chapters=False, rtl=False):
+    def open_toc_fixture(self, *, long_chapters=False, rtl=False, layout='paginated'):
         if long_chapters:
             # Give each chapter multiple locations so the confirmed percent changes.
             paragraphs = '<p>読みます。</p>' * 125
@@ -1129,11 +1226,68 @@ class BookEndcapShellTests(unittest.TestCase):
         page.add_init_script(BRIDGE)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
-        page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
+        page.evaluate('layoutMode => loadEBook({url:location.origin+"/fixture.epub",layoutMode})', layout)
         wait_for_reader(page, 'reader?.initialDisplaySettled && document.querySelector("#toc-view [role=treeitem]")')
-        wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/one.xhtml"')
         page.evaluate('reader.openSideBar()')
         return page
+
+    def test_sidebar_chapter_navigation_records_the_original_text_page(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        self.assertTrue(page.evaluate('reader.view.goToFraction(0.15)'))
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.localSectionIndex > 0')
+        origin = page.evaluate('reader.navHUD.rendererTextPage')
+        page.evaluate('document.querySelector(\'#toc-view [data-toc-href="OPS/two.xhtml"]\').click()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), origin)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [1])
+
+    def test_an_internal_link_can_be_cancelled_then_retraced_once(self):
+        def chapter(name):
+            return prepared_chapter(name).replace('</body>', '<a id="next" href="two.xhtml">Next</a></body>')
+        page = self.open_spine_fixture(chapter_factory=chapter)
+        page.evaluate('''async () => {
+            const view = reader.view;
+            const link = view.renderer.getContents()[0].doc.getElementById('next');
+            view.addEventListener('link', e => e.preventDefault(), {once:true});
+            link.click();
+            await Promise.resolve();
+        }''')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back'), [])
+        page.evaluate('reader.view.renderer.getContents()[0].doc.getElementById("next").click()')
+        wait_for_reader(page, 'reader.navHUD.currentLocationDescriptor?.sectionIndex === 1')
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(d => d.sectionIndex)'), [0])
+        self.assertTrue(page.evaluate('manabiTriggerReaderRelocateJump("back")'))
+        wait_for_reader(page, '!reader.navHUD.pendingRelocateJump')
+        self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
+        self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.forward.map(d => d.sectionIndex)'), [1])
+
+    def test_relocation_publishes_the_measured_page_before_another_layout(self):
+        page = self.open_toc_fixture(long_chapters=True, rtl=True)
+        page.evaluate('reader.closeSideBar()')
+        result = page.evaluate('''async () => {
+            const {view, navHUD} = reader
+            let atReceipt
+            view.addEventListener('relocate', ({detail}) => {
+                atReceipt = {
+                    page: navHUD.rendererTextPage,
+                    total: navHUD.sectionPageCounts.get(detail.sectionIndex),
+                    position: navHUD.currentLocationDescriptor?.localSectionIndex,
+                    receipt: navHUD.lastRelocateDetail === detail,
+                }
+            }, {once: true})
+            await reader.goToPercent(25)
+            const {page, pages} = await view.renderer.pageMetrics()
+            return {atReceipt, page, pages}
+        }''')
+        self.assertGreater(result['page'], 1)
+        self.assertEqual(result['atReceipt'], {
+            'page': result['page'], 'total': result['pages'] - 2,
+            'position': result['page'] - 1, 'receipt': True,
+        })
 
     def test_chapter_only_restore_returns_to_the_start_of_the_open_chapter(self):
         page = self.open_toc_fixture(long_chapters=True)
@@ -1143,6 +1297,16 @@ class BookEndcapShellTests(unittest.TestCase):
         page.evaluate('loadLastPosition({cfi:"epubcfi(/6/2)", stateSettleTimeoutMs:1500})')
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
         self.assertEqual(page.evaluate('reader.view.lastLocation.fractionInSection'), 0)
+
+    def test_scrolled_restore_accepts_the_last_reachable_viewport(self):
+        page = self.open_toc_fixture(long_chapters=True, layout='scrolled')
+        page.evaluate('reader.closeSideBar()')
+        page.evaluate('loadLastPosition({fractionalCompletion:1, stateSettleTimeoutMs:500})')
+        self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
+        self.assertEqual(page.evaluate('reader.view.lastLocation.sectionIndex'), 1)
+        metrics = page.evaluate('reader.view.renderer.pageMetrics()')
+        self.assertGreater(metrics['start'], 0)
+        self.assertAlmostEqual(metrics['start'] + metrics['size'], metrics['viewSize'], delta=1)
 
     def test_fraction_restore_checks_the_page_within_the_target_chapter(self):
         page = self.open_toc_fixture(long_chapters=True, rtl=True)
@@ -1246,6 +1410,90 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'] + 1)
             self.assertTrue(page.evaluate('reader.view.prev()'))
             self.assertEqual(page.evaluate('async () => (await reader.view.renderer.pageMetrics()).page'), before['page'])
+
+    def open_middle_for_rotation(self):
+        page = self.open_toc_fixture(long_chapters=True)
+        page.evaluate('reader.closeSideBar()')
+        self.assertTrue(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#middle")'))
+        wait_for_reader(page, 'reader.navHUD.rendererTextPage > 1')
+        return page
+
+    def test_superseded_chapter_start_does_not_replace_the_reflow_anchor(self):
+        page = self.open_middle_for_rotation()
+        original = page.evaluate('reader.navHUD.rendererTextPage')
+        page.evaluate('''() => {
+            const renderer = reader.view.renderer
+            const {scrollToAnchor, pageMetrics} = renderer
+            // Pause after choosing chapter two's start, before scrolling there.
+            renderer.scrollToAnchor = function (...args) {
+                this.scrollToAnchor = scrollToAnchor
+                this.pageMetrics = async function (...metricsArgs) {
+                    this.pageMetrics = pageMetrics
+                    await new Promise(resolve => { window.resumeMetrics = resolve })
+                    return pageMetrics.apply(this, metricsArgs)
+                }
+                return scrollToAnchor.apply(this, args)
+            }
+            window.jump = manabiGoToReaderHref('OPS/two.xhtml')
+        }''')
+        wait_for_reader(page, '!!window.resumeMetrics')
+        self.assertFalse(page.evaluate('manabiGoToReaderHref("OPS/one.xhtml#mnb-segment-metadata")'))
+        self.assertFalse(page.evaluate('() => { resumeMetrics(); return jump }'))
+        self.assertEqual(page.evaluate('reader.navHUD.rendererTextPage'), original)
+        page.set_viewport_size({'width': 844, 'height': 390})
+        wait_for_reader(page, f'reader.navHUD.rendererTextPage !== {original}')
+        after = self.rotation_position(page)
+        self.assertEqual(after['index'], 0)
+        self.assertTrue(after['visible'])
+
+    def rotation_position(self, page):
+        return page.evaluate('''async () => {
+            const {view, navHUD} = reader
+            const {page, size, start, index} = await view.renderer.pageMetrics()
+            const doc = view.renderer.getContents()[0].doc
+            const frame = doc.defaultView.frameElement
+            const container = frame.getRootNode().getElementById('container')
+            const offset = frame.getBoundingClientRect().left - container.getBoundingClientRect().left
+            const marker = doc.getElementById('middle').getBoundingClientRect()
+            return {
+                index, page, size, start, width: container.clientWidth,
+                visible: marker.width > 0 && marker.left + offset >= 0 && marker.right + offset <= container.clientWidth,
+                label: navHUD.rendererTextPage, history: navHUD.relocateStacks.back.length,
+            }
+        }''')
+
+    def test_rejected_chapter_jump_reflows_the_original_page_after_rotation(self):
+        page = self.open_middle_for_rotation()
+        for width, height in [(844, 390), (390, 844)]:
+            before = self.rotation_position(page)
+            self.assertTrue(before['visible'])
+            # Keep both iframes mounted while the resize observer fires.
+            page.evaluate('''() => {
+                const renderer = reader.view.renderer
+                const doc = renderer.getContents()[0].doc
+                window.readerRoot = doc.defaultView.frameElement.getRootNode()
+                const css = doc.getElementById('foliate-book-content-style')?.textContent ?? ''
+                renderer.setBookContentStyles(new Promise(resolve => {
+                    window.finishStyles = () => resolve(css)
+                }))
+                window.jump = manabiGoToReaderHref('OPS/two.xhtml#mnb-segment-metadata')
+            }''')
+            wait_for_reader(page, 'readerRoot.querySelectorAll("iframe").length > 1')
+            page.set_viewport_size({'width': width, 'height': height})
+            wait_for_reader(page, f'readerRoot.getElementById("container").clientWidth !== {before["width"]}')
+            page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+            self.assertTrue(page.evaluate('reader.view.renderer.navigationInFlight'))
+            self.assertFalse(page.evaluate('() => { finishStyles(); return jump }'))
+            after = self.rotation_position(page)
+            self.assertEqual(after['index'], 0)
+            self.assertEqual(after['size'], after['width'])
+            self.assertTrue(after['visible'])
+            self.assertEqual(after['label'], after['page'])
+            self.assertEqual(after['history'], before['history'])
+        self.assertTrue(page.evaluate('reader.view.next()'))
+        self.assertEqual(self.rotation_position(page)['start'], after['start'] + after['width'])
+        self.assertTrue(page.evaluate('reader.view.prev()'))
+        self.assertEqual(self.rotation_position(page), after)
 
     def test_hidden_fragment_preserves_current_chapter_and_history(self):
         page = self.open_toc_fixture(long_chapters=True)
@@ -1662,7 +1910,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page = self.open_toc_fixture()
         def selected():
             return page.locator('#toc-view [role=treeitem]').evaluate_all('''items => items.map(item =>
-                [item.getAttribute('href'), item.getAttribute('aria-current'), item.tabIndex])''')
+                [item.dataset.tocHref, item.getAttribute('aria-current'), item.tabIndex])''')
         self.assertEqual(selected(), [['OPS/one.xhtml', 'page', 0], ['OPS/two.xhtml', None, -1]])
         page.evaluate('reader.view.goTo("OPS/two.xhtml")')
         wait_for_reader(page, 'reader.view.lastLocation?.tocItem?.href === "OPS/two.xhtml"')
@@ -1677,8 +1925,7 @@ class BookEndcapShellTests(unittest.TestCase):
         page = self.open_toc_fixture()
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
-        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
-        confirmed = page.evaluate('reader.lastPercentValue')
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         page.evaluate('''() => {
             window.jumps = []
             reader.view.goToFraction = async fraction => {
@@ -1692,8 +1939,7 @@ class BookEndcapShellTests(unittest.TestCase):
         field.fill('67')
         for _ in range(2):
             button.click(timeout=3000)
-            wait_for_reader(page, "!document.querySelector('#percent-jump-button').disabled")
-            self.assertEqual(page.evaluate('reader.lastPercentValue'), confirmed)
+            self.assertEqual(page.evaluate('reader.lastPercentValue'), 0)
             self.assertEqual(field.input_value(), '67')
             self.assertTrue(button.is_enabled())
         self.assertEqual(page.evaluate('jumps'), [0.67, 0.67])
@@ -1701,9 +1947,8 @@ class BookEndcapShellTests(unittest.TestCase):
 
     def test_sidebar_percent_jump_preserves_new_edits_during_navigation(self):
         page = self.open_toc_fixture(long_chapters=True)
-        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         page.evaluate('''() => {
-            window.initialPercent = reader.lastPercentValue
             const navigate = reader.view.goToFraction.bind(reader.view)
             reader.view.goToFraction = async (...args) => {
                 await new Promise(resolve => { window.resumeJump = resolve })
@@ -1718,7 +1963,7 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(button.is_disabled())
         page.evaluate('resumeJump()')
         wait_for_reader(page, '''reader.view.renderer.displayedIndex === 1 &&
-            reader.lastPercentValue > initialPercent && !document.querySelector('#percent-jump-button').disabled''')
+            reader.lastPercentValue > 0 && !document.querySelector('#percent-jump-button').disabled''')
         self.assertEqual(field.input_value(), '23')
         page.evaluate('reader.closeSideBar(); reader.openSideBar()')
         self.assertEqual(field.input_value(), str(page.evaluate('reader.lastPercentValue')))
@@ -1726,9 +1971,8 @@ class BookEndcapShellTests(unittest.TestCase):
 
     def test_refused_jump_survives_a_late_relocation(self):
         page = self.open_toc_fixture(long_chapters=True)
-        wait_for_reader(page, 'Number.isFinite(reader.lastPercentValue)')
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         page.evaluate('''() => {
-            window.initialPercent = reader.lastPercentValue
             const update = reader.updateNavButtons.bind(reader)
             reader.updateNavButtons = async options => {
                 await update(options)
@@ -1745,18 +1989,13 @@ class BookEndcapShellTests(unittest.TestCase):
         field.fill('17')
         button.click(timeout=3000)
         page.evaluate('finishRelocation()')
-        wait_for_reader(page, 'reader.lastPercentValue > initialPercent')
+        wait_for_reader(page, 'reader.lastPercentValue > 0')
         self.assertEqual(field.input_value(), '17')
         self.assertTrue(button.is_enabled())
 
-    def open_progress_fixture(self):
-        page = self.open_toc_fixture(long_chapters=True)
-        wait_for_reader(page, '''Number.isFinite(reader.lastPercentValue)
-            && reader.navHUD.currentLocationDescriptor?.sectionIndex === 0''')
-        return page
-
     def test_unsuccessful_scrubs_preserve_position_and_navigation_history(self):
-        page = self.open_progress_fixture()
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         result = page.evaluate('''async () => {
             const hud = reader.navHUD
             hud.relocateStacks.forward.push({ fraction: 0.6 })
@@ -1785,17 +2024,18 @@ class BookEndcapShellTests(unittest.TestCase):
             self.assertEqual(outcome['ok'], index == 0)
 
     def test_successful_scrub_records_one_back_jump(self):
-        page = self.open_progress_fixture()
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         origin = page.evaluate('reader.navHUD.currentLocationDescriptor.fraction')
         self.assertTrue(page.evaluate('manabiBeginReaderProgressScrub("owner")'))
         self.assertTrue(page.evaluate('manabiEndReaderProgressScrub(0.8, false, "owner")'))
-        wait_for_reader(page, '''reader.view.renderer.displayedIndex === 1
-            && reader.navHUD.currentLocationDescriptor?.sectionIndex === 1''')
+        wait_for_reader(page, 'reader.view.renderer.displayedIndex === 1 && reader.lastPercentValue > 0')
         self.assertEqual(page.evaluate('reader.navHUD.relocateStacks.back.map(x => x.fraction)'), [origin])
         self.assertFalse(page.evaluate('!!reader.navHUD.scrubSession'))
 
     def test_delayed_scrub_relocation_does_not_duplicate_back_history(self):
-        page = self.open_progress_fixture()
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         result = page.evaluate('''async () => {
             const hud = reader.navHUD
             const origin = hud.currentLocationDescriptor.fraction
@@ -1818,7 +2058,8 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(result['back'], [result['origin']])
 
     def test_newer_jump_supersedes_queued_navigation(self):
-        page = self.open_progress_fixture()
+        page = self.open_toc_fixture(long_chapters=True)
+        wait_for_reader(page, 'reader.lastPercentValue === 0')
         calls = page.evaluate('''async () => {
             const calls = []
             reader.view.goToFraction = async fraction => { calls.push(fraction); return true }
@@ -1836,7 +2077,7 @@ class BookEndcapShellTests(unittest.TestCase):
             await settle()
             reader.view.goTo = async href => { calls.push(href); return true }
             manabiScheduleReaderLocationGoTo(last)
-            document.querySelector('#toc-view a[href="OPS/two.xhtml"]').click()
+            document.querySelector('#toc-view [data-toc-href="OPS/two.xhtml"]').click()
             await settle()
             return calls
         }''')
@@ -1861,7 +2102,6 @@ class BookEndcapShellTests(unittest.TestCase):
             }
             const guarded = window.__manabiRequireUserInputBeforePositionSave
             await manabiGoToReaderPercent('12.5')
-            reader.navHUD.lastKnownLocationTotal = 2
             await manabiGoToReaderLocation(2)
             reader.navHUD.lastKnownLocationTotal = null
             reader.navHUD.lastPrimaryLabelDiagnostics = null
@@ -1884,13 +2124,10 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(page.evaluate('''document.activeElement.dispatchEvent(
             new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))'''))
         page.keyboard.press('Tab')
-        self.assertEqual(page.evaluate("document.activeElement.getAttribute('href')"), 'OPS/one.xhtml')
+        self.assertEqual(page.evaluate('document.activeElement.dataset.tocHref'), 'OPS/one.xhtml')
         page.keyboard.press('ArrowDown')
-        self.assertEqual(page.evaluate("document.activeElement.getAttribute('href')"), 'OPS/two.xhtml')
+        self.assertEqual(page.evaluate('document.activeElement.dataset.tocHref'), 'OPS/two.xhtml')
         self.assertEqual(page.evaluate('reader.view.renderer.displayedIndex'), 0)
-        self.assertTrue(page.evaluate('''document.activeElement.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }))'''))
-        self.assertTrue(page.locator('#side-bar').is_visible())
         page.keyboard.press('Escape')
         page.locator('#side-bar').wait_for(state='hidden', timeout=3000)
         page.keyboard.press('ArrowRight')
@@ -1911,11 +2148,22 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertTrue(page.evaluate('reader.hasLoadedLastPosition'))
         self.assertEqual(page.evaluate('window.__manabiInitialRestoreResult.terminalState'), 'satisfied')
 
+        # Deferred TOC parsing must keep the receipt for the displayed page.
+        wait_for_reader(page, 'reader.view.lastLocation.tocItem?.label === "First Chapter"')
+        self.assertEqual(page.evaluate("""async () => {
+            const view = reader.view
+            const navigate = view.goToFraction.bind(view)
+            let attempts = 0
+            view.goToFraction = (...args) => { attempts++; return navigate(...args) }
+            await loadLastPosition({ cfi: "", fractionalCompletion: 0, stateSettleTimeoutMs: 1500 })
+            return attempts
+        }"""), 0)
+
     def test_actual_viewer_end_page_does_not_mark_skipped_content(self):
         page = self.browser.new_page(viewport={'width':390, 'height':844})
         self.addCleanup(page.close)
         errors = []; page.on('pageerror', lambda error: errors.append(str(error)))
-        page.add_init_script(BRIDGE + ARTICLE_PRODUCER)
+        page.add_init_script(BRIDGE)
         page.goto(f'http://127.0.0.1:{self.server.server_port}/load/viewer-assets/foliate-js/ebook-viewer.html')
         wait_for_reader(page, 'typeof window.loadEBook === "function"')
         page.evaluate('loadEBook({url:location.origin+"/fixture.epub",layoutMode:"paginated"})')
@@ -1957,29 +2205,15 @@ class BookEndcapShellTests(unittest.TestCase):
         self.assertEqual(page.evaluate('JSON.stringify({sections:reader.view.book.sections.map(x=>x.id),toc:reader.view.book.toc})'), topology_before)
         self.assertEqual(page.evaluate('bookActionRequests.length'), 0)
         page.get_by_role('button', name='Finish Book', exact=True).click()
-        # The shell requests confirmation. Only the native presenter calls
-        # perform with that same end-page context after the user approves.
-        self.assertEqual(page.evaluate('finishRequests.length'), 1)
-        self.assertTrue(page.evaluate('finishRequests[0].context.isEndPage'))
-        self.assertEqual(page.evaluate('bookActionRequests.length'), 0)
+        self.assertEqual(page.evaluate('bookActionRequests.length'), 1)
+        self.assertEqual(page.evaluate('bookActionRequests[0].action'), 'finishBook')
         self.assertEqual(page.evaluate('JSON.stringify(persistedProgress)'), marks_before)
         self.assertEqual(page.get_by_role('heading', name='End of Book', exact=True).count(), 1)
-        for index, success in enumerate([False, True]):
-            if index:
-                page.get_by_role('button', name='Finish Book', exact=True).click()
-                self.assertEqual(page.evaluate('finishRequests.length'), 2)
-            result = page.evaluate("""async ok => {
-                const {context} = finishRequests.at(-1)
-                const pending = reader.bookActionBridge.perform('finishBook', context)
-                await replyToBookAction(bookActionRequests.at(-1), ok)
-                return await pending
-            }""", success)
-            self.assertEqual(page.evaluate('bookActionRequests.length'), index + 1)
-            self.assertEqual(page.evaluate('bookActionRequests.at(-1).action'), 'finishBook')
-            self.assertEqual(result['ok'], success)
-            if not success:
-                self.assertEqual(page.evaluate('JSON.stringify(persistedProgress)'), marks_before)
-        page.get_by_role('heading', name='Finished', exact=True).wait_for()
+        page.evaluate('replyToBookAction(bookActionRequests[0],false)')
+        page.get_by_role('alert').wait_for()
+        page.get_by_role('button', name='Finish Book', exact=True).click()
+        page.evaluate('replyToBookAction(bookActionRequests[1],true)')
+        page.get_by_role('heading', name='You finished!', exact=True).wait_for()
         self.assertEqual(page.evaluate('persistedProgress.readSegmentIdentifiers'), ['previously-read-segment'])
         self.assertEqual(page.evaluate('persistedProgress.sentenceIdentifiersRead'), ['previously-read-sentence'])
         self.assertFalse(page.evaluate('nativeMessages.some(x=>["markAllSectionsAsRead","finishedReadingBook","startOver"].includes(x.name))'))

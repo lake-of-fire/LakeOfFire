@@ -22,7 +22,7 @@ public class FeedCategory: Object, UnownedSyncableObject, ObjectKeyIdentifiable,
     @Persisted public var isArchived = false
     
     @Persisted public var explicitlyModifiedAt: Date?
-    @Persisted public var createdAt: Date
+    @Persisted public var createdAt = Date()
     @Persisted public var modifiedAt = Date()
     @Persisted public var isDeleted = false
     //    @Persisted(originProperty: "category") public var feeds: LinkingObjects<Feed>
