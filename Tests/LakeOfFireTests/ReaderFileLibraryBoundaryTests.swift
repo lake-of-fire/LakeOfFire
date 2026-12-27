@@ -111,21 +111,11 @@ final class ReaderFileLibraryBoundaryTests: XCTestCase {
         manager.readerContentMimeTypes.append(.epub)
         manager.localDrive = try await CloudDrive(storage: .localDirectory(rootURL: library))
         let oldShared = ReaderFileManager.shared
-        let oldDestinations = ReaderFileManager.fileDestinationProcessors
-        let oldURLProcessors = ReaderFileManager.readerFileURLProcessors
-        let oldProcessors = ReaderFileManager.fileProcessors
-        let oldEnrichment = ReaderFileManager.fileEnrichmentProcessors
+        let restoreProcessors = ReaderFileManager.isolateProcessorRegistryForTesting()
         ReaderFileManager.shared = manager
-        ReaderFileManager.fileDestinationProcessors = []
-        ReaderFileManager.readerFileURLProcessors = []
-        ReaderFileManager.fileProcessors = []
-        ReaderFileManager.fileEnrichmentProcessors = [:]
         defer {
             ReaderFileManager.shared = oldShared
-            ReaderFileManager.fileDestinationProcessors = oldDestinations
-            ReaderFileManager.readerFileURLProcessors = oldURLProcessors
-            ReaderFileManager.fileProcessors = oldProcessors
-            ReaderFileManager.fileEnrichmentProcessors = oldEnrichment
+            restoreProcessors()
             try? FileManager.default.removeItem(at: root)
         }
         let fixture = Fixture(root: root, library: library, manager: manager,
@@ -562,6 +552,30 @@ extension ReaderFileLibraryBoundaryTests {
             XCTAssertEqual(try self.journalGeneration(f, record: record), generation)
             XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "newly imported bytes")
         }
+    }
+
+    func testThrowingFileFixturePreservesNamedProcessorsForReconfiguration() async throws {
+        let restoreProcessors = ReaderFileManager.isolateProcessorRegistryForTesting()
+        defer { restoreProcessors() }
+        func register() {
+            ReaderFileManager.registerFileDestinationProcessor(id: "fixture") { _ in nil }
+            ReaderFileManager.registerReaderFileURLProcessor(id: "fixture") { _, _ in nil }
+            ReaderFileManager.registerFileProcessor(id: "fixture") { _ in }
+        }
+        register()
+        struct Interrupted: Error {}
+        do {
+            try await withFixture { _ in
+                XCTAssertTrue(ReaderFileManager.fileProcessors.isEmpty)
+                throw Interrupted()
+            }
+            XCTFail("Fixture should propagate the failure")
+        } catch is Interrupted {}
+        XCTAssertEqual(ReaderFileManager.fileProcessors.count, 1)
+        register()
+        XCTAssertEqual(ReaderFileManager.fileDestinationProcessors.count, 1)
+        XCTAssertEqual(ReaderFileManager.readerFileURLProcessors.count, 1)
+        XCTAssertEqual(ReaderFileManager.fileProcessors.count, 1)
     }
 
     func testDownloadingFileCannotBeRemovedOrTombstoned() async throws {

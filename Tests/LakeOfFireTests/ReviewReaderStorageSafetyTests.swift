@@ -34,23 +34,14 @@ final class ReviewReaderStorageSafetyTests: XCTestCase {
         BigSyncMutationTracking.install(configurations: [configuration], excludedClassNames: [])
         let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
         manager.historyRealmConfigurationOverride = configuration
+        manager.inventoryRefreshQueue = ReaderFileRefreshQueue(interval: 0)
         manager.localDrive = try await CloudDrive(storage: .localDirectory(rootURL: local))
         let oldShared = ReaderFileManager.shared
-        let oldDestinations = ReaderFileManager.fileDestinationProcessors
-        let oldURLProcessors = ReaderFileManager.readerFileURLProcessors
-        let oldProcessors = ReaderFileManager.fileProcessors
-        let oldEnrichment = ReaderFileManager.fileEnrichmentProcessors
+        let restoreProcessors = ReaderFileManager.isolateProcessorRegistryForTesting()
         ReaderFileManager.shared = manager
-        ReaderFileManager.fileDestinationProcessors = []
-        ReaderFileManager.readerFileURLProcessors = []
-        ReaderFileManager.fileProcessors = []
-        ReaderFileManager.fileEnrichmentProcessors = [:]
         defer {
             ReaderFileManager.shared = oldShared
-            ReaderFileManager.fileDestinationProcessors = oldDestinations
-            ReaderFileManager.readerFileURLProcessors = oldURLProcessors
-            ReaderFileManager.fileProcessors = oldProcessors
-            ReaderFileManager.fileEnrichmentProcessors = oldEnrichment
+            restoreProcessors()
             try? FileManager.default.removeItem(at: root)
         }
         let fixture = Fixture(root: root, local: local, cloud: cloud,
@@ -58,13 +49,11 @@ final class ReviewReaderStorageSafetyTests: XCTestCase {
         do {
             try await body(fixture)
         } catch {
-            // A delete may have queued its ordinary inventory refresh. Drain it
-            // before removing roots or changing shared configuration.
-            try? await manager.refreshAllFilesMetadata(force: true)
+            await manager.inventoryRefreshQueue?.waitForIdle()
             await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
             throw error
         }
-        try await manager.refreshAllFilesMetadata(force: true)
+        await manager.inventoryRefreshQueue?.waitForIdle()
         await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
     }
 
