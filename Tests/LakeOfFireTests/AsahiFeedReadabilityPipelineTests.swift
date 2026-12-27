@@ -8,6 +8,32 @@ import XCTest
 @testable import LakeOfFireReader
 
 final class AsahiFeedReadabilityPipelineTests: XCTestCase {
+    func testReaderFeedCatalogMovesKeepTheSameFollowingGroup() throws {
+        for (old, current) in [
+            ("http://feeds.cnn.co.jp/rss/cnn/cnn.rdf", "https://feeds.cnn.co.jp/rss/cnn/cnn.rdf"),
+            ("http://nippon.com/ja/feed/", "https://www.nippon.com/list/feed/rss_ja"),
+            ("http://feeds.rocketnews24.com/rocketnews24", "https://rocketnews24.com/feed/"),
+            ("https://casabrutus.com/feed/", "https://casabrutus.com/feed"),
+            ("http://feeds.gizmodo.jp/rss/gizmodo/index.xml", "https://www.gizmodo.jp/feed/index.xml"),
+        ] {
+            XCTAssertEqual(Feed.canonicalFollowingFeedURLKey(for: try XCTUnwrap(URL(string: old))), current)
+            XCTAssertEqual(Feed.canonicalFollowingFeedURLKey(for: try XCTUnwrap(URL(string: current))), current)
+        }
+        let custom = "https://casabrutus.com/feed/?category=7"
+        XCTAssertEqual(Feed.canonicalFollowingFeedURLKey(for: try XCTUnwrap(URL(string: custom))), custom)
+    }
+
+    func testReaderFeedTokyoSportsUsesArticleOnlyForTeaserURLs() throws {
+        let base = "https://www.tokyo-sports.co.jp/articles/-/12345"
+        let teaser = try XCTUnwrap(URL(string: base + "?utm_campaign=bodylink&utm_source=tokyosports"))
+        XCTAssertEqual(rssReadingURL(teaser).absoluteString, base + "?page=1")
+        for raw in [base + "?page=2", base + "?token=123", "https://example.com/articles/-/12345",
+                    "https://www.tokyo-sports.co.jp/list/feed/rss"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertEqual(rssReadingURL(url), url)
+        }
+    }
+
     @MainActor
     func testRSSMediaImageSelectionUsesURLPathAndPreservesQueryAndFragment() async throws {
         let configuration = makeRealmConfiguration()
