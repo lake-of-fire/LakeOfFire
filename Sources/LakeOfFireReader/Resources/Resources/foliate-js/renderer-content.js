@@ -107,3 +107,24 @@ export const hasSingleMediaWithoutText = root => {
     })
     return walker.nextNode() === null
 }
+
+export const hasHTMLImageSource = image => !!image.currentSrc
+    || image.hasAttribute('src') || image.hasAttribute('srcset')
+
+export const isHTMLImageSettled = image => image.complete === true
+    && (image.naturalWidth > 0 || hasHTMLImageSource(image))
+
+export const visibleHTMLImageResourceKey = image => {
+    const picture = image?.parentElement?.localName === 'picture' ? image.parentElement : null
+    const pictureSources = picture
+        ? Array.from(picture.children).filter(child => child.localName === 'source')
+            .map(source => ['media', 'type', 'srcset', 'sizes'].map(name => source.getAttribute(name)))
+        : []
+    return JSON.stringify({
+        currentSrc: image?.currentSrc || '',
+        src: image?.getAttribute?.('src') || '',
+        srcset: image?.getAttribute?.('srcset') || '',
+        sizes: image?.getAttribute?.('sizes') || '',
+        pictureSources,
+    })
+}

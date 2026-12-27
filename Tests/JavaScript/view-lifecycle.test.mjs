@@ -535,6 +535,37 @@ test('accepted navigation from an outgoing renderer cannot enter replacement his
     assert.equal(view.history.canGoBack, false)
 })
 
+test('an aborted fraction jump cannot publish late acceptance into View history', async t => {
+    const renderer = new FakeRenderer()
+    globalThis.__viewRendererFactory = () => renderer
+    const view = new View()
+    t.after(() => view.close())
+    const book = makeBook()
+    book.sections = [{ id: 'chapter', size: 100 }]
+    book.splitTOCHref = () => ['chapter', null]
+    book.getTOCFragment = () => null
+    assert.equal(await view.open(book), true)
+    view.history.pushState({ fraction: 0.1 })
+
+    const entered = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const abort = new AbortController()
+    renderer.goTo = (_target, options) => {
+        entered.resolve(options.signal)
+        return resume.promise
+    }
+    const release = view.goToFraction(0.8, { signal: abort.signal })
+    assert.equal(await entered.promise, abort.signal)
+    abort.abort()
+    resume.resolve(true)
+    assert.equal(await release, false)
+    assert.equal(view.history.canGoBack, false)
+
+    renderer.goTo = async () => true
+    assert.equal(await view.goToFraction(0.5), true)
+    assert.equal(view.history.canGoBack, true)
+})
+
 test('history commits only after the current renderer accepts navigation', async () => {
     const renderer = new FakeRenderer()
     globalThis.__viewRendererFactory = () => renderer

@@ -86,7 +86,11 @@ struct ReaderPackagedImageRequest {
     }
 }
 
-fileprivate let readerImageProvider = CustomImageProvider { url in
+private func isReaderPackageImageURL(_ url: URL) -> Bool {
+    url.scheme == "reader-file" && url.host == "file"
+}
+
+fileprivate let readerImageProvider = CustomImageProvider(isLocalResource: isReaderPackageImageURL) { url in
     guard let request = try ReaderPackagedImageRequest(url: url) else { return nil }
     let fileURL = try ReaderFileManager.shared.localFileURL(forReaderFileURL: request.readerFileURL)
     return try request.loadData(from: fileURL)
