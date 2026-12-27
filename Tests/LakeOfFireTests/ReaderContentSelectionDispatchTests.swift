@@ -285,7 +285,8 @@ final class ReaderContentSelectionDispatchTests: XCTestCase {
         selection: Selection
     ) -> Task<Void, Error>? {
         ReaderContentSelectionDispatch.refresh(
-            contents: contents, readerPageURL: page, isReaderProvisionallyNavigating: provisional,
+            viewModel: ReaderContentListViewModel(initialContents: contents),
+            readerPageURL: page, isReaderProvisionallyNavigating: provisional,
             selectedKey: selection.key, capturedGeneration: selection.generation,
             selection: selection.binding, currentGeneration: { selection.generation }
         )

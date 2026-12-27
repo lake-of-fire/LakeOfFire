@@ -361,7 +361,7 @@ enum ReaderContentSelectionDispatch {
     /// Decide from one publication of row identities and URLs. A queued clear
     /// belongs to that selection, never to a later row with the same binding.
     static func refresh<C: ReaderContentProtocol>(
-        contents: [C],
+        viewModel: ReaderContentListViewModel<C>,
         readerPageURL: URL,
         isReaderProvisionallyNavigating: Bool,
         selectedKey: String?,
@@ -371,13 +371,14 @@ enum ReaderContentSelectionDispatch {
     ) -> Task<Void, Error>? {
         guard !Task.isCancelled, !isReaderProvisionallyNavigating,
               let selectedKey else { return nil }
-        let rows = contents.lazy.filter { !$0.isInvalidated }
-        let selectedURL = rows.first(where: { $0.compoundKey == selectedKey })?.url
         let shouldClear: Bool
-        if !readerPageURL.isNativeReaderView, let selectedURL {
-            shouldClear = !selectedURL.matchesReaderURL(readerPageURL)
+        if !readerPageURL.isNativeReaderView,
+           let matches = viewModel.selectionMatchesReaderURL(selectedKey, readerPageURL: readerPageURL) {
+            shouldClear = !matches
         } else {
-            shouldClear = (readerPageURL.isNativeReaderView || !rows.contains(where: { $0.url.matchesReaderURL(readerPageURL) }))
+            shouldClear = (readerPageURL.isNativeReaderView || !viewModel.filteredContents.contains {
+                !$0.isInvalidated && $0.url.matchesReaderURL(readerPageURL)
+            })
                 && !readerPageURL.absoluteString.hasPrefix("internal://local/load")
         }
         guard shouldClear else { return nil }
@@ -508,7 +509,7 @@ private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: Vie
     ) {
         refreshSelectionTask?.cancel()
         refreshSelectionTask = ReaderContentSelectionDispatch.refresh(
-            contents: viewModel.filteredContents,
+            viewModel: viewModel,
             readerPageURL: readerPageURL,
             isReaderProvisionallyNavigating: isReaderProvisionallyNavigating,
             selectedKey: entrySelection,
@@ -585,6 +586,15 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
             ids: initialContents.map(\.compoundKey)
         )
         self.hasLoadedBefore = hasLoadedBefore
+    }
+
+    func selectionMatchesReaderURL(_ currentSelection: String, readerPageURL: URL) -> Bool? {
+        let snapshot = filteredContentSnapshot
+        guard let index = snapshot.ids.firstIndex(of: currentSelection),
+              snapshot.contents.indices.contains(index) else { return nil }
+        let selectedContent = snapshot.contents[index]
+        guard !selectedContent.isInvalidated else { return false }
+        return selectedContent.url.matchesReaderURL(readerPageURL)
     }
 
     @Published private var filteredContentSnapshot: FilteredContentSnapshot
@@ -814,6 +824,16 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
     }
 }
 
+func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDriveSyncStatus) -> Bool {
+    guard contentIsFile else { return false }
+    switch status {
+    case .cloudOnly, .downloading, .loadingStatus:
+        return true
+    default:
+        return false
+    }
+}
+
 fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let content: C
     @Binding var entrySelection: String?
@@ -831,15 +851,7 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     @ScaledMetric(relativeTo: .headline) private var maxCellHeight: CGFloat = 120
 
     private var isDeleteBlockedByStatus: Bool {
-        guard content is ContentFile else {
-            return false
-        }
-        switch cloudDriveSyncStatusModel.status {
-        case .cloudOnly, .loadingStatus:
-            return true
-        default:
-            return false
-        }
+        isReaderContentDeleteBlocked(contentIsFile: content is ContentFile, status: cloudDriveSyncStatusModel.status)
     }
 
     @MainActor

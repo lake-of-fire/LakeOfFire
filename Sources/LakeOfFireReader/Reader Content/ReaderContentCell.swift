@@ -4,6 +4,7 @@ import SwiftUI
 import LakeOfFireContent
 import LakeOfFireCore
 import Foundation
+import Darwin
 import RealmSwift
 import RealmSwiftGaps
 import LakeKit
@@ -56,6 +57,254 @@ private let ebookAbsoluteDateFormatter: DateFormatter = {
 @globalActor
 fileprivate actor ReaderContentCellActor {
     static var shared = ReaderContentCellActor()
+}
+
+/// Caches per-URL reading progress and metadata for the active upstream
+/// `readingProgressRevision`, deduplicating concurrent in-flight loads and
+/// skipping the secondary metadata Realm read whenever progress is absent or 0.
+actor ReaderContentCellProgressCache {
+    static let shared = ReaderContentCellProgressCache()
+
+    struct Entry: Sendable, Equatable {
+        let readingProgress: Float?
+        let isFullArticleFinished: Bool?
+        let totalWordCount: Int?
+        let remainingTime: TimeInterval?
+    }
+
+    struct CacheEpoch: Hashable, Sendable {
+        let revision: UInt64
+        let bookmarkConfigurationGeneration: UInt64
+        let storageKey: String
+    }
+
+    private struct InFlightKey: Hashable, Sendable {
+        let url: URL
+        let generation: UInt64
+        let epoch: CacheEpoch
+    }
+
+    private struct CachedEntry {
+        let entry: Entry
+        var lastAccessTick: UInt64
+    }
+
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Entry, Error>]
+    }
+
+    private let maxEntries: Int
+    private let epochProvider: @Sendable (UInt64) -> CacheEpoch
+    private let fetcher: @Sendable (URL) async throws -> Entry
+
+    private var currentEpoch: CacheEpoch?
+    private var cacheGeneration: UInt64 = 0
+    private var entries: [URL: CachedEntry] = [:]
+    private var inFlight: [InFlightKey: InFlightEntry] = [:]
+    private var accessTick: UInt64 = 0
+
+    init(
+        maxEntries: Int = 512,
+        epochProvider: @escaping @Sendable (UInt64) -> CacheEpoch = { revision in
+            let bookmarkConfigGeneration = ReaderContentLoader.bookmarkRealmConfigurationGeneration
+            let storageKey = RealmBackgroundActor.shared.realmCacheKey(
+                for: ReaderContentLoader.bookmarkRealmConfiguration
+            )
+            return CacheEpoch(
+                revision: revision,
+                bookmarkConfigurationGeneration: bookmarkConfigGeneration,
+                storageKey: storageKey
+            )
+        },
+        fetcher: @escaping @Sendable (URL) async throws -> Entry = { url in
+            try await ReaderContentCellProgressCache.fetchFresh(url: url)
+        }
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.epochProvider = epochProvider
+        self.fetcher = fetcher
+    }
+
+    func inFlightWaiterCount(for url: URL) -> Int {
+        inFlight.reduce(0) { partial, item in
+            item.key.url == url ? partial + item.value.waiters.count : partial
+        }
+    }
+
+    private func advanceEpoch(to epoch: CacheEpoch) {
+        cacheGeneration &+= 1
+        currentEpoch = epoch
+        entries.removeAll(keepingCapacity: true)
+        accessTick = 0
+    }
+
+    func resetCache() {
+        cacheGeneration &+= 1
+        currentEpoch = nil
+        entries.removeAll(keepingCapacity: true)
+        accessTick = 0
+    }
+
+    private func evictLeastRecentlyUsedIfNeeded(beforeInserting url: URL) {
+        guard entries[url] == nil, entries.count >= maxEntries else { return }
+        if let oldestKey = entries.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
+            entries.removeValue(forKey: oldestKey)
+        }
+    }
+
+    private func completeInFlight(
+        key: InFlightKey,
+        entryID: UUID,
+        result: Result<Entry, Error>
+    ) {
+        guard let pending = inFlight[key],
+              pending.id == entryID else {
+            return
+        }
+        inFlight.removeValue(forKey: key)
+        switch result {
+        case .success(let entry):
+            if cacheGeneration == key.generation, currentEpoch == key.epoch {
+                evictLeastRecentlyUsedIfNeeded(beforeInserting: key.url)
+                accessTick &+= 1
+                entries[key.url] = CachedEntry(entry: entry, lastAccessTick: accessTick)
+            }
+            for continuation in pending.waiters.values {
+                continuation.resume(returning: entry)
+            }
+        case .failure(let error):
+            for continuation in pending.waiters.values {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func cancelWaiter(
+        key: InFlightKey,
+        waiterID: UUID
+    ) {
+        guard var pending = inFlight[key],
+              let continuation = pending.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        if pending.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            pending.task.cancel()
+        } else {
+            inFlight[key] = pending
+        }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    private func awaitInFlight(
+        key: InFlightKey,
+        waiterID: UUID
+    ) async throws -> Entry {
+        try Task.checkCancellation()
+        let isCurrentEpoch = cacheGeneration == key.generation && currentEpoch == key.epoch
+        if isCurrentEpoch, var cached = entries[key.url] {
+            accessTick &+= 1
+            cached.lastAccessTick = accessTick
+            entries[key.url] = cached
+            return cached.entry
+        }
+        if inFlight[key] == nil {
+            guard isCurrentEpoch else {
+                return try await fetcher(key.url)
+            }
+            let newID = UUID()
+            let fetcher = self.fetcher
+            let created = Task {
+                let result: Result<Entry, Error>
+                do {
+                    result = .success(try await fetcher(key.url))
+                } catch {
+                    result = .failure(error)
+                }
+                await self.completeInFlight(
+                    key: key,
+                    entryID: newID,
+                    result: result
+                )
+            }
+            inFlight[key] = InFlightEntry(id: newID, task: created, waiters: [:])
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            if var pending = inFlight[key] {
+                pending.waiters[waiterID] = continuation
+                inFlight[key] = pending
+            } else {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func load(url: URL, revision: UInt64) async throws -> Entry {
+        try Task.checkCancellation()
+        guard revision > 0 else {
+            return try await fetcher(url)
+        }
+        let epoch = epochProvider(revision)
+        if let existingEpoch = currentEpoch {
+            if existingEpoch != epoch {
+                if existingEpoch.bookmarkConfigurationGeneration == epoch.bookmarkConfigurationGeneration,
+                   existingEpoch.storageKey == epoch.storageKey,
+                   epoch.revision < existingEpoch.revision {
+                    return try await fetcher(url)
+                }
+                advanceEpoch(to: epoch)
+            }
+        } else {
+            advanceEpoch(to: epoch)
+        }
+        if var cached = entries[url] {
+            accessTick &+= 1
+            cached.lastAccessTick = accessTick
+            entries[url] = cached
+            return cached.entry
+        }
+        let key = InFlightKey(url: url, generation: cacheGeneration, epoch: epoch)
+        let waiterID = UUID()
+        let entry = try await withTaskCancellationHandler {
+            try await self.awaitInFlight(
+                key: key,
+                waiterID: waiterID
+            )
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(
+                    key: key,
+                    waiterID: waiterID
+                )
+            }
+        }
+        try Task.checkCancellation()
+        return entry
+    }
+
+    private static func fetchFresh(url: URL) async throws -> Entry {
+        let progressResult = try await ReaderContentReadingProgressLoader.readingProgressLoader?(url)
+        try Task.checkCancellation()
+        // `ReaderContentCellBody` only displays `remainingTime` when
+        // `readingProgress > 0` (`isProgressVisible`) and never displays
+        // `totalWordCount`. Skipping `readingProgressMetadataLoader` when
+        // progress is absent or zero avoids a redundant Realm open, freeze,
+        // and `EffectiveReadProvider` computation on every unread/unstarted cell.
+        let metadataResult: ReaderContentProgressMetadata?
+        if let progress = progressResult?.0, progress > 0 {
+            metadataResult = try await ReaderContentReadingProgressLoader.readingProgressMetadataLoader?(url)
+        } else {
+            metadataResult = nil
+        }
+        return Entry(
+            readingProgress: progressResult?.0,
+            isFullArticleFinished: progressResult?.1,
+            totalWordCount: metadataResult?.totalWordCount,
+            remainingTime: metadataResult?.remainingTime
+        )
+    }
 }
 
 fileprivate struct ReaderContentCellDisplayState: Equatable {
@@ -234,15 +483,13 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
     var hasLoadedDisplayState: Bool { displayState.hasLoadedDisplayState }
 
     private let imageURLLoader: @MainActor (C) async throws -> URL?
-    private let readingProgressLoader: @Sendable (URL) async throws -> (Float, Bool)?
+    private let readingProgressLoader: (@Sendable (URL) async throws -> (Float, Bool)?)?
 
     init(
         imageURLLoader: @escaping @MainActor (C) async throws -> URL? = {
             try await $0.imageURLToDisplay()
         },
-        readingProgressLoader: @escaping @Sendable (URL) async throws -> (Float, Bool)? = {
-            try await ReaderContentReadingProgressLoader.readingProgressLoader?($0)
-        }
+        readingProgressLoader: (@Sendable (URL) async throws -> (Float, Bool)?)? = nil
     ) {
         self.imageURLLoader = imageURLLoader
         self.readingProgressLoader = readingProgressLoader
@@ -277,7 +524,7 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
     }
 
     @MainActor
-    func load(item: C, includeSource: Bool) async throws {
+    func load(item: C, includeSource: Bool, readingProgressRevision: UInt64 = 0) async throws {
         try Task.checkCancellation()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -337,12 +584,23 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
                 try validateStorage()
                 guard owner.matches(item) else { throw CancellationError() }
             }
-            var progressResult: (Float, Bool)?
-            var metadataResult: ReaderContentProgressMetadata?
+            var progress: ReaderContentCellProgressCache.Entry?
             if item.tracksReadingProgress {
-                progressResult = try await readingProgressLoader(owner.url)
-                try await validateProgressOwner()
-                metadataResult = try await ReaderContentReadingProgressLoader.readingProgressMetadataLoader?(owner.url)
+                if let readingProgressLoader {
+                    let result = try await readingProgressLoader(owner.url)
+                    try await validateProgressOwner()
+                    let metadata = try await ReaderContentReadingProgressLoader.readingProgressMetadataLoader?(owner.url)
+                    progress = ReaderContentCellProgressCache.Entry(
+                        readingProgress: result?.0,
+                        isFullArticleFinished: result?.1,
+                        totalWordCount: metadata?.totalWordCount,
+                        remainingTime: metadata?.remainingTime
+                    )
+                } else {
+                    progress = try await ReaderContentCellProgressCache.shared.load(
+                        url: owner.url, revision: readingProgressRevision
+                    )
+                }
                 try await validateProgressOwner()
             }
 
@@ -358,16 +616,16 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
             }
 
             return ReaderContentCellDisplayState(
-                readingProgress: progressResult?.0,
-                isFullArticleFinished: progressResult?.1,
+                readingProgress: progress?.readingProgress,
+                isFullArticleFinished: progress?.isFullArticleFinished,
                 title: title,
                 author: author.isEmpty ? nil : author,
                 humanReadablePublicationDate: humanReadablePublicationDate,
                 imageURL: imageURL,
                 sourceIconURL: sourceIconURL,
                 sourceTitle: sourceTitle,
-                totalWordCount: metadataResult?.totalWordCount,
-                remainingTime: metadataResult?.remainingTime,
+                totalWordCount: progress?.totalWordCount,
+                remainingTime: progress?.remainingTime,
                 hasLoadedDisplayState: true
             )
         }()
@@ -1323,7 +1581,11 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
             includesSource: appearance.includeSource,
             readingProgressRevision: readingProgressRevision
         )) {
-            try? await viewModel.load(item: item, includeSource: appearance.includeSource)
+            try? await viewModel.load(
+                item: item,
+                includeSource: appearance.includeSource,
+                readingProgressRevision: readingProgressRevision
+            )
         }
         .task(id: "\(item.compoundKey)|\(item.url.absoluteString)|\(ReaderContentLoader.historyRealmConfigurationGeneration)") {
             do {
@@ -1561,7 +1823,7 @@ public struct BookCoverImageView: View {
 
     private func resolveRenderedCoverWidth(imageURL: URL, dimension: CGFloat) async -> CGFloat {
         guard dimension.isFinite, dimension > 0 else { return 0 }
-        guard let pixelSize = await imagePixelSize(for: imageURL), pixelSize.height > 0 else {
+        guard let pixelSize = await Self.cachedImagePixelSize(for: imageURL), pixelSize.height > 0 else {
             return 0
         }
         let aspectRatio = pixelSize.width / pixelSize.height
@@ -1569,23 +1831,55 @@ public struct BookCoverImageView: View {
         return min(dimension, dimension * aspectRatio)
     }
 
-    private func imagePixelSize(for url: URL) async -> CGSize? {
-        await Task.detached(priority: .utility) {
-            if url.isFileURL,
-               let data = try? Data(contentsOf: url) {
-                return imagePixelSize(from: data)
-            }
-            return nil
-        }.value
+    private final class CachedCoverPixelSize {
+        let size: CGSize
+
+        init(_ size: CGSize) { self.size = size }
     }
 
-    private func imagePixelSize(from data: Data) -> CGSize? {
-        guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
-              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
-            return nil
-        }
-        return CGSize(width: CGFloat(width.doubleValue), height: CGFloat(height.doubleValue))
+    private static let coverPixelSizeCache: NSCache<NSString, CachedCoverPixelSize> = {
+        let cache = NSCache<NSString, CachedCoverPixelSize>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func resetCoverPixelSizeCacheForTesting() {
+        coverPixelSizeCache.removeAllObjects()
+    }
+
+    static func cachedImagePixelSize(for url: URL) async -> CGSize? {
+        guard url.isFileURL else { return nil }
+        return await Task.detached(priority: .utility) {
+            // NSURL can cache resource values even after a same-path overwrite.
+            let path = url.path
+            var fileStat = stat()
+            let cacheKey: NSString?
+            if path.withCString({ stat($0, &fileStat) }) == 0 {
+                let revision = "\(fileStat.st_mtimespec.tv_sec).\(fileStat.st_mtimespec.tv_nsec)"
+                let key = "\(path)|\(fileStat.st_dev)|\(fileStat.st_ino)|\(fileStat.st_size)|\(revision)" as NSString
+                if let cached = coverPixelSizeCache.object(forKey: key) {
+                    return cached.size
+                }
+                cacheKey = key
+            } else {
+                cacheKey = nil
+            }
+
+            guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+                  let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+                return nil
+            }
+            var size = CGSize(width: CGFloat(width.doubleValue), height: CGFloat(height.doubleValue))
+            if let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value,
+               (5...8).contains(orientation) {
+                size = CGSize(width: size.height, height: size.width)
+            }
+            if let cacheKey {
+                coverPixelSizeCache.setObject(CachedCoverPixelSize(size), forKey: cacheKey)
+            }
+            return size
+        }.value
     }
 }
