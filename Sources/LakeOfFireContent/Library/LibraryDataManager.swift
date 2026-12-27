@@ -673,6 +673,11 @@ public class LibraryDataManager: NSObject {
         self.init(observesChanges: true)
     }
 
+    /// Optional startup gate installed by the host app so automatic OPML
+    /// imports wait until initial CloudKit dataset admission has settled on a
+    /// fresh device (preventing false dataset conflicts from default OPML rows).
+    nonisolated(unsafe) public static var waitForStartupWriteAdmission: (@Sendable () async -> Void)?
+
     /// Allows explicit operations without subscribing to process-global services.
     public init(observesChanges: Bool) {
         super.init()
@@ -693,6 +698,10 @@ public class LibraryDataManager: NSObject {
                             //                        if (download.finishedDownloadingDuringCurrentLaunchAt == nil && (download.lastDownloaded ?? Date.distantPast) > libraryConfiguration?.opmlLastImportedAt ?? Date.distantPast) || ((download.finishedDownloadingDuringCurrentLaunchAt ?? .distantPast) > (download.finishedLoadingDuringCurrentLaunchAt ?? .distantPast)) {
                             // ^ Re-enable reloading on every launch:
                             if download.finishedLoadingDuringCurrentLaunchAt == nil || (download.finishedDownloadingDuringCurrentLaunchAt ?? .distantPast) > (download.finishedLoadingDuringCurrentLaunchAt ?? .distantPast) {
+                                if let gate = LibraryDataManager.waitForStartupWriteAdmission {
+                                    await gate()
+                                    try Task.checkCancellation()
+                                }
                                 do {
                                     try await self?.importOPML(download: download)
                                 } catch is CancellationError {

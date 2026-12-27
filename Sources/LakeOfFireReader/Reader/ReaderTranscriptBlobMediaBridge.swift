@@ -69,8 +69,10 @@ public enum ReaderTranscriptBlobMediaBridge {
     /// Evaluate in the same captured frame and binding as snapshotJavaScript.
     /// The script's open/read/close operations never revoke a page object URL.
     public static let javaScript: String = {
-        guard let url = Bundle.module.url(forResource: "reader-transcript-blob-media",
-                                         withExtension: "js", subdirectory: "Resources/Transcript"),
+        guard let url = ["Transcript", "Resources/Transcript"].lazy.compactMap({
+            Bundle.module.url(forResource: "reader-transcript-blob-media",
+                              withExtension: "js", subdirectory: $0)
+        }).first,
               let source = try? String(contentsOf: url, encoding: .utf8) else {
             preconditionFailure("Missing transcript Blob media resource")
         }

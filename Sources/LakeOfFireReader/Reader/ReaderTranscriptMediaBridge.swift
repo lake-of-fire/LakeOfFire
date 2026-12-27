@@ -53,8 +53,9 @@ public enum ReaderTranscriptMediaBridge {
     public static let captionsJavaScript = loadScript("reader-transcript-captions")
 
     private static func loadScript(_ name: String) -> String {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "js",
-            subdirectory: "Resources/Transcript"),
+        guard let url = ["Transcript", "Resources/Transcript"].lazy.compactMap({
+            Bundle.module.url(forResource: name, withExtension: "js", subdirectory: $0)
+        }).first,
               let source = try? String(contentsOf: url, encoding: .utf8) else {
             preconditionFailure("Missing transcript JavaScript resource: \(name)")
         }

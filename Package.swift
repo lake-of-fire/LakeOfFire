@@ -192,7 +192,9 @@ let package = Package(
                 "Resources/Resources/PDFJSWeb",
             ],
             resources: [
-                .copy("Resources/"),
+                .copy("Resources/Resources/foliate-js"),
+                .copy("Resources/Resources/User Scripts"),
+                .copy("Resources/Transcript"),
             ]
         ),
         .target(
