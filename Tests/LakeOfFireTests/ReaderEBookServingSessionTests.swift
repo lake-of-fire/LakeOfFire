@@ -454,4 +454,15 @@ final class ReaderEBookServingSessionTests: XCTestCase {
     }
 #endif
 
+    func testReadCachedEntryRequiresExactArchiveBytes() throws {
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(package("NFC-bytes", name: "OPS/caf\u{e9}.xhtml"))
+        XCTAssertEqual(try lease.readCachedEntry(subpath: "OPS/caf\u{e9}.xhtml"), Data("NFC-bytes".utf8))
+        XCTAssertThrowsError(try lease.readCachedEntry(subpath: "OPS/cafe\u{301}.xhtml")) { error in
+            guard case .entryNotFound = error as? ReaderPackageEntrySourceError else {
+                return XCTFail("Expected .entryNotFound, got \(error)")
+            }
+        }
+    }
+
 }
