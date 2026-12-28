@@ -482,11 +482,11 @@ public func sharedReaderFontResponse(
         }
         html,
         body:not(.ebook-viewer),
-        body:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
+        body:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(:where(#reader-byline-container, #reader-byline-container *)):not(rt) {
           font-family: var(--mnb-content-font, \(horizontalFontList)), system-ui !important;
         }
         body.reader-vertical-writing:not(.ebook-viewer),
-        body.reader-vertical-writing:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
+        body.reader-vertical-writing:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(:where(#reader-byline-container, #reader-byline-container *)):not(rt) {
           font-family: var(--mnb-content-vertical-font, \(verticalFontList)), system-ui !important;
         }
         rt {

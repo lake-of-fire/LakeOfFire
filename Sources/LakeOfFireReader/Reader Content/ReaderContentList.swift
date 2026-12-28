@@ -838,6 +838,51 @@ func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDriveSyncSta
     }
 }
 
+/// Isolates `CloudDriveSyncStatusModel` and `ReaderFileStatusRefreshModifier`
+/// to `ContentFile` rows only so `HistoryRecord`/`Bookmark`/`FeedEntry` lists
+/// do not allocate per-row status models, tasks, or `NotificationCenter` observers.
+fileprivate struct ReaderContentFileInnerListItem<C: ReaderContentProtocol>: View {
+    let content: C
+    let contentFile: ContentFile
+    @Binding var entrySelection: String?
+    let includeSource: Bool
+    let appearance: ReaderContentListAppearance
+    let isFirst: Bool
+    let isLast: Bool
+    let onRequestDelete: (@MainActor (C) async throws -> Void)?
+    let customMenuOptions: ((C) -> AnyView)?
+    let onContentAppear: ((C) -> Void)?
+
+    @StateObject private var cloudDriveSyncStatusModel = CloudDriveSyncStatusModel()
+
+    private var isDeleteBlockedByStatus: Bool {
+        isReaderContentDeleteBlocked(
+            contentIsFile: true,
+            status: cloudDriveSyncStatusModel.status
+        )
+    }
+
+    var body: some View {
+        ReaderContentInnerListItemContent(
+            content: content,
+            entrySelection: $entrySelection,
+            includeSource: includeSource,
+            appearance: appearance,
+            isFirst: isFirst,
+            isLast: isLast,
+            isDeleteBlockedByStatus: isDeleteBlockedByStatus,
+            onRequestDelete: onRequestDelete,
+            customMenuOptions: customMenuOptions,
+            onContentAppear: onContentAppear
+        )
+        .environmentObject(cloudDriveSyncStatusModel)
+        .modifier(ReaderFileStatusRefreshModifier(
+            item: contentFile,
+            statusModel: cloudDriveSyncStatusModel
+        ))
+    }
+}
+
 fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let content: C
     @Binding var entrySelection: String?
@@ -849,14 +894,54 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     let customMenuOptions: ((C) -> AnyView)?
     let onContentAppear: ((C) -> Void)?
 
-    @StateObject private var cloudDriveSyncStatusModel = CloudDriveSyncStatusModel()
+    var body: some View {
+        if !content.isInvalidated {
+            if let contentFile = content as? ContentFile {
+                ReaderContentFileInnerListItem(
+                    content: content,
+                    contentFile: contentFile,
+                    entrySelection: $entrySelection,
+                    includeSource: includeSource,
+                    appearance: appearance,
+                    isFirst: isFirst,
+                    isLast: isLast,
+                    onRequestDelete: onRequestDelete,
+                    customMenuOptions: customMenuOptions,
+                    onContentAppear: onContentAppear
+                )
+            } else {
+                ReaderContentInnerListItemContent(
+                    content: content,
+                    entrySelection: $entrySelection,
+                    includeSource: includeSource,
+                    appearance: appearance,
+                    isFirst: isFirst,
+                    isLast: isLast,
+                    isDeleteBlockedByStatus: false,
+                    onRequestDelete: onRequestDelete,
+                    customMenuOptions: customMenuOptions,
+                    onContentAppear: onContentAppear
+                )
+            }
+        }
+    }
+}
+
+fileprivate struct ReaderContentInnerListItemContent<C: ReaderContentProtocol>: View {
+    let content: C
+    @Binding var entrySelection: String?
+    let includeSource: Bool
+    let appearance: ReaderContentListAppearance
+    let isFirst: Bool
+    let isLast: Bool
+    let isDeleteBlockedByStatus: Bool
+    let onRequestDelete: (@MainActor (C) async throws -> Void)?
+    let customMenuOptions: ((C) -> AnyView)?
+    let onContentAppear: ((C) -> Void)?
+
     @EnvironmentObject private var readerContentListModalsModel: ReaderContentListModalsModel
 
     @ScaledMetric(relativeTo: .headline) private var maxCellHeight: CGFloat = 120
-
-    private var isDeleteBlockedByStatus: Bool {
-        isReaderContentDeleteBlocked(contentIsFile: content is ContentFile, status: cloudDriveSyncStatusModel.status)
-    }
 
     @MainActor
     private func selectContent() {
@@ -1022,14 +1107,28 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                 $0
             }
         }
-        .environmentObject(cloudDriveSyncStatusModel)
-        .task { @MainActor in
-            if !content.isInvalidated { onContentAppear?(content) }
+        .modifier(
+            ReaderContentRowOnAppearModifier(
+                content: content,
+                onContentAppear: onContentAppear
+            )
+        )
+    }
+}
+
+private struct ReaderContentRowOnAppearModifier<C: ReaderContentProtocol>: ViewModifier {
+    let content: C
+    let onContentAppear: ((C) -> Void)?
+
+    func body(content view: Content) -> some View {
+        view.background {
+            if let onContentAppear {
+                Color.clear
+                    .task { @MainActor in
+                        if !content.isInvalidated { onContentAppear(content) }
+                    }
+            }
         }
-        .modifier(ReaderFileStatusRefreshModifier(
-            item: content as? ContentFile,
-            statusModel: cloudDriveSyncStatusModel
-        ))
     }
 }
 
@@ -1888,7 +1987,17 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
         self.supplementarySections = supplementarySections
         self.headerView = headerView
         self.emptyStateView = emptyStateView
-        _viewModel = StateObject(wrappedValue: ReaderContentListViewModel(initialContents: contents, sortOrder: sortOrder))
+        let startsLoaded = contentFilter == nil
+            && postSortTransform == nil
+            && sortOrder == .providedOrder
+            && !contents.isEmpty
+        _viewModel = StateObject(
+            wrappedValue: ReaderContentListViewModel(
+                initialContents: contents,
+                sortOrder: sortOrder,
+                hasLoadedBefore: startsLoaded
+            )
+        )
     }
 }
 

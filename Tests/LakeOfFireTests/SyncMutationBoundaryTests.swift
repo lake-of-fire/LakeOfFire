@@ -1451,6 +1451,31 @@ final class SyncMutationBoundaryTests: XCTestCase {
         )
     }
 
+    func testMediaTranscriptAcceptsEightMiBAndKeepsContentOnOversizedUpdate() throws {
+        let limit = MediaTranscript.maximumWebVTTBytes
+        let transcript = MediaTranscript()
+        let header = "WEBVTT\n\n00:00.000 --> 00:01.000\n"
+        let remaining = limit - header.utf8.count
+        let text = header + String(repeating: "あ", count: remaining / 3)
+            + String(repeating: "a", count: remaining % 3)
+        XCTAssertEqual(text.utf8.count, limit)
+        try transcript.setWebVTT(text, isGenerated: false, transcriptLocale: "ja", sourceDuration: 10)
+        let original = try XCTUnwrap(transcript.content)
+        XCTAssertEqual(try transcript.webVTTString(), text)
+
+        XCTAssertThrowsError(try transcript.setWebVTT(
+            text + "x", isGenerated: true, transcriptLocale: "en", sourceDuration: 15
+        )) { error in
+            guard case MediaTranscriptCodecError.contentTooLarge = error else {
+                return XCTFail("Unexpected transcript error: \(error)")
+            }
+        }
+        XCTAssertEqual(transcript.content, original)
+        XCTAssertEqual(transcript.transcriptLocale, "ja")
+        XCTAssertFalse(transcript.isGenerated)
+        XCTAssertEqual(transcript.sourceDuration, 10)
+    }
+
     func testMediaTranscriptDecodeWebVTTDataRejectsOversizedFrameHeader() throws {
         // Construct a minimal 13-byte zstd frame header declaring more than the allowed size
         // (magic 0xFD2FB528, Frame_Header_Descriptor 0xE0 = 8-byte FCS + single-segment, 8-byte LE size).
@@ -1461,13 +1486,15 @@ final class SyncMutationBoundaryTests: XCTestCase {
             return data
         }
 
-        for oversized in [UInt64(MediaTranscript.maximumWebVTTBytes) + 1, UInt64(1) << 40] {
+        for oversized in [MediaTranscript.maxDecodedWebVTTBytes + 1, UInt64(1) << 40] {
             let payload = makeZstdHeader(declaredSize: oversized)
+            let transcript = MediaTranscript()
+            transcript.content = payload
             do {
-                _ = try MediaTranscript.decodeWebVTTData(payload)
+                _ = try transcript.webVTTString()
                 XCTFail("Expected MediaTranscriptCodecError.contentTooLarge for declared size \(oversized)")
             } catch MediaTranscriptCodecError.contentTooLarge {
-                // Expected.
+                XCTAssertEqual(transcript.content, payload)
             } catch {
                 XCTFail("Unexpected error for declared size \(oversized): \(error)")
             }

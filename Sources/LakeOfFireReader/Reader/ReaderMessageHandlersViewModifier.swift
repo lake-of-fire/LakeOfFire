@@ -1692,8 +1692,8 @@ internal struct ReaderMessageHandlersViewModifier: ViewModifier {
 private struct ReaderMessageHandlersInstaller<Content: View>: View {
     let content: Content
     var forceReaderModeWhenAvailable: Bool
-    var scriptCaller: WebViewScriptCaller
-    var readerViewModel: ReaderViewModel
+    @ObservedObject var scriptCaller: WebViewScriptCaller
+    @ObservedObject var readerViewModel: ReaderViewModel
     var readerModeViewModel: ReaderModeViewModel
     var readerContent: ReaderContent
     var navigator: WebViewNavigator
@@ -1769,6 +1769,14 @@ private struct ReaderMessageHandlersInstaller<Content: View>: View {
     }
 
     var body: some View {
+        let _ = {
+            readerMessageHandlers.hideNavigationDueToScroll = hideNavigationDueToScroll
+            readerMessageHandlers.showOriginalWillBeginHandler = showOriginalWillBeginHandler
+            readerMessageHandlers.navigationVisibilityWillChangeHandler = navigationVisibilityWillChangeHandler
+            readerMessageHandlers.ebookOpeningPreparer = ebookOpeningPreparer
+            readerMessageHandlers.colorScheme = colorScheme
+            readerMessageHandlers.mediaLanguageIdentifier = mediaLanguageIdentifier
+        }()
         let state = readerViewModel.state
         let isViewer = !state.isProvisionallyNavigating && state.pageURL.isEBookURL
             && (state.pageURL.scheme == "ebook" || state.pageURL.scheme == "ebook-url")
