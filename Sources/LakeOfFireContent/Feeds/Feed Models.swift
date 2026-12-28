@@ -2378,7 +2378,7 @@ struct FeedCollectionRefreshBatch {
 }
 
 @RealmBackgroundActor
-var rssFeedPersistBatchGateForTesting: (@RealmBackgroundActor (Realm, Int) throws -> Void)?
+var rssFeedPersistBatchGateForTesting: (@Sendable (Int) async -> Void)?
 
 struct FeedEntryRefreshBatch {
     private let feedID: UUID
@@ -2496,7 +2496,7 @@ struct FeedEntryRefreshBatch {
             }
             payloads.append(contentsOf: result)
             if end < unique.count {
-                try rssFeedPersistBatchGateForTesting?(realm, end)
+                await rssFeedPersistBatchGateForTesting?(end)
                 await Task.yield()
             }
         }
