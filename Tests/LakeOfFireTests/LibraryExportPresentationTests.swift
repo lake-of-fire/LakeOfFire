@@ -1103,6 +1103,7 @@ final class LibraryExportPresentationTests: XCTestCase {
         let configuration = makeLibraryRealmConfiguration()
         let realm = try await Realm.open(configuration: configuration)
         let remoteURL = URL(string: "https://example.com/managed.opml")!
+        let otherRemoteURL = URL(string: "https://example.com/other-managed.opml")!
         let userCategoryID = UUID()
         let managedCategoryID = UUID()
         let deletedManagedCategoryID = UUID()
@@ -1117,7 +1118,7 @@ final class LibraryExportPresentationTests: XCTestCase {
             let managedCat = FeedCategory()
             managedCat.id = managedCategoryID
             managedCat.title = "Managed Original"
-            managedCat.opmlURL = remoteURL
+            managedCat.opmlURL = otherRemoteURL
             realm.add(managedCat)
 
             let deletedManagedCat = FeedCategory()
@@ -1171,7 +1172,7 @@ final class LibraryExportPresentationTests: XCTestCase {
         realm.refresh()
         let managedCat = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: managedCategoryID))
         XCTAssertEqual(managedCat.title, "Managed Original")
-        XCTAssertEqual(managedCat.opmlURL, remoteURL)
+        XCTAssertEqual(managedCat.opmlURL, otherRemoteURL)
 
         // 3. Local OPML reviving a previously deleted managed category must clear stale opmlURL.
         let localReviveFileURL = try writeOPML(name: "local-revive.opml", title: "Revived Local", uuid: deletedManagedCategoryID)
