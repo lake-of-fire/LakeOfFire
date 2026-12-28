@@ -201,7 +201,7 @@ func ebookHTTPResponse(
 struct EBookSectionProcessingRequestKey: Hashable, Sendable {
     let contentURLString: String
     let packageSessionID: String?
-    let location: String
+    let locationUTF8: Data
     let textFingerprint: String
     let processingVariant: EbookProcessingVariant
 
@@ -214,7 +214,7 @@ struct EBookSectionProcessingRequestKey: Hashable, Sendable {
     ) {
         contentURLString = contentURL.absoluteString
         self.packageSessionID = packageSessionID
-        self.location = location
+        locationUTF8 = Data(location.utf8)
         textFingerprint = ebookProcessDataFingerprint(contentData)
         self.processingVariant = processingVariant
     }
@@ -1739,7 +1739,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 guard let packageDocumentPath = capturedRead.lease?.package.fingerprint.packageDocumentPath,
                       let sectionHref = EbookOPFSpineResolver.resolveInitialSectionSubpath(
                         readEntry: { subpath in
-                            if let preloaded = capturedRead.lease?.package.preloadedBootstrapTexts[subpath] {
+                            if let preloaded = capturedRead.lease?.package.preloadedBootstrapText(for: subpath) {
                                 return Data(preloaded.utf8)
                             }
                             return try cachedSource.readEntry(subpath: subpath)
@@ -2264,7 +2264,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let maxStylesheetBytes = 131_072
         guard let sectionSubpath = EbookOPFSpineResolver.resolveInitialSectionSubpath(
             readEntry: { subpath in
-                if let preloaded = merged[subpath] {
+                if let preloaded = lease.package.preloadedBootstrapText(for: subpath) {
                     return Data(preloaded.utf8)
                 }
                 return try lease.readCachedEntry(subpath: subpath)
@@ -2280,14 +2280,15 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         var loadedExtra = [String: String]()
         func loadUTF8Entry(subpath: String, maxBytes: Int) -> String? {
+            // Check exact archive membership before consulting the string-keyed
+            // viewer payload. Swift treats distinct Unicode spellings as equal.
+            guard !Task.isCancelled,
+                  let knownSize = entrySizes[Data(subpath.utf8)],
+                  knownSize >= 0, knownSize <= maxBytes else { return nil }
             if let existing = merged[subpath] ?? loadedExtra[subpath] {
                 return existing
             }
-            guard !Task.isCancelled,
-                  let knownSize = entrySizes[Data(subpath.utf8)],
-                  knownSize >= 0,
-                  knownSize <= maxBytes,
-                  let data = try? lease.readCachedEntry(subpath: subpath, maxCachedBytes: maxBytes),
+            guard let data = try? lease.readCachedEntry(subpath: subpath, maxCachedBytes: maxBytes),
                   data.count == knownSize else {
                 return nil
             }

@@ -5,10 +5,18 @@ import SwiftUIWebView
 import UniformTypeIdentifiers
 import ZIPFoundation
 
+private extension Archive {
+    // ZIPFoundation's string subscript accepts canonically equivalent names.
+    // Both the convenience API and the package source need literal ZIP names.
+    func fileEntry(atExactPath path: String) -> Entry? {
+        first { $0.type == .file && $0.path.utf8.elementsEqual(path.utf8) }
+    }
+}
+
 public extension Archive {
     func data(for subpath: String) -> Data? {
         guard let subpath = try? ReaderPackageEntrySource.sanitizeSubpath(subpath),
-              let entry = first(where: { $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8) }) else { return nil }
+              let entry = fileEntry(atExactPath: subpath) else { return nil }
 
         // This convenience API predates ReaderPackageEntrySource. Keep it
         // bounded as it is also used by callers handling untrusted archives.
@@ -193,13 +201,7 @@ public struct ReaderPackageEntrySource: Sendable {
             } catch {
                 throw ReaderPackageEntrySourceError.packageCorrupt
             }
-            // ZIPFoundation's String-keyed subscript uses Swift String
-            // equality, which treats canonically equivalent Unicode spellings
-            // as equal. Archive paths are byte identities; resolve only the
-            // exact UTF-8 spelling exposed by the central directory.
-            guard let entry = archive.first(where: {
-                $0.type == .file && $0.path.utf8.elementsEqual(subpath.utf8)
-            }) else {
+            guard let entry = archive.fileEntry(atExactPath: subpath) else {
                 throw ReaderPackageEntrySourceError.entryNotFound
             }
             let advertisedSize = try Self.checkedSize(of: entry)
@@ -486,7 +488,7 @@ public struct ReaderPackageEntrySource: Sendable {
             throw ReaderPackageEntrySourceError.packageCorrupt
         }
 
-        var seenSubpaths = Set<String>()
+        var seenSubpaths = Set<Data>()
         var entries = [ReaderPackageEntryMetadata]()
         var entryCount = 0
         var aggregateSize: Int64 = 0
@@ -505,8 +507,8 @@ public struct ReaderPackageEntrySource: Sendable {
                 limits: limits
             )
             guard let subpath = try? Self.sanitizeSubpath(entry.path),
-                  subpath == entry.path,
-                  seenSubpaths.insert(subpath).inserted else {
+                  subpath.utf8.elementsEqual(entry.path.utf8),
+                  seenSubpaths.insert(Data(subpath.utf8)).inserted else {
                 continue
             }
             entries.append(ReaderPackageEntryMetadata(path: subpath, size: Int(size)))
@@ -714,19 +716,26 @@ public actor ReaderPackageEntrySourceCache {
         let canonicalReaderBackingURL = readerFileManager.canonicalReaderBackingURL(for: readerFileURL) ?? readerFileURL
         let cacheKey = diagnosticLocalURL.map { "diagnosticLocalFilePath:\($0.standardizedFileURL.path)" }
             ?? canonicalReaderBackingURL.absoluteString
-        if let cached = try freshCachedSource(forKey: cacheKey) {
+        // The same logical URL can belong to a different drive while the
+        // previous file is still present and its freshness token is unchanged.
+        func currentLocation() throws -> URL? {
+            if let diagnosticLocalURL { return diagnosticLocalURL }
+            return try readerFileManager.packageSourceLocation(for: canonicalReaderBackingURL)
+        }
+        if let record = cachedSources[cacheKey], try currentLocation() == record.localURL,
+           let cached = try freshCachedSource(forKey: cacheKey) {
             return cached
         }
         let localURL: URL
         if let diagnosticLocalURL {
             localURL = diagnosticLocalURL
         } else {
-            localURL = try await Self.resolvedLocalURL(
-                forPackageURL: canonicalReaderBackingURL,
-                readerFileManager: readerFileManager
-            )
+            localURL = try await readerFileManager.resolveReadableLocalURL(forReaderBackingURL: canonicalReaderBackingURL)
         }
         try Task.checkCancellation()
+        guard try currentLocation() == localURL else {
+            throw ReaderEBookPackageSnapshotError.sourceChanged
+        }
         let freshnessToken = try Self.freshnessToken(for: localURL)
         try Task.checkCancellation()
 
@@ -815,14 +824,6 @@ public actor ReaderPackageEntrySourceCache {
     private static func generationID(for freshnessToken: String) -> String {
         let digest = SHA256.hash(data: Data(freshnessToken.utf8))
         return "g1-" + digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func resolvedLocalURL(
-        forPackageURL readerFileURL: URL,
-        readerFileManager: ReaderFileManager
-    ) async throws -> URL {
-        let readerBackingURL = readerFileManager.canonicalReaderBackingURL(for: readerFileURL) ?? readerFileURL
-        return try await readerFileManager.resolveReadableLocalURL(forReaderBackingURL: readerBackingURL)
     }
 
     private static func diagnosticLocalFileURL(forPackageURL readerFileURL: URL) -> URL? {

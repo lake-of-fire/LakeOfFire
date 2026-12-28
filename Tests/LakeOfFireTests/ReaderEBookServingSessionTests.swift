@@ -1,5 +1,7 @@
 import Foundation
 import XCTest
+import SwiftCloudDrive
+import ZIPFoundation
 @testable import LakeOfFireContent
 
 /// Actual fingerprint, snapshot, package decoder and registry. File copying is
@@ -397,6 +399,78 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         }.value
         XCTAssertTrue(rejected)
         XCTAssertEqual(try lease.readNativeResource(subpath: "OPS/font.otf"), plain)
+    }
+
+    func testReadCachedEntryRequiresExactArchiveBytes() throws {
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(package("NFC-bytes", name: "OPS/caf\u{e9}.xhtml"))
+        XCTAssertEqual(try lease.readCachedEntry(subpath: "OPS/caf\u{e9}.xhtml"), Data("NFC-bytes".utf8))
+        XCTAssertThrowsError(try lease.readCachedEntry(subpath: "OPS/cafe\u{301}.xhtml")) { error in
+            guard case .entryNotFound = error as? ReaderPackageEntrySourceError else {
+                return XCTFail("Expected .entryNotFound, got \(error)")
+            }
+        }
+    }
+
+    func testLegacyArchiveListsBothLiteralSpellingsAndReadsTheirOwnBytes() throws {
+        let names = ["OPS/caf\u{e9}.xhtml", "OPS/cafe\u{301}.xhtml"]
+        let archive = EBookZIPPathFixture.archive(names.enumerated().map { index, name in
+            .init(name: Data(name.utf8), bytes: Data([UInt8(index)]))
+        })
+        try EBookZIPPathFixture.withFile(archive) { url in
+            let source = try ReaderPackageEntrySource(localURL: url)
+            XCTAssertEqual(Set(try source.enumerateEntries().map { Data($0.path.utf8) }),
+                           Set(names.map { Data($0.utf8) }))
+            for (index, name) in names.enumerated() {
+                XCTAssertEqual(try source.readEntry(subpath: name), Data([UInt8(index)]))
+            }
+        }
+    }
+
+    func testLegacyEntryReadsRequireTheArchiveSpelling() throws {
+        let path = "OPS/caf\u{e9}.xhtml"
+        let alias = "OPS/cafe\u{301}.xhtml"
+        try EBookZIPPathFixture.withFile(bytes(name: path)) { url in
+            let archive = try Archive(url: url, accessMode: .read)
+            let source = try ReaderPackageEntrySource(localURL: url)
+            XCTAssertNil(archive.data(for: alias))
+            XCTAssertThrowsError(try source.readEntry(subpath: alias))
+            XCTAssertEqual(archive.data(for: path), Data("Original".utf8))
+            XCTAssertEqual(try source.readEntry(subpath: path), Data("Original".utf8))
+            XCTAssertThrowsError(try source.readEntry(subpath: alias)) { error in
+                guard case .entryNotFound = error as? ReaderPackageEntrySourceError else {
+                    return XCTFail("Unexpected error \(error)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testLegacySourceCacheFollowsTheCurrentDriveForTheSameReaderURL() async throws {
+        func makeDrive(_ text: String) async throws -> CloudDrive {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            let drive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+            try bytes(text).write(to: drive.rootDirectory.appendingPathComponent("book.epub"))
+            return drive
+        }
+        let manager = ReaderFileManager()
+        let cache = ReaderPackageEntrySourceCache()
+        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/local/book.epub"))
+        let firstDrive = try await makeDrive("first")
+        manager.localDrive = firstDrive
+        let first = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
+        XCTAssertEqual(try first.readEntry(subpath: "OPS/chapter.xhtml"), Data("first".utf8))
+        manager.localDrive = try await makeDrive("second")
+        let second = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
+        XCTAssertNotEqual(first.generationID, second.generationID)
+        XCTAssertEqual(try second.readEntry(subpath: "OPS/chapter.xhtml"), Data("second".utf8))
+        manager.localDrive = firstDrive
+        let restored = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
+        XCTAssertEqual(restored.generationID, first.generationID)
+        XCTAssertEqual(try restored.readEntry(subpath: "OPS/chapter.xhtml"), Data("first".utf8))
     }
 
     func testReadCachedEntryClearsCacheOnWithdrawalAndRejectsSubsequentReads() throws {

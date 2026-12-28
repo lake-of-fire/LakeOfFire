@@ -49,19 +49,15 @@ public final class ReaderEBookServingPackage: Sendable {
               }) else { throw ReaderEBookServingError.mismatchedResource }
         try snapshot.validateObservation(snapshot.observationToken)
         let bootstrapMaxBytes = 512 * 1024
-        var cachedBootstrapBytes = [String: Data]()
+        let bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
+        let bootstrapKeys = Set(bootstrapCandidates.map { Data($0.utf8) })
+        var cachedBootstrapBytes = [Data: Data]()
         let readCachedEntry: (String) throws -> Data = { path in
-            if let cached = cachedBootstrapBytes[path] {
-                return cached
-            }
+            let key = Data(path.utf8)
+            if let cached = cachedBootstrapBytes[key] { return cached }
             let data = try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
-            if data.count <= bootstrapMaxBytes {
-                switch path {
-                case "META-INF/container.xml", selectedPath, "META-INF/encryption.xml":
-                    cachedBootstrapBytes[path] = data
-                default:
-                    break
-                }
+            if data.count <= bootstrapMaxBytes, bootstrapKeys.contains(key) {
+                cachedBootstrapBytes[key] = data
             }
             return data
         }
@@ -83,12 +79,10 @@ public final class ReaderEBookServingPackage: Sendable {
             entries: entries, packageDocumentPath: selectedPath,
             selectedPackageDocument: { selectedPackageDocument }, readEntry: readCachedEntry
         )
-        var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
-        var seenBootstrap = Set<String>()
-        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert($0).inserted }
         var preloadedBootstrapTexts = [String: String]()
         for subpath in bootstrapCandidates {
             guard let resource = resources[Data(subpath.utf8)],
+                  preloadedBootstrapTexts[subpath] == nil,
                   resource.byteCount <= UInt64(bootstrapMaxBytes) else {
                 continue
             }
@@ -112,6 +106,14 @@ public final class ReaderEBookServingPackage: Sendable {
         self.resources = resources
         self.stylesheetPaths = stylesheetPaths
         self.preloadedBootstrapTexts = preloadedBootstrapTexts
+    }
+
+    /// The viewer receives a string-keyed object. Native reads must also
+    /// match the literal spelling stored in the archive.
+    public func preloadedBootstrapText(for subpath: String) -> String? {
+        guard let index = preloadedBootstrapTexts.index(forKey: subpath) else { return nil }
+        let entry = preloadedBootstrapTexts[index]
+        return entry.key.utf8.elementsEqual(subpath.utf8) ? entry.value : nil
     }
 
     /// Stable content observation for binding enrollment, unlike a session's
@@ -171,7 +173,7 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     public let package: ReaderEBookServingPackage
     private let lock = NSLock()
     private var revoked = false
-    private var rawEntryCache = [String: Data]()
+    private var rawEntryCache = [Data: Data]()
     private static let rawEntryCacheLimit = 2
     private static let rawEntryCacheMaxBytes = 512 * 1024
 
@@ -215,8 +217,9 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     /// the initial EPUB chapter from the ZIP only once.
     public func readCachedEntry(subpath: String, maxCachedBytes: Int = 512 * 1024) throws -> Data {
         try validate()
+        let cacheKey = Data(subpath.utf8)
         lock.lock()
-        let cached = rawEntryCache[subpath]
+        let cached = rawEntryCache[cacheKey]
         lock.unlock()
         if let cached {
             try validate()
@@ -228,10 +231,10 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
         if data.count <= effectiveMax {
             lock.lock()
             if !revoked {
-                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[subpath] == nil {
+                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[cacheKey] == nil {
                     rawEntryCache.removeAll(keepingCapacity: true)
                 }
-                rawEntryCache[subpath] = data
+                rawEntryCache[cacheKey] = data
             }
             lock.unlock()
         }
