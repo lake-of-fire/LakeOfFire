@@ -258,6 +258,7 @@ public struct LibraryManagerView: View {
         .navigationSplitViewStyle(.balanced)
         .onChange(of: viewModel.selectedSidebarDestination) { destination in
             Task { @MainActor in
+                guard destination == viewModel.selectedSidebarDestination else { return }
                 switch destination {
                 case .none:
                     viewModel.navigationPath = NavigationPath()

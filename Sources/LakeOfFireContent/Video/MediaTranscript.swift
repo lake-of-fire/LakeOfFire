@@ -36,7 +36,8 @@ private extension URL {
 public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadataRecordable {
     public static let currentGeneratorVersion = 1
     public static let zstdCompressionLevel: Int32 = 6
-    public static let maxDecodedWebVTTBytes: UInt64 = 16 * 1024 * 1024
+    /// Cap the uncompressed UTF-8 payload on both write and read, before allocating Zstd buffers.
+    public static let maxDecodedWebVTTBytes: UInt64 = 8 * 1024 * 1024
 
     @Persisted(primaryKey: true) public var compoundKey = ""
     @Persisted public var contentURL = URL(string: "about:blank")!
