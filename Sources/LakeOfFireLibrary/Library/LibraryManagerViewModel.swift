@@ -99,15 +99,13 @@ struct LibraryManagerSheetModifier: ViewModifier {
         func body(content: Content) -> some View {
             content
                 .sheet(isPresented: $libraryViewModel.isLibraryPresented.gatedBy(isActive)) {
-                    if #available(iOS 16.4, macOS 13.1, *) {
-                        LibraryManagerView()
+                    LibraryManagerView()
 #if os(iOS)
-                            .presentationDragIndicator(.visible)
+                        .presentationDragIndicator(.visible)
 #endif
 #if os(macOS)
-                            .frame(minWidth: 650, minHeight: 500)
+                        .frame(minWidth: 650, minHeight: 500)
 #endif
-                    }
                 }
         }
     }

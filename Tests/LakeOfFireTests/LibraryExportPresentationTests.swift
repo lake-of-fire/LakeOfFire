@@ -8,6 +8,7 @@ import OPML
 import RealmSwift
 import RealmSwiftGaps
 import SwiftUI
+import SwiftUIDownloads
 import XCTest
 @testable import LakeOfFireContent
 @testable import LakeOfFireLibrary
@@ -1100,6 +1101,136 @@ final class LibraryExportPresentationTests: XCTestCase {
 
         let observedRename = await waitUntil {
             state.userCategories?.first?.title == "Renamed Category"
+        }
+        XCTAssertTrue(observedRename)
+    }
+
+    func testWebFeedMenuAddButtonsShowsFallbackForNilOrEmptyCategories() {
+        XCTAssertFalse(WebFeedMenuAddButtons.showsCategoryButtons(for: nil))
+        XCTAssertFalse(WebFeedMenuAddButtons.showsCategoryButtons(for: []))
+        let category = FeedCategory()
+        category.title = "News"
+        XCTAssertTrue(WebFeedMenuAddButtons.showsCategoryButtons(for: [category]))
+    }
+
+    func testFeedCategoryOPMLOwnershipProtectionAndLocalRevivalClearsOpmlURL() async throws {
+        let configuration = makeLibraryRealmConfiguration()
+        let realm = try await Realm.open(configuration: configuration)
+        let remoteURL = URL(string: "https://example.com/managed.opml")!
+        let otherRemoteURL = URL(string: "https://example.com/other-managed.opml")!
+        let userCategoryID = UUID()
+        let managedCategoryID = UUID()
+        let deletedManagedCategoryID = UUID()
+
+        try realm.write {
+            let userCat = FeedCategory()
+            userCat.id = userCategoryID
+            userCat.title = "User Original"
+            userCat.opmlURL = nil
+            realm.add(userCat)
+
+            let managedCat = FeedCategory()
+            managedCat.id = managedCategoryID
+            managedCat.title = "Managed Original"
+            managedCat.opmlURL = otherRemoteURL
+            realm.add(managedCat)
+
+            let deletedManagedCat = FeedCategory()
+            deletedManagedCat.id = deletedManagedCategoryID
+            deletedManagedCat.title = "Old Managed"
+            deletedManagedCat.opmlURL = remoteURL
+            deletedManagedCat.isDeleted = true
+            realm.add(deletedManagedCat)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LakeOfFireOPMLOwnership-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func writeOPML(name: String, title: String, uuid: UUID) throws -> URL {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <opml version="2.0">
+              <head><title>Test</title></head>
+              <body>
+                <outline text="\(title)" title="\(title)" uuid="\(uuid.uuidString)" />
+              </body>
+            </opml>
+            """
+            let url = tempDir.appendingPathComponent(name)
+            try Data(xml.utf8).write(to: url)
+            return url
+        }
+
+        // 1. Remote OPML referencing an active user category UUID must NOT hijack it.
+        let remoteFileURL = try writeOPML(name: "remote.opml", title: "Hijacked", uuid: userCategoryID)
+        let download = Downloadable(url: remoteURL, name: "Managed", localDestination: remoteFileURL)
+        try await LibraryDataManager.shared.importOPML(
+            fileURL: remoteFileURL,
+            fromDownload: download,
+            realmConfiguration: configuration
+        )
+        realm.refresh()
+        let userCat = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: userCategoryID))
+        XCTAssertEqual(userCat.title, "User Original")
+        XCTAssertNil(userCat.opmlURL)
+
+        // 2. Local OPML referencing an active managed category UUID must NOT hijack it.
+        let localManagedFileURL = try writeOPML(name: "local-managed.opml", title: "Local Override", uuid: managedCategoryID)
+        try await LibraryDataManager.shared.importOPML(
+            fileURL: localManagedFileURL,
+            fromDownload: nil,
+            realmConfiguration: configuration
+        )
+        realm.refresh()
+        let managedCat = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: managedCategoryID))
+        XCTAssertEqual(managedCat.title, "Managed Original")
+        XCTAssertEqual(managedCat.opmlURL, otherRemoteURL)
+
+        // 3. Local OPML reviving a previously deleted managed category must clear stale opmlURL.
+        let localReviveFileURL = try writeOPML(name: "local-revive.opml", title: "Revived Local", uuid: deletedManagedCategoryID)
+        try await LibraryDataManager.shared.importOPML(
+            fileURL: localReviveFileURL,
+            fromDownload: nil,
+            realmConfiguration: configuration
+        )
+        realm.refresh()
+        let revivedCat = try XCTUnwrap(realm.object(ofType: FeedCategory.self, forPrimaryKey: deletedManagedCategoryID))
+        XCTAssertFalse(revivedCat.isDeleted)
+        XCTAssertEqual(revivedCat.title, "Revived Local")
+        XCTAssertNil(revivedCat.opmlURL)
+    }
+
+    func testLibraryScriptsListViewModelObservesUserScriptRenameWithoutLibraryConfigMutation() async throws {
+        let configuration = makeLibraryRealmConfiguration()
+        let realm = try await Realm.open(configuration: configuration)
+        let script = UserScript()
+        script.title = "Initial Script"
+        let scriptID = script.id
+        let library = LibraryConfiguration()
+        library.userScriptIDs.append(scriptID)
+        try realm.write {
+            realm.add([script, library])
+        }
+
+        let viewModel = LibraryScriptsListViewModel(observesRealm: true, realmConfiguration: configuration)
+        let loadedInitial = await waitUntil {
+            viewModel.userScripts?.first?.title == "Initial Script"
+        }
+        XCTAssertTrue(loadedInitial)
+
+        try await Task { @RealmBackgroundActor in
+            let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
+            try await bgRealm.asyncWrite {
+                let target = try XCTUnwrap(bgRealm.object(ofType: UserScript.self, forPrimaryKey: scriptID))
+                target.title = "Renamed Script"
+                target.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }.value
+
+        let observedRename = await waitUntil {
+            viewModel.userScripts?.first?.title == "Renamed Script"
         }
         XCTAssertTrue(observedRename)
     }
