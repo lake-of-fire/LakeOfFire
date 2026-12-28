@@ -412,7 +412,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
 
         XCTAssertNil(
             ReaderContentSelectionDispatch.refresh(
-                contents: viewModel.filteredContents,
+                viewModel: viewModel,
                 readerPageURL: URL(string: "https://example.com/article#section-2")!,
                 isReaderProvisionallyNavigating: false,
                 selectedKey: articleID,
@@ -426,7 +426,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
 
         let mismatchedSelection = try XCTUnwrap(
             ReaderContentSelectionDispatch.refresh(
-                contents: viewModel.filteredContents,
+                viewModel: viewModel,
                 readerPageURL: URL(string: "https://example.com/different")!,
                 isReaderProvisionallyNavigating: false,
                 selectedKey: articleID,
@@ -441,7 +441,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         selection = "missing-id"
         let missingSelection = try XCTUnwrap(
             ReaderContentSelectionDispatch.refresh(
-                contents: viewModel.filteredContents,
+                viewModel: viewModel,
                 readerPageURL: URL(string: "https://example.com/article")!,
                 isReaderProvisionallyNavigating: false,
                 selectedKey: "missing-id",
@@ -459,7 +459,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         }
         let invalidatedSelection = try XCTUnwrap(
             ReaderContentSelectionDispatch.refresh(
-                contents: viewModel.filteredContents + [doomed],
+                viewModel: viewModel,
                 readerPageURL: URL(string: "https://example.com/doomed")!,
                 isReaderProvisionallyNavigating: false,
                 selectedKey: doomedID,
