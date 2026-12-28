@@ -1454,10 +1454,23 @@ final class SyncMutationBoundaryTests: XCTestCase {
     func testMediaTranscriptAcceptsEightMiBAndKeepsContentOnOversizedUpdate() throws {
         let limit = MediaTranscript.maximumWebVTTBytes
         let transcript = MediaTranscript()
-        let header = "WEBVTT\n\n00:00.000 --> 00:01.000\n"
-        let remaining = limit - header.utf8.count
-        let text = header + String(repeating: "あ", count: remaining / 3)
-            + String(repeating: "a", count: remaining % 3)
+        var parts = ["WEBVTT\n\n"]
+        var byteCount = parts[0].utf8.count
+        var cueIndex = 1
+        while byteCount < limit {
+            let start = TimeInterval(cueIndex - 1)
+            let end = TimeInterval(cueIndex)
+            let cuePrefix = "\(cueIndex == 1 ? "" : "\n")\(cueIndex)\n\(ReaderTranscriptDocument.timestamp(start)) --> \(ReaderTranscriptDocument.timestamp(end))\n"
+            let remaining = limit - byteCount - cuePrefix.utf8.count - 1
+            let bodyBytes = min(32_000, remaining)
+            let body = String(repeating: "あ", count: bodyBytes / 3)
+                + String(repeating: "a", count: bodyBytes % 3)
+            let chunk = cuePrefix + body + "\n"
+            parts.append(chunk)
+            byteCount += chunk.utf8.count
+            cueIndex += 1
+        }
+        let text = parts.joined()
         XCTAssertEqual(text.utf8.count, limit)
         try transcript.setWebVTT(text, isGenerated: false, transcriptLocale: "ja", sourceDuration: 10)
         let original = try XCTUnwrap(transcript.content)
@@ -1466,7 +1479,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
         XCTAssertThrowsError(try transcript.setWebVTT(
             text + "x", isGenerated: true, transcriptLocale: "en", sourceDuration: 15
         )) { error in
-            guard case MediaTranscriptCodecError.contentTooLarge = error else {
+            guard case ReaderTranscriptDocumentError.tooLarge = error else {
                 return XCTFail("Unexpected transcript error: \(error)")
             }
         }
