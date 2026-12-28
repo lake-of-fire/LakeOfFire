@@ -2193,6 +2193,12 @@ public class ReaderFileManager: ObservableObject {
         }
     }
 
+    /// Revalidate the drive and containment of a cached package without starting
+    /// a download or walking every payload of an iCloud directory package.
+    func packageSourceLocation(for readerBackingURL: URL) throws -> URL? {
+        try readerBackingPathContext(for: readerBackingURL).activeRootURL
+    }
+
     private func readerBackingPathContext(for readerBackingURL: URL) throws -> ReaderBackingPathContext {
         guard let canonicalURL = canonicalReaderBackingURL(for: readerBackingURL) else {
             throw ReaderFileManagerError.invalidFileURL

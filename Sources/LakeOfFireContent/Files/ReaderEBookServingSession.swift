@@ -17,7 +17,6 @@ public final class ReaderEBookServingPackage: Sendable {
     public let fingerprint: ReaderEBookPackageFingerprint
     public let entries: [ReaderPackageEntryMetadata]
     public let preloadedBootstrapTexts: [String: String]
-    private let preloadedBootstrapTextsByUTF8: [Data: String]
     private let snapshot: ReaderEBookPackageSnapshot
     private let source: ReaderPackageEntrySource
     private let resources: [Data: ReaderEBookPackageFingerprint.Resource]
@@ -49,20 +48,15 @@ public final class ReaderEBookServingPackage: Sendable {
               }) else { throw ReaderEBookServingError.mismatchedResource }
         try snapshot.validateObservation(snapshot.observationToken)
         let bootstrapMaxBytes = 512 * 1024
-        let containerPathKey = Data("META-INF/container.xml".utf8)
-        let selectedPathKey = Data(selectedPath.utf8)
-        let encryptionPathKey = Data("META-INF/encryption.xml".utf8)
+        let bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
+        let bootstrapKeys = Set(bootstrapCandidates.map { Data($0.utf8) })
         var cachedBootstrapBytes = [Data: Data]()
         let readCachedEntry: (String) throws -> Data = { path in
-            let pathKey = Data(path.utf8)
-            if let cached = cachedBootstrapBytes[pathKey] {
-                return cached
-            }
+            let key = Data(path.utf8)
+            if let cached = cachedBootstrapBytes[key] { return cached }
             let data = try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
-            if data.count <= bootstrapMaxBytes {
-                if pathKey == containerPathKey || pathKey == selectedPathKey || pathKey == encryptionPathKey {
-                    cachedBootstrapBytes[pathKey] = data
-                }
+            if data.count <= bootstrapMaxBytes, bootstrapKeys.contains(key) {
+                cachedBootstrapBytes[key] = data
             }
             return data
         }
@@ -70,14 +64,10 @@ public final class ReaderEBookServingPackage: Sendable {
             entries: entries, packageDocumentPath: selectedPath,
             readEntry: readCachedEntry
         )
-        var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
-        var seenBootstrap = Set<Data>()
-        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert(Data($0.utf8)).inserted }
         var preloadedBootstrapTexts = [String: String]()
-        var preloadedBootstrapTextsByUTF8 = [Data: String]()
         for subpath in bootstrapCandidates {
-            let subpathKey = Data(subpath.utf8)
-            guard let resource = resources[subpathKey],
+            guard let resource = resources[Data(subpath.utf8)],
+                  preloadedBootstrapTexts[subpath] == nil,
                   resource.byteCount <= UInt64(bootstrapMaxBytes) else {
                 continue
             }
@@ -88,7 +78,6 @@ public final class ReaderEBookServingPackage: Sendable {
                 let textData = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
                 if let utf8Text = String(data: textData, encoding: .utf8) {
                     preloadedBootstrapTexts[subpath] = utf8Text
-                    preloadedBootstrapTextsByUTF8[subpathKey] = utf8Text
                 }
             }
         }
@@ -101,11 +90,14 @@ public final class ReaderEBookServingPackage: Sendable {
         self.entries = entries
         self.resources = resources
         self.preloadedBootstrapTexts = preloadedBootstrapTexts
-        self.preloadedBootstrapTextsByUTF8 = preloadedBootstrapTextsByUTF8
     }
 
+    /// The viewer receives a string-keyed object. Native reads must also
+    /// match the literal spelling stored in the archive.
     public func preloadedBootstrapText(for subpath: String) -> String? {
-        preloadedBootstrapTextsByUTF8[Data(subpath.utf8)]
+        guard let index = preloadedBootstrapTexts.index(forKey: subpath) else { return nil }
+        let entry = preloadedBootstrapTexts[index]
+        return entry.key.utf8.elementsEqual(subpath.utf8) ? entry.value : nil
     }
 
     /// Stable content observation for binding enrollment, unlike a session's

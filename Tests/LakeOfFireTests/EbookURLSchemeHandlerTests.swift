@@ -3215,6 +3215,37 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         }
     }
 
+    func testInitialSectionUsesExactXMLIdentifiers() {
+        func resolve(_ id: String, restore: ReaderContentEbookInitialRestore? = nil) -> String? {
+            let opf = """
+            <package><manifest>
+              <item id="caf&#xE9;" href="first.xhtml"/>
+              <item id="cafe&#x301;" href="second.xhtml"/>
+            </manifest><spine>
+              <itemref idref="\(id)"/><itemref idref="cafe&#x301;"/>
+            </spine></package>
+            """
+            return EbookOPFSpineResolver.resolveInitialSectionSubpath(
+                readEntry: { _ in Data(opf.utf8) }, packageDocumentPath: "OPS/book.opf",
+                initialRestore: restore)
+        }
+        XCTAssertEqual(resolve("caf\u{e9}"), "OPS/first.xhtml")
+        XCTAssertEqual(resolve("caf\u{e9}", restore: .init(cfi: "epubcfi(/6/4!/4/2)",
+                                                           fractionalCompletion: nil)), "OPS/second.xhtml")
+        XCTAssertNil(resolve("unknown"))
+    }
+
+    func testSectionProcessingKeepsByteDistinctLocationsSeparate() {
+        func key(_ location: String) -> EBookSectionProcessingRequestKey {
+            EBookSectionProcessingRequestKey(
+                contentURL: URL(string: "ebook://ebook/load/local/book.epub")!,
+                location: location, contentData: Data("identical bytes".utf8),
+                processingVariant: ebookTestProcessingVariant)
+        }
+        XCTAssertEqual(key("OPS/caf\u{e9}.xhtml"), key("OPS/caf\u{e9}.xhtml"))
+        XCTAssertNotEqual(key("OPS/caf\u{e9}.xhtml"), key("OPS/cafe\u{301}.xhtml"))
+    }
+
     func testParseOPFManifestAndSpineHandlesCommentsCDATASelfClosingAndEntities() throws {
         let opf = """
         <?xml version="1.0" encoding="utf-8"?>
@@ -3960,6 +3991,54 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             EbookURLSchemeHandler.extractLinkedStylesheetHrefs(fromSectionHTML: html, maxCount: 4),
             ["css/main.css", "css/vert.css", "css/three.css", "css/four.css"]
         )
+    }
+
+    @MainActor
+    func testNativeBootstrapDefersDirectionForMissingUnicodeStylesheetAlias() async throws {
+        let sourceURL = URL(string: "ebook://ebook/load/local/Books/literal.epub")!
+        let opfPath = "OPS/caf\u{e9}.opf"
+        let container = """
+        <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
+          <rootfile full-path="\(opfPath)" media-type="application/oebps-package+xml"/>
+        </rootfiles></container>
+        """
+        let opf = """
+        <package xmlns="http://www.idpf.org/2007/opf"><manifest>
+          <item id="ch" href="ch.xhtml" media-type="application/xhtml+xml"/>
+          <item id="css" href="caf%C3%A9.css" media-type="text/css"/>
+        </manifest><spine><itemref idref="ch"/></spine></package>
+        """
+        let chapter = """
+        <html><head>
+          <link rel="stylesheet" href="caf%C3%A9.css"/>
+          <link rel="stylesheet" href="cafe%CC%81.css"/>
+        </head><body><p>本文</p></body></html>
+        """
+        let css = "html { writing-mode: vertical-rl; }"
+        let cssPath = "OPS/caf\u{e9}.css"
+        let files = [("mimetype", "application/epub+zip"), ("META-INF/container.xml", container),
+                     (opfPath, opf), ("OPS/ch.xhtml", chapter), (cssPath, css)]
+        let bytes = EBookZIPPathFixture.archive(files.map {
+            .init(name: Data($0.0.utf8), bytes: Data($0.1.utf8))
+        })
+        let package = try EBookZIPPathFixture.withFile(bytes) { url in
+            let snapshot = try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: url, maximumBytes: 1_000_000)
+            return try ReaderEBookServingPackage(sourceURL: sourceURL, snapshot: snapshot)
+        }
+        XCTAssertEqual(package.preloadedBootstrapText(for: opfPath), opf)
+        XCTAssertNil(package.preloadedBootstrapText(for: "OPS/cafe\u{301}.opf"))
+        let store = ReaderEBookServingSessionStore()
+        let lease = try store.install(package)
+        let handler = EbookURLSchemeHandler()
+        handler.packageSessions = store
+        handler.readerFileManager = ReaderFileManager()
+        let result = await handler.nativeBootstrapPayload(loaderURL: sourceURL, packageSessionID: lease.id)
+        let payload = try XCTUnwrap(result)
+        XCTAssertNil(payload["initialSectionWritingDirections"])
+        let preloaded = try XCTUnwrap(payload["preloadedTexts"] as? [String: String])
+        XCTAssertEqual(preloaded["OPS/ch.xhtml"], chapter)
+        XCTAssertEqual(preloaded[cssPath], css)
+        XCTAssertFalse(preloaded.keys.contains { $0.utf8.elementsEqual("OPS/cafe\u{301}.css".utf8) })
     }
 
     @MainActor

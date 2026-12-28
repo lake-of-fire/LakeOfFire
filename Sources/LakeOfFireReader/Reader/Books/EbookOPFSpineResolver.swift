@@ -33,7 +33,8 @@ public enum EbookOPFSpineResolver {
               let opfText = String(data: opfData, encoding: .utf8) else {
             return nil
         }
-        guard let (manifestHrefByID, spineItems) = parseOPFManifestAndSpine(opfText),
+        // XML IDs are case- and spelling-sensitive, including Unicode normalization.
+        guard let (manifestHrefByID, spineItems) = parseOPFManifestAndSpine(opfText, key: { Data($0.utf8) }),
               !spineItems.isEmpty else {
             return nil
         }
@@ -46,7 +47,7 @@ public enum EbookOPFSpineResolver {
         } else {
             chosenIDRef = spineItems[0].idref
         }
-        guard let rawHref = manifestHrefByID[chosenIDRef], !rawHref.isEmpty else {
+        guard let rawHref = manifestHrefByID[Data(chosenIDRef.utf8)], !rawHref.isEmpty else {
             return nil
         }
         let resolved = resolveOPFRelativeHref(rawHref, relativeTo: packageDocumentPath)
@@ -99,7 +100,13 @@ public enum EbookOPFSpineResolver {
     public static func parseOPFManifestAndSpine(
         _ opf: String
     ) -> (manifestHrefByID: [String: String], spineItems: [(idref: String, isLinear: Bool)])? {
-        var manifest = [String: String]()
+        parseOPFManifestAndSpine(opf, key: { $0 })
+    }
+
+    private static func parseOPFManifestAndSpine<Key: Hashable>(
+        _ opf: String, key: (String) -> Key
+    ) -> (manifestHrefByID: [Key: String], spineItems: [(idref: String, isLinear: Bool)])? {
+        var manifest = [Key: String]()
         var spine = [(idref: String, isLinear: Bool)]()
         var inManifest = false
         var inSpine = false
@@ -179,7 +186,7 @@ public enum EbookOPFSpineResolver {
                 } else if !isClosing && inManifest && tagName == "item" {
                     if let id = extractXMLAttribute("id", in: bytes, from: nameEnd, to: tagEnd),
                        let href = extractXMLAttribute("href", in: bytes, from: nameEnd, to: tagEnd) {
-                        manifest[id] = href
+                        guard manifest.updateValue(href, forKey: key(id)) == nil else { return nil }
                     }
                 } else if !isClosing && inSpine && tagName == "itemref" {
                     if let idref = extractXMLAttribute("idref", in: bytes, from: nameEnd, to: tagEnd) {
