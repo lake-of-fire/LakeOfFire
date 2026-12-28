@@ -1034,11 +1034,25 @@ final class LibraryExportPresentationTests: XCTestCase {
         }
 
         manager.selectedScript = script
+        manager.selectFeed(feed1, inCategory: cat2.id)
+        XCTAssertEqual(manager.selectedScript?.id, script.id)
+        XCTAssertNil(manager.selectedFeed)
+        XCTAssertNil(manager.selectedSidebarDestination)
+        XCTAssertEqual(manager.navigationPath.count, 0)
+
         manager.selectFeed(feed2, inCategory: cat2.id)
 
         XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
         XCTAssertEqual(manager.selectedFeed?.id, feed2.id)
         XCTAssertNil(manager.selectedScript)
+        XCTAssertEqual(manager.navigationPath.count, 1)
+
+        let removed = Feed()
+        removed.categoryID = cat1.id
+        removed.isDeleted = true
+        manager.selectFeed(removed, inCategory: cat1.id)
+        XCTAssertEqual(manager.selectedSidebarDestination, .category(cat2.id))
+        XCTAssertEqual(manager.selectedFeed?.id, feed2.id)
         XCTAssertEqual(manager.navigationPath.count, 1)
 
         try await manager.duplicate(

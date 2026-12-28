@@ -213,6 +213,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func selectFeed(_ feed: Feed, inCategory categoryID: UUID) {
+        guard !feed.isInvalidated, !feed.isDeleted, feed.categoryID == categoryID else { return }
         startObservingRealmIfNeeded()
         selectedSidebarDestination = .category(categoryID)
         selectedScript = nil
@@ -577,13 +578,10 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         try await { @MainActor in
             let realm = try await Realm.open(configuration: realmConfiguration)
             await realm.asyncRefresh()
-            if let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID) {
-                if let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) {
-                    selectFeed(feed, inCategory: category.id)
-                } else {
-                    showCategory(category.id)
-                }
-            }
+            guard let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID),
+                  !category.isDeleted,
+                  let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else { return }
+            selectFeed(feed, inCategory: categoryID)
         }()
     }
     
@@ -599,8 +597,9 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             let realm = try await Realm.open(configuration: realmConfiguration)
             await realm.asyncRefresh()
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
-                  let categoryID = newFeed.categoryID
-            else { return }
+                  let categoryID = newFeed.categoryID,
+                  let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID),
+                  !category.isDeleted else { return }
             selectFeed(newFeed, inCategory: categoryID)
         }()
     }
