@@ -133,7 +133,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private var currentContentURL: URL?
     private var ttsUtterances = [ReaderTTSUtterance]()
     private var ttsSentenceIdentifierToIndex = [String: Int]()
-    private var ttsUtteranceObjectIdentifierToIndex = [ObjectIdentifier: Int]()
+    // The synthesizer reports ranges relative to the suffix it was given.
+    private var nativeSpeechPositions = [ObjectIdentifier: (index: Int, utf16Offset: Int)]()
     private var ttsCurrentUtteranceIndex: Int = 0
     private var ttsCurrentCharacterRange: NSRange?
     private let readAloudAudioSessionLeaseFactory: @MainActor () throws -> any ReaderReadAloudAudioSessionLease
@@ -795,7 +796,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             mediaDebugPrint("# READALOUD ai.play.resumeFailed.fallbackRebuild")
         }
         let upperBound = max(ttsProgressUpperBound, 1)
-        if ttsProgressValue >= (upperBound - 0.0001) {
+        if ttsProgressValue >= upperBound {
             ttsCurrentUtteranceIndex = 0
             ttsCurrentCharacterRange = nil
             updateAITTSProgress()
@@ -847,7 +848,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let nativeQueuePaused = readAloudController.isPaused
             || (readAloudController.isSpeaking && readAloudController.pauseSpeaking(at: .immediate))
         guard nativeAITTSQueueGeneration == generation, readAloudAudioSessionLease == nil else { return }
-        if !nativeQueuePaused && (!ttsUtteranceObjectIdentifierToIndex.isEmpty || needsReadAloudQueueRebuild) {
+        if !nativeQueuePaused && (!nativeSpeechPositions.isEmpty || needsReadAloudQueueRebuild) {
             // Some synthesizer states cannot be paused (for example, speech
             // queued but not started). Retire native callbacks while keeping
             // the prepared logical queue available for a later explicit play.
@@ -864,6 +865,22 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    public func refreshAITTSSpeechRate() {
+        guard playbackSource == .aiTextToSpeech, hasPreparedAITTS,
+              !isPreparingReadAloud, ttsPlaybackCompletedQueueGeneration == nil,
+              !nativeSpeechPositions.isEmpty else { return }
+        if isPlaying {
+            playbackInteractionRevision &+= 1
+            beginSpeakingFromCurrentUtterance()
+        } else {
+            // Invalidate the paused native window without consuming lookup or
+            // audio-interruption resume intent. Play will rebuild at the new rate.
+            stopAITTSSynthesizerForQueueSwap()
+            needsReadAloudQueueRebuild = true
+        }
+    }
+
+    @MainActor
     public func seekAITTS(toProgressValue value: Double, shouldPlay: Bool) {
         guard value.isFinite, !ttsUtterances.isEmpty else { return }
         playbackInteractionRevision &+= 1
@@ -875,7 +892,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             return
         }
         let boundedIndex = min(max(Int(floor(clamped)), 0), ttsUtterances.count - 1)
-        seekAITTS(toUtteranceIndex: boundedIndex, shouldPlay: shouldPlay)
+        seekAITTS(toUtteranceIndex: boundedIndex, fraction: clamped - Double(boundedIndex), shouldPlay: shouldPlay)
     }
 
     @MainActor
@@ -912,6 +929,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     func invalidatePlaybackForDocumentLoad() {
+        if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
         pendingRecordedRestore = nil
         committedRecordedRestore = nil
         automaticRefreshPlayback = nil
@@ -939,12 +957,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func seekAITTS(toUtteranceIndex index: Int, shouldPlay: Bool) {
+    private func seekAITTS(toUtteranceIndex index: Int, fraction: Double = 0, shouldPlay: Bool) {
         guard !ttsUtterances.isEmpty else { return }
         let boundedIndex = min(max(index, 0), ttsUtterances.count - 1)
         retireReadAloudContinuationForSeek()
         ttsCurrentUtteranceIndex = boundedIndex
-        ttsCurrentCharacterRange = nil
+        let text = ttsUtterances[boundedIndex].text
+        let offset = ReaderTTSProgressEvaluator.wordStart(in: text, fraction: fraction)
+        ttsCurrentCharacterRange = offset == 0 ? nil : NSRange(location: offset, length: 0)
         updateAITTSProgress()
         persistReadAloudPosition()
 
@@ -989,7 +1009,6 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         ttsPlaybackCompletedQueueGeneration = nil
         let startIndex = min(max(ttsCurrentUtteranceIndex, 0), ttsUtterances.count - 1)
         ttsCurrentUtteranceIndex = startIndex
-        ttsCurrentCharacterRange = nil
         stopAITTSSynthesizerForQueueSwap()
         guard activateReadAloudAudioSession(), let lease = readAloudAudioSessionLease else {
             needsReadAloudQueueRebuild = readAloudController.isPaused
@@ -1028,7 +1047,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         mediaDebugPrint(
             "# READALOUD ai.speak.queued",
             "startIndex=\(startIndex)",
-            "queuedCount=\(ttsUtteranceObjectIdentifierToIndex.count)",
+            "queuedCount=\(nativeSpeechPositions.count)",
             "language=\(ttsVoiceLanguage)",
             "missingPreferredVoice=\(hasMissingVoice)",
             "synthesizerQueueingEnabled=true"
@@ -1036,7 +1055,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func stopAITTSPlayback(clearQueue: Bool, resetCurrentSentenceProgress: Bool = true) {
+    private func stopAITTSPlayback(clearQueue: Bool) {
+        if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
         revokeReadAloudResumeIntent()
         stopAITTSSynthesizerForQueueSwap()
         deactivateReadAloudAudioSession()
@@ -1057,9 +1077,6 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             hasPreparedAITTS = false
             ttsPreparedEbookSectionIndex = nil
             didPublishCompletionForCurrentQueue = false
-        } else if resetCurrentSentenceProgress {
-            ttsCurrentCharacterRange = nil
-            updateAITTSProgress()
         }
     }
 
@@ -1087,7 +1104,11 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
                 spokenRange: ttsCurrentCharacterRange
             )
         }
-        let absoluteProgress = min(Double(boundedIndex) + locationFraction, upperBound)
+        // willSpeak announces the final word *before* it plays. Keep floor(progress)
+        // on this sentence until didFinish advances it or the user seeks to the end.
+        let boundary = Double(boundedIndex + 1)
+        let absoluteProgress = forceEndOfUtterance
+            ? boundary : min(Double(boundedIndex) + locationFraction, boundary.nextDown)
         let utterance = ttsUtterances[boundedIndex]
         publishTTSProgress(
             value: absoluteProgress,
@@ -1122,15 +1143,16 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func persistReadAloudPosition() {
-        guard let storageKey = readAloudPositionStorageKey,
-              hasPreparedAITTS,
-              ttsProgressValue.isFinite,
-              ttsProgressValue >= 0,
-              ttsProgressValue < Double(ttsUtterances.count) else {
-            return
-        }
+        guard let storageKey = readAloudPositionStorageKey, hasPreparedAITTS,
+              ttsUtterances.indices.contains(ttsCurrentUtteranceIndex),
+              ttsProgressValue < ttsProgressUpperBound else { return }
+        // willSpeak advances the slider to the end of the announced word.
+        // Resume from its start so an interruption never skips unheard text.
+        let length = ttsUtterances[ttsCurrentUtteranceIndex].text.utf16.count
+        let offset = ttsCurrentCharacterRange?.location ?? 0
+        guard offset >= 0, offset < length else { return }
         var positions = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
-        positions[storageKey] = ttsProgressValue
+        positions[storageKey] = Double(ttsCurrentUtteranceIndex) + Double(offset) / Double(length)
         Self.readAloudDefaults.set(positions, forKey: Self.readAloudPositionsKey)
     }
 
@@ -1141,11 +1163,17 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
               !ttsUtterances.isEmpty
         else { return }
         let value = number.doubleValue
-        // Older positions included a fractional word offset. A valid saved
-        // index can also outlive a longer rendering of the same article.
         guard value >= 0, let index = Int(exactly: value.rounded(.down)) else { return }
         ttsCurrentUtteranceIndex = min(index, ttsUtterances.count - 1)
         ttsCurrentCharacterRange = nil
+        // Keep legacy integer positions and start the last sentence from the
+        // beginning if the saved sentence no longer exists in a shorter queue.
+        if index == ttsCurrentUtteranceIndex, value > Double(index) {
+            let text = ttsUtterances[index].text as NSString
+            let offset = Int(((value - Double(index)) * Double(text.length)).rounded())
+            let start = text.rangeOfComposedCharacterSequence(at: min(offset, text.length - 1)).location
+            ttsCurrentCharacterRange = NSRange(location: start, length: 0)
+        }
         updateAITTSProgress()
     }
 
@@ -1160,14 +1188,14 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private func stopAITTSSynthesizerForQueueSwap() {
         // Retire obsolete callbacks before native stop can deliver them synchronously.
         nativeAITTSQueueGeneration &+= 1
-        ttsUtteranceObjectIdentifierToIndex.removeAll(keepingCapacity: true)
+        nativeSpeechPositions.removeAll(keepingCapacity: true)
         nextAITTSUtteranceIndexToEnqueue = 0
         needsReadAloudQueueRebuild = false
         _ = readAloudController.stopSpeaking(at: .immediate)
     }
 
     private func retireAITTSQueueForRebuild() {
-        ttsUtteranceObjectIdentifierToIndex.removeAll(keepingCapacity: true)
+        nativeSpeechPositions.removeAll(keepingCapacity: true)
         needsReadAloudQueueRebuild = true
     }
 
@@ -1182,15 +1210,23 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let voice = voice ?? configuredReadAloudVoice()
         // Speaking can synchronously reenter the delegate or a transport command.
         while ownsReadAloudPlayback(lease, revision: revision),
-              ttsUtteranceObjectIdentifierToIndex.count < aittsQueueWindowSize,
+              nativeSpeechPositions.count < aittsQueueWindowSize,
               nextAITTSUtteranceIndexToEnqueue < ttsUtterances.count {
             let index = nextAITTSUtteranceIndexToEnqueue
             nextAITTSUtteranceIndexToEnqueue += 1
-            let item = ttsUtterances[index]
-            let speechUtterance = AVSpeechUtterance(string: item.text)
+            let text = ttsUtterances[index].text
+            var offset = 0
+            var speechText = text
+            if index == ttsCurrentUtteranceIndex, let range = ttsCurrentCharacterRange,
+               range.location > 0, range.location < text.utf16.count,
+               let start = Range(NSRange(location: range.location, length: 0), in: text)?.lowerBound {
+                offset = range.location
+                speechText = String(text[start...])
+            }
+            let speechUtterance = AVSpeechUtterance(string: speechText)
             speechUtterance.voice = voice
             speechUtterance.rate = configuredReadAloudRate()
-            ttsUtteranceObjectIdentifierToIndex[ObjectIdentifier(speechUtterance)] = index
+            nativeSpeechPositions[ObjectIdentifier(speechUtterance)] = (index, offset)
             readAloudController.speak(speechUtterance)
         }
     }
@@ -1225,10 +1261,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         let storedRate = defaults.object(forKey: ReaderReadAloudSettings.rateKey) == nil
             ? ReaderReadAloudSettings.defaultRate
             : defaults.double(forKey: ReaderReadAloudSettings.rateKey)
-        return Float(min(
-            max(storedRate, ReaderReadAloudSettings.supportedRateRange.lowerBound),
-            ReaderReadAloudSettings.supportedRateRange.upperBound
-        ))
+        return Float(ReaderReadAloudSettings.normalizedRate(storedRate))
     }
 
     private func activateReadAloudAudioSession(ignoringInterruption: Bool = false) -> Bool {
@@ -1336,7 +1369,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         }
         guard playbackSource == .aiTextToSpeech else { return }
         // Stopping revokes deferred completion and resume without losing sentence progress.
-        stopAITTSPlayback(clearQueue: false, resetCurrentSentenceProgress: false)
+        stopAITTSPlayback(clearQueue: false)
     }
 
     @MainActor
@@ -1429,11 +1462,11 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
 
     @MainActor
     private func handleSpeechSynthesizerDidStart(key: ObjectIdentifier, textLength: Int) {
-        guard let index = ttsUtteranceObjectIdentifierToIndex[key],
+        guard let (index, offset) = nativeSpeechPositions[key],
               readAloudAudioSessionLease != nil else { return }
         ttsDelegateProgressRevision &+= 1
         ttsCurrentUtteranceIndex = index
-        ttsCurrentCharacterRange = nil
+        if offset == 0 { ttsCurrentCharacterRange = nil }
         if !isPlaying {
             isPlaying = true
         }
@@ -1449,11 +1482,14 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
 
     @MainActor
     private func handleSpeechSynthesizerWillSpeakRange(_ characterRange: NSRange, key: ObjectIdentifier) {
-        guard let index = ttsUtteranceObjectIdentifierToIndex[key],
+        guard let (index, offset) = nativeSpeechPositions[key],
               readAloudAudioSessionLease != nil else { return }
+        let length = ttsUtterances[index].text.utf16.count - offset
+        guard characterRange.location >= 0, characterRange.location < length,
+              characterRange.length >= 0, characterRange.length <= length - characterRange.location else { return }
         ttsDelegateProgressRevision &+= 1
         ttsCurrentUtteranceIndex = index
-        ttsCurrentCharacterRange = characterRange
+        ttsCurrentCharacterRange = NSRange(location: offset + characterRange.location, length: characterRange.length)
         if !isPlaying {
             isPlaying = true
         }
@@ -1463,14 +1499,14 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
 
     @MainActor
     private func handleSpeechSynthesizerDidPause(key: ObjectIdentifier) {
-        guard ttsUtteranceObjectIdentifierToIndex[key] != nil else { return }
+        guard nativeSpeechPositions[key] != nil else { return }
         isPlaying = false
         mediaDebugPrint("# READALOUD ai.delegate.didPause")
     }
 
     @MainActor
     private func handleSpeechSynthesizerDidContinue(key: ObjectIdentifier) {
-        guard ttsUtteranceObjectIdentifierToIndex[key] != nil,
+        guard nativeSpeechPositions[key] != nil,
               readAloudAudioSessionLease != nil else { return }
         isPlaying = true
         registerPlaybackStart(contentKey: currentContentKey)
@@ -1482,21 +1518,21 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
         key: ObjectIdentifier,
         utf16Count: Int
     ) {
-        guard let index = ttsUtteranceObjectIdentifierToIndex[key] else { return }
+        guard let (index, offset) = nativeSpeechPositions[key] else { return }
         guard let lease = readAloudAudioSessionLease else {
             // The native queue consumed an utterance that the logical cursor
             // cannot acknowledge. Rebuild from that cursor on the next Play.
             retireAITTSQueueForRebuild()
             return
         }
-        ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
+        nativeSpeechPositions.removeValue(forKey: key)
         ttsDelegateProgressRevision &+= 1
         if index >= (ttsUtterances.count - 1) {
             let generation = nativeAITTSQueueGeneration
             let revision = playbackInteractionRevision
             shouldResumeAITTSAfterAudioInterruption = false
             ttsCurrentUtteranceIndex = max(ttsUtterances.count - 1, 0)
-            ttsCurrentCharacterRange = NSRange(location: utf16Count, length: 0)
+            ttsCurrentCharacterRange = NSRange(location: offset + utf16Count, length: 0)
             updateAITTSProgress(forceEndOfUtterance: true)
             guard ownsReadAloudPlayback(lease, revision: revision) else { return }
             isPlaying = false
@@ -1535,17 +1571,17 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
         mediaDebugPrint(
             "# READALOUD ai.delegate.didFinish",
             "index=\(index)",
-            "remainingQueued=\(ttsUtteranceObjectIdentifierToIndex.count)",
+            "remainingQueued=\(nativeSpeechPositions.count)",
             "isSpeaking=\(readAloudController.isSpeaking)"
         )
     }
 
     @MainActor
     private func handleSpeechSynthesizerDidCancel(key: ObjectIdentifier) {
-        guard ttsUtteranceObjectIdentifierToIndex[key] != nil else {
+        guard nativeSpeechPositions[key] != nil else {
             return
         }
-        ttsUtteranceObjectIdentifierToIndex.removeValue(forKey: key)
+        nativeSpeechPositions.removeValue(forKey: key)
         let cancelledLease = readAloudAudioSessionLease
         if cancelledLease == nil || (!readAloudController.isSpeaking && !readAloudController.isPaused) {
             // Preserve the logical cursor when the native queue cannot continue.
@@ -1563,7 +1599,7 @@ extension ReaderMediaPlayerViewModel: AVSpeechSynthesizerDelegate {
         }
         mediaDebugPrint(
             "# READALOUD ai.delegate.didCancel",
-            "remainingQueued=\(ttsUtteranceObjectIdentifierToIndex.count)",
+            "remainingQueued=\(nativeSpeechPositions.count)",
             "isSpeaking=\(readAloudController.isSpeaking)"
         )
     }

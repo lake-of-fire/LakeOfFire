@@ -283,6 +283,115 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
     }
 
+    func testReopeningSpeechResumesAtTheInterruptedWordAndCompletionClearsIt() async throws {
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = UUID().uuidString
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        let speech = SpeechOwnershipTestSpeechSynthesizer()
+        let model = makeModel(synthesizer: speech, lease: SpeechOwnershipTestAudioSessionLease())
+        defer {
+            model.clearAITTSPlaybackQueue()
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
+        try await commitArticle(for: model, contentKey: contentKey)
+        let rows = [
+            ReaderTTSUtterance(sentenceIdentifier: "one", text: "最初"),
+            ReaderTTSUtterance(sentenceIdentifier: "two", text: "犬🐕が走る")
+        ]
+        let source = AVSpeechSynthesizer()
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let second = try XCTUnwrap(speech.utterances.last)
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 3, length: 1), utterance: second)
+        model.pauseAITTS()
+        XCTAssertEqual((defaults.dictionary(forKey: positionsKey)?[storageKey] as? NSNumber)?.doubleValue, 1.5)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: false))
+        XCTAssertEqual(model.ttsProgressValue, 1.5)
+        XCTAssertNil(model.ttsCurrentHighlight.utf16Range)
+        model.playAITTS()
+        let resumed = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(resumed.speechString, "が走る")
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 1, length: 2), utterance: resumed)
+        model.closePlaybackPresentation()
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let lastWord = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(lastWord.speechString, "走る")
+        model.speechSynthesizer(source, didFinish: lastWord)
+        XCTAssertNil(defaults.dictionary(forKey: positionsKey)?[storageKey])
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: false))
+        XCTAssertEqual(model.ttsProgressValue, 0)
+
+        // An older position may now fall between the emoji's two UTF-16 units.
+        var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+        positions[storageKey] = 1 + 2.0 / 6
+        defaults.set(positions, forKey: positionsKey)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let emoji = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(emoji.speechString, "🐕が走る")
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 2, length: 1), utterance: emoji)
+        model.invalidatePlaybackForDocumentLoad()
+        try await commitArticle(for: model, contentKey: contentKey)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        XCTAssertEqual(speech.utterances.last?.speechString, "が走る")
+    }
+
+    func testFractionalSeekAndRateChangesKeepOriginalWordRangesUntilCompletion() throws {
+        let speech = SpeechOwnershipTestSpeechSynthesizer()
+        let model = makeModel(synthesizer: speech, lease: SpeechOwnershipTestAudioSessionLease())
+        defer { model.clearAITTSPlaybackQueue() }
+        let rows = [
+            ReaderTTSUtterance(sentenceIdentifier: "one", text: "first second third"),
+            ReaderTTSUtterance(sentenceIdentifier: "two", text: "犬🐕が走る")
+        ]
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: false))
+        model.seekAITTS(toProgressValue: 0.5, shouldPlay: false)
+        XCTAssertNil(model.ttsCurrentHighlight.utf16Range)
+        model.playAITTS()
+        let source = AVSpeechSynthesizer()
+        let first = try XCTUnwrap(speech.utterances.first)
+        let second = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(first.speechString, "second third")
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 7, length: 5), utterance: first)
+        XCTAssertEqual(model.ttsCurrentHighlight.utf16Range, NSRange(location: 13, length: 5))
+        XCTAssertLessThan(model.ttsProgressValue, 1)
+        model.speechSynthesizer(source, didFinish: first)
+        XCTAssertEqual(model.ttsProgressValue, 1)
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 3, length: 1), utterance: second)
+        let progress = model.ttsProgressValue
+        model.refreshAITTSSpeechRate()
+        let suffix = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(suffix.speechString, "が走る")
+        model.speechSynthesizer(source, didStart: suffix)
+        model.speechSynthesizer(source, didFinish: second)
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 1, length: .max), utterance: suffix)
+        XCTAssertTrue(model.isPlaying)
+        XCTAssertEqual(model.ttsProgressValue, progress)
+        XCTAssertEqual(model.ttsCurrentHighlight.utf16Range, NSRange(location: 3, length: 1))
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 1, length: 2), utterance: suffix)
+        XCTAssertEqual(model.ttsCurrentHighlight.utf16Range, NSRange(location: 4, length: 2))
+        XCTAssertLessThan(model.ttsProgressValue, model.ttsProgressUpperBound)
+        model.pauseAITTS()
+        model.refreshAITTSSpeechRate()
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertTrue(speech.utterances.last === suffix)
+        model.playAITTS()
+        let lastWord = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(lastWord.speechString, "走る")
+        model.speechSynthesizer(source, didFinish: lastWord)
+        XCTAssertFalse(model.isPlaying)
+        XCTAssertEqual(model.ttsProgressValue, model.ttsProgressUpperBound)
+        XCTAssertNil(model.ttsCurrentHighlight.utf16Range)
+        model.playAITTS()
+        XCTAssertEqual(speech.utterances.suffix(2).map(\.speechString), rows.map(\.text))
+    }
+
     func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() async throws {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
