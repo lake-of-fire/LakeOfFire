@@ -337,21 +337,17 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             colorScheme: .light
         )
 
-        func apply(_ reason: String, _ fraction: Double) throws {
-            let progress = try XCTUnwrap(FractionalCompletionMessage(body: [
-                "fractionalCompletion": fraction,
-                "cfi": "epubcfi(/6/2)",
-                "reason": reason,
-                "mainDocumentURL": url.absoluteString,
-            ]))
-            handlers.handleNavigationVisibility(for: progress)
+        func apply(_ fraction: Double) {
+            handlers.updateNonEBookNavigationVisibility(
+                url: url,
+                fractionalCompletion: Float(fraction)
+            )
         }
 
-        try apply("navigation", 0.3)
-        try apply("live-scroll", 0.3)
+        apply(0.3)
         XCTAssertTrue(visibilityChanges.isEmpty, "The initial live-scroll sample establishes a baseline")
-        try apply("live-scroll", 0.6)
-        try apply("live-scroll", 0.5)
+        apply(0.6)
+        apply(0.5)
         XCTAssertEqual(visibilityChanges, [true, false])
     }
 
