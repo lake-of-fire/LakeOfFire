@@ -321,24 +321,24 @@ final class EbookMetadataEnrichmentTests: XCTestCase {
     }
 
     @RealmBackgroundActor
-    func testConfigureRegistersEPUBProcessorsOnce() async throws {
-        try await withFixture { f in
+    func testRepeatedEPUBConfigurationKeepsOneHandlerPerStage() async throws {
+        try await withFixture { fixture in
             EbookFileManager.configure()
+            let types = fixture.manager.readerContentMimeTypes
             EbookFileManager.configure()
-
-            let types: [UTType] = [.epub, .epubZip, .directory]
-            for type in types {
-                XCTAssertEqual(f.manager.readerContentMimeTypes.filter { $0 == type }.count, 1)
+            XCTAssertEqual(fixture.manager.readerContentMimeTypes, types)
+            for type in [UTType.epub, .epubZip, .directory] {
+                XCTAssertEqual(types.filter { $0 == type }.count, 1)
             }
             XCTAssertEqual(ReaderFileManager.fileDestinationProcessors.count, 1)
             XCTAssertEqual(ReaderFileManager.readerFileURLProcessors.count, 1)
-            XCTAssertNotNil(ReaderFileManager.fileEnrichmentProcessors["epub"])
+            XCTAssertEqual(Set(ReaderFileManager.fileEnrichmentProcessors.keys), ["epub"])
 
-            let book = f.root.appendingPathComponent("book.epub")
+            let book = fixture.root.appendingPathComponent("book.epub")
             let destination = try XCTUnwrap(ReaderFileManager.fileDestinationProcessors.first)
-            let readerURL = try XCTUnwrap(ReaderFileManager.readerFileURLProcessors.first)
+            let handler = try XCTUnwrap(ReaderFileManager.readerFileURLProcessors.first)
             let path = try await destination(book)
-            let url = try await readerURL(book, "local/Books/book.epub")
+            let url = try await handler(book, "local/Books/book.epub")
             XCTAssertEqual(path?.path, "Books")
             XCTAssertEqual(url?.absoluteString, "ebook://ebook/load/local/Books/book.epub")
         }
