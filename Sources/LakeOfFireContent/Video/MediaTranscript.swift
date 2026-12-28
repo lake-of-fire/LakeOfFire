@@ -39,6 +39,7 @@ public final class MediaTranscript: Object, UnownedSyncableObject, ChangeMetadat
     public static let zstdCompressionLevel: Int32 = 6
     /// Bound uncompressed transcript bytes before compression or allocation.
     public static let maximumWebVTTBytes = 8 * 1024 * 1024
+    public static let maxDecodedWebVTTBytes: UInt64 = UInt64(maximumWebVTTBytes)
 
     @Persisted(primaryKey: true) public var compoundKey = ""
     @Persisted public var contentURL = URL(string: "about:blank")!
