@@ -1452,7 +1452,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
     }
 
     func testMediaTranscriptDecodeWebVTTDataRejectsOversizedFrameHeader() throws {
-        // Construct a minimal 13-byte zstd frame header declaring > maxDecodedWebVTTBytes
+        // Construct a minimal 13-byte zstd frame header declaring more than the allowed size
         // (magic 0xFD2FB528, Frame_Header_Descriptor 0xE0 = 8-byte FCS + single-segment, 8-byte LE size).
         func makeZstdHeader(declaredSize: UInt64) -> Data {
             var data = Data([0x28, 0xB5, 0x2F, 0xFD, 0xE0])
@@ -1461,7 +1461,7 @@ final class SyncMutationBoundaryTests: XCTestCase {
             return data
         }
 
-        for oversized in [MediaTranscript.maxDecodedWebVTTBytes + 1, UInt64(1) << 40] {
+        for oversized in [UInt64(MediaTranscript.maximumWebVTTBytes) + 1, UInt64(1) << 40] {
             let payload = makeZstdHeader(declaredSize: oversized)
             do {
                 _ = try MediaTranscript.decodeWebVTTData(payload)
@@ -1514,7 +1514,10 @@ final class SyncMutationBoundaryTests: XCTestCase {
         }
 
         XCTAssertEqual(transcript.compoundKey, originalKey)
-        XCTAssertEqual(try transcript.webVTTString(), "WEBVTT\n\n00:00.000 --> 00:02.000\n更新後")
+        XCTAssertEqual(
+            try transcript.webVTTString(),
+            "WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\n更新後\n"
+        )
         XCTAssertEqual(transcript.sourceDuration, 12.0)
         XCTAssertEqual(transcript.mediaFingerprint, "fp-2")
         XCTAssertFalse(transcript.isGenerated)
