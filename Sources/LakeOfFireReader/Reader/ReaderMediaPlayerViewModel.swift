@@ -945,6 +945,17 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         seekAITTS(toUtteranceIndex: boundedIndex, fraction: clamped - Double(boundedIndex), shouldPlay: shouldPlay)
     }
 
+    /// A viewport observation is less precise than the synthesizer's word
+    /// cursor and cannot withdraw a pending resume or chapter continuation.
+    @MainActor
+    public func alignAITTSWithReadingPosition(_ sentenceIdentifier: String) {
+        guard playbackSource == .aiTextToSpeech, isMediaPlayerPresented, hasPreparedAITTS,
+              !isPreparingReadAloud, ttsPlaybackCompletedQueueGeneration == nil,
+              !isAITTSSuspendedForLookup, !isReadAloudAudioInterruptionActive,
+              sentenceIdentifier != ttsCurrentSentenceIdentifier else { return }
+        seekAITTS(toSentenceIdentifier: sentenceIdentifier, shouldPlay: isPlaying)
+    }
+
     @MainActor
     public func seekAITTS(toSentenceIdentifier sentenceIdentifier: String, shouldPlay: Bool) {
         guard let index = ttsSentenceIdentifierToIndex[sentenceIdentifier] else { return }
