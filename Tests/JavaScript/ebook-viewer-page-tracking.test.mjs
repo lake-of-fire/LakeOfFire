@@ -3173,6 +3173,26 @@ test('#updatePageReadMarker skips #reader-stage layout reads while marker stays 
     stageRectReads = 0
     f.seedPage('read-4', true)
     assert.equal(stageRectReads, 1, 'read page must compute #reader-stage marker geometry')
+
+    // The visible page contains one sentence. The rule still spans the
+    // paginator viewport and uses its physical insets in both writing modes.
+    fakeStage.getBoundingClientRect = () => ({ left: 10, top: 15, width: 390, height: 844 })
+    const pageViewport = { left: 42, top: 72, width: 318, height: 730 }
+    f.context.resolveFoliatePaginator = () => ({ getPageContentViewportRect: () => pageViewport })
+    f.doc.body.classList = { contains: name => name === 'reader-vertical-writing' }
+    f.seedPage('one-vertical-line')
+    f.seedPage('one-vertical-line', true)
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'block')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-top-left'), '32px')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-top-right'), '40px')
+
+    f.doc.body.classList = { contains: () => false }
+    f.seedPage('one-horizontal-line')
+    f.seedPage('one-horizontal-line', true)
+    assert.equal(f.attributes.get('data-page-read-marker-axis'), 'inline')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-left'), '30px')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-top'), '57px')
+    assert.equal(stageProps.get('--mnb-ebook-read-marker-side-height'), '730px')
 })
 
 test('foreground refresh waits for the live page while a neighboring card is captured', async () => {

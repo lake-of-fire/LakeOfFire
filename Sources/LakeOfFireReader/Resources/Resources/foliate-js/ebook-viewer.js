@@ -10036,36 +10036,35 @@ class Reader {
             || document.querySelector?.('foliate-view:not([hidden])')
             || preferredFoliateView
             || null;
-        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
-        readerStage.style.removeProperty('--mnb-ebook-read-marker-top-width');
         const stageRect = readerStage.getBoundingClientRect();
-        const viewRect = liveFoliateView?.getBoundingClientRect?.() || null;
         const livePaginator = typeof resolveFoliatePaginator === 'function'
             ? resolveFoliatePaginator(liveFoliateView)
             : null;
-        const paginatorContainer = livePaginator?.shadowRoot?.getElementById?.('container') || null;
-        const containerRect = paginatorContainer?.getBoundingClientRect?.() || null;
+        // The shell owns this decoration. The paginator's content viewport
+        // supplies its insets even when the current page has only one line.
+        const paginatorRect = livePaginator?.getPageContentViewportRect?.();
+        const contentRect = paginatorRect?.width > 0 && paginatorRect.height > 0 ? paginatorRect : null;
+        if (contentRect && stageRect.width > 0) {
+            const left = Math.max(0, contentRect.left - stageRect.left);
+            const right = Math.max(0, stageRect.left + stageRect.width - contentRect.left - contentRect.width);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-top-left', `${left}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-top-right', `${right}px`);
+        } else {
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-left');
+            readerStage.style.removeProperty('--mnb-ebook-read-marker-top-right');
+        }
         const rootStyle = typeof getComputedStyle === 'function'
             ? getComputedStyle(document.documentElement)
             : null;
         const thickness = parseFloat(rootStyle?.getPropertyValue?.('--mnb-tracking-section-border-size')) || 2;
         const sideNavWidth = parseFloat(rootStyle?.getPropertyValue?.('--side-nav-width')) || 32;
-        const containerStyle = containerRect && typeof getComputedStyle === 'function'
-            ? getComputedStyle(paginatorContainer)
-            : null;
-        const containerTopMargin = parseFloat(containerStyle?.getPropertyValue?.('--_top-margin')) || 0;
-        const containerBottomMargin = parseFloat(containerStyle?.getPropertyValue?.('--_bottom-margin')) || 0;
-        const markerAnchorRect = containerRect && containerRect.width > 0 && containerRect.height > 0
-            ? containerRect
-            : viewRect;
+        const markerAnchorRect = contentRect ?? liveFoliateView?.getBoundingClientRect?.();
         if (markerAnchorRect && markerAnchorRect.width > 0 && markerAnchorRect.height > 0 && stageRect.width > 0) {
-            const markerLeft = markerAnchorRect.left - stageRect.left - thickness;
-            const markerTopInset = markerAnchorRect === containerRect ? containerTopMargin : 0;
-            const markerBottomInset = markerAnchorRect === containerRect ? containerBottomMargin : 0;
-            const markerHeight = Math.max(0, markerAnchorRect.height - markerTopInset - markerBottomInset);
+            const markerLeft = Math.max(0, markerAnchorRect.left - stageRect.left - thickness);
+            const markerTop = Math.max(0, markerAnchorRect.top - stageRect.top);
             readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);
-            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${Math.max(0, markerAnchorRect.top - stageRect.top + markerTopInset)}px`);
-            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerHeight}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-top', `${markerTop}px`);
+            readerStage.style.setProperty('--mnb-ebook-read-marker-side-height', `${markerAnchorRect.height}px`);
         } else if (stageRect.width > 0) {
             const markerLeft = Math.max(0, sideNavWidth - thickness);
             readerStage.style.setProperty('--mnb-ebook-read-marker-side-left', `${markerLeft}px`);

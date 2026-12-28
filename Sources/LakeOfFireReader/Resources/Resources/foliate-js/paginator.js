@@ -9285,6 +9285,19 @@ export class Paginator extends HTMLElement {
             index
         })
     }
+    getPageContentViewportRect() {
+        if (this.scrolled) return null
+        const { left, top } = this.getBoundingClientRect()
+        const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = this.#container
+        // The grid insets the container by the page margins. Its layout
+        // offsets stay fixed while the live page is translated during a turn.
+        return {
+            left: left + offsetLeft,
+            top: top + offsetTop,
+            width: offsetWidth,
+            height: offsetHeight,
+        }
+    }
     getContents() {
         const view = this.#displayedView
         const state = view ? this.#viewDocumentDetails.get(view) : null
