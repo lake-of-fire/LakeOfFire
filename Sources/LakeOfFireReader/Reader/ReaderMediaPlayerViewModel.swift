@@ -944,7 +944,6 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func seekAITTS(toProgressValue value: Double, shouldPlay: Bool) {
         guard value.isFinite, !ttsUtterances.isEmpty else { return }
-        playbackInteractionRevision &+= 1
         let upperBound = max(ttsProgressUpperBound, 1)
         let clamped = min(max(value, 0), upperBound)
         let endScrubEpsilon = 0.001
@@ -970,7 +969,6 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     public func seekAITTS(toSentenceIdentifier sentenceIdentifier: String, shouldPlay: Bool) {
         guard let index = ttsSentenceIdentifierToIndex[sentenceIdentifier] else { return }
-        playbackInteractionRevision &+= 1
         seekAITTS(toUtteranceIndex: index, shouldPlay: shouldPlay)
     }
 
@@ -1066,6 +1064,8 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func retireReadAloudContinuationForSeek() {
+        // Sentence, slider and timed seeks all supersede pending viewport alignment.
+        playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
         // Withdraw both a dispatched continuation and a deferred completion.
         cancelReadAloudPreparation()
