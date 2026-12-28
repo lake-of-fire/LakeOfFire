@@ -827,8 +827,10 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     }
 
     private func revokeReadAloudResumeIntent() {
-        cancelLookupAITTSSuspension()
+        if isAITTSSuspendedForLookup { cancelLookupAITTSSuspension() }
         shouldResumeAITTSAfterAudioInterruption = false
+        // The completed chapter's UI observer may still be waiting to run.
+        if ttsPlaybackCompletedQueueGeneration != nil { ttsPlaybackCompletedQueueGeneration = nil }
     }
 
     private func suspendReadAloudForSystemPause() {
@@ -843,12 +845,19 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         // returns, then release the detached lease.
         let lease = readAloudAudioSessionLease
         readAloudAudioSessionLease = nil
-        isPlaying = false
-        persistReadAloudPosition()
         defer { releaseReadAloudAudioSessionLease(lease) }
+        let generation = nativeAITTSQueueGeneration
+        if isPlaying { isPlaying = false }
+        // A playback observer can synchronously install a different queue.
+        guard nativeAITTSQueueGeneration == generation, readAloudAudioSessionLease == nil else {
+            if !isPlaying, readAloudAudioSessionLease != nil { isPlaying = true }
+            return
+        }
+        persistReadAloudPosition()
 
         let nativeQueuePaused = readAloudController.isPaused
             || (readAloudController.isSpeaking && readAloudController.pauseSpeaking(at: .immediate))
+        guard nativeAITTSQueueGeneration == generation, readAloudAudioSessionLease == nil else { return }
         if !nativeQueuePaused && (!nativeSpeechPositions.isEmpty || needsReadAloudQueueRebuild) {
             // Some synthesizer states cannot be paused (for example, speech
             // queued but not started). Retire native callbacks while keeping
@@ -1127,7 +1136,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     private func stopAITTSPlayback(clearQueue: Bool) {
         if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
         playbackInteractionRevision &+= 1
-        shouldResumeAITTSAfterAudioInterruption = false
+        revokeReadAloudResumeIntent()
         stopAITTSSynthesizerForQueueSwap()
         deactivateReadAloudAudioSession()
         isPlaying = false
