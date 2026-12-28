@@ -41,6 +41,20 @@ class LibraryScriptsListViewModel: ObservableObject {
                     }
                 })
                 .store(in: &cancellables)
+
+            realm.objects(UserScript.self)
+                .collectionPublisher
+                .subscribe(on: libraryDataQueue)
+                .map { @Sendable _ in }
+                .debounceLeadingTrailing(for: .seconds(0.3), scheduler: libraryDataQueue)
+                .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        libraryWriteTask("Failed to refresh library scripts") { [weak self] in
+                            try await self?.refreshData().value
+                        }
+                    }
+                })
+                .store(in: &cancellables)
         }
     }
 
@@ -56,20 +70,30 @@ class LibraryScriptsListViewModel: ObservableObject {
             try await { @MainActor [weak self] in
                 guard let self else { return }
                 let realm = try await Realm.open(configuration: realmConfiguration)
+                await realm.asyncRefresh()
                 self.userScripts = userScriptIDs.compactMap {
-                    realm.object(ofType: UserScript.self, forPrimaryKey: $0)
+                    guard let script = realm.object(ofType: UserScript.self, forPrimaryKey: $0),
+                          !script.isInvalidated,
+                          !script.isDeleted else {
+                        return nil
+                    }
+                    return script
                 }
-                self.libraryConfiguration = realm.object(
+                if let configuration = realm.object(
                     ofType: LibraryConfiguration.self,
                     forPrimaryKey: libraryConfigurationID
-                )
+                ), !configuration.isInvalidated, !configuration.isDeleted {
+                    self.libraryConfiguration = configuration
+                } else {
+                    self.libraryConfiguration = nil
+                }
             }()
         }
     }
     
     @MainActor
     func deleteScript(_ script: UserScript) async throws {
-        guard let libraryConfiguration else { return }
+        guard let libraryConfiguration, !libraryConfiguration.isInvalidated, !script.isInvalidated else { return }
         try await deleteScript(
             scriptID: script.id,
             configurationID: libraryConfiguration.id,
@@ -253,13 +277,15 @@ struct LibraryScriptsListView: View {
     }
     
     @ViewBuilder func list(libraryConfiguration: LibraryConfiguration, userScripts: [UserScript]) -> some View {
-        let displayedScriptIDs = userScripts.map(\.id)
-        let displayedEditableScriptIDs = Set(userScripts.filter(\.isUserEditable).map(\.id))
+        let validScripts = userScripts.filter { !$0.isInvalidated && !$0.isDeleted }
+        let displayedScriptIDs = validScripts.map(\.id)
+        let displayedEditableScriptIDs = Set(validScripts.filter(\.isUserEditable).map(\.id))
         ScrollViewReader { scrollProxy in
             List(selection: $selectedScript) {
-                ForEach(Array(userScripts.enumerated()), id: \.element.id) { index, script in
-                    let previousEditableIndex = userScripts[..<index].lastIndex(where: \.isUserEditable)
-                    let nextEditableIndex = userScripts[(index + 1)...].firstIndex(where: \.isUserEditable)
+                ForEach(Array(validScripts.enumerated()), id: \.element.id) { index, script in
+                    if !script.isInvalidated && !script.isDeleted {
+                    let previousEditableIndex = validScripts[..<index].lastIndex(where: \.isUserEditable)
+                    let nextEditableIndex = validScripts[(index + 1)...].firstIndex(where: \.isUserEditable)
                     VStack(alignment: .leading) {
                         Group {
                             if script.title.isEmpty {
@@ -333,6 +359,7 @@ struct LibraryScriptsListView: View {
                         }
                     }
 #endif
+                    }
                 }
 //                .onMove(perform: $libraryConfiguration.userScripts.move)
                 .onMove {

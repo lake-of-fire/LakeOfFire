@@ -161,9 +161,14 @@ struct WebFeedMenuAddButtons: View {
     @EnvironmentObject private var libraryViewModel: LibraryManagerViewModel
     
     @Environment(\.openWindow) var openWindow
+
+    static func showsCategoryButtons(for userCategories: [FeedCategory]?) -> Bool {
+        guard let userCategories else { return false }
+        return userCategories.contains { !$0.isInvalidated && !$0.isDeleted }
+    }
     
     var body: some View {
-        if let userCategories {
+        if let userCategories, Self.showsCategoryButtons(for: userCategories) {
             let validCategories = userCategories.filter { !$0.isInvalidated && !$0.isDeleted }
             Group {
                 ForEach(validCategories) { category in

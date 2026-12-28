@@ -284,6 +284,65 @@ final class ReaderReadAloudSpeechOwnershipTests: XCTestCase {
         XCTAssertEqual(viewModel.ttsPlaybackCompletionGeneration, completion)
     }
 
+    func testReopeningSpeechResumesAtTheInterruptedWordAndCompletionClearsIt() async throws {
+        let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
+        let positionsKey = "readerReadAloudPlaybackPositions"
+        let contentKey = UUID().uuidString
+        let storageKey = "\(contentKey)|article"
+        let hadPositions = defaults.object(forKey: positionsKey) != nil
+        let speech = SpeechOwnershipTestSpeechSynthesizer()
+        let model = makeModel(synthesizer: speech, lease: SpeechOwnershipTestAudioSessionLease())
+        defer {
+            model.clearAITTSPlaybackQueue()
+            var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+            positions.removeValue(forKey: storageKey)
+            if positions.isEmpty && !hadPositions {
+                defaults.removeObject(forKey: positionsKey)
+            } else {
+                defaults.set(positions, forKey: positionsKey)
+            }
+        }
+        model.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
+        let rows = [
+            ReaderTTSUtterance(sentenceIdentifier: "one", text: "最初"),
+            ReaderTTSUtterance(sentenceIdentifier: "two", text: "犬🐕が走る")
+        ]
+        let source = AVSpeechSynthesizer()
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let second = try XCTUnwrap(speech.utterances.last)
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 3, length: 1), utterance: second)
+        model.pauseAITTS()
+        XCTAssertEqual((defaults.dictionary(forKey: positionsKey)?[storageKey] as? NSNumber)?.doubleValue, 1.5)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: false))
+        XCTAssertEqual(model.ttsProgressValue, 1.5)
+        XCTAssertNil(model.ttsCurrentHighlight.utf16Range)
+        model.playAITTS()
+        let resumed = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(resumed.speechString, "が走る")
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 1, length: 2), utterance: resumed)
+        model.closePlaybackPresentation()
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let lastWord = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(lastWord.speechString, "走る")
+        model.speechSynthesizer(source, didFinish: lastWord)
+        XCTAssertNil(defaults.dictionary(forKey: positionsKey)?[storageKey])
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: false))
+        XCTAssertEqual(model.ttsProgressValue, 0)
+
+        // An older position may now fall between the emoji's two UTF-16 units.
+        var positions = defaults.dictionary(forKey: positionsKey) ?? [:]
+        positions[storageKey] = 1 + 2.0 / 6
+        defaults.set(positions, forKey: positionsKey)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        let emoji = try XCTUnwrap(speech.utterances.last)
+        XCTAssertEqual(emoji.speechString, "🐕が走る")
+        model.speechSynthesizer(source, willSpeakRangeOfSpeechString: NSRange(location: 2, length: 1), utterance: emoji)
+        model.invalidatePlaybackForDocumentLoad()
+        model.beginPlaybackContentLoad(contentKey: contentKey, contentURL: URL(string: "https://example.com/speech")!)
+        XCTAssertTrue(model.presentAITTS(utterances: rows, autoplay: true))
+        XCTAssertEqual(speech.utterances.last?.speechString, "が走る")
+    }
+
     func testRestoringReadAloudClampsValidPositionsAndIgnoresMalformedValues() {
         let defaults = ReaderMediaPlayerViewModel.readAloudDefaults
         let positionsKey = "readerReadAloudPlaybackPositions"
