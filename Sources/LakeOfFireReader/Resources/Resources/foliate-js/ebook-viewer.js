@@ -16,6 +16,10 @@ import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from '.
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
 import { ebookProgressFractionForRelocate } from './ebook-reading-progress.js'
 import {
+    captureKOSyncLocation,
+    navigateKOSyncLocation,
+} from './kosync-location-bridge.js'
+import {
     createNativeMarkReadRequestCoordinator,
     presentNativeMarkReadPending,
     nativeMarkReadCommandMessage,
@@ -18149,3 +18153,22 @@ window.manabi_bookAccountPresentationDidChange = stamp =>
 window.manabi_refreshBookReadingState = () => globalThis.reader?.bookReadingRuntime?.state.refresh() ?? false;
 window.manabi_bookReadingStateDidUpdate = (requestID, result) =>
     globalThis.reader?.bookReadingRuntime?.state.apply(requestID, result) ?? false;
+
+// KOReader Progress Sync (KOSync) bridge. Uses OPF spine indices and authored
+// Unicode code-point offsets matching `CREngineXPointerCodec`.
+window.manabiCaptureKOSyncLocation = () =>
+    captureKOSyncLocation(() => globalThis.reader?.view);
+
+window.manabiNavigateKOSyncLocation = async (location) => {
+    const view = globalThis.reader?.view;
+    if (!view || !view.book) return { ok: false, mode: 'unavailable' };
+    // Clear the post-restore input gate so the accepted KOSync jump persists
+    // through Manabi's standard ArticleReadingProgress writer.
+    markRestorePositionSaveUserInput('kosync-pull');
+    try {
+        return await navigateKOSyncLocation(view, location);
+    } catch (error) {
+        console.error(error);
+        return { ok: false, mode: 'error' };
+    }
+};

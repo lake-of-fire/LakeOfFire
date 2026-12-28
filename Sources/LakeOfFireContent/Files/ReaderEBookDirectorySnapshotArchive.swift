@@ -18,7 +18,11 @@ enum ReaderEBookDirectorySnapshotArchive {
         try rewrite(snapshot.packageURL, rootName: rootName, to: destination,
                     spoolURL: workspace.appendingPathComponent("resource"), maximumBytes: maximumBytes)
         try snapshot.validateObservation(snapshot.observationToken)
-        return try ReaderEBookPackageSnapshot.retainCoordinatedFile(at: destination, maximumBytes: maximumBytes)
+        return try ReaderEBookPackageSnapshot.retainCoordinatedFile(
+            at: destination,
+            maximumBytes: maximumBytes,
+            isSynthesizedDirectoryArchive: true
+        )
     }
 
     private static func rewrite(_ url: URL, rootName: String, to destination: URL,

@@ -5748,6 +5748,10 @@ export class Paginator extends HTMLElement {
             });
         }
     }
+    async getVisibleRange() {
+        if (this.#isCacheWarmer || !this.#view?.document) return null
+        return await this.#getVisibleRange()
+    }
     async #getVisibleRange() {
         //            console.log("getVisibleRange...")
         await this.#awaitDirection();

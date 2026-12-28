@@ -23,13 +23,22 @@ public enum ReaderEBookPackageSnapshotError: Error, Equatable, Sendable {
 public final class ReaderEBookPackageSnapshot: Sendable {
     public let packageURL: URL
     public let observationToken: String
+    /// True when Foundation dynamically zipped an unpacked directory EPUB.
+    /// Synthesized ZIP bytes do not match a standalone `.epub` file's `partialMD5`.
+    public let isSynthesizedDirectoryArchive: Bool
     private let directory: URL
     private let retainedFile: FileObservation
 
-    private init(directory: URL, packageURL: URL, retainedFile: FileObservation) {
+    private init(
+        directory: URL,
+        packageURL: URL,
+        retainedFile: FileObservation,
+        isSynthesizedDirectoryArchive: Bool = false
+    ) {
         self.directory = directory
         self.packageURL = packageURL
         self.retainedFile = retainedFile
+        self.isSynthesizedDirectoryArchive = isSynthesizedDirectoryArchive
         observationToken = UUID().uuidString.lowercased()
     }
 
@@ -89,6 +98,15 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         }
     }
 
+    /// Runs `body` with the retained snapshot archive URL, verifying the private
+    /// file observation both before and after access.
+    public func withValidatedPackageURL<T>(_ body: (URL) throws -> T) throws -> T {
+        try validateObservation(observationToken)
+        let result = try body(packageURL)
+        try validateObservation(observationToken)
+        return result
+    }
+
     /// Internal seam: the production accessor supplies a Foundation-owned stable
     /// file here. Tests may supply an immutable fixture. This is NOT a replacement
     /// for coordination when reading a live user file or an unpacked directory.
@@ -97,6 +115,7 @@ public final class ReaderEBookPackageSnapshot: Sendable {
         maximumBytes: Int64,
         temporaryParent: URL = FileManager.default.temporaryDirectory,
         allowAPFSClone: Bool = true,
+        isSynthesizedDirectoryArchive: Bool = false,
         checkCancellation: () throws -> Void = { try Task.checkCancellation() }
     ) throws -> ReaderEBookPackageSnapshot {
         guard coordinatedURL.isFileURL, coordinatedURL.baseURL == nil,
@@ -191,8 +210,12 @@ public final class ReaderEBookPackageSnapshot: Sendable {
               retainedObservation.inode != original.inode || retainedObservation.device != original.device else {
             throw ReaderEBookPackageSnapshotError.sourceChanged
         }
-        let result = ReaderEBookPackageSnapshot(directory: directory, packageURL: outputURL,
-            retainedFile: retainedObservation)
+        let result = ReaderEBookPackageSnapshot(
+            directory: directory,
+            packageURL: outputURL,
+            retainedFile: retainedObservation,
+            isSynthesizedDirectoryArchive: isSynthesizedDirectoryArchive
+        )
         try checkCancellation()
         committed = true
         return result

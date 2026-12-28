@@ -25,6 +25,14 @@ final class ReaderEBookServingSessionTests: XCTestCase {
             return try .init(sourceURL: sourceURL ?? self.sourceURL, snapshot: snapshot, packageDocumentPath: "OPS/book.opf")
         }
     }
+    func testSyncBasenameDecodesOnlyTheSourceURLLayer() throws {
+        let source = try XCTUnwrap(URL(string: "ebook://ebook/load/local/Books/A%2520B%20%23.epub"))
+        let book = try package(sourceURL: source)
+        XCTAssertEqual(book.sourceBasename, "A%20B #.epub")
+        XCTAssertFalse(book.isSynthesizedDirectoryArchive)
+        XCTAssertTrue(try book.withValidatedPackageURL { try Data(contentsOf: $0).starts(with: [0x50, 0x4b]) })
+    }
+
     func testMembershipRequiresExactArchiveBytes() throws {
         let package = try package(name: "OPS/caf\u{e9}.xhtml")
         XCTAssertTrue(package.containsEntry(subpath: "OPS/caf\u{e9}.xhtml"))

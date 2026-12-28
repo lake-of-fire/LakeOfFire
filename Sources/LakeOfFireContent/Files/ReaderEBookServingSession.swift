@@ -117,6 +117,22 @@ public final class ReaderEBookServingPackage: Sendable {
         return entry.key.utf8.elementsEqual(subpath.utf8) ? entry.value : nil
     }
 
+    /// True when the snapshot originated from an unpacked directory EPUB that
+    /// Foundation dynamically zipped (so `partialMD5` will not match a standalone `.epub`).
+    public var isSynthesizedDirectoryArchive: Bool {
+        snapshot.isSynthesizedDirectoryArchive
+    }
+
+    /// Percent-decoded basename of the original source URL (e.g., `book.epub`).
+    public var sourceBasename: String {
+        sourceURL.lastPathComponent
+    }
+
+    /// Runs `body` with the validated private snapshot archive URL.
+    public func withValidatedPackageURL<T>(_ body: (URL) throws -> T) throws -> T {
+        try snapshot.withValidatedPackageURL(body)
+    }
+
     /// Stable content observation for binding enrollment, unlike a session's
     /// random capability or the private snapshot's ephemeral ownership token.
     public var fileVersionToken: String { fingerprint.packageSHA256 }
