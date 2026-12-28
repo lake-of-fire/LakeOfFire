@@ -129,14 +129,15 @@ public extension View {
 @available(iOS 16.0, macOS 13.0, *)
 @MainActor
 public class LibraryManagerViewModel: NSObject, ObservableObject {
-    public static let shared = LibraryManagerViewModel()
+    public static let shared = LibraryManagerViewModel(observation: .onDemand)
     
     @Published public var isLibraryPresented = false {
         didSet {
             if isLibraryPresented { startObservingRealmIfNeeded() }
         }
     }
-    private let observesRealm: Bool
+    enum ObservationMode { case disabled, onDemand, immediate }
+    private let observation: ObservationMode
     private(set) var hasStartedRealmObservation = false
     
     @Published private var preparedOPMLExport: (opml: OPML, fileURL: URL, data: Data)?
@@ -233,13 +234,17 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     public override convenience init() {
-        self.init(observesRealm: true)
+        self.init(observation: .immediate)
     }
 
-    init(observesRealm: Bool) {
+    convenience init(observesRealm: Bool) {
+        self.init(observation: observesRealm ? .immediate : .disabled)
+    }
+
+    init(observation: ObservationMode) {
+        self.observation = observation
         let realmConfiguration = LibraryDataManager.realmConfiguration
         self.realmConfiguration = realmConfiguration
-        self.observesRealm = observesRealm
         exportUserOPML = {
             try await LibraryDataManager.shared.exportUserOPML(
                 realmConfiguration: realmConfiguration
@@ -247,7 +252,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
         super.init()
         observeOPMLOwner()
-        startObservingRealmIfNeeded()
+        if observation == .immediate { startObservingRealmIfNeeded() }
     }
 
     private func observeOPMLOwner() {
@@ -257,7 +262,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     func startObservingRealmIfNeeded() {
-        guard observesRealm, !hasStartedRealmObservation else { return }
+        guard observation != .disabled, !hasStartedRealmObservation else { return }
         hasStartedRealmObservation = true
         let realmConfiguration = self.realmConfiguration
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
