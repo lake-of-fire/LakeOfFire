@@ -563,7 +563,7 @@ extension ReaderFileLibraryBoundaryTests {
             ReaderFileManager.registerFileProcessor(id: "fixture") { _ in }
         }
         register()
-        struct Interrupted: Error {}
+        struct Interrupted: Swift.Error {}
         do {
             try await withFixture { _ in
                 XCTAssertTrue(ReaderFileManager.fileProcessors.isEmpty)
