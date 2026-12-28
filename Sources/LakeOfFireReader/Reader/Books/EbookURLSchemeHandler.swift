@@ -1727,7 +1727,7 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                 guard let packageDocumentPath = capturedRead.lease?.package.fingerprint.packageDocumentPath,
                       let sectionHref = EbookOPFSpineResolver.resolveInitialSectionSubpath(
                         readEntry: { subpath in
-                            if let preloaded = capturedRead.lease?.package.preloadedBootstrapTexts[subpath] {
+                            if let preloaded = capturedRead.lease?.package.preloadedBootstrapText(for: subpath) {
                                 return Data(preloaded.utf8)
                             }
                             return try cachedSource.readEntry(subpath: subpath)

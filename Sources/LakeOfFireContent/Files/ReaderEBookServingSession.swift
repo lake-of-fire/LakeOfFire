@@ -17,6 +17,7 @@ public final class ReaderEBookServingPackage: Sendable {
     public let fingerprint: ReaderEBookPackageFingerprint
     public let entries: [ReaderPackageEntryMetadata]
     public let preloadedBootstrapTexts: [String: String]
+    private let preloadedBootstrapTextsByUTF8: [Data: String]
     private let snapshot: ReaderEBookPackageSnapshot
     private let source: ReaderPackageEntrySource
     private let resources: [Data: ReaderEBookPackageFingerprint.Resource]
@@ -48,18 +49,19 @@ public final class ReaderEBookServingPackage: Sendable {
               }) else { throw ReaderEBookServingError.mismatchedResource }
         try snapshot.validateObservation(snapshot.observationToken)
         let bootstrapMaxBytes = 512 * 1024
-        var cachedBootstrapBytes = [String: Data]()
+        let containerPathKey = Data("META-INF/container.xml".utf8)
+        let selectedPathKey = Data(selectedPath.utf8)
+        let encryptionPathKey = Data("META-INF/encryption.xml".utf8)
+        var cachedBootstrapBytes = [Data: Data]()
         let readCachedEntry: (String) throws -> Data = { path in
-            if let cached = cachedBootstrapBytes[path] {
+            let pathKey = Data(path.utf8)
+            if let cached = cachedBootstrapBytes[pathKey] {
                 return cached
             }
             let data = try Self.readVerifiedEntry(subpath: path, snapshot: snapshot, source: source, resources: resources)
             if data.count <= bootstrapMaxBytes {
-                switch path {
-                case "META-INF/container.xml", selectedPath, "META-INF/encryption.xml":
-                    cachedBootstrapBytes[path] = data
-                default:
-                    break
+                if pathKey == containerPathKey || pathKey == selectedPathKey || pathKey == encryptionPathKey {
+                    cachedBootstrapBytes[pathKey] = data
                 }
             }
             return data
@@ -69,11 +71,13 @@ public final class ReaderEBookServingPackage: Sendable {
             readEntry: readCachedEntry
         )
         var bootstrapCandidates = ["META-INF/container.xml", selectedPath, "META-INF/encryption.xml"]
-        var seenBootstrap = Set<String>()
-        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert($0).inserted }
+        var seenBootstrap = Set<Data>()
+        bootstrapCandidates = bootstrapCandidates.filter { seenBootstrap.insert(Data($0.utf8)).inserted }
         var preloadedBootstrapTexts = [String: String]()
+        var preloadedBootstrapTextsByUTF8 = [Data: String]()
         for subpath in bootstrapCandidates {
-            guard let resource = resources[Data(subpath.utf8)],
+            let subpathKey = Data(subpath.utf8)
+            guard let resource = resources[subpathKey],
                   resource.byteCount <= UInt64(bootstrapMaxBytes) else {
                 continue
             }
@@ -84,6 +88,7 @@ public final class ReaderEBookServingPackage: Sendable {
                 let textData = data.starts(with: [0xEF, 0xBB, 0xBF]) ? data.dropFirst(3) : data
                 if let utf8Text = String(data: textData, encoding: .utf8) {
                     preloadedBootstrapTexts[subpath] = utf8Text
+                    preloadedBootstrapTextsByUTF8[subpathKey] = utf8Text
                 }
             }
         }
@@ -96,6 +101,11 @@ public final class ReaderEBookServingPackage: Sendable {
         self.entries = entries
         self.resources = resources
         self.preloadedBootstrapTexts = preloadedBootstrapTexts
+        self.preloadedBootstrapTextsByUTF8 = preloadedBootstrapTextsByUTF8
+    }
+
+    public func preloadedBootstrapText(for subpath: String) -> String? {
+        preloadedBootstrapTextsByUTF8[Data(subpath.utf8)]
     }
 
     /// Stable content observation for binding enrollment, unlike a session's
@@ -149,7 +159,7 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     public let package: ReaderEBookServingPackage
     private let lock = NSLock()
     private var revoked = false
-    private var rawEntryCache = [String: Data]()
+    private var rawEntryCache = [Data: Data]()
     private static let rawEntryCacheLimit = 2
     private static let rawEntryCacheMaxBytes = 512 * 1024
 
@@ -193,8 +203,9 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
     /// the initial EPUB chapter from the ZIP only once.
     public func readCachedEntry(subpath: String, maxCachedBytes: Int = 512 * 1024) throws -> Data {
         try validate()
+        let cacheKey = Data(subpath.utf8)
         lock.lock()
-        let cached = rawEntryCache[subpath]
+        let cached = rawEntryCache[cacheKey]
         lock.unlock()
         if let cached {
             try validate()
@@ -206,10 +217,10 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
         if data.count <= effectiveMax {
             lock.lock()
             if !revoked {
-                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[subpath] == nil {
+                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[cacheKey] == nil {
                     rawEntryCache.removeAll(keepingCapacity: true)
                 }
-                rawEntryCache[subpath] = data
+                rawEntryCache[cacheKey] = data
             }
             lock.unlock()
         }
