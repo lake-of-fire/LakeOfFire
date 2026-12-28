@@ -66,11 +66,13 @@ public struct ReaderTranscriptDocument: Sendable {
                   let start = Self.seconds(timingParts[0].trimmingCharacters(in: .whitespaces)),
                   let endText = timingParts[1].split(whereSeparator: { $0 == " " || $0 == "\t" }).first,
                   let end = Self.seconds(String(endText)), end > start, start >= previousStart else { throw ReaderTranscriptDocumentError.invalidCue }
-            let plainText = try block.dropFirst(timingIndex + 1).map { line in
+            let plainText = try block.dropFirst(timingIndex + 1).compactMap { line -> String? in
                 // Strip WebVTT timestamp/voice/class tags before entity decoding.
                 let markup = line.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
-                return try SwiftSoup.parseBodyFragment(markup).text()
-            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                let stripped = try SwiftSoup.parseBodyFragment(markup).text()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? nil : stripped
+            }.joined(separator: "\n")
             guard plainText.utf8.count <= 32_768 else { throw ReaderTranscriptDocumentError.tooLarge }
             previousStart = start
             guard !plainText.isEmpty else { continue }

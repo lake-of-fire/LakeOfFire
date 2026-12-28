@@ -78,4 +78,19 @@ final class ReaderCaptionAcquisitionTests: XCTestCase {
         XCTAssertEqual(ReaderTranscriptLanguage.normalizedIdentifier("ja_JP"), "ja-jp")
         XCTAssertEqual(ReaderTranscriptLanguage.normalizedIdentifier("en--US"), "und")
     }
+
+    func testRedirectAdmitsValidVTTURLRegardlessOfFmtParameterPosition() throws {
+        let request = try XCTUnwrap(admitted())
+        let reordered = URL(string: "https://www.youtube.com/api/timedtext?v=abcdefghijk&fmt=vtt&lang=ja")!
+        XCTAssertTrue(request.admits(reordered))
+        let reorderedResponse = HTTPURLResponse(
+            url: reordered,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/vtt", "Content-Length": "12"]
+        )!
+        XCTAssertNoThrow(try ReaderCaptionAcquisition.validateResponse(reorderedResponse, for: request))
+        XCTAssertFalse(request.admits(URL(string: "https://www.youtube.com/api/timedtext?v=abcdefghijk&lang=ja")!))
+        XCTAssertFalse(request.admits(URL(string: "https://www.youtube.com/api/timedtext?v=abcdefghijk&fmt=srv3&lang=ja")!))
+    }
 }
