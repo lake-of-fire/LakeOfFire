@@ -18,13 +18,12 @@ struct ReaderEBookFontObfuscation: Sendable {
     private static let dcNamespace = "http://purl.org/dc/elements/1.1/"
     private static let encryptionNamespace = "http://www.w3.org/2001/04/xmlenc#"
 
-    static func prepare(entries: [ReaderPackageEntryMetadata], packageDocumentPath: String?,
+    static func prepare(entrySize: (String) -> Int?, packageDocumentPath: String?,
                         selectedPackageDocument: (() -> ReaderEBookPackageXML.Node?)? = nil,
                         readEntry: (String) throws -> Data) throws -> Self {
-        let sizes = Dictionary(entries.map { (Data($0.path.utf8), $0.size) }, uniquingKeysWith: { first, _ in first })
         func metadata(_ path: String) throws -> Data? {
             try Task.checkCancellation()
-            guard let size = sizes[Data(path.utf8)], size >= 0,
+            guard let size = entrySize(path), size >= 0,
                   size <= ReaderEBookPackageXML.maximumDocumentBytes else { return nil }
             let data = try readEntry(path)
             guard data.count <= ReaderEBookPackageXML.maximumDocumentBytes else { return nil }
@@ -81,7 +80,7 @@ struct ReaderEBookFontObfuscation: Sendable {
             guard references.count == 1, let uri = references[0].attributes["URI"],
                   !uri.contains(":"),
                   let path = ReaderEBookPackageXML.resourcePath(uri),
-                  sizes[Data(path.utf8)] != nil else { continue }
+                  entrySize(path) != nil else { continue }
             let pathKey = Data(path.utf8)
             // Conflicting/stacked declarations are not a supported XOR format.
             // Never choose a key based on declaration order.

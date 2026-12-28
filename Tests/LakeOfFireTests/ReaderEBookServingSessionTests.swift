@@ -28,6 +28,8 @@ final class ReaderEBookServingSessionTests: XCTestCase {
     func testMembershipRequiresExactArchiveBytes() throws {
         let package = try package(name: "OPS/caf\u{e9}.xhtml")
         XCTAssertTrue(package.containsEntry(subpath: "OPS/caf\u{e9}.xhtml"))
+        XCTAssertEqual(package.entrySize(subpath: "OPS/caf\u{e9}.xhtml"), "Original".utf8.count)
+        XCTAssertNil(package.entrySize(subpath: "OPS/cafe\u{301}.xhtml"))
         XCTAssertFalse(package.containsEntry(subpath: "OPS/cafe\u{301}.xhtml"))
         XCTAssertFalse(package.containsEntry(subpath: "OPS/other.xhtml"))
     }
@@ -348,9 +350,8 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         let raw = Data(repeating: 0x18, count: 1200)
         let files = ["META-INF/encryption.xml": Data(encryptionDocument(encryptionReference("OPS/font.otf")).utf8),
                      "OPS/book.opf": Data(fontOPF.utf8), "OPS/font.otf": raw]
-        let entries = files.map { ReaderPackageEntryMetadata(path: $0.key, size: $0.value.count) }
         var reads: [String] = []
-        let decoder = try ReaderEBookFontObfuscation.prepare(entries: entries, packageDocumentPath: "OPS/book.opf") { path in
+        let decoder = try ReaderEBookFontObfuscation.prepare(entrySize: { files[$0]?.count }, packageDocumentPath: "OPS/book.opf") { path in
             reads.append(path)
             return try XCTUnwrap(files[path])
         }
@@ -359,8 +360,10 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(raw, subpath: "OPS/font.otf"), decoded)
         XCTAssertEqual(reads, ["META-INF/encryption.xml", "OPS/book.opf"])
         reads = []
-        let oversized = [ReaderPackageEntryMetadata(path: "META-INF/encryption.xml", size: 1_048_577)]
-        let skipped = try ReaderEBookFontObfuscation.prepare(entries: oversized, packageDocumentPath: "OPS/book.opf") { path in
+        let skipped = try ReaderEBookFontObfuscation.prepare(
+            entrySize: { $0 == "META-INF/encryption.xml" ? 1_048_577 : nil },
+            packageDocumentPath: "OPS/book.opf"
+        ) { path in
             reads.append(path); return Data()
         }
         XCTAssertTrue(reads.isEmpty)
@@ -419,7 +422,9 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         })
         try EBookZIPPathFixture.withFile(archive) { url in
             let source = try ReaderPackageEntrySource(localURL: url)
-            XCTAssertEqual(Set(try source.enumerateEntries().map { Data($0.path.utf8) }),
+            let entries = try source.enumerateEntries()
+            XCTAssertEqual(Set(entries).count, 2)
+            XCTAssertEqual(Set(entries.map { Data($0.path.utf8) }),
                            Set(names.map { Data($0.utf8) }))
             for (index, name) in names.enumerated() {
                 XCTAssertEqual(try source.readEntry(subpath: name), Data([UInt8(index)]))
@@ -463,7 +468,8 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         manager.localDrive = firstDrive
         let first = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
         XCTAssertEqual(try first.readEntry(subpath: "OPS/chapter.xhtml"), Data("first".utf8))
-        manager.localDrive = try await makeDrive("second")
+        let secondDrive = try await makeDrive("second")
+        manager.localDrive = secondDrive
         let second = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
         XCTAssertNotEqual(first.generationID, second.generationID)
         XCTAssertEqual(try second.readEntry(subpath: "OPS/chapter.xhtml"), Data("second".utf8))
@@ -471,6 +477,51 @@ final class ReaderEBookServingSessionTests: XCTestCase {
         let restored = try await cache.cachedSource(forPackageURL: url, readerFileManager: manager)
         XCTAssertEqual(restored.generationID, first.generationID)
         XCTAssertEqual(try restored.readEntry(subpath: "OPS/chapter.xhtml"), Data("first".utf8))
+#if DEBUG
+        let paths = await cache.cachedSourcePathsInLRUOrderForTesting()
+        XCTAssertEqual(paths, [secondDrive, firstDrive].map {
+            $0.rootDirectory.appendingPathComponent("book.epub").standardizedFileURL.path
+        })
+#endif
+    }
+
+    @MainActor
+    func testLegacyDirectoryServesOnlyListedNamesForRawAndNativeReads() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drive = try await CloudDrive(storage: .localDirectory(rootURL: root))
+        let book = drive.rootDirectory.appendingPathComponent("book.epub", isDirectory: true)
+        let folder = book.appendingPathComponent("OPS", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let chapter = folder.appendingPathComponent("Chapter.xhtml")
+        let data = Data("第一章".utf8)
+        try data.write(to: chapter)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("linked.xhtml"),
+                                                   withDestinationURL: chapter)
+        let manager = ReaderFileManager()
+        manager.localDrive = drive
+        let url = try XCTUnwrap(URL(string: "ebook://ebook/load/local/book.epub"))
+        let cached = try await ReaderPackageEntrySourceCache().cachedSource(forPackageURL: url, readerFileManager: manager)
+        for name in ["OPS/Chapter.xhtml", "OPS/linked.xhtml"] {
+            XCTAssertEqual(cached.entrySize(subpath: name), data.count)
+            XCTAssertEqual(try cached.readEntry(subpath: name), data)
+            XCTAssertEqual(try cached.readNativeResource(subpath: name), data)
+        }
+        for alias in ["OPS/chapter.xhtml", "ops/Chapter.xhtml", "OPS/LINKED.xhtml"] {
+            XCTAssertNil(cached.entrySize(subpath: alias))
+            XCTAssertThrowsError(try cached.readEntry(subpath: alias)) { error in
+                guard case .entryNotFound = error as? ReaderPackageEntrySourceError else {
+                    return XCTFail("Unexpected error \(error)")
+                }
+            }
+            XCTAssertThrowsError(try cached.readNativeResource(subpath: alias))
+        }
+        XCTAssertThrowsError(try cached.readEntry(subpath: "OPS/../Chapter.xhtml")) { error in
+            guard case .invalidSubpath = error as? ReaderPackageEntrySourceError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+        }
     }
 
     func testReadCachedEntryClearsCacheOnWithdrawalAndRejectsSubsequentReads() throws {

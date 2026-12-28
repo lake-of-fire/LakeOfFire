@@ -814,6 +814,12 @@ private enum EbookResolvedPackageSource: Sendable {
         case let .bound(lease): return lease.package.entries
         }
     }
+    func entrySize(subpath: String) -> Int? {
+        switch self {
+        case let .legacy(source): return source.entrySize(subpath: subpath)
+        case let .bound(lease): return lease.package.entrySize(subpath: subpath)
+        }
+    }
     var generationID: String {
         switch self {
         case let .legacy(source): return source.generationID
@@ -2274,16 +2280,12 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         ) else {
             return (merged, [:])
         }
-        var entrySizes = [Data: Int](minimumCapacity: lease.package.entries.count)
-        for entry in lease.package.entries {
-            entrySizes[Data(entry.path.utf8)] = entry.size
-        }
         var loadedExtra = [String: String]()
         func loadUTF8Entry(subpath: String, maxBytes: Int) -> String? {
             // Check exact archive membership before consulting the string-keyed
             // viewer payload. Swift treats distinct Unicode spellings as equal.
             guard !Task.isCancelled,
-                  let knownSize = entrySizes[Data(subpath.utf8)],
+                  let knownSize = lease.package.entrySize(subpath: subpath),
                   knownSize >= 0, knownSize <= maxBytes else { return nil }
             if let existing = merged[subpath] ?? loadedExtra[subpath] {
                 return existing
@@ -2369,14 +2371,10 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         packageDocumentPath: String?
     ) -> [String: String] {
         let maxPreloadedEntryBytes = 262_144
-        var entrySizes = [Data: Int](minimumCapacity: source.entries.count)
-        for entry in source.entries {
-            entrySizes[Data(entry.path.utf8)] = entry.size
-        }
         var preloaded = [String: String]()
         preloaded.reserveCapacity(4)
         func preloadIfEligible(_ subpath: String) -> String? {
-            guard !Task.isCancelled, let knownSize = entrySizes[Data(subpath.utf8)],
+            guard !Task.isCancelled, let knownSize = source.entrySize(subpath: subpath),
                   knownSize >= 0,
                   knownSize <= maxPreloadedEntryBytes,
                   let data = try? source.readEntry(subpath: subpath),
