@@ -4,7 +4,7 @@
 // scripts keep their place in the tree but contribute no authored text.
 
 import { getPrimaryRendererContent, getPrimaryRendererContentIndex } from './renderer-content.js'
-import { rendererNavigationAccepted } from './renderer-navigation.js'
+import { rendererNavigationAccepted, rendererNavigationInFlight } from './renderer-navigation.js'
 
 const NON_TEXT_PUBLISHER_TAGS = new Set(['rt', 'rp', 'rtc', 'script', 'style', 'template'])
 
@@ -251,6 +251,7 @@ export const rangeForAuthoredCodePointOffset = (doc, targetCodePointOffset) => {
         cursor += entry.codePoints
     }
 
+    if (target > cursor) return null
     const last = entries[entries.length - 1]
     const len = last.text.length
     let start = len
@@ -314,7 +315,10 @@ export const captureKOSyncLocation = async getView => {
     const renderer = view?.renderer
     const book = view?.book
     const location = view?.lastLocation
-    if (!renderer || !book || !location) return null
+    if (!renderer || !book || !location || rendererNavigationInFlight(renderer)) return null
+    // A renderer without progress metrics has not reported the beginning of the book.
+    const fraction = clampedFraction(location.fraction)
+    if (fraction === null) return null
     const { index, doc } = captureRendererContent(renderer)
     if (!Number.isInteger(index) || index !== location.index) return null
 
@@ -326,7 +330,7 @@ export const captureKOSyncLocation = async getView => {
             range = null
         }
         if (getView() !== view || view.renderer !== renderer || view.book !== book
-            || view.lastLocation !== location) return null
+            || view.lastLocation !== location || rendererNavigationInFlight(renderer)) return null
         const current = captureRendererContent(renderer)
         if (current.index !== index || current.doc !== doc) return null
     }
@@ -345,32 +349,73 @@ export const captureKOSyncLocation = async getView => {
         authoredCodePointStartOffset: startOffset,
         authoredCodePointEndOffset: endOffset,
         fractionInSection: clampedFraction(location.fractionInSection),
-        fractionalCompletion: clampedFraction(location.fraction) ?? 0,
+        fractionalCompletion: fraction,
     }
 }
 
-export const navigateKOSyncLocation = async (view, {
+let nextKOSyncRelocationID = 0
+
+export const navigateKOSyncLocation = async (getView, {
     spineIndex = null,
     authoredCodePointOffset = null,
     fallbackFraction = null,
 } = {}) => {
-    const sectionIndex = resolveSectionIndexForOPFSpine(view, spineIndex)
-    if (sectionIndex >= 0) {
-        if (Number.isInteger(authoredCodePointOffset) && authoredCodePointOffset > 0) {
-            const result = await view.renderer.goTo({
-                index: sectionIndex,
-                anchor: doc => rangeForAuthoredCodePointOffset(doc, authoredCodePointOffset) ?? 0,
-            })
-            if (rendererNavigationAccepted(result)) return { ok: true, mode: 'range' }
+    const view = getView()
+    const renderer = view?.renderer
+    const book = view?.book
+    if (!renderer || !book) return { ok: false, mode: 'unavailable' }
+
+    const originalLocation = view.lastLocation
+    const isCurrent = () => getView() === view && view.renderer === renderer && view.book === book
+    const attempt = async (mode, navigate, { index, signal } = {}) => {
+        if (!isCurrent() || view.lastLocation !== originalLocation
+            || rendererNavigationInFlight(renderer)) return { ok: false, mode: 'superseded' }
+        const relocationID = `kosync-${++nextKOSyncRelocationID}`
+        const result = await navigate({ requireNavigationReceipt: true, relocationID, signal })
+        const location = view.lastLocation
+        if (!isCurrent() || rendererNavigationInFlight(renderer)) return { ok: false, mode: 'superseded' }
+
+        if (rendererNavigationAccepted(result) && location?.relocationID === relocationID
+            && (index === undefined || location.index === index)
+            && location.index === getPrimaryRendererContentIndex(renderer)) return { ok: true, mode }
+
+        // A missing destination permits a fallback. A different relocation
+        // or a lost navigation owner may already belong to the reader's next move.
+        const missingDestination = result?.reason === 'rendererDestinationUnavailable'
+            || (signal?.aborted && result?.reason === 'rendererNavigationAborted')
+        if (location !== originalLocation || (result?.ignored && !missingDestination)) {
+            return { ok: false, mode: 'superseded' }
         }
-        const result = await view.renderer.goTo({ index: sectionIndex, anchor: 0 })
-        if (rendererNavigationAccepted(result)) return { ok: true, mode: 'section' }
+        return { ok: false, mode }
     }
 
+    const sectionIndex = resolveSectionIndexForOPFSpine(view, spineIndex)
     const fraction = clampedFraction(fallbackFraction)
+    const hasAuthoredTarget = sectionIndex >= 0 && !view.isFixedLayout
+        && Number.isInteger(authoredCodePointOffset) && authoredCodePointOffset > 0
+    if (hasAuthoredTarget) {
+        const controller = new AbortController()
+        const result = await attempt('range', options => renderer.goTo({
+            index: sectionIndex,
+            anchor: doc => {
+                const range = rangeForAuthoredCodePointOffset(doc, authoredCodePointOffset)
+                // The paginator would treat a null anchor as chapter start.
+                if (!range) controller.abort()
+                return range
+            },
+        }, options), { index: sectionIndex, signal: controller.signal })
+        if (result.ok || result.mode === 'superseded') return result
+    }
+    if (sectionIndex >= 0 && (!hasAuthoredTarget || fraction === null)) {
+        const result = await attempt('section', options => renderer.goTo({
+            index: sectionIndex,
+            anchor: 0,
+        }, options), { index: sectionIndex })
+        if (result.ok || result.mode === 'superseded') return result
+    }
+
     if (fraction !== null) {
-        const result = await view.goToFraction(fraction)
-        return { ok: rendererNavigationAccepted(result), mode: 'fraction' }
+        return await attempt('fraction', options => view.goToFraction(fraction, options))
     }
     return { ok: false, mode: 'unresolved' }
 }

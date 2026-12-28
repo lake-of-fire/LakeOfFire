@@ -15507,6 +15507,7 @@ class Reader {
             fraction: decision.fraction,
             cfi: decision.persistedLocator,
             reason: decision.progressReason,
+            relocationID: location?.relocationID,
             currentPageNumber:
                 typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
                     ? this.navHUD.rendererPageSnapshot.current
@@ -15543,6 +15544,7 @@ class Reader {
         fraction,
         cfi,
         reason,
+        relocationID,
         currentPageNumber,
         totalPages,
         sectionIndex,
@@ -15656,6 +15658,9 @@ class Reader {
         }
         const progressMessage = carryReaderArticleProducerOwner({
             ebookLocationObservationOnly: observationOnly,
+            // Carry the originating relocation through the debounce. A new user turn
+            // may already be visible when native persistence finishes.
+            koSyncRelocation: typeof relocationID === 'string' && relocationID.startsWith('kosync-'),
             bookReadingScope: bookEvent?.scope ?? null,
             pageURL: currentDocumentURL,
             fractionalCompletion: fraction,
@@ -15857,6 +15862,10 @@ class Reader {
         detail
     }) {
         if (this.#closed || this.view?.renderer?.snapshotPeekActive === true) return;
+        const koSyncRelocation = typeof detail?.relocationID === 'string'
+            && detail.relocationID.startsWith('kosync-');
+        // Only the renderer's actual destination may release the restore guard.
+        if (koSyncRelocation) markRestorePositionSaveUserInput('kosync-pull');
         this.#syncSidebarChapter();
         this.#confirmedTurnAwaitingChapter = null;
         const producerOwner = this.#captureProducerEvidence();
@@ -16339,7 +16348,7 @@ class Reader {
             const requiresUserInputBeforePositionSave =
                 globalThis.__manabiRequireUserInputBeforePositionSave === true;
             const shouldPersistRelocatePosition =
-                normalizedRelocateReason !== 'anchor'
+                (koSyncRelocation || normalizedRelocateReason !== 'anchor')
                 && !shouldSuppressRestoreSettleSave
                 && !requiresUserInputBeforePositionSave
                 // An unadmitted relocate must not overwrite the confirmed
@@ -16352,6 +16361,7 @@ class Reader {
                     fraction: Number.isFinite(progressFraction) ? progressFraction : fraction,
                     cfi: persistedLocator,
                     reason,
+                    relocationID: detail.relocationID,
                     currentPageNumber: typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
                         ? this.navHUD.rendererPageSnapshot.current
                         : null,
@@ -18162,11 +18172,8 @@ window.manabiCaptureKOSyncLocation = () =>
 window.manabiNavigateKOSyncLocation = async (location) => {
     const view = globalThis.reader?.view;
     if (!view || !view.book) return { ok: false, mode: 'unavailable' };
-    // Clear the post-restore input gate so the accepted KOSync jump persists
-    // through Manabi's standard ArticleReadingProgress writer.
-    markRestorePositionSaveUserInput('kosync-pull');
     try {
-        return await navigateKOSyncLocation(view, location);
+        return await navigateKOSyncLocation(() => globalThis.reader?.view, location);
     } catch (error) {
         console.error(error);
         return { ok: false, mode: 'error' };

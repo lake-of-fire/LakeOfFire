@@ -2737,6 +2737,28 @@ test('scheduleGoToFraction in reflowable mode supersedes navigationInFlight and 
     assert.equal(hud.scrubSession?.active, true)
 })
 
+test('progress identifies the originating KOReader jump separately from the next page', () => {
+    const f = fixture()
+    const posts = []
+    f.context.parent = f.context
+    f.context.document.location = { href: 'ebook://fixture/book.epub' }
+    f.context.visibleRangeForNavigationHUDDocument = () => f.visibleRange
+    f.context.getVisibleJapaneseTextStateForRenderer = () => ({
+        hasVisibleJapaneseText: true, visibleSegmentCount: 1, observedSegmentCount: 1,
+    })
+    f.context.carryReaderArticleProducerOwner = payload => payload
+    f.context.safeRound = value => value
+    f.context.webkit.messageHandlers.updateReadingProgress = { postMessage: payload => posts.push(payload) }
+    f.reader.hasLoadedLastPosition = true
+    f.reader.view.lastLocation = { fraction: 0.6, index: 0 }
+    for (const relocationID of ['kosync-7', undefined, 'page-9']) {
+        f.reader.testDispatchUpdateReadingProgress({
+            fraction: 0.6, cfi: 'epubcfi(/6/4!)', reason: 'navigation', sectionIndex: 0, relocationID,
+        })
+    }
+    assert.deepEqual(posts.map(post => post.koSyncRelocation), [true, false, false])
+})
+
 test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument and re-arms observationOnly refresh', () => {
     const f = fixture()
     let visibleRangeCalls = 0

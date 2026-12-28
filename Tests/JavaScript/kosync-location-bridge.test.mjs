@@ -198,19 +198,87 @@ test('maps OPF spine index independently of filtered foliate-js sections', () =>
 })
 
 test('a missing OPF slot goes directly to fractional navigation', async () => {
-    const view = {
-        book: {
-            resources: { cfis: ['epubcfi(/6/2)', 'epubcfi(/6/4)', 'epubcfi(/6/6)'] },
-            sections: [{ cfi: 'epubcfi(/6/2)' }, { cfi: 'epubcfi(/6/6)' }],
-        },
-        renderer: { goTo: () => assert.fail('An omitted spine item has no rendered chapter') },
-        async goToFraction(fraction) {
-            assert.equal(fraction, 0.25)
-            return true
-        },
+    const view = makeView(null)
+    view.book = {
+        resources: { cfis: ['epubcfi(/6/2)', 'epubcfi(/6/4)', 'epubcfi(/6/6)'] },
+        sections: [{ cfi: 'epubcfi(/6/2)' }, { cfi: 'epubcfi(/6/6)' }],
+    }
+    view.renderer.goTo = () => assert.fail('An omitted spine item has no rendered chapter')
+    view.goToFraction = async (fraction, { requireNavigationReceipt, relocationID }) => {
+        assert.equal(fraction, 0.25)
+        assert.equal(requireNavigationReceipt, true)
+        view.lastLocation = { index: 0, relocationID }
+        return true
     }
     const location = { spineIndex: 1, authoredCodePointOffset: 4, fallbackFraction: 0.25 }
-    assert.deepEqual(await navigateKOSyncLocation(view, location), { ok: true, mode: 'fraction' })
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'fraction' })
+})
+
+test('an authored jump confirms the rendered range with its own relocation', async () => {
+    const text = makeText('A𠮟B')
+    const doc = makeDoc(makeEl('body', { children: [text] }))
+    const view = makeView(doc)
+    view.renderer.goTo = async ({ index, anchor }, { relocationID }) => {
+        const range = anchor(doc)
+        assert.equal(range.startContainer, text)
+        assert.equal(range.startOffset, 1)
+        assert.equal(range.endOffset, 3)
+        view.lastLocation = { index, relocationID }
+        return true
+    }
+    view.goToFraction = () => assert.fail('The exact range confirmed the destination')
+
+    const location = { spineIndex: 0, authoredCodePointOffset: 1, fallbackFraction: 0.25 }
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'range' })
+})
+
+test('fixed layout confirms the selected page without claiming an authored range', async () => {
+    const view = makeView(null)
+    view.isFixedLayout = true
+    view.renderer.goTo = async (target, { requireNavigationReceipt, relocationID }) => {
+        assert.deepEqual(target, { index: 0, anchor: 0 })
+        assert.equal(requireNavigationReceipt, true)
+        view.lastLocation = { index: 0, relocationID }
+        return true
+    }
+    view.goToFraction = () => assert.fail('The selected page confirmed the destination')
+
+    const location = { spineIndex: 0, authoredCodePointOffset: 4, fallbackFraction: 0.25 }
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'section' })
+})
+
+test('a fractional navigation without a relocation cannot complete a pull', async () => {
+    const view = makeView(null)
+    view.goToFraction = async () => true
+
+    const result = await navigateKOSyncLocation(() => view, { fallbackFraction: 0.25 })
+    assert.deepEqual(result, { ok: false, mode: 'fraction' })
+})
+
+test('a superseded authored jump cannot start a fraction fallback', async () => {
+    const view = makeView(null)
+    view.renderer.goTo = async () => ({ ignored: true, reason: 'rendererNavigationSuperseded' })
+    view.goToFraction = () => assert.fail('The fallback would supersede the newer navigation')
+
+    const location = { spineIndex: 0, authoredCodePointOffset: 4, fallbackFraction: 0.25 }
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: false, mode: 'superseded' })
+})
+
+test('an outgoing EPUB cannot confirm a pending pull', async () => {
+    const view = makeView(null)
+    let activeView = view
+    const finish = Promise.withResolvers()
+    view.renderer.goTo = async (_target, { relocationID }) => {
+        await finish.promise
+        view.lastLocation = { index: 0, relocationID }
+        return true
+    }
+    view.goToFraction = () => assert.fail('The fallback would target the outgoing EPUB')
+
+    const pull = navigateKOSyncLocation(() => activeView, { spineIndex: 0, fallbackFraction: 0.25 })
+    activeView = makeView(null)
+    finish.resolve()
+    assert.deepEqual(await pull, { ok: false, mode: 'superseded' })
 })
 
 test('rejects capture during a displayed section and relocation mismatch', async () => {
@@ -220,6 +288,26 @@ test('rejects capture during a displayed section and relocation mismatch', async
     view.lastLocation = { index: 1, range: makeRange(doc, text, 0, text, 3) }
 
     assert.equal(await captureKOSyncLocation(() => view), null)
+})
+
+test('incomplete metrics cannot upload an invented beginning of book', async () => {
+    const view = makeView(null)
+    for (const fraction of [undefined, null, NaN, Infinity]) {
+        view.lastLocation.fraction = fraction
+        assert.equal(await captureKOSyncLocation(() => view), null)
+    }
+    view.lastLocation.fraction = 0
+    assert.equal((await captureKOSyncLocation(() => view)).fractionalCompletion, 0)
+})
+
+test('an active reader turn blocks both capture and an incoming jump', async () => {
+    const view = makeView(null)
+    view.renderer.navigationInFlight = true
+    view.renderer.goTo = () => assert.fail('the existing turn owns the renderer')
+    view.goToFraction = () => assert.fail('no second navigation during the turn')
+    assert.equal(await captureKOSyncLocation(() => view), null)
+    assert.deepEqual(await navigateKOSyncLocation(() => view, { spineIndex: 0, fallbackFraction: 0.2 }),
+        { ok: false, mode: 'superseded' })
 })
 
 test('captures offsets from the renderer fallback for the displayed section', async () => {
@@ -381,10 +469,11 @@ test('handles reader-sentinel, empty mnb-kern, CDATA, rtc, mnb-gen ruby, and non
     assert.equal(emojiRange.endContainer, tEmoji)
     assert.equal(emojiRange.endOffset, 2)
 
-    // An offset beyond the chapter anchors to the last authored code point.
-    const endRange = rangeForAuthoredCodePointOffset(doc, 999)
+    // The chapter end anchors to the last authored code point.
+    const endRange = rangeForAuthoredCodePointOffset(doc, 9)
     assert.equal(endRange.startContainer, tTrail)
     assert.equal(endRange.startOffset, 1)
     assert.equal(endRange.endContainer, tTrail)
     assert.equal(endRange.endOffset, 2)
+    assert.equal(rangeForAuthoredCodePointOffset(doc, 10), null)
 })
