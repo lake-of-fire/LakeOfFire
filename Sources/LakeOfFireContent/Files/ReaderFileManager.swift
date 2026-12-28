@@ -2339,6 +2339,90 @@ public class ReaderFileManager: ObservableObject {
         )
     }
 
+    public struct AlreadyReadableEBookLookupContext: Sendable {
+        let localRootDirectory: URL?
+        let cloudRootDirectory: URL?
+        let localDriveID: ObjectIdentifier?
+        let cloudDriveID: ObjectIdentifier?
+    }
+
+    @MainActor
+    public func alreadyReadableEBookLookupContext() -> AlreadyReadableEBookLookupContext {
+        AlreadyReadableEBookLookupContext(
+            localRootDirectory: localDrive?.rootDirectory ?? (try? Self.getDocumentsDirectory()),
+            cloudRootDirectory: cloudDrive?.rootDirectory,
+            localDriveID: localDrive.map(ObjectIdentifier.init),
+            cloudDriveID: cloudDrive.map(ObjectIdentifier.init)
+        )
+    }
+
+    @MainActor
+    public func matchesAlreadyReadableEBookLookupContext(_ context: AlreadyReadableEBookLookupContext) -> Bool {
+        guard localDrive.map(ObjectIdentifier.init) == context.localDriveID,
+              cloudDrive.map(ObjectIdentifier.init) == context.cloudDriveID else {
+            return false
+        }
+        let currentLocal = localDrive?.rootDirectory ?? (try? Self.getDocumentsDirectory())
+        let currentCloud = cloudDrive?.rootDirectory
+        switch (currentLocal, context.localRootDirectory) {
+        case (nil, nil):
+            break
+        case let (lhs?, rhs?):
+            guard lhs.absoluteString.utf8.elementsEqual(rhs.absoluteString.utf8) else {
+                return false
+            }
+        default:
+            return false
+        }
+        switch (currentCloud, context.cloudRootDirectory) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.absoluteString.utf8.elementsEqual(rhs.absoluteString.utf8)
+        default:
+            return false
+        }
+    }
+
+    /// Nonisolated batch-friendly variant of `resolveAlreadyReadableEBookURL`
+    /// that uses a MainActor-snapshotted drive-root context so library preflight
+    /// can check metadata off MainActor in parallel without per-file actor hops.
+    /// Callers must verify `matchesAlreadyReadableEBookLookupContext(_:)` on
+    /// MainActor after the batch completes.
+    public static func resolveAlreadyReadableEBookURL(
+        forReaderBackingURL url: URL,
+        using context: AlreadyReadableEBookLookupContext
+    ) throws -> URL? {
+        try Task.checkCancellation()
+        guard url.lakePathExtension.lowercased() == "epub" else { throw ReaderFileManagerError.invalidFileURL }
+        guard let canonicalURL = Self.canonicalReaderBackingURL(for: url) else {
+            throw ReaderFileManagerError.invalidFileURL
+        }
+        let relativePath = try Self.extractRelativePath(fileURL: canonicalURL)
+        guard let driveLocation = canonicalURL.pathComponents.dropFirst(2).first,
+              let storageLocation = ReaderBackingStorageLocation(rawValue: driveLocation) else {
+            throw ReaderFileManagerError.invalidFileURL
+        }
+        let rootDirectory: URL
+        let location: ReaderEBookLocalAvailability.StorageLocation
+        switch storageLocation {
+        case .local:
+            guard let localRoot = context.localRootDirectory else {
+                throw ReaderFileManagerError.invalidFileURL
+            }
+            rootDirectory = localRoot
+            location = .local
+        case .icloud:
+            guard let cloudRoot = context.cloudRootDirectory else { return nil }
+            rootDirectory = cloudRoot
+            location = .iCloud
+        }
+        let candidate = try Self.validateContainedPath(relativePath, within: rootDirectory)
+        _ = try Self.fileSystemEntryExists(at: candidate)
+        let readable = try ReaderEBookLocalAvailability.isAlreadyReadable(at: candidate, location: location)
+        return readable ? candidate : nil
+    }
+
     /// Automatic identity discovery must not use resolveReadableLocalURL,
     /// which can start provider downloads. This is a metadata-only eligibility
     /// check, with no local-path fallback for an unavailable iCloud source.

@@ -463,11 +463,21 @@ private struct ReaderContentCellDisplayOwner: Equatable, Sendable {
 
 @MainActor
 class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiable>: ObservableObject {
+    private struct MetadataSignature: Equatable {
+        let owner: ReaderContentCellDisplayOwner
+        let modifiedAt: Date
+        let imageURL: URL?
+        let includeSource: Bool
+        let tracksReadingProgress: Bool
+    }
+
     @Published var forceShowBookmark = false
     @Published private var displayState = ReaderContentCellDisplayState()
     @Published private(set) var historyState = ReaderContentCellHistoryState.loading
     private var loadGeneration: UInt64 = 0
     private var displayedOwner: ReaderContentCellDisplayOwner?
+    private var loadedMetadataSignature: MetadataSignature?
+    private var loadedReadingProgressRevision: UInt64?
 
     var readingProgress: Float? { displayState.readingProgress }
     var isFullArticleFinished: Bool? { displayState.isFullArticleFinished }
@@ -535,20 +545,78 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
         let owner = ReaderContentCellDisplayOwner(
             storageScope: storage.scopeIdentity, compoundKey: reference.contentKey, physicalRowID: item.id, url: item.url
         )
-        if let displayedOwner, displayedOwner != owner {
-            self.displayedOwner = nil
-            displayState = ReaderContentCellDisplayState()
-        } else if displayState.hasLoadedDisplayState {
-            var nextState = displayState
-            nextState.hasLoadedDisplayState = false
-            displayState = nextState
-        }
+        let signature = MetadataSignature(
+            owner: owner,
+            modifiedAt: item.modifiedAt,
+            imageURL: item.imageUrl,
+            includeSource: includeSource,
+            tracksReadingProgress: item.tracksReadingProgress
+        )
         let validateStorage: @Sendable () throws -> Void = {
             guard storage.matchesCurrentStorageIdentity({
                 RealmBackgroundActor.shared.realmCacheKey(for: config)
             }) else { throw RealmBackgroundActorError.realmFileChangedDuringOpen }
         }
         let readingProgressLoader = self.readingProgressLoader
+
+        // When only `readingProgressRevision` changed for the same row metadata,
+        // refresh progress without re-running `imageURLLoader` or reopening the
+        // metadata Realm.
+        if loadedMetadataSignature == signature,
+           loadedReadingProgressRevision != readingProgressRevision,
+           displayState.hasLoadedDisplayState {
+            let progress: ReaderContentCellProgressCache.Entry?
+            if signature.tracksReadingProgress {
+                if let readingProgressLoader {
+                    let result = try await readingProgressLoader(owner.url)
+                    try Task.checkCancellation()
+                    guard generation == loadGeneration else { throw CancellationError() }
+                    try validateStorage()
+                    let metadata = try await ReaderContentReadingProgressLoader.readingProgressMetadataLoader?(owner.url)
+                    progress = ReaderContentCellProgressCache.Entry(
+                        readingProgress: result?.0,
+                        isFullArticleFinished: result?.1,
+                        totalWordCount: metadata?.totalWordCount,
+                        remainingTime: metadata?.remainingTime
+                    )
+                } else {
+                    progress = try await ReaderContentCellProgressCache.shared.load(
+                        url: owner.url, revision: readingProgressRevision
+                    )
+                }
+            } else {
+                progress = nil
+            }
+            try Task.checkCancellation()
+            guard generation == loadGeneration else { throw CancellationError() }
+            let currentItem = try await reference.resolveOnMainActor() as? C
+            try Task.checkCancellation()
+            guard generation == loadGeneration, let currentItem, owner.matches(currentItem) else {
+                throw CancellationError()
+            }
+            try reference.validateStorage()
+            var nextDisplayState = displayState
+            nextDisplayState.readingProgress = progress?.readingProgress
+            nextDisplayState.isFullArticleFinished = progress?.isFullArticleFinished
+            nextDisplayState.totalWordCount = progress?.totalWordCount
+            nextDisplayState.remainingTime = progress?.remainingTime
+            loadedReadingProgressRevision = readingProgressRevision
+            if displayState != nextDisplayState {
+                displayState = nextDisplayState
+            }
+            return
+        }
+
+        if let displayedOwner, displayedOwner != owner {
+            self.displayedOwner = nil
+            loadedMetadataSignature = nil
+            loadedReadingProgressRevision = nil
+            displayState = ReaderContentCellDisplayState()
+        } else if displayState.hasLoadedDisplayState {
+            var nextState = displayState
+            nextState.hasLoadedDisplayState = false
+            displayState = nextState
+        }
         let imageURL = try await imageURLLoader(item)
         try Task.checkCancellation()
         guard generation == loadGeneration, owner.matches(item) else { throw CancellationError() }
@@ -640,7 +708,11 @@ class ReaderContentCellViewModel<C: ReaderContentProtocol & ObjectKeyIdentifiabl
         }
         try reference.validateStorage()
         displayedOwner = owner
-        displayState = nextDisplayState
+        loadedMetadataSignature = signature
+        loadedReadingProgressRevision = readingProgressRevision
+        if displayState != nextDisplayState {
+            displayState = nextDisplayState
+        }
     }
 
 }
