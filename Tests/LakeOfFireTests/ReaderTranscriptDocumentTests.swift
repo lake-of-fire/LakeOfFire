@@ -88,4 +88,12 @@ final class ReaderTranscriptDocumentTests: XCTestCase {
         XCTAssertEqual(reopened.cues.map(\.text), ["猫", "犬"])
         XCTAssertEqual(reopened.cues.map(\.start), [0, 1])
     }
+
+    func test_multilineCueWithEmptyTagLineSurvivesCanonicalRoundTrip() throws {
+        let value = try document("00:00.000 --> 00:01.000\n猫\n<00:00.500>\n<v Speaker></v>\n犬\n")
+        XCTAssertEqual(value.cues.first?.text, "猫\n犬")
+        let reopened = try ReaderTranscriptDocument(webVTT: value.webVTT)
+        XCTAssertEqual(reopened.cues.map(\.text), ["猫\n犬"])
+        XCTAssertEqual(reopened.webVTT, value.webVTT)
+    }
 }
