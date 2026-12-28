@@ -301,18 +301,31 @@ public struct LibraryManagerView: View {
         .navigationSplitViewStyle(.balanced)
         .onChange(of: viewModel.selectedSidebarDestination) { destination in
             Task { @MainActor in
-                viewModel.navigationPath = NavigationPath()
+                guard destination == viewModel.selectedSidebarDestination else { return }
                 switch destination {
                 case .none:
+                    viewModel.navigationPath = NavigationPath()
                     viewModel.selectedFeed = nil
                     viewModel.selectedScript = nil
                     compactColumn = .sidebar
                 case .some(.userScripts):
                     viewModel.selectedFeed = nil
+                    if let script = viewModel.selectedScript, !script.isInvalidated {
+                        syncDetailNavigationPath()
+                    } else {
+                        viewModel.navigationPath = NavigationPath()
+                        viewModel.selectedScript = nil
+                    }
                     compactColumn = .detail
                 case .some(.category(let categoryID)):
                     viewModel.selectedScript = nil
-                    if viewModel.selectedFeed?.categoryID != categoryID {
+                    let keepsSelectedFeed = viewModel.selectedFeed.map {
+                        !$0.isInvalidated && $0.categoryID == categoryID
+                    } ?? false
+                    if keepsSelectedFeed {
+                        syncDetailNavigationPath()
+                    } else {
+                        viewModel.navigationPath = NavigationPath()
                         viewModel.selectedFeed = nil
                     }
                     compactColumn = .detail
@@ -351,6 +364,7 @@ public struct LibraryManagerView: View {
             }
         }
         .task { @MainActor in
+            viewModel.startObservingRealmIfNeeded()
             columnVisibility = .all
             if viewModel.selectedFeed != nil || viewModel.selectedScript != nil {
                 syncDetailNavigationPath()
@@ -476,9 +490,9 @@ public struct LibraryManagerView: View {
 
     private func syncDetailNavigationPath() {
         var path = NavigationPath()
-        if let feed = viewModel.selectedFeed {
+        if let feed = viewModel.selectedFeed, !feed.isInvalidated {
             path.append(feed)
-        } else if let script = viewModel.selectedScript {
+        } else if let script = viewModel.selectedScript, !script.isInvalidated {
             path.append(script)
         }
         viewModel.navigationPath = path

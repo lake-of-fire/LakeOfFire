@@ -131,14 +131,17 @@ public extension View {
 @available(iOS 16.0, macOS 13.0, *)
 @MainActor
 public class LibraryManagerViewModel: NSObject, ObservableObject {
-    public static let shared = LibraryManagerViewModel()
+    public static let shared = LibraryManagerViewModel(observation: .onDemand)
     
     @Published public var isLibraryPresented = false {
         didSet {
-            if isLibraryPresented { startObservingRealmIfNeeded() }
+            if isLibraryPresented {
+                startObservingRealmIfNeeded()
+            }
         }
     }
-    private let observesRealm: Bool
+    enum ObservationMode { case disabled, onDemand, immediate }
+    private let observation: ObservationMode
     private(set) var hasStartedRealmObservation = false
     
     @Published private var preparedOPMLExport: (opml: OPML, fileURL: URL, data: Data)?
@@ -181,11 +184,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     @Published var selectedScript: UserScript?
     @Published public var selectedSidebarDestination: LibrarySidebarDestination?
     @Published public var navigationPath = NavigationPath()
-    // Loading the shared library configuration happens during app startup. Publishing
-    // that initial value while the library is off-screen invalidates the entire
-    // environment-dependent SwiftUI graph and can stall an unrelated reader launch.
-    // `isLibraryPresented` publishes the transition that first makes this value
-    // visible; subsequent Realm updates notify explicitly while the library is open.
+    // The standalone macOS Library window does not use the sheet presentation flag.
     var libraryConfiguration: LibraryConfiguration?
     
     @RealmBackgroundActor
@@ -216,6 +215,18 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
+    public func selectFeed(_ feed: Feed, inCategory categoryID: UUID) {
+        guard !feed.isInvalidated, !feed.isDeleted, feed.categoryID == categoryID else { return }
+        startObservingRealmIfNeeded()
+        selectedSidebarDestination = .category(categoryID)
+        selectedScript = nil
+        selectedFeed = feed
+        var path = NavigationPath()
+        path.append(feed)
+        navigationPath = path
+    }
+
+    @MainActor
     public func showUserScripts() {
         startObservingRealmIfNeeded()
         selectedSidebarDestination = .userScripts
@@ -224,13 +235,17 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     public override convenience init() {
-        self.init(observesRealm: true)
+        self.init(observation: .immediate)
     }
 
-    init(observesRealm: Bool) {
+    convenience init(observesRealm: Bool) {
+        self.init(observation: observesRealm ? .immediate : .disabled)
+    }
+
+    init(observation: ObservationMode) {
+        self.observation = observation
         let realmConfiguration = LibraryDataManager.realmConfiguration
         self.realmConfiguration = realmConfiguration
-        self.observesRealm = observesRealm
         exportUserOPML = {
             try await LibraryDataManager.shared.exportUserOPML(
                 realmConfiguration: realmConfiguration
@@ -238,7 +253,7 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
         super.init()
         observeOPMLOwner()
-        startObservingRealmIfNeeded()
+        if observation == .immediate { startObservingRealmIfNeeded() }
     }
 
     private func observeOPMLOwner() {
@@ -247,8 +262,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func startObservingRealmIfNeeded() {
-        guard observesRealm, !hasStartedRealmObservation else { return }
+    func startObservingRealmIfNeeded() {
+        guard observation != .disabled, !hasStartedRealmObservation else { return }
         hasStartedRealmObservation = true
         let realmConfiguration = self.realmConfiguration
         let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
@@ -310,7 +325,10 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
                 .debounceLeadingTrailing(for: .seconds(0.3), scheduler: RunLoop.main)
                 .sink(receiveCompletion: { @Sendable _ in }, receiveValue: { @Sendable [weak self] _ in
                     Task { @MainActor [weak self] in
-                        self?.scheduleLibraryConfigurationRefresh()
+                        self?.scheduleLibraryConfigurationRefresh(
+                            realmConfiguration: realmConfiguration,
+                            storageAdmission: storageAdmission
+                        )
                     }
                 })
                 .store(in: &cancellables)
@@ -318,16 +336,28 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
     }
 
     @MainActor
-    private func scheduleLibraryConfigurationRefresh() {
+    private func scheduleLibraryConfigurationRefresh(
+        realmConfiguration: Realm.Configuration,
+        storageAdmission: RealmStorageAdmission
+    ) {
         libraryConfigurationRefreshGeneration &+= 1
         let generation = libraryConfigurationRefreshGeneration
-        let realmConfiguration = self.realmConfiguration
-        let storageAdmission = RealmBackgroundActor.shared.captureStorageAdmission(for: realmConfiguration)
-        libraryConfigurationRefreshTask?.cancel()
+        let previousTask = libraryConfigurationRefreshTask
         libraryConfigurationRefreshTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.libraryConfigurationRefreshGeneration == generation else { return }
             do {
-                let frozenLibraryConfiguration = try await { @RealmBackgroundActor in
+                let frozenLibraryConfiguration: LibraryConfiguration? = try await { @RealmBackgroundActor in
+                    try Task.checkCancellation()
+                    guard storageAdmission.matchesCurrentStorageIdentity({
+                        RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration)
+                    }) else {
+                        throw RealmBackgroundActorError.realmFileChangedDuringOpen
+                    }
                     let bgRealm = try await RealmBackgroundActor.shared.cachedRealm(
                         for: realmConfiguration,
                         storageAdmission: storageAdmission
@@ -555,10 +585,8 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             await realm.asyncRefresh()
             guard let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID),
                   !category.isDeleted,
-                  let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID),
-                  !feed.isDeleted, feed.categoryID == categoryID else { return }
-            showCategory(categoryID)
-            selectedFeed = feed
+                  let feed = realm.object(ofType: Feed.self, forPrimaryKey: feedID) else { return }
+            selectFeed(feed, inCategory: categoryID)
         }()
     }
     
@@ -574,10 +602,10 @@ public class LibraryManagerViewModel: NSObject, ObservableObject {
             let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
             await realm.asyncRefresh()
             guard let newFeed = realm.object(ofType: Feed.self, forPrimaryKey: newFeedID),
-                  let categoryID = newFeed.categoryID
-            else { return }
-            showCategory(categoryID)
-            selectedFeed = newFeed
+                  let categoryID = newFeed.categoryID,
+                  let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID),
+                  !category.isDeleted else { return }
+            selectFeed(newFeed, inCategory: categoryID)
         }()
     }
 }

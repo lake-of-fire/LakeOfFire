@@ -229,8 +229,7 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
                     Button("Edit Feed in Library…") {
                         guard !feed.isInvalidated, !feed.isDeleted,
                               !category.isInvalidated, !category.isDeleted else { return }
-                        libraryViewModel.showCategory(category.id)
-                        libraryViewModel.selectedFeed = feed
+                        libraryViewModel.selectFeed(feed, inCategory: category.id)
                         presentLibrary()
                     }
                 } else if !rssURLs.isEmpty {
