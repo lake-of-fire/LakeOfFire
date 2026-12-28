@@ -74,6 +74,64 @@ test('accepts only exact current-schema segment tuples', () => {
     }), false)
 })
 
+test('typed resolution is authoritative and supplied legacy JMDict IDs stay valid', () => {
+    const jmdictEntryIDs = [1001, 1002]
+    const jmnedictEntryIDs = [2001, 2002]
+
+    assert.deepEqual(
+        expandCompactEbookSegmentResolution(
+            { se: { namespace: 'jmnedict', entryID: 2001 }, e: 1001, s: '愛' },
+            jmdictEntryIDs,
+            jmnedictEntryIDs
+        ),
+        {
+            selectedLexicon: 'jmnedict',
+            selectedEntryID: 2001,
+            canonicalSearchString: '愛',
+        }
+    )
+    assert.deepEqual(
+        expandCompactEbookSegmentResolution({ e: 1002, s: '読む' }, jmdictEntryIDs, jmnedictEntryIDs),
+        {
+            selectedLexicon: 'jmdict',
+            selectedEntryID: 1002,
+            canonicalSearchString: '読む',
+        }
+    )
+
+    for (const resolution of [
+        { se: { namespace: 'jmnedict', entryID: 0 }, e: 1001, s: '愛' },
+        { se: { namespace: 'other', entryID: 1001 }, e: 1001, s: '読む' },
+        { se: { namespace: 'jmdict', entryID: 9999 }, e: 1001, s: '読む' },
+        { se: { namespace: 'jmnedict', entryID: 2001 }, e: 0, s: '愛' },
+        { se: { namespace: 'jmnedict', entryID: 2001 }, e: 9999, s: '愛' },
+    ]) {
+        assert.equal(expandCompactEbookSegmentResolution(
+            resolution,
+            jmdictEntryIDs,
+            jmnedictEntryIDs
+        ), null)
+    }
+
+    const payload = {
+        v: compactEbookSegmentSidecarVersion,
+        t: {
+            h: ['hash'],
+            j: [jmdictEntryIDs],
+            n: [jmnedictEntryIDs],
+            s: ['読む'],
+            ns: ['愛'],
+            p: ['名詞'],
+            x: ['読む'],
+            sid: ['sentence'],
+            pid: ['paragraph'],
+            res: [{ se: { namespace: 'other', entryID: 1001 }, e: 1001, s: '読む' }],
+        },
+        s: [['!segment', 0, 0, 0, 0, 0, 0, null, 0, 0, 0, 0]],
+    }
+    assert.equal(compactEbookSegmentMetadataPayloadIsCurrent(payload), false)
+})
+
 const segmentNode = id => ({
     id,
     getAttribute: name => name === 'id' ? id : null,

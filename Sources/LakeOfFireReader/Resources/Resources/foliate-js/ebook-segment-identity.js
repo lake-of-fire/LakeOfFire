@@ -114,18 +114,36 @@ export const expandCompactEbookSegmentResolution = (
     if (resolution === null || typeof resolution !== 'object' || Array.isArray(resolution)) {
         return null
     }
+    const hasTypedSelection = resolution.se != null
+    const hasLegacyJMDictSelection = resolution.e != null
     const selected = resolution.se
-    const selectedLexicon = selected?.namespace === 'jmdict'
-        || selected?.namespace === 'jmnedict'
-        ? selected.namespace
-        : (Number.isSafeInteger(resolution.e) && resolution.e > 0 ? 'jmdict' : null)
-    const selectedEntryID = Number.isSafeInteger(selected?.entryID) && selected.entryID > 0
-        ? selected.entryID
-        : (selectedLexicon === 'jmdict'
-            && Number.isSafeInteger(resolution.e)
-            && resolution.e > 0
-            ? resolution.e
-            : null)
+
+    if (hasLegacyJMDictSelection
+        && (!Number.isSafeInteger(resolution.e)
+            || resolution.e <= 0
+            || !jmdictEntryIDs.includes(resolution.e))) {
+        return null
+    }
+
+    let selectedLexicon = null
+    let selectedEntryID = null
+    if (hasTypedSelection) {
+        if (selected === null || typeof selected !== 'object' || Array.isArray(selected)) {
+            return null
+        }
+        if (selected.namespace !== 'jmdict' && selected.namespace !== 'jmnedict') {
+            return null
+        }
+        if (!Number.isSafeInteger(selected.entryID) || selected.entryID <= 0) {
+            return null
+        }
+        selectedLexicon = selected.namespace
+        selectedEntryID = selected.entryID
+    } else if (hasLegacyJMDictSelection) {
+        selectedLexicon = 'jmdict'
+        selectedEntryID = resolution.e
+    }
+
     const selectedCandidates = selectedLexicon === 'jmdict'
         ? jmdictEntryIDs
         : selectedLexicon === 'jmnedict'
