@@ -481,7 +481,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
         let coverURL = tempDir.appendingPathComponent("cover.png")
         try writeTestPNG(width: 12, height: 24, to: coverURL)
         let cover = BookCoverImageView(imageURL: coverURL, dimension: 100)
-        let firstSize = await cover.imagePixelSize(for: coverURL)
+        let firstSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
         XCTAssertEqual(firstSize, CGSize(width: 12, height: 24))
 
         // Overwrite the exact same file path with different dimensions and mtime.
@@ -490,7 +490,7 @@ final class ReaderContentListSnapshotTests: XCTestCase {
             [.modificationDate: Date().addingTimeInterval(5)],
             ofItemAtPath: coverURL.path
         )
-        let updatedSize = await cover.imagePixelSize(for: coverURL)
+        let updatedSize = await BookCoverImageView.cachedImagePixelSize(for: coverURL)
         XCTAssertEqual(
             updatedSize,
             CGSize(width: 48, height: 16),
