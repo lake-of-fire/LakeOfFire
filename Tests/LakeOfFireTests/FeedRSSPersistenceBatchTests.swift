@@ -247,45 +247,39 @@ final class FeedRSSPersistenceBatchTests: XCTestCase {
                 realm.add(existing)
             }
 
-            let unchanged = FeedEntry()
-            unchanged.feedID = feedID
-            unchanged.url = entryURL
-            unchanged.title = "Original title"
-            unchanged.voiceAudioURL = audioA
-            unchanged.voiceAudioURLs.append(audioA)
-            unchanged.retainedLegacyReaderModeOfferHidden = false
-            unchanged.explicitlyModifiedAt = nil
-            unchanged.updateCompoundKey()
+            let key = existing.compoundKey
+            func incoming(audio: [URL], transcript: URL? = nil) -> FeedEntry {
+                let entry = FeedEntry()
+                entry.feedID = feedID
+                entry.url = entryURL
+                entry.title = "Original title"
+                entry.voiceAudioURL = audioA
+                entry.voiceAudioURLs.append(objectsIn: audio)
+                entry.audioSubtitlesURL = transcript
+                entry.updateCompoundKey()
+                return entry
+            }
 
-            let unchangedDiff = try await filterEntriesToPersist(realm: realm, entries: [unchanged])
-            XCTAssertTrue(unchangedDiff.isEmpty)
-
-            let changed = FeedEntry()
-            changed.feedID = feedID
-            changed.url = entryURL
-            changed.title = existing.title
-            changed.voiceAudioURL = audioA
-            changed.voiceAudioURLs.append(audioA)
-            changed.voiceAudioURLs.append(audioB)
-            changed.audioSubtitlesURL = URL(string: "https://example.com/transcript.vtt")
-            changed.updateCompoundKey()
-
-            let changedDiff = try await filterEntriesToPersist(realm: realm, entries: [changed])
-            XCTAssertEqual(changedDiff.count, 1)
-            XCTAssertEqual(changedDiff.first?.compoundKey, changed.compoundKey)
-
-            let audioListOnlyChanged = FeedEntry()
-            audioListOnlyChanged.feedID = feedID
-            audioListOnlyChanged.url = entryURL
-            audioListOnlyChanged.title = "Original title"
-            audioListOnlyChanged.voiceAudioURL = audioA
-            audioListOnlyChanged.voiceAudioURLs.append(audioA)
-            audioListOnlyChanged.voiceAudioURLs.append(audioB)
-            audioListOnlyChanged.updateCompoundKey()
-
-            let audioListDiff = try await filterEntriesToPersist(realm: realm, entries: [audioListOnlyChanged])
-            XCTAssertEqual(audioListDiff.count, 1)
-            XCTAssertEqual(audioListDiff.first?.compoundKey, audioListOnlyChanged.compoundKey)
+            // Run the same identity resolution, reader-state preservation and
+            // diff as an actual refresh. Only changed rows are added to Realm.
+            let unchanged = incoming(audio: [audioA])
+            let listChange = incoming(audio: [audioA, audioB])
+            let transcript = try XCTUnwrap(URL(string: "https://example.com/transcript.vtt"))
+            let transcriptChange = incoming(audio: [audioA, audioB], transcript: transcript)
+            for entry in [unchanged, listChange, transcriptChange] {
+                let batch = FeedEntryRefreshBatch(entries: [entry], feedID: feedID, deleteOrphans: false, in: realm)
+                try await realm.asyncWrite {
+                    let payloads = try batch.persist(in: realm, containsFullContent: false)
+                    XCTAssertEqual(payloads.count, 1)
+                }
+                let stored = try XCTUnwrap(realm.object(ofType: FeedEntry.self, forPrimaryKey: key))
+                XCTAssertEqual(realm.objects(FeedEntry.self).count, 1)
+                XCTAssertTrue(stored.retainedLegacyReaderModeOfferHidden)
+                XCTAssertEqual(stored.explicitlyModifiedAt, Date(timeIntervalSince1970: 1_700_000_000))
+                XCTAssertEqual(Array(stored.voiceAudioURLs), entry === unchanged ? [audioA] : [audioA, audioB])
+                XCTAssertEqual(stored.audioSubtitlesURL, entry === transcriptChange ? transcript : nil)
+            }
+            XCTAssertNil(unchanged.realm, "Legacy reader flags alone must not trigger an upsert")
         }()
     }
 
