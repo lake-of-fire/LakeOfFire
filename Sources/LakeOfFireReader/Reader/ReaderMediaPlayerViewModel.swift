@@ -999,6 +999,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     public func invalidatePlaybackForDocumentLoad() {
+        if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
         initialRestorePresentation = nil
         didPreserveInitialRestoreDocumentCommit = false
         automaticRefreshPlayback = nil
@@ -1113,6 +1114,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     @MainActor
     private func stopAITTSPlayback(clearQueue: Bool) {
+        if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
         playbackInteractionRevision &+= 1
         shouldResumeAITTSAfterAudioInterruption = false
         stopAITTSSynthesizerForQueueSwap()
@@ -1134,9 +1136,6 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
             hasPreparedAITTS = false
             ttsPreparedEbookSectionIndex = nil
             didPublishCompletionForCurrentQueue = false
-        } else {
-            ttsCurrentCharacterRange = nil
-            updateAITTSProgress()
         }
     }
 
@@ -1204,9 +1203,15 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
 
     private func persistReadAloudPosition() {
         guard let storageKey = readAloudPositionStorageKey, hasPreparedAITTS,
+              ttsUtterances.indices.contains(ttsCurrentUtteranceIndex),
               ttsProgressValue < ttsProgressUpperBound else { return }
+        // willSpeak advances the slider to the end of the announced word.
+        // Resume from its start so an interruption never skips unheard text.
+        let length = ttsUtterances[ttsCurrentUtteranceIndex].text.utf16.count
+        let offset = ttsCurrentCharacterRange?.location ?? 0
+        guard offset >= 0, offset < length else { return }
         var positions = Self.readAloudDefaults.dictionary(forKey: Self.readAloudPositionsKey) ?? [:]
-        positions[storageKey] = ttsCurrentUtteranceIndex
+        positions[storageKey] = Double(ttsCurrentUtteranceIndex) + Double(offset) / Double(length)
         Self.readAloudDefaults.set(positions, forKey: Self.readAloudPositionsKey)
     }
 
@@ -1217,11 +1222,17 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
               !ttsUtterances.isEmpty
         else { return }
         let value = number.doubleValue
-        // Older positions included a fractional word offset. A valid saved
-        // index can also outlive a longer rendering of the same article.
         guard value >= 0, let index = Int(exactly: value.rounded(.down)) else { return }
         ttsCurrentUtteranceIndex = min(index, ttsUtterances.count - 1)
         ttsCurrentCharacterRange = nil
+        // Keep legacy integer positions and start the last sentence from the
+        // beginning if the saved sentence no longer exists in a shorter queue.
+        if index == ttsCurrentUtteranceIndex, value > Double(index) {
+            let text = ttsUtterances[index].text as NSString
+            let offset = Int(((value - Double(index)) * Double(text.length)).rounded())
+            let start = text.rangeOfComposedCharacterSequence(at: min(offset, text.length - 1)).location
+            ttsCurrentCharacterRange = NSRange(location: start, length: 0)
+        }
         updateAITTSProgress()
     }
 
