@@ -7,6 +7,8 @@ import {
     getPrimaryRendererContent,
     getPrimaryRendererContentIndex,
     getPrimaryRendererDocument,
+    isHTMLImageSettled,
+    visibleHTMLImageResourceKey,
 } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/renderer-content.js'
 
 const content = index => ({ index, doc: { URL: `ebook://book/${index}.xhtml` } })
@@ -107,4 +109,41 @@ test('an explicit document is accepted only while it remains the renderer primar
     assert.equal(getCurrentRendererDocument(renderer, right.doc), right.doc)
     assert.equal(getCurrentRendererDocument(renderer, left.doc), null)
     assert.equal(getCurrentRendererDocument(renderer), right.doc)
+})
+
+
+test('responsive HTML image settlement uses the live candidate rather than an event', () => {
+    const image = {
+        complete: false,
+        naturalWidth: 160,
+        currentSrc: 'ebook://entry/replacement.png',
+        hasAttribute: () => false,
+    }
+    assert.equal(isHTMLImageSettled(image), false)
+    image.complete = true
+    assert.equal(isHTMLImageSettled(image), true)
+    image.naturalWidth = 0
+    assert.equal(isHTMLImageSettled(image), true, 'a failed selected candidate can show recovery')
+    image.currentSrc = ''
+    assert.equal(isHTMLImageSettled(image), false, 'a source-less responsive placeholder is still pending')
+})
+
+test('picture resource identity includes source rules and the candidate selected by the browser', () => {
+    const sourceAttributes = new Map([
+        ['media', '(min-width: 600px)'], ['type', 'image/webp'], ['srcset', 'wide.webp 2x'],
+    ])
+    const source = { localName: 'source', getAttribute: key => sourceAttributes.get(key) ?? null }
+    const attributes = new Map([['src', 'fallback.png'], ['sizes', '100vw']])
+    const image = { currentSrc: 'ebook://entry/wide.webp', getAttribute: key => attributes.get(key) ?? null }
+    image.parentElement = { localName: 'picture', children: [source, image] }
+
+    const previous = visibleHTMLImageResourceKey(image)
+    sourceAttributes.set('media', '(min-width: 900px)')
+    assert.notEqual(visibleHTMLImageResourceKey(image), previous)
+    sourceAttributes.set('media', '(min-width: 600px)')
+    attributes.set('sizes', '50vw')
+    assert.notEqual(visibleHTMLImageResourceKey(image), previous)
+    attributes.set('sizes', '100vw')
+    image.currentSrc = 'ebook://entry/fallback.png'
+    assert.notEqual(visibleHTMLImageResourceKey(image), previous)
 })

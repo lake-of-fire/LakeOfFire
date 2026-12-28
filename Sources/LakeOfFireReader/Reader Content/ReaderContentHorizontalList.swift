@@ -82,7 +82,9 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
     }
 
     private var liveCard: some View {
-        Button {
+        let accessibilityTitle = content.titleForDisplay
+        let rowOwnsAccessibilityLabel = !accessibilityTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Button {
             guard !content.isInvalidated else { return }
             let selection = content.compoundKey
             let currentPageURL = readerContent.pageURL
@@ -143,6 +145,7 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.readerContentRowOwnsAccessibilityLabel, rowOwnsAccessibilityLabel)
             }
             .applyStackListGroupBoxStyle(.automatic, defaultIsGrouped: stackListStyle == .grouped)
             .stackListGroupBoxContentInsets(ReaderContentHorizontalListLayout.groupBoxContentInsets)
@@ -150,7 +153,13 @@ fileprivate struct ReaderContentInnerHorizontalListItem<C: ReaderContentProtocol
         }
         .buttonStyle(.borderless)
         .accessibilityIdentifier("ReaderContentRow.\(content.compoundKey)")
-        .accessibilityLabel(content.titleForDisplay)
+        .modifier {
+            if rowOwnsAccessibilityLabel {
+                $0.accessibilityLabel(accessibilityTitle)
+            } else {
+                $0
+            }
+        }
         .tint(.secondary)
         .environmentObject(cloudDriveSyncStatusModel)
         .task { @MainActor in

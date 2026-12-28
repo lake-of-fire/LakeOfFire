@@ -91,4 +91,3 @@ test('fb2.js escapes CSS attribute values in TOC and anchor selectors', async ()
     assert.ok(fb2Source.includes('doc.querySelector(`[${dataID}="${escapeCSSString(b)}"]`)'))
     assert.ok(fb2Source.includes('doc.querySelector(`[${dataID}="${escapeCSSString(id)}"]`)'))
 })
-

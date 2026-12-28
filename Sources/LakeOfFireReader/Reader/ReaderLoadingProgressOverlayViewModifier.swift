@@ -19,6 +19,15 @@ enum ReaderLoadingOverlayTimingPolicy {
     }
 }
 
+func readerLoadingOverlayHideDelayNanoseconds(
+    elapsedNanoseconds: UInt64,
+    minimumVisibleNanoseconds: UInt64
+) -> UInt64 {
+    minimumVisibleNanoseconds > elapsedNanoseconds
+        ? minimumVisibleNanoseconds - elapsedNanoseconds
+        : 0
+}
+
 public struct ReaderLoadingProgressOverlayViewModifier: ViewModifier {
     let isLoading: Bool
     let statusMessage: String?

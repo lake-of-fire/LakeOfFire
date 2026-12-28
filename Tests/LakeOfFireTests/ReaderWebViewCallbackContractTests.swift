@@ -12,6 +12,7 @@ import BigSyncKit
 import LakeKit
 import LakeOfFireFiles
 import WebKit
+@testable import RealmSwiftGaps
 @testable import SwiftUIWebView
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
@@ -121,6 +122,11 @@ private final class ReaderCallbackMediaViewModel: ReaderMediaPlayerViewModel {
 private final class ReaderSettingsDispatchProbe {
     var settingsCount = 0
     var titles: [String] = []
+}
+
+@MainActor
+private final class ReaderSavedTitlePropagationProbe {
+    var task: Task<Void, Never>?
 }
 
 @MainActor
@@ -311,7 +317,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         XCTAssertTrue(ReaderViewModel.isTransientEbookNativeMarkReadInvalidationReason("invalidation:font-family-change-child"))
     }
 
-    func testRestoringArticleProgressDoesNotChangeNavigationVisibility() throws {
+    func testNonEBookNavigationProgressSetsBaselineAndLiveScrollControlsVisibility() throws {
         let fixture = makeReaderWebViewHandlerFixture()
         let url = try XCTUnwrap(URL(string: "https://example.com/restoring-article"))
         var visibilityChanges: [Bool] = []
@@ -331,24 +337,21 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             colorScheme: .light
         )
 
-        fixture.readerContent.isReaderProvisionallyNavigating = true
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.1)
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.3)
-        fixture.readerContent.isReaderProvisionallyNavigating = false
+        func apply(_ reason: String, _ fraction: Double) throws {
+            let progress = try XCTUnwrap(FractionalCompletionMessage(body: [
+                "fractionalCompletion": fraction,
+                "cfi": "epubcfi(/6/2)",
+                "reason": reason,
+                "mainDocumentURL": url.absoluteString,
+            ]))
+            handlers.handleNavigationVisibility(for: progress)
+        }
 
-        fixture.readerContent.isRenderingReaderHTML = true
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.4)
-        fixture.readerContent.isRenderingReaderHTML = false
-
-        fixture.readerModeViewModel.readerModeLoading(true)
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
-        fixture.readerModeViewModel.readerModeLoading(false)
-
-        XCTAssertTrue(visibilityChanges.isEmpty)
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
-        XCTAssertTrue(visibilityChanges.isEmpty, "Restoration still updates the progress baseline")
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.6)
-        handlers.updateNonEBookNavigationVisibility(url: url, fractionalCompletion: 0.5)
+        try apply("navigation", 0.3)
+        try apply("live-scroll", 0.3)
+        XCTAssertTrue(visibilityChanges.isEmpty, "The initial live-scroll sample establishes a baseline")
+        try apply("live-scroll", 0.6)
+        try apply("live-scroll", 0.5)
         XCTAssertEqual(visibilityChanges, [true, false])
     }
 
@@ -2677,7 +2680,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
                 readerModeViewModel: mode,
                 shouldLoad: { true },
                 willDispatchLoad: { XCTFail("Retired URL resolution cannot prepare a navigation") },
-                didDispatchLoad: { XCTFail("Retired URL resolution cannot dispatch a navigation") },
+                didDispatchLoad: { _ in XCTFail("Retired URL resolution cannot dispatch a navigation") },
                 resolveURL: {
                     entered.fulfill()
                     await gate.wait()
@@ -2689,7 +2692,10 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 2)
         operation.cancel()
         await gate.release()
-        try await operation.value
+        do {
+            _ = try await operation.value
+            XCTFail("Cancelled resolution must throw")
+        } catch is CancellationError {}
 
         XCTAssertFalse(mode.isReaderModeLoading)
         XCTAssertEqual(navigator.debugLoadSnapshot.lastRequestURL, previousRequest)
@@ -2877,6 +2883,198 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             withExtendedLifetime((realm, replacement)) {}
         }
     }
+
+#if DEBUG
+    func testSavedArticleTitleRepairUsesOnlySourceHeadingEvidence() throws {
+        let suffix = String(repeating: "長", count: 40)
+        let html = """
+            <html><head><title>Publisher site title</title></head><body>
+            <h1>Section elsewhere on publisher site</h1>
+            <h1 id="reader-title">ノーベル<ruby>化学賞<rp>(</rp><rt>かがくしょう</rt><rp>)</rp></ruby>\(suffix)</h1>
+            <article>Article text.</article>
+            </body></html>
+            """
+        let evidence = try XCTUnwrap(readerArticleTitleEvidence(from: html))
+        let legacy = String(("ノーベル化学賞(かがくしょう)" + suffix).prefix(36)) + "…"
+        let recovered = String(("ノーベル化学賞" + suffix).prefix(36)) + "…"
+
+        XCTAssertEqual(evidence.heading, recovered)
+        XCTAssertEqual(evidence.legacyFlattenedTitle, legacy)
+        XCTAssertEqual(evidence.replacement(for: " \n\t"), recovered)
+        XCTAssertEqual(evidence.replacement(for: legacy), recovered)
+        XCTAssertNil(evidence.replacement(for: recovered))
+        XCTAssertNil(evidence.replacement(for: "ノーベル化学賞かがくしょう"))
+        XCTAssertNil(evidence.replacement(for: "Publisher site title"))
+        XCTAssertNil(evidence.replacement(for: "自分で編集した題名"))
+
+        let plain = try XCTUnwrap(readerArticleTitleEvidence(from: "<h1>化学賞が決まった</h1>"))
+        XCTAssertEqual(plain.replacement(for: ""), "化学賞が決まった")
+        XCTAssertNil(plain.replacement(for: "化学賞かがくしょうが決まった"))
+        let fallbackParenthesis = try XCTUnwrap(readerArticleTitleEvidence(
+            from: "<h1><ruby>化学賞<rp>(</rp><rp>)</rp></ruby>が決まった</h1>"
+        ))
+        XCTAssertEqual(fallbackParenthesis.replacement(for: ""), "化学賞が決まった")
+        XCTAssertNil(fallbackParenthesis.replacement(for: "化学賞()が決まった"))
+        XCTAssertNil(readerArticleTitleEvidence(
+            from: "<head><title>Only publisher metadata</title></head><body><article>Article text.</article></body>"
+        ))
+    }
+
+    func testSavedArticleTitleRepairStartsAfterReaderDocumentDispatch() async throws {
+        try await assertSavedArticleTitleRepairAfterDispatch(invalidateOrigin: false)
+    }
+
+    func testSavedArticleTitlePropagationRejectsSourceInvalidatedAtDispatch() async throws {
+        try await assertSavedArticleTitleRepairAfterDispatch(invalidateOrigin: true)
+    }
+
+    func testSavedArticleTitleRepairUsesExtractedHeadingForFreshLocalHTML() async throws {
+        let publisherHTML = """
+            <html><head><title>Publisher site title</title></head><body>
+            <header><h1>Publisher Home</h1></header>
+            <article><p>日本語の本文。</p></article>
+            </body></html>
+            """
+        try await assertSavedArticleTitleRepairAfterDispatch(invalidateOrigin: false, freshLocalHTML: publisherHTML)
+    }
+
+    private func assertSavedArticleTitleRepairAfterDispatch(
+        invalidateOrigin: Bool,
+        freshLocalHTML: String? = nil
+    ) async throws {
+        let fixture = makeReaderWebViewHandlerFixture()
+        let mode = fixture.readerModeViewModel
+        let reader = fixture.readerContent
+        let navigator = fixture.handler.navigator
+        let url = URL(string: "https://example.com/article/\(UUID().uuidString)")!
+        let originalTitle = freshLocalHTML == nil ? "化学賞かがくしょうが決まった" : ""
+        let expectedTitle = "化学賞が決まった"
+        let sourceHTML = """
+            <html><head><title>Publisher site title</title></head><body class="readability-mode">
+            <div id="reader-header"><h1 id="reader-title"><ruby>化学賞<rt>かがくしょう</rt></ruby>が決まった</h1></div>
+            <div id="reader-content"><p>Readable fallback source 日本語.</p></div>
+            </body></html>
+            """
+        let configuration: Realm.Configuration = {
+            var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+            configuration.objectTypes = [HistoryRecord.self, Bookmark.self, ContentFile.self, FeedEntry.self]
+            configureLakeOfFireMutationTrackingForTesting(&configuration)
+            return configuration
+        }()
+        let realm = try Realm(configuration: configuration, queue: nil)
+        let row = HistoryRecord()
+        row.url = url
+        row.title = originalTitle
+        row.html = freshLocalHTML ?? sourceHTML
+        row.isReaderModeByDefault = true
+        row.isReaderModeAvailable = false
+        row.isReaderModeOfferHidden = false
+        row.rssContainsFullContent = true
+        row.updateCompoundKey()
+        let related = Bookmark()
+        related.url = url
+        related.title = originalTitle
+        related.isReaderModeByDefault = false
+        related.updateCompoundKey()
+        try realm.write {
+            realm.add(row)
+            realm.add(related)
+        }
+
+        let priorBookmark = ReaderContentLoader.bookmarkRealmConfiguration
+        let priorHistory = ReaderContentLoader.historyRealmConfiguration
+        let priorFeed = ReaderContentLoader.feedEntryRealmConfiguration
+        ReaderContentLoader.bookmarkRealmConfiguration = configuration
+        ReaderContentLoader.historyRealmConfiguration = configuration
+        ReaderContentLoader.feedEntryRealmConfiguration = configuration
+
+        reader.pageURL = url
+        reader.content = row
+        reader.isRenderingReaderHTML = true
+        mode.navigator = navigator
+        mode.readerPublicationDateLoader = { _ in nil }
+        let extracted: XCTestExpectation?
+        if let freshLocalHTML {
+            let processorCalled = expectation(description: "Swift Readability receives fresh publisher HTML")
+            extracted = processorCalled
+            mode.readerLocalHTMLLoader = { _ in freshLocalHTML }
+            mode.swiftReadabilityProcessor = { html, contentURL, _, _ in
+                XCTAssertEqual(html, freshLocalHTML)
+                XCTAssertEqual(contentURL, url)
+                processorCalled.fulfill()
+                return sourceHTML
+            }
+        } else {
+            extracted = nil
+            mode.readabilityContent = sourceHTML
+        }
+        let dispatched = expectation(description: "Reader HTML navigation issued")
+        let discovery = invalidateOrigin ? nil : expectation(description: "delayed storage discovery entered")
+        let propagation = ReaderSavedTitlePropagationProbe()
+        mode.readerDocumentDispatchedForTesting = {
+            XCTAssertEqual(navigator.debugLoadSnapshot.lastDataLoadBaseURL, url.absoluteString)
+            XCTAssertEqual(row.title, originalTitle, "The primary still has its stored title at dispatch")
+            if invalidateOrigin {
+                do {
+                    try realm.write { realm.delete(row) }
+                } catch {
+                    XCTFail("Could not retire the original fixture row: \(error)")
+                }
+            }
+            dispatched.fulfill()
+        }
+        mode.readerModePropagationTaskScheduledForTesting = {
+            propagation.task = $0
+        }
+        let gate = ReaderCallbackGate()
+        await { @RealmBackgroundActor in
+            ReaderContentLoader.loadAllDiscoveryGateForTesting = {
+                discovery?.fulfill()
+                await gate.wait()
+            }
+        }()
+        addTeardownBlock {
+            await gate.release()
+            await mode.waitForReaderModeRender(for: url)
+            let task = await MainActor.run { propagation.task }
+            await task?.value
+            await { @RealmBackgroundActor in
+                ReaderContentLoader.loadAllDiscoveryGateForTesting = nil
+            }()
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+            await MainActor.run {
+                mode.readerDocumentDispatchedForTesting = nil
+                mode.readerModePropagationTaskScheduledForTesting = nil
+                mode.readerLocalHTMLLoader = nil
+                mode.swiftReadabilityProcessor = nil
+                ReaderContentLoader.bookmarkRealmConfiguration = priorBookmark
+                ReaderContentLoader.historyRealmConfiguration = priorHistory
+                ReaderContentLoader.feedEntryRealmConfiguration = priorFeed
+            }
+        }
+
+        mode.showReaderView(readerContent: reader, scriptCaller: fixture.handler.scriptCaller)
+        let orderedEvents = [extracted, dispatched, discovery].compactMap { $0 }
+        await fulfillment(of: orderedEvents, timeout: 5, enforceOrder: true)
+        await gate.release()
+        await mode.waitForReaderModeRender(for: url)
+        if invalidateOrigin {
+            XCTAssertTrue(row.isInvalidated)
+            XCTAssertNil(propagation.task, "A dispatch callback retiring the source must stop propagation")
+            await propagation.task?.value
+            await realm.asyncRefresh()
+            XCTAssertEqual(related.title, originalTitle)
+            XCTAssertFalse(related.isReaderModeByDefault)
+            return
+        }
+        let task = try XCTUnwrap(propagation.task, "Dispatch must schedule the deferred Realm update")
+        await task.value
+        await realm.asyncRefresh()
+        XCTAssertEqual(row.title, expectedTitle)
+        XCTAssertEqual(related.title, expectedTitle)
+        XCTAssertTrue(related.isReaderModeByDefault)
+    }
+#endif
 
     func testCommitRejectsCachedRowInvalidatedDuringLoadPublication() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
@@ -3283,6 +3481,10 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
 
     func testTerminalNavigationFailureReleasesOwnedReaderRender() async throws {
         let fixture = makeReaderWebViewHandlerFixture()
+        var preservedDocumentEvents = 0
+        fixture.handler.onPreservedCommittedDocument = { _ in
+            preservedDocumentEvents += 1
+        }
         let url = URL(string: "https://example.com/failed")!
         fixture.readerContent.pageURL = url
         fixture.readerContent.isRenderingReaderHTML = true
@@ -3296,6 +3498,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         )
         try await fixture.taskManager.onNavigationFailedTask?.value
 
+        XCTAssertEqual(preservedDocumentEvents, 0)
         XCTAssertFalse(fixture.readerContent.isRenderingReaderHTML)
         XCTAssertFalse(fixture.readerModeViewModel.isReaderModeLoading)
         XCTAssertFalse(fixture.readerModeViewModel.isReaderModeLoadPending(for: url))
@@ -3339,20 +3542,56 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         fixture.readerModeViewModel.beginReaderModeLoad(for: url)
         var state = WebViewState.empty
         state.pageURL = url
+        var callbackOrder: [String] = []
+        fixture.handler.onPreservedCommittedDocument = { state in
+            XCTAssertEqual(state.pageURL, url)
+            callbackOrder.append("preserved")
+        }
+        fixture.handler.onNavigationFailed = { _ in
+            callbackOrder.append("failure")
+        }
 
         fixture.handler.onNavigationFailed(
             state: state,
             disposition: .preservedCommittedDocument
         )
+        XCTAssertEqual(callbackOrder, ["preserved"])
         try await fixture.taskManager.onNavigationFailedTask?.value
 
+        XCTAssertEqual(callbackOrder, ["preserved", "failure"])
         XCTAssertTrue(fixture.readerContent.isRenderingReaderHTML)
         XCTAssertTrue(fixture.readerModeViewModel.isReaderModeLoading)
         XCTAssertTrue(fixture.readerModeViewModel.isReaderModeLoadPending(for: url))
     }
 
+    func testReentrantCommittedDocumentInvalidationRetiresDeferredFailure() async {
+        let fixture = makeReaderWebViewHandlerFixture()
+        let taskManager = fixture.taskManager
+        var deferredFailure: Task<Void, Error>?
+        var failureEvents = 0
+        fixture.handler.onNavigationFailed = { _ in
+            failureEvents += 1
+        }
+        fixture.handler.onPreservedCommittedDocument = { [weak handler = fixture.handler] state in
+            deferredFailure = taskManager.onNavigationFailedTask
+            handler?.onDocumentContextInvalidated(state: state, reason: .navigationCommitted)
+        }
+
+        fixture.handler.onNavigationFailed(state: .empty, disposition: .preservedCommittedDocument)
+
+        XCTAssertNotNil(deferredFailure)
+        XCTAssertNil(taskManager.onNavigationFailedTask)
+        _ = await deferredFailure?.result
+        _ = await taskManager.onNavigationFailedTask?.result
+        XCTAssertEqual(failureEvents, 0)
+    }
+
     func testWebContentProcessTerminationReleasesOwnedReaderRender() {
         let fixture = makeReaderWebViewHandlerFixture()
+        var preservedDocumentEvents = 0
+        fixture.handler.onPreservedCommittedDocument = { _ in
+            preservedDocumentEvents += 1
+        }
         let url = URL(string: "https://example.com/terminated")!
         fixture.readerContent.pageURL = url
         fixture.readerContent.isRenderingReaderHTML = true
@@ -3365,6 +3604,7 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
             reason: .webContentProcessTerminated
         )
 
+        XCTAssertEqual(preservedDocumentEvents, 0)
         XCTAssertFalse(fixture.readerContent.isRenderingReaderHTML)
         XCTAssertFalse(fixture.readerModeViewModel.isReaderModeLoading)
         XCTAssertFalse(fixture.readerModeViewModel.isReaderModeLoadPending(for: url))

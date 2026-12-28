@@ -1,3 +1,4 @@
+import { resolveEbookArchiveStylesheetPath } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-direct-section.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { element as el, xmlDocument as xml } from './xml-fixture.mjs'
@@ -536,4 +537,19 @@ test('View.goToTextStart returns null when closed while ensureNavigationLoaded i
         assert.equal(await pending, null)
         assert.equal(renderer.calls.length, 0)
     } finally { f.close() }
+})
+
+
+test('writing-direction probe resolves literal local stylesheet names once and rejects foreign authorities', () => {
+    const base = 'OPS/Text/chapter#draft.xhtml'
+    assert.equal(resolveEbookArchiveStylesheetPath('../Styles/%E6%97%A5%E6%9C%AC%252F?q=1#theme', base), 'OPS/Styles/日本%2F')
+    assert.equal(resolveEbookArchiveStylesheetPath('nested.css', 'OPS/Styles/theme%20.css'), 'OPS/Styles/nested.css')
+    assert.equal(resolveEbookArchiveStylesheetPath('/common.css', base), 'common.css')
+    for (const href of [
+        '//invalid.invalid/OPS/Styles/theme.css?sig=a%2Fb', 'https://example.com/theme.css',
+        'data:text/css,p{}', './a%2fb.css', './a%5cb.css', '../../../theme.css', './%2e%2e/theme.css',
+        '#theme', '?theme', './theme%ZZ',
+    ]) {
+        assert.equal(resolveEbookArchiveStylesheetPath(href, base), null, href)
+    }
 })

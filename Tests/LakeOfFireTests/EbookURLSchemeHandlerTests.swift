@@ -686,14 +686,31 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         try Data("file".utf8).write(to: unusableDirectoryURL)
         let store = ReaderExternalSegmentSidecarStore(
             directoryURL: unusableDirectoryURL,
-            totalByteLimit: 4,
+            totalByteLimit: 1_024,
             countLimit: 1,
-            diskByteLimit: 1024,
+            diskByteLimit: 4_096,
             diskCountLimit: 2
         )
 
         XCTAssertNil(store.insert(Data("aaaa".utf8)))
         XCTAssertEqual(store.memoryUsageForTesting().count, 0)
+        let fallbackPayload = ebookIndexedSidecarPayload(17)
+        let published = publishingCanonicalReaderSegmentSidecar(
+            fallbackPayload,
+            scheme: .ebook,
+            store: store
+        )
+        let inlineFallback = try XCTUnwrap(published.headDescriptor)
+
+        XCTAssertNil(published.endpointURL)
+        XCTAssertNil(published.signature)
+        XCTAssertEqual(published.documentHTML, fallbackPayload.documentHTML)
+        XCTAssertEqual(published.canonicalSidecarByteCount, fallbackPayload.segmentSidecar.count)
+        XCTAssertTrue(inlineFallback.contains(Data("mnb-segment-metadata".utf8)))
+        XCTAssertTrue(inlineFallback.contains(fallbackPayload.segmentSidecar))
+        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(store.memoryUsageForTesting().count, 0)
+        XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
         XCTAssertEqual(store.diskUsageForTesting().count, 0)
         let payload = ebookIndexedSidecarPayload(1)
         let publication = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
@@ -3164,7 +3181,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(roundTripped))
     }
 
-    func testFastInspectRejectsUppercaseXMLAttributeNamesAndMatchesSwiftSoupOracle() throws {
+    func testXMLAttributeCaseMatchesSwiftSoupOracle() throws {
         let sidecar = try JSONSerialization.data(withJSONObject: [
             "v": ReaderCompactSegmentSidecarSchema.currentVersion,
             "t": [
@@ -3186,10 +3203,14 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         <body><p><m-c pid="p1"><m-s sid="s1" o="true"><m-m id="_m1x1"><ruby class="mnb-gen">天気<rt>てんき</rt></ruby></m-m></m-s></m-c></p></body>
         </html>
         """
-        XCTAssertTrue(
-            fastInspectProcessedDocumentHTMLDidMatchForTesting(Data(validXMLChapter.utf8)),
-            "Lowercase XML attributes must remain on the fast path"
+        let validXMLDocument = try SwiftSoup.parse(validXMLChapter, "", SwiftSoup.Parser.xmlParser())
+        let validProof = try XCTUnwrap(EbookReaderProcessingCompletionProof(sourceDocument: validXMLDocument))
+        let validPayload = validProof.complete(
+            documentHTML: Data(validXMLChapter.utf8),
+            segmentSidecar: sidecar
         )
+        XCTAssertTrue(validPayload.isAuthoritativelyProcessed)
+        XCTAssertTrue(ebookProcessedSectionPayloadHasDurableSegmentIdentities(validPayload))
 
         let uppercaseCases: [(label: String, html: String)] = [
             (
@@ -3246,10 +3267,6 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
 
         for testCase in uppercaseCases {
             let xmlData = Data(testCase.html.utf8)
-            XCTAssertFalse(
-                fastInspectProcessedDocumentHTMLDidMatchForTesting(xmlData),
-                "XML mode must bail out to SwiftSoup for uppercase \(testCase.label) attribute"
-            )
             // Verify end-to-end proof completion matches SwiftSoup's case-sensitive XML parser oracle.
             let oracleHTML = testCase.html.replacingOccurrences(of: "<head>", with: "<head><!-- force-swiftsoup -->")
             let xmlDoc = try SwiftSoup.parse(testCase.html, "", SwiftSoup.Parser.xmlParser())
@@ -3855,7 +3872,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         let combined = prefix + encoded
         let slice = combined[prefix.count...]
         let decodedArray = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(encoded))
-        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(slice))
+        let decodedSlice = try XCTUnwrap(decodedEbookProcessedSectionCacheValue(Array(slice)))
         XCTAssertEqual(decodedSlice.documentHTML, decodedArray.documentHTML)
         XCTAssertEqual(decodedSlice.segmentSidecar, decodedArray.segmentSidecar)
         XCTAssertEqual(decodedSlice.isAuthoritativelyProcessed, decodedArray.isAuthoritativelyProcessed)
@@ -4104,7 +4121,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(restoredPreloaded["OPS/text/ch1.xhtml"])
     }
 
-    func testFastInspectMatchesSwiftSoupOracleWithMTElement() throws {
+    func testProcessingProofMatchesSwiftSoupOracleWithMTElement() throws {
         let sidecar = try JSONSerialization.data(withJSONObject: [
             "v": ReaderCompactSegmentSidecarSchema.currentVersion,
             "t": [

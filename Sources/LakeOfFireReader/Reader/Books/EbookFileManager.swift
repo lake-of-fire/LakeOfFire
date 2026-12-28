@@ -18,16 +18,28 @@ public extension RootRelativePath {
 }
 
 public struct EbookFileManager {
+    private static let configurationLock = NSLock()
+
     public static func configure() {
-        ReaderFileManager.shared.registerReaderContentMimeTypes([.epub, .epubZip, .directory])
-        ReaderFileManager.registerFileDestinationProcessor(id: "epub") { importedFileURL in
-            importedFileURL.isEBookURL ? .ebooks : nil
-        }
-        ReaderFileManager.registerReaderFileURLProcessor(id: "epub") { importedFileURL, encodedPath in
-            importedFileURL.isEBookURL ? URL(string: "ebook://ebook/load/" + encodedPath) : nil
-        }
-        ReaderFileManager.registerFileEnrichmentProcessor(id: "epub") { contentFiles in
-            try await enrichMetadata(contentFiles)
+        configurationLock.withLock {
+            let manager = ReaderFileManager.shared
+            let types: [UTType] = [.epub, .epubZip, .directory]
+            for type in types where !manager.readerContentMimeTypes.contains(type) {
+                manager.readerContentMimeTypes.append(type)
+            }
+
+            // Use the keyed enrichment entry to track the two routing callbacks.
+            // Fixtures clear and restore all three registrations together.
+            guard ReaderFileManager.fileEnrichmentProcessors["epub"] == nil else { return }
+            ReaderFileManager.fileDestinationProcessors.append { importedFileURL in
+                importedFileURL.isEBookURL ? .ebooks : nil
+            }
+            ReaderFileManager.readerFileURLProcessors.append { @RealmBackgroundActor importedFileURL, encodedPath in
+                importedFileURL.isEBookURL ? URL(string: "ebook://ebook/load/" + encodedPath) : nil
+            }
+            ReaderFileManager.fileEnrichmentProcessors["epub"] = { @RealmBackgroundActor contentFiles in
+                try await enrichMetadata(contentFiles)
+            }
         }
     }
 

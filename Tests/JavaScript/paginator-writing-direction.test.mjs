@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { applyObservedWritingDirectionToDocument } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/paginator-writing-direction.js'
+import { resolveEbookArchiveStylesheetPath } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-direct-section.js'
 
 const makeClassList = initial => {
     const values = new Set(initial)
@@ -78,12 +79,13 @@ test('inlineStylesheetImports ignores commented-out @import rules (Denshokyo sty
     const fs = await import('node:fs')
     const url = new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url)
     const source = fs.readFileSync(url, 'utf8')
-    const start = source.indexOf('const resolveEpubRelativePath =')
+    const start = source.indexOf('const inlineStyleTargetsRootWritingMode =')
     const end = source.indexOf('const computeRawSectionWritingDirectionFromText =')
     assert.ok(start >= 0 && end > start, 'Expected writing-mode CSS helpers in ebook-viewer.js')
     const { inlineStylesheetImports, inlineStyleTargetsRootWritingMode } = new Function(
+        'resolveEbookArchiveStylesheetPath',
         `${source.slice(start, end)}\nreturn { inlineStylesheetImports, inlineStyleTargetsRootWritingMode };`
-    )()
+    )(resolveEbookArchiveStylesheetPath)
 
     const loaded = []
     const css = [
@@ -111,7 +113,7 @@ test('computeRawSectionWritingDirectionFromText expands @import inside <style> a
     const fs = await import('node:fs')
     const url = new URL('../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-viewer.js', import.meta.url)
     const source = fs.readFileSync(url, 'utf8')
-    const start = source.indexOf('const resolveEpubRelativePath =')
+    const start = source.indexOf('const inlineStyleTargetsRootWritingMode =')
     const end = source.indexOf('const computeRawSectionWritingDirection =', start)
     assert.ok(start >= 0 && end > start, 'Expected computeRawSectionWritingDirectionFromText in ebook-viewer.js')
 
@@ -262,9 +264,9 @@ test('computeRawSectionWritingDirectionFromText expands @import inside <style> a
 
     const normalizedComputedWritingMode = style => style?.writingMode?.trim?.().toLowerCase?.() ?? ''
     const computeRawSectionWritingDirectionFromText = new Function(
-        'DOMParser', 'document', 'URL', 'Blob', 'normalizedComputedWritingMode',
+        'resolveEbookArchiveStylesheetPath', 'DOMParser', 'document', 'URL', 'Blob', 'normalizedComputedWritingMode',
         `${source.slice(start, end)}\nreturn computeRawSectionWritingDirectionFromText;`
-    )(MockDOMParser, mockDocument, MockURL, MockBlob, normalizedComputedWritingMode)
+    )(resolveEbookArchiveStylesheetPath, MockDOMParser, mockDocument, MockURL, MockBlob, normalizedComputedWritingMode)
 
     // Case 1: <style>@import "vertical.css";</style> expands and resolves vertical-rl (via fast static CSS without needing an iframe).
     const res1 = await computeRawSectionWritingDirectionFromText(

@@ -27,16 +27,22 @@ private final class ServingSchemeTask: NSObject, WKURLSchemeTask {
 final class EbookServingHandlerTests: XCTestCase {
     private let sourceURL = URL(string: "ebook://ebook/load/local/Books/shared.epub")!
 
-    private func package(_ text: String, selected: String = "OPS/book.opf") async throws -> ReaderEBookServingPackage {
+    private func package(
+        _ text: String = "Chapter",
+        selected: String = "OPS/book.opf",
+        opf: String = "<package><spine/></package>",
+        resources: [(String, Data)] = []
+    ) async throws -> ReaderEBookServingPackage {
         let files: [(String, String)] = [
             ("mimetype", "application/epub+zip"),
             ("META-INF/container.xml", "<container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='OPS/book.opf' media-type='application/oebps-package+xml'/><rootfile full-path='Other/book.opf' media-type='application/oebps-package+xml'/></rootfiles></container>"),
-            ("OPS/book.opf", "<package><spine/></package>"),
+            ("OPS/book.opf", opf),
             ("Other/book.opf", "<package><spine/></package>"),
             ("OPS/chapter.xhtml", text),
         ]
-        let bytes = EBookZIPPathFixture.archive(files.map {
-            .init(name: Data($0.0.utf8), bytes: Data($0.1.utf8))
+        let entries = files.map { ($0.0, Data($0.1.utf8)) } + resources
+        let bytes = EBookZIPPathFixture.archive(entries.map {
+            .init(name: Data($0.0.utf8), bytes: $0.1)
         })
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".epub")
         try bytes.write(to: url)
@@ -65,6 +71,82 @@ final class EbookServingHandlerTests: XCTestCase {
         // must be supplied by their owned package rather than this manager.
         handler.readerFileManager = ReaderFileManager()
         return handler
+    }
+
+    @MainActor
+    func testDirectSectionUsesDeclaredStylesheetMIMEForTheSelectedRenditionOnly() async throws {
+        let opf = """
+        <package xmlns="http://www.idpf.org/2007/opf" xmlns:foreign="urn:foreign">
+          <manifest>
+            <item href="Styles/outer" media-type="text/css"/>
+            <item href="Nested/%E6%97%A5%E6%9C%AC%252F" media-type="text/css"/>
+            <item href="image.svg" media-type="text/css"/>
+            <item href="conflict" media-type="text/css"/>
+            <item href="./conflict" media-type="application/octet-stream"/>
+            <foreign:item href="foreign" media-type="text/css"/>
+            <item href="//invalid.invalid/OPS/unowned" media-type="text/css"/>
+          </manifest>
+          <spine/>
+        </package>
+        """
+        let outer = Data("@import url(../Nested/%E6%97%A5%E6%9C%AC%252F?rev=4);".utf8)
+        let inner = Data([0xff, 0xfe]) + Data("p { color: blue }".utf16.flatMap { unit in
+            [UInt8(truncatingIfNeeded: unit), UInt8(unit >> 8)]
+        })
+        let resources = [
+            ("OPS/Styles/outer", outer), ("OPS/Nested/日本%2F", inner),
+            ("OPS/image.svg", Data("<svg/>".utf8)), ("OPS/conflict", Data("body {}".utf8)),
+            ("OPS/foreign", Data("body {}".utf8)), ("OPS/unowned", Data("body {}".utf8)),
+        ]
+        let store = ReaderEBookServingSessionStore()
+        let firstPackage = try await package(opf: opf, resources: resources)
+        let alternatePackage = try await package(selected: "Other/book.opf", opf: opf, resources: resources)
+        let lease = try store.install(firstPackage)
+        let alternate = try store.install(alternatePackage)
+        let handler = handler(store), webView = WKWebView()
+
+        func run(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
+            let task = ServingSchemeTask(request)
+            handler.webView(webView, start: task)
+            await fulfillment(of: [task.completed], timeout: 10)
+            XCTAssertEqual(task.finishCount, 1)
+            XCTAssertTrue(task.failures.isEmpty)
+            return (try XCTUnwrap(task.responses.first as? HTTPURLResponse), task.bytes)
+        }
+
+        func resource(_ href: String, lease: ReaderEBookServingLease) throws -> URLRequest {
+            let base = ebookProcessedSectionBaseURL(
+                sourceURL: sourceURL, sectionHref: "OPS/chapter.xhtml",
+                generationID: lease.generationID, packageSessionID: lease.id
+            )
+            let baseURL = try XCTUnwrap(URL(string: base))
+            let url = try XCTUnwrap(URL(string: href, relativeTo: baseURL)?.absoluteURL)
+            var document = URLComponents(url: request(route: "processed-section", session: lease.id).url!,
+                                         resolvingAgainstBaseURL: false)!
+            document.queryItems?.append(.init(name: "direct", value: "1"))
+            var asset = URLRequest(url: url)
+            asset.mainDocumentURL = document.url
+            return asset
+        }
+
+        let (outerResponse, outerBytes) = try await run(resource("Styles/outer?rev=7#theme", lease: lease))
+        XCTAssertEqual(outerResponse.mimeType, "text/css")
+        XCTAssertEqual(outerBytes, outer)
+        let (innerResponse, innerBytes) = try await run(resource("Nested/%E6%97%A5%E6%9C%AC%252F?rev=4", lease: lease))
+        XCTAssertEqual(innerResponse.value(forHTTPHeaderField: "Content-Type"), "text/css; charset=utf-16le")
+        XCTAssertEqual(innerBytes, inner)
+        let (rawResponse, rawBytes) = try await run(request(session: lease.id, subpath: "OPS/Styles/outer"))
+        XCTAssertEqual(rawResponse.mimeType, "application/octet-stream")
+        XCTAssertEqual(rawBytes, outer)
+        let (otherResponse, _) = try await run(resource("Styles/outer", lease: alternate))
+        XCTAssertEqual(otherResponse.mimeType, "application/octet-stream")
+        for (name, expected) in [
+            ("image.svg", "image/svg+xml"), ("conflict", "application/octet-stream"),
+            ("foreign", "application/octet-stream"), ("unowned", "application/octet-stream"),
+        ] {
+            let (response, _) = try await run(resource(name, lease: lease))
+            XCTAssertEqual(response.mimeType, expected, name)
+        }
     }
 
     @MainActor

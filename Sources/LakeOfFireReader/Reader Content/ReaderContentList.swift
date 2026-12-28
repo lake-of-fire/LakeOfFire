@@ -111,20 +111,19 @@ public enum ReaderContentListDeleteDialog: Identifiable {
     }
 }
 
-private extension Optional where Wrapped == ReaderContentListDeleteDialog {
-    subscript(presentedWhen isActive: Bool) -> Self {
-        get { isActive ? self : nil }
-        set {
-            guard isActive else { return }
-            self = newValue
-        }
-    }
+@MainActor
+struct ReaderContentListDeletePresentation: Identifiable {
+    let id: UUID
+    let dialog: ReaderContentListDeleteDialog
+    let dismiss: @MainActor () -> Void
+    let confirm: (@MainActor () -> Task<Void, Never>?)?
 }
 
 @MainActor
 public class ReaderContentListModalsModel: ObservableObject {
-    @Published var deleteDialog: ReaderContentListDeleteDialog?
+    @Published private(set) var deleteDialog: ReaderContentListDeleteDialog?
     private(set) var deleteDialogGeneration = UUID()
+    private var confirmedDeleteGeneration: UUID?
 
     public var hasActiveDeleteDialog: Bool {
         deleteDialog != nil
@@ -147,33 +146,102 @@ public class ReaderContentListModalsModel: ObservableObject {
         )
     }
 
-    func presentDeleteError(for error: Error) {
+    private func presentDeleteError(for error: Error) {
         deleteDialogGeneration = UUID()
         let alert = ReaderFileOperationMessageMapper.deleteAlert(for: error)
             ?? ("Delete Failed", error.localizedDescription)
         deleteDialog = .error(title: alert.title, message: alert.message)
     }
 
-    func clearDeleteDialog() {
+    private func clearDeleteDialog() {
         deleteDialogGeneration = UUID()
         deleteDialog = nil
     }
 
-    func deleteConfirmedItems(
+    func deleteDialogBinding(isActive: Binding<Bool>) -> Binding<ReaderContentListDeletePresentation?> {
+        let generation = deleteDialogGeneration
+        return Binding(
+            get: { [weak self] in
+                guard isActive.wrappedValue, let self,
+                      self.deleteDialogGeneration == generation, let dialog = self.deleteDialog else { return nil }
+
+                let confirm: (@MainActor () -> Task<Void, Never>?)?
+                if case .confirm(let items, _, _, _) = dialog {
+                    confirm = { [weak self] in
+                        guard isActive.wrappedValue else { return nil }
+                        return self?.requestConfirmedDeletion(items, generation: generation)
+                    }
+                } else {
+                    confirm = nil
+                }
+                return ReaderContentListDeletePresentation(
+                    id: generation,
+                    dialog: dialog,
+                    dismiss: { [weak self] in
+                        guard isActive.wrappedValue, let self,
+                              self.deleteDialogGeneration == generation,
+                              self.confirmedDeleteGeneration != generation else { return }
+                        self.clearDeleteDialog()
+                    },
+                    confirm: confirm
+                )
+            },
+            set: { [weak self] presentation in
+                guard presentation == nil, isActive.wrappedValue, let self,
+                      self.deleteDialogGeneration == generation else { return }
+                // Automatic dismissal can occur before the button callback.
+                // Keep its generation so the admitted command can publish a failure.
+                self.deleteDialog = nil
+            }
+        )
+    }
+
+    private func requestConfirmedDeletion(
         _ items: [any DeletableReaderContent],
-        generation: UUID? = nil
+        generation: UUID
+    ) -> Task<Void, Never>? {
+        guard !Task.isCancelled, generation == deleteDialogGeneration,
+              confirmedDeleteGeneration != generation else { return nil }
+        // Admission belongs to the button callback. Later presentations can
+        // replace its result UI while the accepted deletion continues.
+        confirmedDeleteGeneration = generation
+        return Task { @MainActor in
+            await performDeleteOperation(generation: generation) {
+                try await preflightDeleteBatch(items)
+                for item in items where !item.isInvalidated {
+                    try Task.checkCancellation()
+                    try await item.delete()
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func requestDeleteOperation(
+        _ operation: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Never>? {
+        guard !Task.isCancelled else { return nil }
+        clearDeleteDialog()
+        let generation = deleteDialogGeneration
+        return Task { @MainActor in
+            await performDeleteOperation(generation: generation, operation: operation)
+        }
+    }
+
+    private func performDeleteOperation(
+        generation: UUID,
+        operation: @MainActor () async throws -> Void
     ) async {
-        let generation = generation ?? deleteDialogGeneration
         do {
-            try await preflightDeleteBatch(items)
-            for item in items where !item.isInvalidated {
-                try await item.delete()
-            }
-            if generation == deleteDialogGeneration {
-                clearDeleteDialog()
-            }
+            try Task.checkCancellation()
+            try await operation()
+            guard generation == deleteDialogGeneration else { return }
+            clearDeleteDialog()
         } catch {
-            if generation == deleteDialogGeneration {
+            guard generation == deleteDialogGeneration else { return }
+            if error is CancellationError || Task.isCancelled {
+                clearDeleteDialog()
+            } else {
                 presentDeleteError(for: error)
             }
         }
@@ -188,23 +256,17 @@ struct ReaderContentListSheetsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .alert(item: $readerContentListModalsModel.deleteDialog[presentedWhen: isActive]) { dialog in
-                switch dialog {
-                case .confirm(let items, let title, let message, let actionTitle):
-                    // Capture before the task can yield or a same-item request
-                    // can replace this presentation. SwiftUI may dismiss the
-                    // alert binding before the confirmed command starts.
-                    let generation = readerContentListModalsModel.deleteDialogGeneration
+            .alert(item: readerContentListModalsModel.deleteDialogBinding(isActive: $isActive)) { presentation in
+                switch presentation.dialog {
+                case .confirm(_, let title, let message, let actionTitle):
                     return Alert(
                         title: Text(title),
                         message: Text(message),
                         primaryButton: .destructive(Text(actionTitle)) {
-                            Task { @MainActor in
-                                await readerContentListModalsModel.deleteConfirmedItems(items, generation: generation)
-                            }
+                            _ = presentation.confirm?()
                         },
                         secondaryButton: .cancel {
-                            readerContentListModalsModel.clearDeleteDialog()
+                            presentation.dismiss()
                         }
                     )
                 case .error(let title, let message):
@@ -212,7 +274,7 @@ struct ReaderContentListSheetsModifier: ViewModifier {
                         title: Text(title),
                         message: Text(message),
                         dismissButton: .default(Text("OK")) {
-                            readerContentListModalsModel.clearDeleteDialog()
+                            presentation.dismiss()
                         }
                     )
                 }
@@ -828,7 +890,7 @@ public class ReaderContentListViewModel<C: ReaderContentProtocol>: ObservableObj
     }
 }
 
-func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDriveSyncStatus) -> Bool {
+internal func isReaderContentDeleteBlocked(contentIsFile: Bool, status: CloudDriveSyncStatus) -> Bool {
     guard contentIsFile else { return false }
     switch status {
     case .cloudOnly, .downloading, .loadingStatus:
@@ -923,7 +985,12 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
     }
 
     private var liveRow: some View {
-        VStack(spacing: 0) {
+        let accessibilityTitle = ReaderContentLoader.normalizedDisplayTitle(
+            content.title,
+            needsClipboardIndicator: content.needsClipboardIndicator
+        )
+        let rowOwnsAccessibilityLabel = !accessibilityTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
             if #available(iOS 16.0, *) {
                 rowContent(item: content)
                     .tag(content.compoundKey)
@@ -933,12 +1000,13 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                     }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("ReaderContentRow.\(content.compoundKey)")
-                    .accessibilityLabel(
-                        ReaderContentLoader.normalizedDisplayTitle(
-                            content.title,
-                            needsClipboardIndicator: content.needsClipboardIndicator
-                        )
-                    )
+                    .modifier {
+                        if rowOwnsAccessibilityLabel {
+                            $0.accessibilityLabel(accessibilityTitle)
+                        } else {
+                            $0
+                        }
+                    }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction {
                         selectContent()
@@ -953,8 +1021,17 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
                 .buttonStyle(.borderless)
                 .tint(.primary)
                 .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("ReaderContentRow.\(content.compoundKey)")
+                .modifier {
+                    if rowOwnsAccessibilityLabel {
+                        $0.accessibilityLabel(accessibilityTitle)
+                    } else {
+                        $0
+                    }
+                }
             }
         }
+        .environment(\.readerContentRowOwnsAccessibilityLabel, rowOwnsAccessibilityLabel)
         .id(content.compoundKey)
 #if os(iOS)
         .deleteDisabled((content as? any DeletableReaderContent) == nil || isDeleteBlockedByStatus)
@@ -962,13 +1039,9 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
             if !content.isInvalidated, let deletable = content as? any DeletableReaderContent {
                 Button {
                     if let onRequestDelete {
-                        Task { @MainActor in
-                            guard !self.content.isInvalidated else { return }
-                            do {
-                                try await onRequestDelete(self.content)
-                            } catch {
-                                readerContentListModalsModel.presentDeleteError(for: error)
-                            }
+                        readerContentListModalsModel.requestDeleteOperation {
+                            guard !content.isInvalidated else { return }
+                            try await onRequestDelete(content)
                         }
                     } else {
                         readerContentListModalsModel.presentDeleteConfirmation(for: [deletable])
@@ -989,13 +1062,9 @@ fileprivate struct ReaderContentInnerListItem<C: ReaderContentProtocol>: View {
             if !content.isInvalidated, let deletable = content as? any DeletableReaderContent {
                 Button(role: .destructive) {
                     if let onRequestDelete {
-                        Task { @MainActor in
-                            guard !self.content.isInvalidated else { return }
-                            do {
-                                try await onRequestDelete(self.content)
-                            } catch {
-                                readerContentListModalsModel.presentDeleteError(for: error)
-                            }
+                        readerContentListModalsModel.requestDeleteOperation {
+                            guard !content.isInvalidated else { return }
+                            try await onRequestDelete(content)
                         }
                     } else {
                         readerContentListModalsModel.presentDeleteConfirmation(for: [deletable])
@@ -1121,6 +1190,25 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     let onContentSelectedSynchronously: ((C) -> Void)?
     let onContentAppear: ((C) -> Void)?
     let scrollTargetID: String?
+    private var ownedScrollTarget: (
+        id: UUID, isCurrent: @MainActor () -> Bool, didScroll: @MainActor (String) -> Void
+    )?
+
+    private struct LoadIdentity: Equatable {
+        let request: ReaderContentListLoadRequest<C>
+        let scrollOwnerID: UUID?
+    }
+
+    // Renew the owner's load and scroll work without resetting the list view.
+    package func onOwnedScrollTarget(
+        id: UUID,
+        isCurrent: @escaping @MainActor () -> Bool,
+        didScroll: @escaping @MainActor (String) -> Void
+    ) -> Self {
+        var list = self
+        list.ownedScrollTarget = (id, isCurrent, didScroll)
+        return list
+    }
 
     @EnvironmentObject private var readerContentListModalsModel: ReaderContentListModalsModel
 #if DEBUG
@@ -1377,6 +1465,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
     @MainActor
     private func scrollToTarget(with proxy: ScrollViewProxy, requestID: UUID) async {
         guard !Task.isCancelled, currentLoadRequestID == requestID,
+              ownedScrollTarget?.isCurrent() != false,
               let targetID = normalizedScrollTargetID,
               viewModel.filteredContentIDs.contains(targetID) else { return }
         let anchorID = readerContentListSeparatedRowScrollAnchorID(targetID)
@@ -1385,6 +1474,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             isCurrent: {
                 currentLoadRequestID == requestID
                     && pendingScrollTargetID == targetID
+                    && ownedScrollTarget?.isCurrent() != false
                     && viewModel.filteredContentIDs.contains(targetID)
             },
             scroll: {
@@ -1392,6 +1482,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                 withAnimation(.easeInOut(duration: 0.25)) {
                     proxy.scrollTo(anchorID, anchor: .center)
                 }
+                ownedScrollTarget?.didScroll(targetID)
             }
         )
     }
@@ -1506,7 +1597,7 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
                     entrySelection = nil
                 }
             }
-            .task(id: request) { @MainActor in
+            .task(id: LoadIdentity(request: request, scrollOwnerID: ownedScrollTarget?.id)) { @MainActor in
                 guard !Task.isCancelled else { return }
                 let requestID = UUID()
                 currentLoadRequestID = requestID
@@ -1556,12 +1647,8 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             Button(role: .destructive) {
                 let selected = viewModel.filteredContents.filter { !$0.isInvalidated && multiSelection.contains($0.compoundKey) }
                 if let onDelete {
-                    Task { @MainActor in
-                        do {
-                            try await onDelete(selected)
-                        } catch {
-                            readerContentListModalsModel.presentDeleteError(for: error)
-                        }
+                    readerContentListModalsModel.requestDeleteOperation {
+                        try await onDelete(selected.filter { !$0.isInvalidated })
                     }
                 } else if let selected = selected as? [any DeletableReaderContent] {
                     readerContentListModalsModel.presentDeleteConfirmation(for: selected)

@@ -156,6 +156,7 @@ class OPDSCatalogsViewModel: ObservableObject {
 }
 @available(macOS 13.0, iOS 16, *)
 struct OPDSCatalogsView: View {
+    var onNavigateToReader: (() -> Void)? = nil
     @EnvironmentObject private var viewModel: OPDSCatalogsViewModel
     @State private var showingCatalogDetail: OPDSCatalogSnapshot?
     @Environment(\.dismiss) private var dismiss
@@ -167,8 +168,11 @@ struct OPDSCatalogsView: View {
         List {
             if let errorMessage = viewModel.errorMessage {
                 Section {
-                    Text(errorMessage).foregroundStyle(.red)
-                    Button("Dismiss Error") { viewModel.errorMessage = nil }
+                    Text(errorMessage)
+                        .foregroundStyle(.red)
+                    Button("Dismiss Error") {
+                        viewModel.errorMessage = nil
+                    }
                 }
             }
             ForEach(catalogs) { catalog in
@@ -191,7 +195,7 @@ struct OPDSCatalogsView: View {
         }
         .sheet(item: $showingCatalogDetail) { catalog in
             NavigationStack {
-                OPDSCatalogDetailView(catalogURL: catalog.url)
+                OPDSCatalogDetailView(catalogURL: catalog.url, onNavigateToReader: onNavigateToReader)
             }
 #if os(macOS)
             .frame(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 420)

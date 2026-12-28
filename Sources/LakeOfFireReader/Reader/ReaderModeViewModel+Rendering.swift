@@ -530,10 +530,8 @@ extension ReaderModeViewModel {
         let renderBinding = scriptCaller.currentJavaScriptBindingToken
         let requiresOriginalFrameBinding = cachedContainerFrameInfo?.isMainFrame == false
         let initialContent = readerContent.content
-        // Bind delayed metadata propagation to the stores and original row
-        // selected before route resolution or HTML preparation can suspend.
         let storage = ReaderContentLoader.ReaderModePropagationStorage()
-        let propagation = initialContent.map { storage.capturingPrimary($0) } ?? storage
+        let capturedPropagation = initialContent.map { storage.capturingPrimary($0) } ?? storage
         let selectionIsCurrent = readerContent.makeSelectionCommitFence(requiring: readerContent.currentSelectionID)
         let processingAccount = readerAccountSessionAccess.map(ReaderModeProcessingAccount.init(access:))
         guard processingAccount?.isCurrent != false else {
@@ -586,9 +584,9 @@ extension ReaderModeViewModel {
                     renderURL: contentURL,
                     renderGeneration: generation,
                     renderBinding: renderBinding,
+                    propagationStorage: capturedPropagation,
                     prefetchedContent: routeDecision.prefetchedContent,
                     prefetchedLocalHTML: routeDecision.prefetchedLocalHTML,
-                    propagationStorage: propagation,
                     selectionIsCurrent: selectionIsCurrent,
                     originatingContentIsCurrent: originatingContentIsCurrent,
                     sourceNavigationProgressID: sourceNavigationProgressID
@@ -646,7 +644,8 @@ extension ReaderModeViewModel {
                     try await self.showReadabilityContent(
                         readerContent: readerContent,
                         readabilityContent: resolvedReadabilityContent,
-                        propagationStorage: propagation,
+                        articleTitleSourceHTML: cachedReadabilityContent,
+                        propagationStorage: capturedPropagation,
                         renderToSelector: cachedContainerSelector,
                         in: cachedContainerFrameInfo,
                         scriptCaller: scriptCaller,
@@ -715,9 +714,9 @@ extension ReaderModeViewModel {
         renderURL: URL,
         renderGeneration: UUID,
         renderBinding: WebViewScriptCaller.JavaScriptBindingToken?,
+        propagationStorage: ReaderContentLoader.ReaderModePropagationStorage,
         prefetchedContent: (any ReaderContentProtocol)? = nil,
         prefetchedLocalHTML: String? = nil,
-        propagationStorage: ReaderContentLoader.ReaderModePropagationStorage,
         selectionIsCurrent: @escaping @Sendable () -> Bool,
         originatingContentIsCurrent: @escaping @MainActor () -> Bool,
         sourceNavigationProgressID: UUID? = nil
@@ -757,8 +756,8 @@ extension ReaderModeViewModel {
                 return
             }
             guard readerModeContentIsCurrent(content, readerContent: readerContent) else { return }
-            let resolvedContentURL = content.url
             let capturedPropagation = propagationStorage.capturingPrimary(content)
+            let resolvedContentURL = content.url
             let meaningfulContentMinChars = max(content.meaningfulContentMinLength, 1)
             let ownsContent = {
                 self.isCurrentRender(for: contentURL, generation: renderGeneration)
@@ -796,7 +795,8 @@ extension ReaderModeViewModel {
 
             let resolvedReadabilityHTML: String?
             ReaderArticleRenderTrace.record("Reader Local Extraction Start", url: contentURL, generation: renderGeneration)
-            if hasCanonicalReadabilityMarkup(in: html) {
+            let alreadyCanonical = hasCanonicalReadabilityMarkup(in: html)
+            if alreadyCanonical {
                 resolvedReadabilityHTML = rebuildCanonicalStoredReadabilityHTML(
                     html: html,
                     contentURL: resolvedContentURL,
@@ -846,6 +846,7 @@ extension ReaderModeViewModel {
                 try await showReadabilityContent(
                     readerContent: readerContent,
                     readabilityContent: resolvedReadabilityHTML,
+                    articleTitleSourceHTML: alreadyCanonical ? html : resolvedReadabilityHTML,
                     propagationStorage: capturedPropagation,
                     renderToSelector: nil,
                     in: nil,

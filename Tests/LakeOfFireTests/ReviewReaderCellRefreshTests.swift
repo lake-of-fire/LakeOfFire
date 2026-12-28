@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import RealmSwift
+import RealmSwiftGaps
 import XCTest
 @testable import LakeOfFireContent
 @testable import LakeOfFireReader
@@ -68,6 +69,9 @@ final class ReviewReaderCellRefreshTests: XCTestCase {
         configuration.objectTypes = [ContentFile.self]
         let realm = try await Realm(configuration: configuration, actor: MainActor.shared)
         try realm.write { realm.add(items) }
+        addTeardownBlock { [configuration] in
+            _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration)
+        }
         return realm
     }
 

@@ -1492,6 +1492,14 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
                                 data: cachedAsset.data
                             )
                         }()
+                    } else if EbookViewerAssetCache.validatedRelativeAssetPath(from: url) != nil,
+                              let response = HTTPURLResponse(
+                                  url: url, statusCode: 404, httpVersion: nil,
+                                  headerFields: ["Cache-Control": "no-store"]
+                              ) {
+                        await { @MainActor in
+                            self.finishActiveTask(urlSchemeTask, requiring: packageRead, response: response)
+                        }()
                     } else {
                         await { @MainActor in
                             self.failActiveTask(

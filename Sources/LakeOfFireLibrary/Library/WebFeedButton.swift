@@ -157,11 +157,11 @@ struct WebFeedMenuAddButtons: View {
     let userCategories: [FeedCategory]?
     let url: URL
     let title: String
-    
+
     @EnvironmentObject private var libraryViewModel: LibraryManagerViewModel
-    
+
     @Environment(\.openWindow) var openWindow
-    
+
     var body: some View {
         if let userCategories {
             let validCategories = userCategories.filter { !$0.isInvalidated && !$0.isDeleted }
@@ -199,7 +199,7 @@ struct WebFeedMenuAddButtons: View {
             }
         }
     }
-    
+
     init(userCategories: [FeedCategory]?, url: URL, title: String) {
         self.userCategories = userCategories
         self.url = url
@@ -210,15 +210,15 @@ struct WebFeedMenuAddButtons: View {
 @available(iOS 16.0, macOS 13.0, *)
 public struct WebFeedButton<C: ReaderContentProtocol>: View {
     @ObservedObject var readerContent: C
-    
+
     @EnvironmentObject private var libraryViewModel: LibraryManagerViewModel
     @EnvironmentObject private var scriptCaller: WebViewScriptCaller
 #if os(macOS)
     @Environment(\.openWindow) private var openWindow
 #endif
-    
+
     @ObservedObject private var libraryState = WebFeedButtonLibraryState.shared
-    
+
     public var body: some View {
         let rssURLs = Array(readerContent.rssURLs)
         let rssTitles = Array(readerContent.rssTitles)
@@ -270,7 +270,7 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
             libraryState.startIfNeeded()
         }
     }
-    
+
     private func presentLibrary() {
 #if os(macOS)
         openWindow(id: "user-library")
@@ -278,7 +278,7 @@ public struct WebFeedButton<C: ReaderContentProtocol>: View {
         libraryViewModel.isLibraryPresented = true
 #endif
     }
-    
+
     public init(readerContent: C) {
         self.readerContent = readerContent
     }

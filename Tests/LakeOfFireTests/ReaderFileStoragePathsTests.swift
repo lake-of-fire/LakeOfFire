@@ -40,9 +40,23 @@ final class ReaderFileStoragePathsTests: XCTestCase {
 
     func testEPUBMediaTypeStillRejectsInvalidFinalFilenames() throws {
         let type = "application/epub+zip"
-        for component in ["a%2Fb", "%2e%2e", String(repeating: "a", count: 251)] {
+        for component in ["a%2Fb", "a%5Cb", "a%00b", "%2e%2e", String(repeating: "a", count: 251)] {
             let url = try XCTUnwrap(URL(string: "https://example.com/download/" + component))
             XCTAssertThrowsError(try ReaderFileStoragePaths.downloadFilename(for: url, mediaType: type), component)
+        }
+
+        let basename = String(repeating: "猫", count: 83) + "a"
+        let longest = try XCTUnwrap(URL(string: "https://example.com/download/" + basename))
+        XCTAssertEqual(try ReaderFileStoragePaths.downloadFilename(for: longest, mediaType: type), basename + ".epub")
+    }
+
+    func testDeclaredEPUBCanUseAFallbackOnlyWhenTheLocatorHasNoBasename() throws {
+        for locator in ["https://example.com?book=42", "https://example.com/download/?book=42"] {
+            let url = try XCTUnwrap(URL(string: locator))
+            XCTAssertEqual(
+                try ReaderFileStoragePaths.downloadFilename(for: url, mediaType: "application/epub+zip"),
+                "download.epub"
+            )
         }
     }
 
