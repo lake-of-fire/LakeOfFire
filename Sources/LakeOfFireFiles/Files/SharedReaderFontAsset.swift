@@ -449,6 +449,16 @@ public func sharedReaderFontResponse(
             return SharedReaderFontServedResponse(response: response, data: Data())
         }
 
+        // Keep Reader chrome out of the article font in both writing directions.
+        let articleDescendants = [
+            "*", ":not(.mnb-tracking-container):not(.mnb-tracking-container *)",
+            ":not(#page-tracking-container):not(#page-tracking-container *)",
+            ":not(#nav-hidden-buttons):not(#nav-hidden-buttons *)",
+            ":not(#nav-bar):not(#nav-bar *)",
+            ":not(.manabi-book-endcap):not(.manabi-book-endcap *)",
+            ":not(:where(#reader-byline-container, #reader-byline-container *))",
+            ":not(rt)"
+        ].joined()
         let css = """
         \(fontFaces)
         :root {
@@ -457,11 +467,11 @@ public func sharedReaderFontResponse(
         }
         html,
         body:not(.ebook-viewer),
-        body:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
+        body:not(.ebook-viewer) \(articleDescendants) {
           font-family: var(--mnb-content-font, \(asset.cssFontFamilyList(for: asset.horizontalFamilyName))), system-ui !important;
         }
         body.reader-vertical-writing:not(.ebook-viewer),
-        body.reader-vertical-writing:not(.ebook-viewer) *:not(.mnb-tracking-container):not(.mnb-tracking-container *):not(#page-tracking-container):not(#page-tracking-container *):not(#nav-hidden-buttons):not(#nav-hidden-buttons *):not(#nav-bar):not(#nav-bar *):not(.manabi-book-endcap):not(.manabi-book-endcap *):not(rt) {
+        body.reader-vertical-writing:not(.ebook-viewer) \(articleDescendants) {
           font-family: var(--mnb-content-vertical-font, \(asset.cssFontFamilyList(for: asset.verticalFamilyName))), system-ui !important;
         }
         rt {
