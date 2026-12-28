@@ -2471,8 +2471,12 @@ private extension ReaderContentList {
 
     func refreshGrouping() {
         guard let customGrouping else {
-            groupedSections = []
-            sectionExpanded = [:]
+            if !groupedSections.isEmpty {
+                groupedSections = []
+            }
+            if !sectionExpanded.isEmpty {
+                sectionExpanded = [:]
+            }
             return
         }
         let newGroups = customGrouping(viewModel.filteredContents.filter { !$0.isInvalidated })

@@ -1723,7 +1723,9 @@ public class LibraryDataManager: NSObject {
         }
     }
     
-    static func hasChanges(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) -> Bool {
+    static func hasChanges(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) throws -> Bool {
+        // Validate before any early return, including otherwise unchanged imports.
+        let newAllowedDomains = try Self.decodedScriptDomains(from: opmlEntry)
         if script.title != opmlEntry.text {
             return true
         }
@@ -1731,8 +1733,9 @@ public class LibraryDataManager: NSObject {
         if script.script != newScript {
             return true
         }
-        guard let newAllowedDomains = try? Self.decodedScriptDomains(from: opmlEntry) else { return true }
-        if Set(script.getAllowedDomains()?.map({ $0.domain }) ?? []) != Set(newAllowedDomains) {
+        let allowedDomains = script.getAllowedDomains() ?? []
+        if Set(allowedDomains.map(\.id)) != Set(script.allowedDomainIDs)
+            || Set(allowedDomains.map(\.domain)) != Set(newAllowedDomains) {
             return true
         }
         let newInjectAtStart = opmlEntry.attributeBoolValue("injectAtStart") ?? false
@@ -1767,6 +1770,8 @@ public class LibraryDataManager: NSObject {
     
     static func applyAttributes(opml: OPML, opmlEntry: OPMLEntry, script: UserScript) throws {
         // Must be kept in sync with respective hasChanges
+        // New imports reach this path without hasChanges; reject before mutation.
+        _ = try Self.decodedScriptDomains(from: opmlEntry)
         var didChange = false
         
         if script.title != opmlEntry.text {
