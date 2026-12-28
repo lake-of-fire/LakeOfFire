@@ -4058,31 +4058,38 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
               <manifest>
                 <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
                 <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="ch3" href="text/ch3.xhtml" media-type="application/xhtml+xml"/>
                 <item id="css1" href="styles/main.css" media-type="text/css"/>
                 <item id="css2" href="styles/huge.css" media-type="text/css"/>
+                <item id="css3" href="styles/limit.css" media-type="text/css"/>
               </manifest>
               <spine>
                 <itemref idref="ch1"/>
                 <itemref idref="ch2"/>
+                <itemref idref="ch3"/>
               </spine>
             </package>
             """
-        let ch1HTML = """
+        let chapter = """
             <?xml version="1.0" encoding="utf-8"?>
-            <html><head><link rel="stylesheet" href="../styles/main.css"/><link rel="stylesheet" href="../styles/huge.css"/></head><body><p>one</p></body></html>
+            <html><head><link rel="stylesheet" href="../styles/main.css"/><link rel="stylesheet" href="../styles/huge.css"/><link rel="stylesheet" href="../styles/limit.css"/></head><body><p>one</p></body></html>
             """
+        let ch1HTML = chapter + String(repeating: " ", count: 262_144 - chapter.utf8.count)
         let ch2HTML = """
             <?xml version="1.0" encoding="utf-8"?>
             <html><head><link rel="stylesheet" href="../styles/main.css"/></head><body><p>two</p></body></html>
             """
         let mainCSS = "html { writing-mode: vertical-rl; }"
-        let hugeCSS = String(repeating: "a", count: 140_000)
+        let limitCSS = String(repeating: " ", count: 131_072)
+        let hugeCSS = limitCSS + " "
         let bytes = EBookZIPPathFixture.archive([
             .init(name: Data("mimetype".utf8), bytes: Data("application/epub+zip".utf8)),
             .init(name: Data("META-INF/container.xml".utf8), bytes: Data(containerXML.utf8)),
             .init(name: Data("OPS/book.opf".utf8), bytes: Data(opfXML.utf8)),
             .init(name: Data("OPS/text/ch1.xhtml".utf8), bytes: Data(ch1HTML.utf8)),
             .init(name: Data("OPS/text/ch2.xhtml".utf8), bytes: Data(ch2HTML.utf8)),
+            .init(name: Data("OPS/text/ch3.xhtml".utf8), bytes: Data((ch1HTML + " ").utf8)),
+            .init(name: Data("OPS/styles/limit.css".utf8), bytes: Data(limitCSS.utf8)),
             .init(name: Data("OPS/styles/main.css".utf8), bytes: Data(mainCSS.utf8)),
             .init(name: Data("OPS/styles/huge.css".utf8), bytes: Data(hugeCSS.utf8)),
         ])
@@ -4113,6 +4120,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertEqual(defaultPreloaded["OPS/text/ch1.xhtml"], ch1HTML)
         XCTAssertEqual(defaultPreloaded["OPS/styles/main.css"], mainCSS)
         XCTAssertNil(defaultPreloaded["OPS/styles/huge.css"])
+        XCTAssertEqual(defaultPreloaded["OPS/styles/limit.css"], limitCSS)
         XCTAssertNil(defaultPreloaded["OPS/text/ch2.xhtml"])
 
         let restoredResult = await handler.nativeBootstrapPayload(
@@ -4130,6 +4138,16 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(restoredPreloaded["OPS/text/ch2.xhtml"])
         XCTAssertNil(restoredPreloaded["OPS/styles/main.css"])
         XCTAssertNil(restoredPreloaded["OPS/text/ch1.xhtml"])
+
+        let oversizedResult = await handler.nativeBootstrapPayload(
+            loaderURL: sourceURL,
+            packageSessionID: lease.id,
+            initialRestore: ReaderContentEbookInitialRestore(cfi: "epubcfi(/6/6!/4/2)", fractionalCompletion: nil)
+        )
+        let oversizedPayload = try XCTUnwrap(oversizedResult)
+        let oversizedPreloaded = try XCTUnwrap(oversizedPayload["preloadedTexts"] as? [String: String])
+        XCTAssertNil(oversizedPreloaded["OPS/text/ch3.xhtml"])
+        XCTAssertNil(oversizedPreloaded["OPS/styles/main.css"])
     }
 
     func testFastInspectMatchesSwiftSoupOracleWithMTElement() throws {

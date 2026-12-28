@@ -95,6 +95,16 @@ public struct ReaderPackageEntryMetadata: Codable, Hashable, Sendable {
         self.path = path
         self.size = size
     }
+
+    // Canonically equivalent names can identify different entries in a ZIP.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.size == rhs.size && lhs.path.utf8.elementsEqual(rhs.path.utf8)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(size)
+        hasher.combine(Data(path.utf8))
+    }
 }
 
 public struct ReaderPackageEntryResponseMetadata: Sendable {
@@ -599,19 +609,24 @@ public actor ReaderPackageEntrySourceCache {
         public let source: ReaderPackageEntrySource
         public let entries: [ReaderPackageEntryMetadata]
         public let generationID: String
-        private let fontObfuscation: ReaderEBookFontObfuscation
+        private let entrySizes: [Data: Int]
+        fileprivate var fontObfuscation: ReaderEBookFontObfuscation
 
         public init(source: ReaderPackageEntrySource, entries: [ReaderPackageEntryMetadata], generationID: String) {
             self.source = source
             self.entries = entries
             self.generationID = generationID
-            self.fontObfuscation = .empty
+            var sizes = [Data: Int](minimumCapacity: entries.count)
+            for entry in entries {
+                let key = Data(entry.path.utf8)
+                if sizes[key] == nil { sizes[key] = entry.size }
+            }
+            entrySizes = sizes
+            fontObfuscation = .empty
         }
 
-        init(source: ReaderPackageEntrySource, entries: [ReaderPackageEntryMetadata], generationID: String,
-             fontObfuscation: ReaderEBookFontObfuscation) {
-            self.source = source; self.entries = entries; self.generationID = generationID
-            self.fontObfuscation = fontObfuscation
+        public func entrySize(subpath: String) -> Int? {
+            entrySizes[Data(subpath.utf8)]
         }
 
         public func validateGeneration() throws {
@@ -624,6 +639,12 @@ public actor ReaderPackageEntrySourceCache {
 
         public func readEntry(subpath: String) throws -> Data {
             try validateGeneration()
+            // A case-insensitive filesystem can resolve unlisted spellings.
+            // Only serve names advertised by this captured generation.
+            guard entrySize(subpath: subpath) != nil else {
+                _ = try ReaderPackageEntrySource.sanitizeSubpath(subpath)
+                throw ReaderPackageEntrySourceError.entryNotFound
+            }
             let data = try source.readEntry(subpath: subpath)
             try validateGeneration()
             return data
@@ -637,18 +658,21 @@ public actor ReaderPackageEntrySourceCache {
         }
     }
 
-    private struct CacheRecord: Sendable {
-        let source: ReaderPackageEntrySource
-        let entries: [ReaderPackageEntryMetadata]
+    // A reader URL may be open on two drives at once. Each physical
+    // location owns its own freshness check and slot in the bounded LRU.
+    private struct CacheKey: Hashable {
+        let readerURL: URL?
         let localURL: URL
+    }
+
+    private struct CacheRecord: Sendable {
+        let source: CachedSource
         let freshnessToken: String
-        let generationID: String
-        let fontObfuscation: ReaderEBookFontObfuscation
     }
 
     private let countLimit: Int
-    private var cachedSources: [String: CacheRecord] = [:]
-    private var accessOrder: [String] = []
+    private var cachedSources: [CacheKey: CacheRecord] = [:]
+    private var accessOrder: [CacheKey] = []
 
     public init(countLimit: Int = 8) {
         self.countLimit = max(1, countLimit)
@@ -661,16 +685,16 @@ public actor ReaderPackageEntrySourceCache {
         try Task.checkCancellation()
         let diagnosticLocalURL = Self.diagnosticLocalFileURL(forPackageURL: readerFileURL)
         let canonicalReaderBackingURL = readerFileManager.canonicalReaderBackingURL(for: readerFileURL) ?? readerFileURL
-        let cacheKey = diagnosticLocalURL.map { "diagnosticLocalFilePath:\($0.standardizedFileURL.path)" }
-            ?? canonicalReaderBackingURL.absoluteString
-        // The same logical URL can belong to a different drive while the
-        // previous file is still present and its freshness token is unchanged.
+        func key(for localURL: URL) -> CacheKey {
+            CacheKey(readerURL: diagnosticLocalURL == nil ? canonicalReaderBackingURL : nil,
+                     localURL: localURL.standardizedFileURL)
+        }
         func currentLocation() throws -> URL? {
             if let diagnosticLocalURL { return diagnosticLocalURL }
             return try readerFileManager.packageSourceLocation(for: canonicalReaderBackingURL)
         }
-        if let record = cachedSources[cacheKey], try currentLocation() == record.localURL,
-           let cached = try freshCachedSource(forKey: cacheKey) {
+        if !cachedSources.isEmpty, let location = try currentLocation(),
+           let cached = try freshCachedSource(forKey: key(for: location)) {
             return cached
         }
         let localURL: URL
@@ -686,22 +710,21 @@ public actor ReaderPackageEntrySourceCache {
         let freshnessToken = try Self.freshnessToken(for: localURL)
         try Task.checkCancellation()
 
-        if let cached = cachedSources[cacheKey],
-           cached.localURL == localURL,
-           cached.freshnessToken == freshnessToken {
-            try Task.checkCancellation()
+        // Another request may have populated the cache during resolution.
+        let cacheKey = key(for: localURL)
+        if let cached = cachedSources[cacheKey], cached.freshnessToken == freshnessToken {
             recordAccess(forKey: cacheKey)
-            return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID, fontObfuscation: cached.fontObfuscation)
+            return cached.source
         }
 
         let source = try Self.preparedSource(for: localURL)
         let entries = try source.enumerateEntries()
         let generationID = Self.generationID(for: freshnessToken)
-        let captured = CachedSource(source: source, entries: entries, generationID: generationID)
+        var captured = CachedSource(source: source, entries: entries, generationID: generationID)
         let fontObfuscation: ReaderEBookFontObfuscation
         do {
             fontObfuscation = try ReaderEBookFontObfuscation.prepare(
-                entries: entries, packageDocumentPath: nil, readEntry: captured.readEntry(subpath:)
+                entrySize: captured.entrySize(subpath:), packageDocumentPath: nil, readEntry: captured.readEntry(subpath:)
             )
         } catch is CancellationError { throw CancellationError() }
         catch {
@@ -710,35 +733,26 @@ public actor ReaderPackageEntrySourceCache {
             fontObfuscation = .empty
         }
         try captured.validateGeneration()
-        store(
-            CacheRecord(
-                source: source,
-                entries: entries,
-                localURL: localURL,
-                freshnessToken: freshnessToken,
-                generationID: generationID,
-                fontObfuscation: fontObfuscation
-            ),
-            forKey: cacheKey
-        )
-        return CachedSource(source: source, entries: entries, generationID: generationID, fontObfuscation: fontObfuscation)
+        captured.fontObfuscation = fontObfuscation
+        store(CacheRecord(source: captured, freshnessToken: freshnessToken), forKey: cacheKey)
+        return captured
     }
 
-    private func freshCachedSource(forKey cacheKey: String) throws -> CachedSource? {
+    private func freshCachedSource(forKey cacheKey: CacheKey) throws -> CachedSource? {
         guard let cached = cachedSources[cacheKey] else {
             return nil
         }
-        guard let freshnessToken = try? Self.freshnessToken(for: cached.localURL),
+        guard let freshnessToken = try? Self.freshnessToken(for: cacheKey.localURL),
               cached.freshnessToken == freshnessToken else {
             removeCachedSource(forKey: cacheKey)
             return nil
         }
         try Task.checkCancellation()
         recordAccess(forKey: cacheKey)
-        return CachedSource(source: cached.source, entries: cached.entries, generationID: cached.generationID, fontObfuscation: cached.fontObfuscation)
+        return cached.source
     }
 
-    private func store(_ record: CacheRecord, forKey cacheKey: String) {
+    private func store(_ record: CacheRecord, forKey cacheKey: CacheKey) {
         cachedSources[cacheKey] = record
         recordAccess(forKey: cacheKey)
         while cachedSources.count > countLimit, let oldestKey = accessOrder.first {
@@ -746,12 +760,12 @@ public actor ReaderPackageEntrySourceCache {
         }
     }
 
-    private func recordAccess(forKey cacheKey: String) {
+    private func recordAccess(forKey cacheKey: CacheKey) {
         accessOrder.removeAll { $0 == cacheKey }
         accessOrder.append(cacheKey)
     }
 
-    private func removeCachedSource(forKey cacheKey: String) {
+    private func removeCachedSource(forKey cacheKey: CacheKey) {
         cachedSources.removeValue(forKey: cacheKey)
         accessOrder.removeAll { $0 == cacheKey }
     }
@@ -762,7 +776,7 @@ public actor ReaderPackageEntrySourceCache {
     }
 
     func cachedSourcePathsInLRUOrderForTesting() -> [String] {
-        accessOrder.compactMap { cachedSources[$0]?.localURL.standardizedFileURL.path }
+        accessOrder.map { $0.localURL.path }
     }
 #endif
 

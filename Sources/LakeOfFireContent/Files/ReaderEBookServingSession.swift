@@ -61,7 +61,8 @@ public final class ReaderEBookServingPackage: Sendable {
             return data
         }
         let fontObfuscation = try ReaderEBookFontObfuscation.prepare(
-            entries: entries, packageDocumentPath: selectedPath,
+            entrySize: { resources[Data($0.utf8)].map { Int($0.byteCount) } },
+            packageDocumentPath: selectedPath,
             readEntry: readCachedEntry
         )
         var preloadedBootstrapTexts = [String: String]()
@@ -106,7 +107,12 @@ public final class ReaderEBookServingPackage: Sendable {
 
     /// Look up the literal ZIP name without reading or normalizing its bytes.
     public func containsEntry(subpath: String) -> Bool {
-        resources[Data(subpath.utf8)] != nil
+        entrySize(subpath: subpath) != nil
+    }
+
+    /// Every resource byte count was checked against its Int-sized entry at admission.
+    public func entrySize(subpath: String) -> Int? {
+        resources[Data(subpath.utf8)].map { Int($0.byteCount) }
     }
 
     fileprivate func validate() throws {
@@ -208,13 +214,12 @@ public final class ReaderEBookServingLease: @unchecked Sendable {
         let effectiveMax = min(maxCachedBytes, Self.rawEntryCacheMaxBytes)
         if data.count <= effectiveMax {
             lock.lock()
-            if !revoked {
-                if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[cacheKey] == nil {
-                    rawEntryCache.removeAll(keepingCapacity: true)
-                }
-                rawEntryCache[cacheKey] = data
+            defer { lock.unlock() }
+            guard !revoked else { throw ReaderEBookServingError.unavailableSession }
+            if rawEntryCache.count >= Self.rawEntryCacheLimit, rawEntryCache[cacheKey] == nil {
+                rawEntryCache.removeAll(keepingCapacity: true)
             }
-            lock.unlock()
+            rawEntryCache[cacheKey] = data
         }
         return data
     }
