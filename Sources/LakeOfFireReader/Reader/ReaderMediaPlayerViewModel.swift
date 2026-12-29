@@ -467,16 +467,24 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         automaticRefreshPlayback = nil
         let incomingContentKey = content.compoundKey
         let voiceAudioURLs = content.playableVoiceAudioURLs
+        let hasUnsupportedOnlyReplacement = voiceAudioURLs.isEmpty
+            && (content.voiceAudioURL != nil || !content.voiceAudioURLs.isEmpty)
         if !startsNewDocument, currentContentKey == incomingContentKey {
-            if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) { return }
+            if hasUnsupportedOnlyReplacement {
+                committedRecordedRestore = nil
+            } else if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) {
+                return
+            }
             // A rendering stage may temporarily omit metadata. An explicit
             // unsupported-only replacement must retire the previous recording.
             if !voiceAudioURLs.isEmpty {
                 if voiceAudioURLs != audioURLs { audioURLs = voiceAudioURLs }
-            } else if content.voiceAudioURL != nil || !content.voiceAudioURLs.isEmpty {
+            } else if hasUnsupportedOnlyReplacement {
                 if !audioURLs.isEmpty { audioURLs = [] }
                 if playbackSource == .recordedAudio {
                     cancelAutoplayRequest(reason: "navigation.unsupportedRecordedAudio")
+                    cancelLookupRecordedAudioSuspension()
+                    dismissPlaybackError()
                     isPlaying = false
                     isMediaPlayerPresented = false
                 }
@@ -486,7 +494,19 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
         if currentContentKey != nil { invalidatePlaybackForDocumentLoad() }
         currentContentKey = incomingContentKey
         currentContentURL = content.url
-        if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) { return }
+        if hasUnsupportedOnlyReplacement {
+            committedRecordedRestore = nil
+            if !audioURLs.isEmpty { audioURLs = [] }
+            if playbackSource == .recordedAudio {
+                cancelAutoplayRequest(reason: "navigation.unsupportedRecordedAudio")
+                cancelLookupRecordedAudioSuspension()
+                dismissPlaybackError()
+                isPlaying = false
+                isMediaPlayerPresented = false
+            }
+        } else if handleCommittedRecordedRestore(voiceAudioURLs, pageURL: newState.pageURL) {
+            return
+        }
         if !newState.pageURL.isNativeReaderView, newState.pageURL.host != nil, !newState.pageURL.isFileURL {
             if voiceAudioURLs != audioURLs {
                 audioURLs = voiceAudioURLs
