@@ -48,7 +48,7 @@ public extension URL {
 
     var hostDisplayName: String? {
         guard let host else { return nil }
-        if host.hasPrefix("www.") {
+        if host.lowercased().hasPrefix("www.") {
             return String(host.dropFirst(4))
         }
         return host

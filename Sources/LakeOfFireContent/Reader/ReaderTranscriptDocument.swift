@@ -88,8 +88,14 @@ public struct ReaderTranscriptDocument: Sendable {
     }
 
     public static func timestamp(_ seconds: TimeInterval) -> String {
-        let milliseconds = Int((seconds * 1000).rounded())
-        return String(format: "%02d:%02d:%02d.%03d", milliseconds / 3_600_000, (milliseconds / 60_000) % 60, (milliseconds / 1000) % 60, milliseconds % 1000)
+        guard seconds.isFinite, seconds > 0 else {
+            return "00:00:00.000"
+        }
+        // Cap before scaling to milliseconds so Double-to-Int64 conversion never traps,
+        // and use %lld so hours above Int32.max never truncate.
+        let maxSeconds = 9_007_199_254_740.0
+        let milliseconds = Int64((min(seconds, maxSeconds) * 1000).rounded())
+        return String(format: "%02lld:%02lld:%02lld.%03lld", milliseconds / 3_600_000, (milliseconds / 60_000) % 60, (milliseconds / 1000) % 60, milliseconds % 1000)
     }
 
     private static func seconds(_ timestamp: String) -> TimeInterval? {
