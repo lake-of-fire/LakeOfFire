@@ -2,8 +2,11 @@ import Foundation
 
 public extension URL {
     var googleSearchQuery: String? {
-        guard let host = host,
-              host.starts(with: "www.google.") || host.starts(with: "google.") else {
+        guard let host = host else {
+            return nil
+        }
+        let loweredHost = host.lowercased()
+        guard loweredHost.starts(with: "www.google.") || loweredHost.starts(with: "google.") else {
             return nil
         }
         guard let components = URLComponents(url: self, resolvingAgainstBaseURL: false),

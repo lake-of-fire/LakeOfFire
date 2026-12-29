@@ -210,6 +210,7 @@ private final class OPDS1XMLParser: NSObject, XMLParserDelegate {
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = true
         parser.shouldReportNamespacePrefixes = true
+        parser.shouldResolveExternalEntities = false
         parser.delegate = self
         let succeeded = parser.parse()
         if let parserError { throw parserError }
@@ -569,6 +570,22 @@ private final class OPDS1XMLParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
         if parserError == nil { parserError = parseError }
     }
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        if parserError == nil { parserError = OPDS1ParserError.rootNotFound }
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        if parserError == nil { parserError = OPDS1ParserError.rootNotFound }
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, resolveExternalEntityName name: String, systemID: String?) -> Data? {
+        if parserError == nil { parserError = OPDS1ParserError.rootNotFound }
+        parser.abortParsing()
+        return nil
+    }
 }
 
 private final class OpenSearchXMLParser: NSObject, XMLParserDelegate {
@@ -591,6 +608,7 @@ private final class OpenSearchXMLParser: NSObject, XMLParserDelegate {
         super.init()
         let parser = XMLParser(data: data)
         parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
         parser.delegate = self
         let succeeded = parser.parse()
         if let parserError { throw parserError }
@@ -664,6 +682,22 @@ private final class OpenSearchXMLParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
         if parserError == nil { parserError = parseError }
+    }
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        if parserError == nil { parserError = OPDSParserOpenSearchHelperError.searchDocumentIsInvalid }
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+        if parserError == nil { parserError = OPDSParserOpenSearchHelperError.searchDocumentIsInvalid }
+        parser.abortParsing()
+    }
+
+    func parser(_ parser: XMLParser, resolveExternalEntityName name: String, systemID: String?) -> Data? {
+        if parserError == nil { parserError = OPDSParserOpenSearchHelperError.searchDocumentIsInvalid }
+        parser.abortParsing()
+        return nil
     }
 }
 
