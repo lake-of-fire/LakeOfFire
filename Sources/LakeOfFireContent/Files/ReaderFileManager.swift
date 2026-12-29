@@ -1264,6 +1264,7 @@ public class ReaderFileManager: ObservableObject {
             )
             try validateMetadataRefreshSelection(selection)
             let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             try validateMetadataRefreshSelection(selection)
             let importedFileURL = try targetFilePath.fileURL(forRoot: drive.rootDirectory)
             let importedReaderFileURL = try await readerFileURL(for: importedFileURL, drive: drive)
@@ -1617,6 +1618,7 @@ public class ReaderFileManager: ObservableObject {
 
             try Task.checkCancellation()
             let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
+            await realm.asyncRefresh()
             try Task.checkCancellation()
             try self.validateMetadataRefreshSelection(selection)
             // Retain unknown-root records in the published inventory too.

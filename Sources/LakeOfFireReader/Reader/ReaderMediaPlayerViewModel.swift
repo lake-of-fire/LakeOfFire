@@ -1129,6 +1129,7 @@ public class ReaderMediaPlayerViewModel: NSObject, ObservableObject {
     @MainActor
     private func stopAITTSPlayback(clearQueue: Bool) {
         if playbackSource == .aiTextToSpeech, isPlaying { persistReadAloudPosition() }
+        playbackInteractionRevision &+= 1
         revokeReadAloudResumeIntent()
         stopAITTSSynthesizerForQueueSwap()
         deactivateReadAloudAudioSession()
