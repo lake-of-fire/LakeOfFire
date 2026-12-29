@@ -228,8 +228,33 @@ test('an authored jump confirms the rendered range with its own relocation', asy
     }
     view.goToFraction = () => assert.fail('The exact range confirmed the destination')
 
-    const location = { spineIndex: 0, authoredCodePointOffset: 1, fallbackFraction: 0.25 }
+    const capture = await captureKOSyncLocation(() => view)
+    const location = {
+        spineIndex: 0,
+        authoredCodePointOffset: 1,
+        fallbackFraction: 0.25,
+        expectedLocationID: capture.locationID,
+    }
     assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'range' })
+})
+
+test('a new relocation invalidates the captured location before any jump', async () => {
+    const view = makeView(null)
+    const capture = await captureKOSyncLocation(() => view)
+    assert.ok(Number.isSafeInteger(capture.locationID) && capture.locationID > 0)
+    assert.equal((await captureKOSyncLocation(() => view)).locationID, capture.locationID)
+
+    view.lastLocation = { ...view.lastLocation }
+    view.renderer.goTo = () => assert.fail('The captured relocation is no longer current')
+    view.goToFraction = () => assert.fail('The fallback also requires the captured relocation')
+    const location = {
+        spineIndex: 0,
+        authoredCodePointOffset: 4,
+        fallbackFraction: 0.25,
+        expectedLocationID: capture.locationID,
+    }
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: false, mode: 'superseded' })
+    assert.ok((await captureKOSyncLocation(() => view)).locationID > capture.locationID)
 })
 
 test('fixed layout confirms the selected page without claiming an authored range', async () => {
@@ -316,7 +341,9 @@ test('captures offsets from the renderer fallback for the displayed section', as
     const view = makeView(doc)
     view.renderer.getVisibleRange = async () => makeRange(doc, text, 1, text, 3)
 
-    assert.deepEqual(await captureKOSyncLocation(() => view), {
+    const { locationID, ...position } = await captureKOSyncLocation(() => view)
+    assert.ok(Number.isSafeInteger(locationID))
+    assert.deepEqual(position, {
         spineIndex: 0,
         authoredCodePointStartOffset: 1,
         authoredCodePointEndOffset: 2,
@@ -362,7 +389,9 @@ test('a collapsed body-start sentinel preserves fractional progress without exac
     view.lastLocation.range = sentinel
     view.renderer.getVisibleRange = async () => sentinel
 
-    assert.deepEqual(await captureKOSyncLocation(() => view), {
+    const { locationID, ...position } = await captureKOSyncLocation(() => view)
+    assert.ok(Number.isSafeInteger(locationID))
+    assert.deepEqual(position, {
         spineIndex: 0,
         authoredCodePointStartOffset: null,
         authoredCodePointEndOffset: null,

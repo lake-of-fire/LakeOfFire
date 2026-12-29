@@ -310,6 +310,9 @@ const usableVisibleRange = (doc, range) => doc?.body
 
 const clampedFraction = value => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null
 
+const capturedLocationIDs = new WeakMap()
+let lastCapturedLocationID = 0
+
 export const captureKOSyncLocation = async getView => {
     const view = getView()
     const renderer = view?.renderer
@@ -344,7 +347,14 @@ export const captureKOSyncLocation = async getView => {
             endOffset = authoredOffsetAtBoundary(doc, entries, range.endContainer, range.endOffset)
         }
     }
+    let locationID = capturedLocationIDs.get(location)
+    if (locationID === undefined) {
+        if (lastCapturedLocationID === Number.MAX_SAFE_INTEGER) return null
+        locationID = ++lastCapturedLocationID
+        capturedLocationIDs.set(location, locationID)
+    }
     return {
+        locationID,
         spineIndex: resolveOPFSpineIndex(view, book.sections?.[index]),
         authoredCodePointStartOffset: startOffset,
         authoredCodePointEndOffset: endOffset,
@@ -359,6 +369,7 @@ export const navigateKOSyncLocation = async (getView, {
     spineIndex = null,
     authoredCodePointOffset = null,
     fallbackFraction = null,
+    expectedLocationID = null,
 } = {}) => {
     const view = getView()
     const renderer = view?.renderer
@@ -366,6 +377,9 @@ export const navigateKOSyncLocation = async (getView, {
     if (!renderer || !book) return { ok: false, mode: 'unavailable' }
 
     const originalLocation = view.lastLocation
+    if (expectedLocationID !== null && capturedLocationIDs.get(originalLocation) !== expectedLocationID) {
+        return { ok: false, mode: 'superseded' }
+    }
     const isCurrent = () => getView() === view && view.renderer === renderer && view.book === book
     const attempt = async (mode, navigate, { index, signal } = {}) => {
         if (!isCurrent() || view.lastLocation !== originalLocation
