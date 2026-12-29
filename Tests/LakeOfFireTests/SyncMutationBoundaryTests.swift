@@ -59,6 +59,22 @@ final class SyncMutationBoundaryTests: XCTestCase {
         )
     }
 
+    func testFollowTransitionIgnoresArchivedDuplicates() throws {
+        let realm = try Realm(configuration: makeConfiguration())
+        let active = makeFeed(url: "https://example.com/active.xml")
+        let archived = makeFeed(url: "https://example.com/active.xml#old")
+        archived.isArchived = true
+        archived.isFollowed = true
+        try realm.write {
+            realm.add(active)
+            realm.add(archived)
+            let newlyFollowed = try Feed.setFollowingStatusForFeedGroup(
+                canonicalFeedURLKey: active.canonicalFollowingFeedURLKey, isFollowed: true, in: realm
+            )
+            XCTAssertTrue(newlyFollowed)
+        }
+    }
+
     func testRepeatedFollowingFeedGroupUpdateDoesNotRewriteOrRejournalFeeds() throws {
         let configuration = makeConfiguration()
         let realm = try Realm(configuration: configuration)
@@ -69,12 +85,13 @@ final class SyncMutationBoundaryTests: XCTestCase {
         try realm.write {
             realm.add(first)
             realm.add(duplicate)
-            try Feed.setFollowingStatusForFeedGroup(
-                containing: first,
+            let newlyFollowed = try Feed.setFollowingStatusForFeedGroup(
+                canonicalFeedURLKey: first.canonicalFollowingFeedURLKey,
                 isFollowed: true,
                 in: realm,
                 now: Date(timeIntervalSinceReferenceDate: 54_000)
             )
+            XCTAssertTrue(newlyFollowed)
         }
         let firstGeneration = try XCTUnwrap(
             pendingMutation(for: first, in: realm)?.generation
@@ -84,12 +101,13 @@ final class SyncMutationBoundaryTests: XCTestCase {
         )
 
         try realm.write {
-            try Feed.setFollowingStatusForFeedGroup(
-                containing: first,
+            let newlyFollowed = try Feed.setFollowingStatusForFeedGroup(
+                canonicalFeedURLKey: first.canonicalFollowingFeedURLKey,
                 isFollowed: true,
                 in: realm,
                 now: Date(timeIntervalSinceReferenceDate: 55_000)
             )
+            XCTAssertFalse(newlyFollowed)
         }
 
         XCTAssertEqual(

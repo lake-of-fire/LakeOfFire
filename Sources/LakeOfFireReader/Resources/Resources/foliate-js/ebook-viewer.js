@@ -14,7 +14,7 @@ import { NavigationHUD, historyPageAnchor } from './ebook-viewer-nav.js'
 import { processedSectionURLForHref } from './ebook-direct-section.js'
 import { visibleMarkReadSidecarSelection, visibleMarkReadSegmentIsRead } from './ebook-visible-mark-read-selection.js'
 import { forwardCustomReaderFontStyleToDocuments } from './ebook-font-forwarding.js'
-import { ebookProgressFractionForRelocate } from './ebook-reading-progress.js'
+import { ebookProgressFractionForRelocate, isForwardEbookPageTurn } from './ebook-reading-progress.js'
 import {
     captureKOSyncLocation,
     navigateKOSyncLocation,
@@ -15508,6 +15508,7 @@ class Reader {
             cfi: decision.persistedLocator,
             reason: decision.progressReason,
             relocationID: location?.relocationID,
+            forwardPageTurn: !observationOnly && isForwardEbookPageTurn(location),
             currentPageNumber:
                 typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
                     ? this.navHUD.rendererPageSnapshot.current
@@ -15541,6 +15542,7 @@ class Reader {
         this.#dispatchUpdateReadingProgressMessage(message);
     }, 400)
     #dispatchUpdateReadingProgressMessage = ({
+        forwardPageTurn = false,
         fraction,
         cfi,
         reason,
@@ -15661,6 +15663,7 @@ class Reader {
             // Carry the originating relocation through the debounce. A new user turn
             // may already be visible when native persistence finishes.
             koSyncRelocation: typeof relocationID === 'string' && relocationID.startsWith('kosync-'),
+            forwardPageTurn,
             bookReadingScope: bookEvent?.scope ?? null,
             pageURL: currentDocumentURL,
             fractionalCompletion: fraction,
@@ -16362,6 +16365,7 @@ class Reader {
                     cfi: persistedLocator,
                     reason,
                     relocationID: detail.relocationID,
+                    forwardPageTurn: isForwardEbookPageTurn(detail),
                     currentPageNumber: typeof this.navHUD?.rendererPageSnapshot?.current === 'number'
                         ? this.navHUD.rendererPageSnapshot.current
                         : null,

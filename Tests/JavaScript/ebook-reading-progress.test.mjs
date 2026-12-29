@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { ebookProgressFractionForRelocate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-reading-progress.js'
+import { ebookProgressFractionForRelocate, isForwardEbookPageTurn } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-reading-progress.js'
 
 test('persists the exact relocate fraction instead of rounded display progress', () => {
     assert.equal(ebookProgressFractionForRelocate({
@@ -23,4 +23,14 @@ test('falls back to authoritative progress and clamps the storage domain', () =>
         relocateFraction: 1.2,
         authoritativeFraction: 0.5,
     }), 1)
+})
+
+test('forward page turns include adjacent chapters and exclude jumps and restores', () => {
+    for (const reason of ['page', 'navigation']) {
+        assert.equal(isForwardEbookPageTurn({ reason, pageTurnDirection: 'forward' }), true)
+        assert.equal(isForwardEbookPageTurn({ reason, pageTurnDirection: 'backward' }), false)
+        assert.equal(isForwardEbookPageTurn({ reason }), false)
+    }
+    assert.equal(isForwardEbookPageTurn({ reason: 'anchor', pageTurnDirection: 'forward' }), false)
+    assert.equal(isForwardEbookPageTurn(null), false)
 })

@@ -529,6 +529,7 @@ for (const {
         assert.equal(layout.index, 0)
         assert.equal(await layout.prev(), false)
         assert.deepEqual(relocations.map(event => event.index), [0, 1, 0])
+        assert.deepEqual(relocations.map(event => event.pageTurnDirection), [undefined, 'forward', 'backward'])
     })
 }
 
