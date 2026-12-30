@@ -4726,6 +4726,102 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: evilURL))
     }
 
+    func testRepeatedRegistrationDoesNotInvalidateAnInFlightViewerAsset() {
+        let cache = EbookViewerAssetCache()
+        let path = EbookURLSchemeHandler.readerEbookScriptWebPath
+        let mime = "application/javascript"
+        let original = Data("original".utf8)
+        cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+            cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+                Data("duplicate".utf8)
+            }
+            return original
+        }
+        XCTAssertEqual(cache.externalViewerAsset(forWebPath: path)?.data, original)
+        XCTAssertEqual(cache.externalViewerAsset(forWebPath: path)?.data, original)
+    }
+
+    func testRetiredViewerAssetProviderCannotPublishOverReplacementOrClear() {
+        let cache = EbookViewerAssetCache()
+        let path = EbookURLSchemeHandler.readerEbookReadAloudScriptWebPath
+        let mime = "application/javascript"
+        let current = Data("current".utf8)
+        cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+            cache.setExternalViewerAsset(nil, forWebPath: path)
+            cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) { current }
+            return Data("stale".utf8)
+        }
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+        XCTAssertEqual(cache.externalViewerAsset(forWebPath: path)?.data, current)
+
+        cache.setExternalViewerAsset(nil, forWebPath: path)
+        cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+            cache.setExternalViewerAsset(nil, forWebPath: path)
+            return Data("retired".utf8)
+        }
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+    }
+
+    func testLazyExternalViewerAssetProviderLoadsOnceAndSupportsClear() throws {
+        let path = EbookURLSchemeHandler.readerEbookReadAloudScriptWebPath
+        let previous = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: path)
+        defer { EbookViewerAssetCache.shared.setExternalViewerAsset(previous, forWebPath: path) }
+        EbookViewerAssetCache.shared.setExternalViewerAsset(nil, forWebPath: path)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+            var current: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let loads = Counter()
+        let js = Data("window.__readAloudProviderTest = 1;".utf8)
+        EbookURLSchemeHandler.registerSharedViewerAssetProvider(
+            forWebPath: path,
+            mimeType: "application/javascript"
+        ) {
+            _ = loads.increment()
+            return js
+        }
+        XCTAssertEqual(loads.current, 0, "Registering a lazy provider must perform zero I/O")
+
+        // A second provider registration must not replace an already-loaded entry once materialized.
+        let token = EbookURLSchemeHandler.viewerAssetSessionToken
+        let revisionedURL = URL(string: "ebook://ebook\(path)?v=\(token)")!
+        let first = try XCTUnwrap(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertEqual(first.data, js)
+        XCTAssertEqual(first.mimeType, "application/javascript")
+        XCTAssertEqual(loads.current, 1)
+        XCTAssertEqual(
+            ebookViewerAssetCacheHeaderFields(for: revisionedURL)["Cache-Control"],
+            "private, max-age=31536000, immutable"
+        )
+
+        EbookURLSchemeHandler.registerSharedViewerAssetProvider(
+            forWebPath: path,
+            mimeType: "application/javascript"
+        ) {
+            _ = loads.increment()
+            return Data("window.__shouldNotReplace = 1;".utf8)
+        }
+        let second = try XCTUnwrap(EbookViewerAssetCache.shared.asset(forWebURL: revisionedURL))
+        XCTAssertEqual(second.data, js)
+        XCTAssertEqual(loads.current, 1)
+
+        EbookViewerAssetCache.shared.setExternalViewerAsset(nil, forWebPath: path)
+        XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+    }
+
     func testInjectedReaderScriptsUseRevisionedHeadTagsAndRespectScriptCSP() throws {
         let token = EbookURLSchemeHandler.viewerAssetSessionToken
         let readerJS = Data("window.__readerScript = 1;".utf8)
