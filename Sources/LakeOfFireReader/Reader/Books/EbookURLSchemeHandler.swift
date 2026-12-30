@@ -1082,6 +1082,46 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             )
             return
         }
+        if url.scheme == "ebook",
+           url.host == "ebook",
+           url.path.hasPrefix("/load/viewer-assets/") {
+            let workTask = Task.detached(priority: ebookURLSchemeTaskPriority(for: url)) { [weak self] in
+                guard let self else { return }
+                guard !Task.isCancelled else { return }
+                if let cachedAsset = try? EbookViewerAssetCache.shared.asset(forWebURL: url) {
+                    guard !Task.isCancelled else { return }
+                    let response = ebookHTTPResponse(
+                        url: url,
+                        mimeType: cachedAsset.mimeType,
+                        byteCount: cachedAsset.data.count,
+                        textEncodingName: cachedAsset.textEncodingName,
+                        // Revisioned URLs (`?v=<sessionAssetToken>`) are safe for
+                        // process-scoped WebKit MemoryCache reuse; unrevisioned URLs stay no-store.
+                        additionalHeaderFields: ebookViewerAssetCacheHeaderFields(for: url)
+                    )
+                    await { @MainActor in
+                        self.finishActiveTask(
+                            urlSchemeTask,
+                            response: response,
+                            data: cachedAsset.data
+                        )
+                    }()
+                } else {
+                    guard !Task.isCancelled else { return }
+                    await { @MainActor in
+                        self.failActiveTask(
+                            urlSchemeTask,
+                            error: CustomSchemeHandlerError.fileNotFound
+                        )
+                    }()
+                }
+            }
+            schemeTaskCompletionOwnership.attachCancellation(
+                urlSchemeTask as AnyObject,
+                cancellation: { workTask.cancel() }
+            )
+            return
+        }
         guard let readerFileManager else {
             print("Error: Missing ReaderFileManager in EbookURLSchemeHandler")
             failActiveTask(urlSchemeTask, error: CustomSchemeHandlerError.fileNotFound)

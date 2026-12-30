@@ -117,6 +117,24 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         }
     }
 
+    func cachedExternalViewerAsset(forWebPath webPath: String) -> CachedAsset? {
+        guard Self.isValidExternalAssetWebPath(webPath) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if case .loaded(let asset) = registeredExternalAssets[webPath] {
+            return asset
+        }
+        return nil
+    }
+
+    func cachedExternalViewerAsset(forWebURL url: URL) -> CachedAsset? {
+        guard Self.hasValidViewerAssetOrigin(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        return cachedExternalViewerAsset(forWebPath: components.percentEncodedPath)
+    }
+
     func externalViewerAsset(forWebURL url: URL) -> CachedAsset? {
         guard Self.hasValidViewerAssetOrigin(url),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -168,7 +186,7 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     }
 
     func cachedAsset(forWebURL url: URL) -> CachedAsset? {
-        if let registered = externalViewerAsset(forWebURL: url) {
+        if let registered = cachedExternalViewerAsset(forWebURL: url) {
             return registered
         }
         guard let relativePath = Self.validatedRelativeAssetPath(from: url) else {

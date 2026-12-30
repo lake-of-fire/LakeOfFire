@@ -4798,7 +4798,10 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         // A second provider registration must not replace an already-loaded entry once materialized.
         let token = EbookURLSchemeHandler.viewerAssetSessionToken
         let revisionedURL = URL(string: "ebook://ebook\(path)?v=\(token)")!
-        let first = try XCTUnwrap(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertNil(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertEqual(loads.current, 0, "cachedAsset(forWebURL:) must stay lock-only and not invoke a lazy provider")
+
+        let first = try XCTUnwrap(EbookViewerAssetCache.shared.asset(forWebURL: revisionedURL))
         XCTAssertEqual(first.data, js)
         XCTAssertEqual(first.mimeType, "application/javascript")
         XCTAssertEqual(loads.current, 1)
@@ -4806,6 +4809,11 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
             ebookViewerAssetCacheHeaderFields(for: revisionedURL)["Cache-Control"],
             "private, max-age=31536000, immutable"
         )
+
+        let cachedAfterLoad = try XCTUnwrap(EbookViewerAssetCache.shared.cachedAsset(forWebURL: revisionedURL))
+        XCTAssertEqual(cachedAfterLoad.data, js)
+        XCTAssertEqual(cachedAfterLoad.mimeType, "application/javascript")
+        XCTAssertEqual(loads.current, 1)
 
         EbookURLSchemeHandler.registerSharedViewerAssetProvider(
             forWebPath: path,
