@@ -1264,3 +1264,37 @@ test('A browser language change retires an in-flight request for the previously 
   }
   assert.equal(await f.captions(current), captionText('Português de Portugal'))
 })
+
+test('capture parses ytInitialPlayerResponse containing }; inside string values', async () => {
+  const f = fixture({ pageURL: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' })
+  const payload = {
+    videoDetails: {
+      videoId: 'dQw4w9WgXcQ',
+      shortDescription: 'Snippet: function f() { return 1; }; trailing text',
+    },
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: [{ languageCode: 'en', baseUrl: 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en' }],
+      },
+    },
+  }
+  f.document.scripts = [
+    { textContent: 'var ytInitialPlayerResponse = { broken };' },
+    { textContent: `var ytInitialPlayerResponse = ${JSON.stringify(payload)};` },
+  ]
+  const snapshot = await f.capture()
+  assert.equal(snapshot.stableProviderIdentity, 'youtube:dQw4w9WgXcQ')
+  assert.equal(snapshot.captionURL, 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=vtt')
+})
+
+test('capture collapses blank lines inside cue text so WebVTT cue blocks stay intact', async () => {
+  const f = fixture({
+    cues: [{
+      startTime: 1,
+      endTime: 3,
+      getCueAsHTML: () => ({ textContent: 'First line\r\n\r\nSecond line\n\n\nThird line' }),
+    }],
+  })
+  const snapshot = await f.capture()
+  assert.equal(snapshot.webVTT, 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nFirst line\nSecond line\nThird line\n')
+})

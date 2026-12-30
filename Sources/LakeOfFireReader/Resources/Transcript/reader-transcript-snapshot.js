@@ -110,7 +110,7 @@ if (!doc.__manabiTranscriptCapture) {
     tracks.sort((a, b) => rank(a) - rank(b))
     const track = tracks[0];
     const cues = Array.from(track?.cues || []).filter(cue => Number.isFinite(cue.startTime) && cue.startTime >= 0 && Number.isFinite(cue.endTime) && cue.endTime > cue.startTime && typeof cue.getCueAsHTML === 'function');
-    const cueText = cue => cue.getCueAsHTML().textContent.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const cueText = cue => cue.getCueAsHTML().textContent.replace(/\r\n?/g, '\n').replace(/\n{2,}/g, '\n').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const webVTT = cues.length ? 'WEBVTT\n\n' + cues.map(cue => `${timestamp(cue.startTime)} --> ${timestamp(cue.endTime)}\n${cueText(cue)}\n`).join('\n') : null;
     // A selected TextTrack cannot borrow another element's URL or language.
     const trackElement = track
@@ -120,15 +120,61 @@ if (!doc.__manabiTranscriptCapture) {
     let languageCode = track?.language || trackElement?.srclang || null;
     let captionTrackIdentity = identity(track || trackElement);
     let stableProviderIdentity = null;
+    const extractJSONObjectAfter = (text, startIndex) => {
+      const openIndex = text.indexOf('{', startIndex);
+      if (openIndex < 0) return null;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = openIndex; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return text.slice(openIndex, i + 1);
+          }
+        }
+      }
+      return null;
+    };
     // YouTube often exposes provider tracks rather than HTML textTracks.
     // A response from the previous SPA video must never supply captions.
     const videoID = youtubeVideoID(view)
     if (videoID) {
       let response = view.ytInitialPlayerResponse;
       if (!response) {
-        const script = Array.from(ownerDocument.scripts).find(value => value.textContent.includes('ytInitialPlayerResponse ='));
-        const match = script?.textContent.match(/ytInitialPlayerResponse\s*=\s*(\{.*?\});/s);
-        try { if (match) response = JSON.parse(match[1]); } catch (_) {}
+        const scripts = Array.from(ownerDocument.scripts).filter(value => value.textContent.includes('ytInitialPlayerResponse'));
+        for (const script of scripts) {
+          const text = script.textContent || '';
+          const pattern = /ytInitialPlayerResponse\s*=\s*/g;
+          let match;
+          while ((match = pattern.exec(text)) !== null) {
+            const jsonText = extractJSONObjectAfter(text, match.index + match[0].length);
+            if (!jsonText) continue;
+            try {
+              const parsed = JSON.parse(jsonText);
+              if (parsed && typeof parsed === 'object') {
+                response = parsed;
+                break;
+              }
+            } catch (_) {}
+          }
+          if (response) break;
+        }
       }
       if (response?.videoDetails?.videoId === videoID) {
         stableProviderIdentity = `youtube:${videoID}`;

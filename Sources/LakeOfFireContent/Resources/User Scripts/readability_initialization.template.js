@@ -471,13 +471,13 @@
         var observer = new MutationObserver(function (mutations) {
             mutations.forEach(function(mutation) {
                 if (mutation.type === 'attributes' && mutation.attributeName === 'class') {
-                    for (cls of mutation.target.classList) {
+                    for (const cls of mutation.target.classList) {
                         if (cls.startsWith('mnb-')) {
                             return
                         }
                     }
                 }
-                if (mutation.type === 'attributes' && mutation.attributeName.startsWith('data-mnb-')) {
+                if (mutation.type === 'attributes' && mutation.attributeName?.startsWith('data-mnb-')) {
                     return
                 }
                 if ((mutation.target.textContent?.length || 0) > 1) {
@@ -485,9 +485,16 @@
                 }
             })
         })
-        let observerConfig = {attributes: true, childList: true,  characterData: true}
+        let observerConfig = {attributes: true, childList: true, characterData: true, subtree: true}
         
         let uuid = null;
+        let framePingIntervalID = null;
+        window.addEventListener?.('pagehide', () => {
+            if (framePingIntervalID !== null) {
+                clearInterval(framePingIntervalID)
+                framePingIntervalID = null
+            }
+        })
         let initializeFrameStateRefreshes = () => {
             //if (document.body) {
                 //let uuid = document.body?.dataset.swiftuiwebviewFrameUuid
@@ -508,12 +515,14 @@
             //let uuid = document.body?.dataset.swiftuiwebviewFrameUuid
 
             if (document.body?.classList.contains('readability-mode') && (window.frameElement !== null || window !== window.parent)) {
-                setInterval(() => {
-                    window.webkit.messageHandlers.readabilityFramePing.postMessage({
-                        uuid: uuid,
-                        windowURL: windowURL,
-                    })
-                }, 10 * 1000)
+                if (framePingIntervalID === null) {
+                    framePingIntervalID = setInterval(() => {
+                        window.webkit.messageHandlers.readabilityFramePing.postMessage({
+                            uuid: uuid,
+                            windowURL: windowURL,
+                        })
+                    }, 10 * 1000)
+                }
                 
                 window.webkit.messageHandlers.readabilityFramePing.postMessage({
                     uuid: uuid,

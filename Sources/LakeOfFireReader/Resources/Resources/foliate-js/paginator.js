@@ -415,60 +415,66 @@ async function getBodylessComputedStyle(sourceDoc, signal = null) {
         const cloneDoc = document.implementation.createHTMLDocument();
 
         // 2. Deep-clone the <head>, stripping unwanted styles/scripts
-        const clonedHead = sourceDoc.head.cloneNode(true);
-        ['mnb-font-data', 'mnb-custom-fonts'].forEach(id => {
-            const el = clonedHead.querySelector(`#${id}`);
-            if (el) el.remove();
-        });
-        // Refresh blob-based CSS
-        const stylesheetLinks = Array.from(clonedHead.querySelectorAll('link[rel="stylesheet"][href^="blob:"]'));
-        for (const link of stylesheetLinks) {
-            const cssFetchStartedAt = manabiPerfNow();
-            const originalHref = link.href;
-            const originalInfo = manabiBlobResourceInfo(originalHref);
-            try {
-                const css = await fetch(link.href, { signal }).then(r => r.text());
-                const blobUrl = URL.createObjectURL(new Blob([css], {
-                    type: 'text/css'
-                }));
-                resourceURLs.push(blobUrl);
+        if (sourceDoc.head) {
+            const clonedHead = sourceDoc.head.cloneNode(true);
+            ['mnb-font-data', 'mnb-custom-fonts'].forEach(id => {
+                const el = clonedHead.querySelector(`#${id}`);
+                if (el) el.remove();
+            });
+            // Refresh blob-based CSS
+            const stylesheetLinks = Array.from(clonedHead.querySelectorAll('link[rel="stylesheet"][href^="blob:"]'));
+            for (const link of stylesheetLinks) {
+                const cssFetchStartedAt = manabiPerfNow();
+                const originalHref = link.href;
+                const originalInfo = manabiBlobResourceInfo(originalHref);
                 try {
-                    globalThis.__manabiBlobResourceMap?.set?.(blobUrl, {
+                    const css = await fetch(link.href, { signal }).then(r => r.text());
+                    const blobUrl = URL.createObjectURL(new Blob([css], {
+                        type: 'text/css'
+                    }));
+                    resourceURLs.push(blobUrl);
+                    try {
+                        globalThis.__manabiBlobResourceMap?.set?.(blobUrl, {
+                            href: originalInfo?.href ?? originalHref,
+                            type: 'text/css',
+                            parent: originalInfo?.parent ?? null,
+                            bytes: css.length,
+                            source: 'bodyless-computed-style',
+                        });
+                    } catch (_error) {}
+                    MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('bodylessStyle.cssFetch', cssFetchStartedAt, {
                         href: originalInfo?.href ?? originalHref,
-                        type: 'text/css',
-                        parent: originalInfo?.parent ?? null,
                         bytes: css.length,
-                        source: 'bodyless-computed-style',
-                    });
-                } catch (_error) {}
-                MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('bodylessStyle.cssFetch', cssFetchStartedAt, {
-                    href: originalInfo?.href ?? originalHref,
-                    bytes: css.length,
-                }, 25);
-                link.href = blobUrl;
-            } catch {
-                requireCurrent();
-                MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('bodylessStyle.cssFetch.error', cssFetchStartedAt, {
-                    href: originalInfo?.href ?? originalHref,
-                }, 25);
-                link.remove();
+                    }, 25);
+                    link.href = blobUrl;
+                } catch {
+                    requireCurrent();
+                    MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('bodylessStyle.cssFetch.error', cssFetchStartedAt, {
+                        href: originalInfo?.href ?? originalHref,
+                    }, 25);
+                    link.remove();
+                }
             }
+            clonedHead.querySelectorAll('script').forEach(el => el.remove());
+            cloneDoc.head.replaceWith(clonedHead);
         }
-        clonedHead.querySelectorAll('script').forEach(el => el.remove());
-        cloneDoc.head.replaceWith(clonedHead);
 
         // 3. Shallow-clone the <body> (to preserve dir, but empty)
-        const bodyClone = sourceDoc.body.cloneNode(false);
-        cloneDoc.body.replaceWith(bodyClone);
-        // Copy all attributes from the source <html> (e.g. xmlns, xml:lang, class, lang)
-        for (const { name, value } of sourceDoc.documentElement.attributes) {
-            cloneDoc.documentElement.setAttribute(name, value);
+        if (sourceDoc.body) {
+            const bodyClone = sourceDoc.body.cloneNode(false);
+            cloneDoc.body.replaceWith(bodyClone);
         }
-        // Override or add the 'dir' attribute explicitly
-        cloneDoc.documentElement.setAttribute(
-            'dir',
-            sourceDoc.documentElement.getAttribute('dir') || ''
-        );
+        if (sourceDoc.documentElement) {
+            // Copy all attributes from the source <html> (e.g. xmlns, xml:lang, class, lang)
+            for (const { name, value } of sourceDoc.documentElement.attributes) {
+                cloneDoc.documentElement.setAttribute(name, value);
+            }
+            // Override or add the 'dir' attribute explicitly
+            cloneDoc.documentElement.setAttribute(
+                'dir',
+                sourceDoc.documentElement.getAttribute('dir') || ''
+            );
+        }
 
         // 4. Serialize the cloneDoc to HTML and create a Blob URL
         const html = '<!doctype html>' + cloneDoc.documentElement.outerHTML;
@@ -499,9 +505,15 @@ async function getBodylessComputedStyle(sourceDoc, signal = null) {
         await new Promise(r => requestAnimationFrame(r));
         requireCurrent();
 
-        // 6. Get computed style and doc
+        // 6. Snapshot computed style before `finally` removes the iframe
         const bodylessDoc = iframe.contentDocument;
-        const bodylessStyle = iframe.contentWindow.getComputedStyle(bodylessDoc.body);
+        const liveStyle = bodylessDoc?.body && iframe.contentWindow?.getComputedStyle
+            ? iframe.contentWindow.getComputedStyle(bodylessDoc.body)
+            : null;
+        const bodylessStyle = {
+            writingMode: liveStyle?.writingMode || '',
+            direction: liveStyle?.direction || '',
+        };
 
         MANABI_ENABLE_PAGINATOR_DIAGNOSTICS && manabiTimelineMeasure('bodylessStyle.total', startedAt, {
             stylesheetCount: stylesheetLinks.length,
@@ -520,14 +532,14 @@ async function getBodylessComputedStyle(sourceDoc, signal = null) {
  * @returns {Promise<{vertical: boolean, verticalRTL: boolean, rtl: boolean}>}
  */
 async function getDirection({ bodylessStyle, bodylessDoc }) {
-    const writingMode = bodylessStyle.writingMode;
-    const direction = bodylessStyle.direction;
+    const writingMode = bodylessStyle?.writingMode || '';
+    const direction = bodylessStyle?.direction || '';
     const vertical = writingMode === 'vertical-rl' || writingMode === 'vertical-lr';
     const verticalRTL = writingMode === 'vertical-rl';
     const rtl =
-        bodylessDoc.body.dir === 'rtl' ||
+        bodylessDoc?.body?.dir === 'rtl' ||
         direction === 'rtl' ||
-        bodylessDoc.documentElement.dir === 'rtl';
+        bodylessDoc?.documentElement?.dir === 'rtl';
     return { vertical, verticalRTL, rtl };
 }
 
@@ -2522,6 +2534,7 @@ export class Paginator extends HTMLElement {
     #pageMetricsCache = null
     #lastRelocateDispatchSignature = null
     #elementVisibilityObserver = null
+    #pendingSentinelObservations = new Set()
     #elementMutationObserver = null
     #mediaVisualDiagnosticsToken = 0
     #loadingWatchdogToken = 0
@@ -4080,6 +4093,7 @@ export class Paginator extends HTMLElement {
     async #getSentinelVisibilities() {
         //        console.log("trackSentinelVisibilities...")
         await new Promise(r => requestAnimationFrame(r));
+        if (this.#destroyed) return []
 
         const initialBody = this.#view?.document?.body
         if (!initialBody) return []
@@ -4089,7 +4103,19 @@ export class Paginator extends HTMLElement {
         let sentinelVisibilityObserver
 
         return new Promise(resolve => {
+            let settled = false
+            const pendingEntry = {
+                settle: (ids) => {
+                    if (settled) return
+                    settled = true
+                    this.#pendingSentinelObservations.delete(pendingEntry)
+                    sentinelVisibilityObserver?.disconnect()
+                    resolve(ids)
+                },
+            }
+            this.#pendingSentinelObservations.add(pendingEntry)
             sentinelVisibilityObserver = new IntersectionObserver(entries => {
+                if (settled) return
                 const visibleSentinelIDs = []
 
                 for (const entry of entries) {
@@ -4101,8 +4127,8 @@ export class Paginator extends HTMLElement {
                 sentinelVisibilityObserver.disconnect()
 
                 const currentBody = this.#view?.document?.body
-                if (!currentBody) {
-                    resolve?.([])
+                if (this.#destroyed || !currentBody || currentBody !== initialBody) {
+                    pendingEntry.settle([])
                     return
                 }
                 const elements = Array.from(currentBody.getElementsByTagName('reader-sentinel'))
@@ -4138,18 +4164,25 @@ export class Paginator extends HTMLElement {
                         visibleSource = 'geometry'
                     }
                 }
-                resolve?.(this.#expandedVisibleSentinelIDs(elements, visibleIDSet))
+                pendingEntry.settle(this.#expandedVisibleSentinelIDs(elements, visibleIDSet))
             }, {
                 root: null,
                 threshold: [0],
             });
 
             for (let i = 0; i < initialElements.length; i++) {
+                if (settled) break
                 sentinelVisibilityObserver.observe(initialElements[i])
+            }
+            if (this.#destroyed) {
+                pendingEntry.settle([])
             }
         })
     }
     #disconnectElementVisibilityObserver() {
+        for (const pendingEntry of Array.from(this.#pendingSentinelObservations)) {
+            pendingEntry.settle([])
+        }
         if (this.#elementVisibilityObserver) {
             this.#elementVisibilityObserver.disconnect();
             this.#elementVisibilityObserver = null;
