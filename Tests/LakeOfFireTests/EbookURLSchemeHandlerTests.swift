@@ -4675,6 +4675,27 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(try EbookViewerAssetCache.shared.asset(forWebURL: evilURL))
     }
 
+    func testRetiredViewerAssetProviderCannotPublishOverReplacementOrClear() {
+        let cache = EbookViewerAssetCache()
+        let path = EbookURLSchemeHandler.readerEbookReadAloudScriptWebPath
+        let mime = "application/javascript"
+        let current = Data("current".utf8)
+        cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+            cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) { current }
+            return Data("stale".utf8)
+        }
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+        XCTAssertEqual(cache.externalViewerAsset(forWebPath: path)?.data, current)
+
+        cache.setExternalViewerAsset(nil, forWebPath: path)
+        cache.registerExternalViewerAssetProvider(webPath: path, mimeType: mime) {
+            cache.setExternalViewerAsset(nil, forWebPath: path)
+            return Data("retired".utf8)
+        }
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+        XCTAssertNil(cache.externalViewerAsset(forWebPath: path))
+    }
+
     func testLazyExternalViewerAssetProviderLoadsOnceAndSupportsClear() throws {
         let path = EbookURLSchemeHandler.readerEbookReadAloudScriptWebPath
         let previous = EbookViewerAssetCache.shared.externalViewerAsset(forWebPath: path)

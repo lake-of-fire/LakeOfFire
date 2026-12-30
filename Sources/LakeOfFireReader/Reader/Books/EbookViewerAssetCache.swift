@@ -33,7 +33,7 @@ final class EbookViewerAssetCache: @unchecked Sendable {
 
     private enum ExternalAssetEntry {
         case loaded(CachedAsset)
-        case lazy(mimeType: String, textEncodingName: String?, loader: @Sendable () -> Data?)
+        case lazy(id: UUID, mimeType: String, textEncodingName: String?, loader: @Sendable () -> Data?)
     }
 
     private let lock = NSLock()
@@ -68,6 +68,7 @@ final class EbookViewerAssetCache: @unchecked Sendable {
             return
         }
         registeredExternalAssets[webPath] = .lazy(
+            id: UUID(),
             mimeType: mimeType,
             textEncodingName: textEncodingName,
             loader: loader
@@ -94,20 +95,21 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         switch entry {
         case .loaded(let asset):
             return asset
-        case .lazy(let mimeType, let textEncodingName, let loader):
+        case .lazy(let id, let mimeType, let textEncodingName, let loader):
             guard let data = loader() else { return nil }
             let resolved = CachedAsset(data: data, mimeType: mimeType, textEncodingName: textEncodingName)
             lock.lock()
-            if case .lazy = registeredExternalAssets[webPath] {
+            defer { lock.unlock() }
+            // The provider runs outside the lock and may be replaced or cleared during I/O.
+            switch registeredExternalAssets[webPath] {
+            case .lazy(let currentID, _, _, _) where currentID == id:
                 registeredExternalAssets[webPath] = .loaded(resolved)
-                lock.unlock()
                 return resolved
-            } else if case .loaded(let existing) = registeredExternalAssets[webPath] {
-                lock.unlock()
+            case .loaded(let existing):
                 return existing
+            default:
+                return nil
             }
-            lock.unlock()
-            return resolved
         case nil:
             return nil
         }
