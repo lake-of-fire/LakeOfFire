@@ -63,7 +63,9 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     ) {
         guard Self.isValidExternalAssetWebPath(webPath) else { return }
         lock.lock()
-        if case .loaded = registeredExternalAssets[webPath] {
+        // App launch, prewarming, and new windows register the same immutable assets.
+        // Keep an in-flight provider's identity until the path is explicitly cleared.
+        if registeredExternalAssets[webPath] != nil {
             lock.unlock()
             return
         }
