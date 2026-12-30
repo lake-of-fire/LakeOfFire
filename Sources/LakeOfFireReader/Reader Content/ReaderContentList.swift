@@ -486,7 +486,7 @@ private struct ReaderContentSelectionSyncModifier<C: ReaderContentProtocol>: Vie
                     )
                 }
             }
-            .onChange(of: viewModel.filteredContents) { _ in
+            .onChange(of: viewModel.filteredContentIDs) { _ in
                 guard shouldSyncToReader else { return }
                 refreshSelection(
                     readerPageURL: readerContent.pageURL,

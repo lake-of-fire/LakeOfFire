@@ -402,7 +402,7 @@ public func sharedReaderFontFaceCSS(
                 // the missing font byte route remains a strict 404.
                 continue
             }
-            source = "url(\"\(resourceURL.absoluteString)\") format(\"\(resource.format)\")"
+            source = "url(\"\(resourceURL.absoluteString)\") format(\"\(resource.format)\"), local('\(postScriptName)')"
         } else if let postScriptName = asset.systemFontNames[supportedFamilyName] {
             source = "local('\(postScriptName)')"
         } else {

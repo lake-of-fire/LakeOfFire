@@ -500,13 +500,13 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
     private let retainedStartupNavigationDelegate: AnyObject?
 
     init() {
+#if os(iOS)
         let claimed = ReaderStartupEBookWebViewBootstrap.shared.claimIfAvailable()
         self.startupTargetURL = claimed?.targetURL
         self.ebookURLSchemeHandler = claimed?.ebookURLSchemeHandler ?? EbookURLSchemeHandler()
         self.readerFileURLSchemeHandler = claimed?.readerFileURLSchemeHandler ?? ReaderFileURLSchemeHandler()
         self.internalURLSchemeHandler = claimed?.internalURLSchemeHandler ?? InternalURLSchemeHandler()
         self.retainedStartupNavigationDelegate = claimed?.retainedNavigationDelegate
-#if os(iOS)
         let prewarmer = WebViewPrewarmer(
             warmUpCount: 1,
             keepAliveCount: 0,
@@ -519,21 +519,13 @@ fileprivate final class ReaderWebViewStartupOwner: ObservableObject {
         }
         self.webViewPrewarmer = prewarmer
 #else
-        if let preloadedWebView = claimed?.webView {
-            // Only construct a macOS pool when adopting a preloaded startup
-            // WebView, with warmUpCount=0 so layout never spawns extra services.
-            let prewarmer = WebViewPrewarmer(
-                warmUpCount: 0,
-                keepAliveCount: 0,
-                totalCountTarget: 1,
-                skipsResetLoadOnImmediateCheckout: true,
-                defaultResetURL: URL(string: "about:blank")
-            )
-            prewarmer.pool.seedPreloadedStartupWebView(preloadedWebView)
-            self.webViewPrewarmer = prewarmer
-        } else {
-            self.webViewPrewarmer = nil
-        }
+        ReaderStartupEBookWebViewBootstrap.shared.discardUnclaimedIfNeeded()
+        self.startupTargetURL = nil
+        self.ebookURLSchemeHandler = EbookURLSchemeHandler()
+        self.readerFileURLSchemeHandler = ReaderFileURLSchemeHandler()
+        self.internalURLSchemeHandler = InternalURLSchemeHandler()
+        self.retainedStartupNavigationDelegate = nil
+        self.webViewPrewarmer = nil
 #endif
     }
 }
