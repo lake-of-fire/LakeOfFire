@@ -887,9 +887,11 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
         _ = try? EbookViewerAssetCache.shared.viewerHTMLAsset()
     }
 
+    public static let readerStylesheetWebPath = EbookViewerAssetCache.readerStylesheetWebPath
     public static let readerEbookScriptWebPath = EbookViewerAssetCache.readerEbookScriptWebPath
     public static let readerEbookLookupScriptWebPath = EbookViewerAssetCache.readerEbookLookupScriptWebPath
     public static let readerEbookManualReadScriptWebPath = EbookViewerAssetCache.readerEbookManualReadScriptWebPath
+    public static let readerEbookReadAloudScriptWebPath = EbookViewerAssetCache.readerEbookReadAloudScriptWebPath
     public static let readerVerticalWritingScriptWebPath = EbookViewerAssetCache.readerVerticalWritingScriptWebPath
     public static var viewerAssetSessionToken: String { EbookViewerAssetCache.sessionAssetToken }
     public static let vendorTippyWebPath = EbookViewerAssetCache.vendorTippyWebPath
@@ -897,6 +899,17 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
 
     public static func registerSharedReaderStylesheetData(_ data: Data) {
         EbookViewerAssetCache.shared.registerReaderStylesheetData(data)
+    }
+
+    public static func registerSharedReaderStylesheetProvider(
+        _ loader: @escaping @Sendable () -> Data?
+    ) {
+        EbookViewerAssetCache.shared.registerExternalViewerAssetProvider(
+            webPath: EbookViewerAssetCache.readerStylesheetWebPath,
+            mimeType: "text/css",
+            textEncodingName: "utf-8",
+            loader: loader
+        )
     }
 
     public static func registerSharedViewerAssetData(
@@ -911,6 +924,24 @@ public final class EbookURLSchemeHandler: NSObject, WKURLSchemeHandler {
             mimeType: mimeType,
             textEncodingName: textEncodingName
         )
+    }
+
+    public static func registerSharedViewerAssetProvider(
+        forWebPath webPath: String,
+        mimeType: String,
+        textEncodingName: String? = "utf-8",
+        loader: @escaping @Sendable () -> Data?
+    ) {
+        EbookViewerAssetCache.shared.registerExternalViewerAssetProvider(
+            webPath: webPath,
+            mimeType: mimeType,
+            textEncodingName: textEncodingName,
+            loader: loader
+        )
+    }
+
+    public static func prewarmSharedViewerAsset(forWebPath webPath: String) {
+        EbookViewerAssetCache.shared.prewarmExternalViewerAsset(forWebPath: webPath)
     }
 
     /// Synchronously maps `ebook-viewer.bundle.js` into the in-memory asset cache.

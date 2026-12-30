@@ -5079,7 +5079,7 @@ const buildVisiblePageLookupIndex = (doc, visibleSegmentsResult, reason = 'unspe
         if (doc.defaultView) {
             doc.defaultView.__manabiVisiblePageLookupIndex = index;
             try {
-                doc.defaultView.manabi_prepareVisiblePageLookupIndex?.(index);
+                doc.defaultView.manabi_prepareVisiblePageLookupIndex?.(index, { payloads: false });
             } catch {
             }
         }

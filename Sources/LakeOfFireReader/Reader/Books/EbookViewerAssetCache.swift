@@ -26,15 +26,21 @@ final class EbookViewerAssetCache: @unchecked Sendable {
     static let readerEbookScriptWebPath = "/load/viewer-assets/reader-ebook.bundle.js"
     static let readerEbookLookupScriptWebPath = "/load/viewer-assets/reader-ebook-lookup.bundle.js"
     static let readerEbookManualReadScriptWebPath = "/load/viewer-assets/reader-ebook-manual-read.bundle.js"
+    static let readerEbookReadAloudScriptWebPath = "/load/viewer-assets/reader-ebook-read-aloud.bundle.js"
     static let readerVerticalWritingScriptWebPath = "/load/viewer-assets/reader-vertical-writing.bundle.js"
     static let vendorTippyWebPath = "/load/viewer-assets/vendor-tippy.bundle.js"
     static let vendorDOMPurifyWebPath = "/load/viewer-assets/vendor-dompurify.bundle.js"
+
+    private enum ExternalAssetEntry {
+        case loaded(CachedAsset)
+        case lazy(mimeType: String, textEncodingName: String?, loader: @Sendable () -> Data?)
+    }
 
     private let lock = NSLock()
     private var dataByURL = [URL: Data]()
     private var assetByRelativePath = [String: CachedAsset]()
     private var cachedViewerHTML: CachedAsset?
-    private var registeredExternalAssets = [String: CachedAsset]()
+    private var registeredExternalAssets = [String: ExternalAssetEntry]()
 
     func registerExternalViewerAsset(
         webPath: String,
@@ -45,33 +51,74 @@ final class EbookViewerAssetCache: @unchecked Sendable {
         guard Self.isValidExternalAssetWebPath(webPath) else { return }
         let entry = CachedAsset(data: data, mimeType: mimeType, textEncodingName: textEncodingName)
         lock.lock()
-        registeredExternalAssets[webPath] = entry
+        registeredExternalAssets[webPath] = .loaded(entry)
         lock.unlock()
+    }
+
+    func registerExternalViewerAssetProvider(
+        webPath: String,
+        mimeType: String,
+        textEncodingName: String? = "utf-8",
+        loader: @escaping @Sendable () -> Data?
+    ) {
+        guard Self.isValidExternalAssetWebPath(webPath) else { return }
+        lock.lock()
+        if case .loaded = registeredExternalAssets[webPath] {
+            lock.unlock()
+            return
+        }
+        registeredExternalAssets[webPath] = .lazy(
+            mimeType: mimeType,
+            textEncodingName: textEncodingName,
+            loader: loader
+        )
+        lock.unlock()
+    }
+
+    func prewarmExternalViewerAsset(forWebPath webPath: String) {
+        _ = externalViewerAsset(forWebPath: webPath)
     }
 
     func setExternalViewerAsset(_ asset: CachedAsset?, forWebPath webPath: String) {
         guard Self.isValidExternalAssetWebPath(webPath) else { return }
         lock.lock()
-        registeredExternalAssets[webPath] = asset
+        registeredExternalAssets[webPath] = asset.map(ExternalAssetEntry.loaded)
         lock.unlock()
     }
 
     func externalViewerAsset(forWebPath webPath: String) -> CachedAsset? {
         guard Self.isValidExternalAssetWebPath(webPath) else { return nil }
         lock.lock()
-        defer { lock.unlock() }
-        return registeredExternalAssets[webPath]
+        let entry = registeredExternalAssets[webPath]
+        lock.unlock()
+        switch entry {
+        case .loaded(let asset):
+            return asset
+        case .lazy(let mimeType, let textEncodingName, let loader):
+            guard let data = loader() else { return nil }
+            let resolved = CachedAsset(data: data, mimeType: mimeType, textEncodingName: textEncodingName)
+            lock.lock()
+            if case .lazy = registeredExternalAssets[webPath] {
+                registeredExternalAssets[webPath] = .loaded(resolved)
+                lock.unlock()
+                return resolved
+            } else if case .loaded(let existing) = registeredExternalAssets[webPath] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+            return resolved
+        case nil:
+            return nil
+        }
     }
 
     func externalViewerAsset(forWebURL url: URL) -> CachedAsset? {
         guard Self.hasValidViewerAssetOrigin(url),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              Self.isValidExternalAssetWebPath(components.percentEncodedPath) else {
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        lock.lock()
-        defer { lock.unlock() }
-        return registeredExternalAssets[components.percentEncodedPath]
+        return externalViewerAsset(forWebPath: components.percentEncodedPath)
     }
 
     func registerReaderStylesheetData(_ data: Data) {
