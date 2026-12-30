@@ -753,7 +753,7 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         ))
     }
 
-    func testSidecarStoreRejectsEntryThatCannotFitEitherTierWithoutPublishingURL() {
+    func testSidecarStoreRejectsEntryThatCannotFitEitherTierWithoutPublishingURL() throws {
         let directoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("manabi-sidecar-oversized-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directoryURL) }
@@ -768,14 +768,15 @@ final class EbookURLSchemeHandlerTests: XCTestCase {
         XCTAssertNil(store.insert(Data("oversized".utf8)))
         XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
         XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
-        let published = publishingCanonicalReaderSegmentSidecar(
-            ebookIndexedSidecarPayload(99),
-            scheme: .ebook,
-            store: store
-        )
+        let payload = ebookIndexedSidecarPayload(99)
+        let published = publishingCanonicalReaderSegmentSidecar(payload, scheme: .ebook, store: store)
         XCTAssertNil(published.endpointURL)
         XCTAssertNil(published.signature)
-        XCTAssertEqual(published.canonicalSidecarByteCount, 0)
+        XCTAssertEqual(store.memoryUsageForTesting().byteCount, 0)
+        XCTAssertEqual(store.diskUsageForTesting().byteCount, 0)
+        XCTAssertEqual(published.canonicalSidecarByteCount, payload.segmentSidecar.count)
+        let inline = try XCTUnwrap(published.headDescriptor)
+        XCTAssertNotNil(inline.range(of: payload.segmentSidecar))
     }
 
     func testSpeechProgressSaturatesOverflowingUTF16Range() {
