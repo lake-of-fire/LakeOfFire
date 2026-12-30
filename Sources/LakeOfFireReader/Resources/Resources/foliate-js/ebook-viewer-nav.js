@@ -165,6 +165,8 @@ export class NavigationHUD {
         this.lastTerminalPagesLeftSection = null;
         this.lastTerminalPagesLeftPageNumber = null;
         this.sectionProgressRequestToken = 0;
+        this.navigationPaintID = null;
+        this.navigationPaintSequence = 0;
         this.latestPrimaryLabel = '';
         this.previousRelocateVisibility = {
             back: null,
@@ -341,6 +343,13 @@ export class NavigationHUD {
         const previousClass = snapshotPeekActive
             ? previous
             : (this.navBar?.classList?.contains?.('nav-hidden-due-to-scroll') ?? false);
+        // A fresh relocation owns fresh paint even when the logical
+        // visibility is unchanged. Echoes keep the current identity.
+        if ((source === 'relocate.page-turn' && !context?.bridgeSource)
+            || (previous !== next && (next || globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay !== true))) {
+            this.navigationPaintID = globalThis.crypto?.randomUUID?.()
+                ?? String(++this.navigationPaintSequence);
+        }
         if (!next && globalThis.__manabiPreserveHiddenNavigationThroughNextDisplay === true) {
             this.onHideNavigationDueToScrollChange?.(this.hideNavigationDueToScroll, {
                 source,
@@ -839,6 +848,7 @@ export class NavigationHUD {
             window.webkit?.messageHandlers?.ebookNavigationVisibility?.postMessage?.({
                 hideNavigationDueToScroll: this.hideNavigationDueToScroll,
                 source,
+                navigationPaintID: this.navigationPaintID,
                 direction,
                 reportedDirection: direction,
                 isRTL: this.isRTL,
@@ -985,6 +995,7 @@ export class NavigationHUD {
             window.webkit?.messageHandlers?.ebookNativeOverlayState?.postMessage?.({
                 percentLabel,
                 hideNavigationDueToScroll,
+                navigationPaintID: this.navigationPaintID,
                 titleLocationLabel,
                 titleLocationVisible,
                 bookTitleLabel,
