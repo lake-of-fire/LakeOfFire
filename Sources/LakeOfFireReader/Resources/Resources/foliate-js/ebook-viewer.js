@@ -8930,14 +8930,14 @@ class Reader {
                 exampleSentenceJMDictIDs: sentenceJMDictIDs,
             });
         }
-        if (bootstrap?.segmentIDsBySentenceID instanceof Map) {
+        if (typeof bootstrap?.segmentIDsBySentenceID?.keys === 'function') {
             for (const sentenceID of bootstrap.segmentIDsBySentenceID.keys()) {
                 if (typeof sentenceID === 'string' && sentenceID.length > 0) {
                     sentenceIdentifiers.add(sentenceID);
                 }
             }
         }
-        if (bootstrap?.sentenceArchive instanceof Map) {
+        if (typeof bootstrap?.sentenceArchive?.keys === 'function') {
             for (const sentenceID of bootstrap.sentenceArchive.keys()) {
                 if (typeof sentenceID === 'string' && sentenceID.length > 0) {
                     sentenceIdentifiers.add(sentenceID);
@@ -8949,7 +8949,7 @@ class Reader {
         // runtime element IDs are never submitted as stableSegmentIDs.
         const bootstrapSegments = Array.isArray(bootstrap?.segments) && bootstrap.segments.length > 0
             ? bootstrap.segments
-            : (bootstrap?.byID instanceof Map ? Array.from(bootstrap.byID.values()) : []);
+            : (typeof bootstrap?.byID?.values === 'function' ? Array.from(bootstrap.byID.values()) : []);
         for (const metadata of bootstrapSegments) {
             const stableSegmentID = metadata?.sid;
             if (typeof stableSegmentID !== 'string' || stableSegmentID.length === 0) continue;
