@@ -381,6 +381,36 @@ test('rejects a renderer fallback that finishes after a relocation within the ch
     assert.equal(await capture, null)
 })
 
+test('chapter bookends cannot mark the whole chapter visible across multiple pages', async () => {
+    const body = makeEl('body', { children: [
+        makeEl('reader-sentinel', { id: 'reader-sentinel-0' }),
+        makeEl('p', { children: [makeText('A𠮟B')] }),
+        makeEl('reader-sentinel', { id: 'reader-sentinel-1' }),
+    ] })
+    const doc = makeDoc(body)
+    const view = makeView(doc)
+    const bookends = makeRange(doc, body, 1, body, 2)
+    view.renderer.getVisibleRange = async () => bookends
+
+    for (const metrics of [
+        { fractionInSection: 0.75, pageFraction: 0.25, range: bookends },
+        { fractionInSection: 0, pageFraction: 0.25 },
+        { fractionInSection: 0.8, maxScrollFraction: 0.8 },
+    ]) {
+        view.lastLocation = { index: 0, fraction: 0.35, ...metrics }
+        const capture = await captureKOSyncLocation(() => view)
+        assert.equal(capture.authoredCodePointStartOffset, null)
+        assert.equal(capture.authoredCodePointEndOffset, null)
+        assert.equal(capture.fractionInSection, metrics.fractionInSection)
+        assert.equal(capture.fractionalCompletion, 0.35)
+    }
+
+    view.lastLocation = { index: 0, fraction: 0.25, fractionInSection: 0, pageFraction: 1 }
+    const single = await captureKOSyncLocation(() => view)
+    assert.equal(single.authoredCodePointStartOffset, 0)
+    assert.equal(single.authoredCodePointEndOffset, 3)
+})
+
 test('a collapsed body-start sentinel preserves fractional progress without exact offsets', async () => {
     const body = makeEl('body', { children: [makeText('Some text')] })
     const doc = makeDoc(body)

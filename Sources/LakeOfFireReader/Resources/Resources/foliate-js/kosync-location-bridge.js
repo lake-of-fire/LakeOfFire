@@ -308,6 +308,20 @@ const usableVisibleRange = (doc, range) => doc?.body
     // Paginator uses a collapsed body-start range when it has no visible sentinels.
     && !(range.collapsed && range.startContainer === doc.body && range.startOffset === 0)
 
+// The paginator expands a visible sentinel to its neighbors. With just the
+// chapter bookends, even the final page can therefore appear to start at zero.
+// Keep the renderer fractions so the coordinator can encode a proportional cursor.
+const spansMultiplePages = (range, location) => {
+    const parent = range.startContainer
+    if (parent !== range.endContainer || !parent.childNodes) return false
+    const before = parent.childNodes[range.startOffset - 1]
+    const after = parent.childNodes[range.endOffset]
+    return localTagName(before) === 'reader-sentinel' && localTagName(after) === 'reader-sentinel'
+        && before.id === 'reader-sentinel-0' && after.id === 'reader-sentinel-1'
+        && (location.fractionInSection > 0 || location.maxScrollFraction > 0
+            || (location.pageFraction > 0 && location.pageFraction < 1))
+}
+
 const clampedFraction = value => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null
 
 const capturedLocationIDs = new WeakMap()
@@ -340,7 +354,7 @@ export const captureKOSyncLocation = async getView => {
 
     let startOffset = null
     let endOffset = null
-    if (usableVisibleRange(doc, range)) {
+    if (usableVisibleRange(doc, range) && !spansMultiplePages(range, location)) {
         const entries = collectAuthoredTextEntries(doc.body, false)
         if (entries.length) {
             startOffset = authoredOffsetAtBoundary(doc, entries, range.startContainer, range.startOffset)
