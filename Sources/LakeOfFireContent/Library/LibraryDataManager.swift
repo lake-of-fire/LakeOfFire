@@ -369,16 +369,25 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
-        guard let primary = configurations.first else {
+        let primary: LibraryConfiguration
+        let createdPrimary: Bool
+        if let existing = configurations.first {
+            primary = existing
+            createdPrimary = false
+        } else {
             let configuration = LibraryConfiguration()
             if let newCategoryID { configuration.categoryIDs.append(newCategoryID) }
             if let newScriptID { configuration.userScriptIDs.append(newScriptID) }
             realm.add(configuration)
-            try configuration.refreshChangeMetadataThrowing(
-                explicitlyModified: true,
-                at: timestamp
-            )
-            return configuration
+            if !repairingMembership {
+                try configuration.refreshChangeMetadataThrowing(
+                    explicitlyModified: true,
+                    at: timestamp
+                )
+                return configuration
+            }
+            primary = configuration
+            createdPrimary = true
         }
         let duplicateIDs = configurations.dropFirst().map(\.id)
         if !repairingMembership, duplicateIDs.isEmpty {
@@ -566,7 +575,7 @@ public class LibraryConfiguration: Object, UnownedSyncableObject, ChangeMetadata
             primary.userScriptIDs.append(objectsIn: finalScriptIDs)
             primaryChanged = true
         }
-        if primaryChanged {
+        if createdPrimary || primaryChanged {
             try primary.refreshChangeMetadataThrowing(
                 explicitlyModified: true,
                 at: timestamp
