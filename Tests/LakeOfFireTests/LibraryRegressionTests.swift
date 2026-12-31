@@ -638,7 +638,7 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
     }
 
     @RealmBackgroundActor
-    func testOPMLRoundTripPreservesDisabledAndEmptyScriptsWithoutRejournaling() async throws {
+    func testOPMLExportPreservesScriptsButImportDoesNotInstallThem() async throws {
         let sourceConfiguration = makeOPMLConfiguration()
         let restoredConfiguration = makeOPMLConfiguration()
         let sourceRealm = try await RealmBackgroundActor.shared.cachedRealm(for: sourceConfiguration)
@@ -682,46 +682,34 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
             fileURL: fileURL, realmConfiguration: restoredConfiguration
         )
 
+        let exportedScripts = try XCTUnwrap(opml.entries.first {
+            $0.attributeBoolValue("isUserScriptList") == true
+        }?.children)
+        XCTAssertEqual(exportedScripts.compactMap { $0.attributeStringValue("uuid") },
+                       scripts.map { $0.id.uuidString })
+        for (entry, original) in zip(exportedScripts, scripts) {
+            XCTAssertEqual(entry.attributeStringValue("script")?.removingPercentEncoding ?? "",
+                           original.script)
+            XCTAssertEqual(entry.attributeBoolValue("isArchived"), original.isArchived)
+        }
         let restoredLibrary = try XCTUnwrap(restoredRealm.objects(LibraryConfiguration.self).first)
-        XCTAssertEqual(Array(restoredLibrary.userScriptIDs), scripts.map(\.id))
-        XCTAssertEqual(restoredRealm.objects(UserScript.self).count, scripts.count)
-        XCTAssertNil(restoredRealm.object(ofType: UserScript.self, forPrimaryKey: deleted.id))
+        XCTAssertTrue(restoredLibrary.userScriptIDs.isEmpty,
+                      "OPML data must not install executable scripts")
+        XCTAssertTrue(restoredRealm.objects(UserScript.self).isEmpty)
         XCTAssertTrue(restoredRealm.objects(FeedCategory.self).isEmpty)
-        for original in scripts {
-            let restored = try XCTUnwrap(restoredRealm.object(
-                ofType: UserScript.self, forPrimaryKey: original.id
-            ))
-            XCTAssertEqual(restored.title, original.title)
-            XCTAssertEqual(restored.script, original.script)
-            XCTAssertEqual(restored.isArchived, original.isArchived)
-            XCTAssertFalse(restored.isDeleted)
-            XCTAssertNotNil(restoredRealm.object(
-                ofType: BigSyncPendingMutation.self, forPrimaryKey: "UserScript.\(original.id)"
-            ))
-        }
-        // WKContentWorld is initialized on the main thread; use an immutable
-        // Realm snapshot while checking the actual WebKit script projection.
-        let frozenLibrary = restoredLibrary.freeze()
-        let activeScriptCount = await MainActor.run {
-            frozenLibrary.getActiveWebViewUserScripts()?.count
-        }
-        XCTAssertEqual(activeScriptCount, 2)
         let generations = Dictionary(uniqueKeysWithValues: restoredRealm.objects(BigSyncPendingMutation.self)
             .map { ($0.recordName, $0.generation) })
         try await LibraryDataManager.shared.importOPML(
             fileURL: fileURL, realmConfiguration: restoredConfiguration
         )
-        let consolidated = try await LibraryConfiguration.getConsolidatedOrCreate(
-            realmConfiguration: restoredConfiguration
-        )
-        XCTAssertEqual(Array(consolidated.userScriptIDs), scripts.map(\.id))
-        XCTAssertEqual(consolidated.getActiveWebViewUserScripts()?.count, 2)
+        XCTAssertTrue(restoredLibrary.userScriptIDs.isEmpty)
+        XCTAssertTrue(restoredRealm.objects(UserScript.self).isEmpty)
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: restoredRealm.objects(BigSyncPendingMutation.self)
             .map { ($0.recordName, $0.generation) }), generations)
     }
 
     @RealmBackgroundActor
-    func testOPMLScriptWithoutArchiveAttributeRemainsEnabledAndIdempotent() async throws {
+    func testOPMLScriptAttributesCannotModifyExistingLocalScript() async throws {
         let configuration = makeOPMLConfiguration()
         let realm = try await RealmBackgroundActor.shared.cachedRealm(for: configuration)
         addTeardownBlock {
@@ -738,7 +726,6 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
           <outline text="User Scripts" isUserScriptList="true">
             <outline text="Legacy script" uuid="\(script.id.uuidString)" script="window.legacy = true;"/>
           </outline>
-          <outline text="Script without identity" script="window.unidentified = true;"/>
         </body></opml>
         """
         let fileURL = FileManager.default.temporaryDirectory
@@ -747,15 +734,12 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: fileURL) }
         try await LibraryDataManager.shared.importOPML(fileURL: fileURL, realmConfiguration: configuration)
 
-        XCTAssertFalse(script.isArchived)
-        XCTAssertEqual(script.script, "window.legacy = true;")
+        XCTAssertTrue(script.isArchived)
+        XCTAssertEqual(script.script, "", "Ignored script attributes cannot replace authored content")
         XCTAssertEqual(Array(library.userScriptIDs), [script.id])
-        XCTAssertEqual(realm.objects(UserScript.self).count, 1)
-        XCTAssertTrue(realm.objects(FeedCategory.self).isEmpty)
-        XCTAssertTrue(realm.objects(Feed.self).isEmpty)
         let generations = Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
             .map { ($0.recordName, $0.generation) })
-        XCTAssertNotNil(generations["UserScript.\(script.id)"])
+        XCTAssertNil(generations["UserScript.\(script.id)"])
         try await LibraryDataManager.shared.importOPML(fileURL: fileURL, realmConfiguration: configuration)
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
             .map { ($0.recordName, $0.generation) }), generations)
@@ -765,7 +749,6 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
     func testUserScriptAdmissionRequiresCompleteLiveRestrictions() async throws {
         let realm = try await Realm(configuration: makeOPMLConfiguration(), actor: RealmBackgroundActor.shared)
         let script = UserScript()
-        script.opmlURL = URL(string: "https://example.com/scripts.opml")
         script.script = "window.scoped = true;"
         let domain = UserScriptAllowedDomain()
         domain.domain = "example.com"
@@ -808,151 +791,12 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
     }
 
     @RealmBackgroundActor
-    func testOPMLMalformedScriptDomainsLeaveStoredGraphAndJournalUnchanged() async throws {
-        let configuration = makeOPMLConfiguration()
-        addTeardownBlock { _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration) }
-        let manager = LibraryDataManager(observesChanges: false)
-        let library = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: configuration)
-        let realm = try XCTUnwrap(library.realm)
-        let script = UserScript()
-        script.title = "Original"
-        script.script = "original"
-        script.previewURL = URL(string: "about:blank")
-        let domain = UserScriptAllowedDomain()
-        domain.domain = "example.com"
-        script.allowedDomainIDs.append(domain.id)
-        try realm.write {
-            realm.add([script, domain])
-            library.userScriptIDs.append(script.id)
-            script.refreshChangeMetadata(explicitlyModified: true)
-            domain.refreshChangeMetadata(explicitlyModified: true)
-            library.refreshChangeMetadata(explicitlyModified: true)
-        }
-        let generations = Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
-            .map { ($0.recordName, $0.generation) })
-        let scriptModifiedAt = script.modifiedAt
-        let domainModifiedAt = domain.modifiedAt
-        let libraryModifiedAt = library.modifiedAt
-
-        for encoded in ["%", "%GG", "%FF", "example.com,%GG", "other.example,%"] {
-            // Exercise existing (including an otherwise unchanged entry) and new imports.
-            for id in [script.id, UUID()] {
-                for title in ["Original", "Changed"] {
-                    let fileURL = try writeScriptOPML(id: id, title: title, domains: encoded)
-                    defer { try? FileManager.default.removeItem(at: fileURL) }
-                    do {
-                        try await manager.importOPML(
-                            fileURL: fileURL, realmConfiguration: configuration
-                        )
-                        XCTFail("Malformed domains must reject the import: \(encoded)")
-                    } catch {
-                        XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
-                        XCTAssertEqual((error as NSError).code, CocoaError.fileReadCorruptFile.rawValue)
-                    }
-                    XCTAssertEqual(script.title, "Original")
-                    XCTAssertEqual(script.script, "original")
-                    XCTAssertEqual(Array(script.allowedDomainIDs), [domain.id])
-                    XCTAssertFalse(script.isDeleted)
-                    XCTAssertFalse(domain.isDeleted)
-                    XCTAssertEqual(domain.domain, "example.com")
-                    XCTAssertEqual(script.modifiedAt, scriptModifiedAt)
-                    XCTAssertEqual(domain.modifiedAt, domainModifiedAt)
-                    XCTAssertEqual(library.modifiedAt, libraryModifiedAt)
-                    XCTAssertEqual(Array(library.userScriptIDs), [script.id])
-                    XCTAssertEqual(realm.objects(UserScript.self).count, 1)
-                    XCTAssertEqual(realm.objects(UserScriptAllowedDomain.self).count, 1)
-                    XCTAssertEqual(Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
-                        .map { ($0.recordName, $0.generation) }), generations)
-                }
-            }
-        }
-    }
-
-    @RealmBackgroundActor
-    func testOPMLValidScriptDomainsAndGlobalRestrictionsRemainSupported() async throws {
-        let configuration = makeOPMLConfiguration()
-        addTeardownBlock { _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration) }
-        let manager = LibraryDataManager(observesChanges: false)
-        let library = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: configuration)
-        let realm = try XCTUnwrap(library.realm)
-        let id = UUID()
-        let policies: [(String?, Set<String>)] = [
-            ("example%2Ecom,other.example,example.com,other%2Eexample", ["example.com", "other.example"]),
-            ("", []), (nil, []),
-        ]
-        for (encoded, expected) in policies {
-            let fileURL = try writeScriptOPML(id: id, title: "Original", domains: encoded)
-            defer { try? FileManager.default.removeItem(at: fileURL) }
-            try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
-            let script = try XCTUnwrap(realm.object(ofType: UserScript.self, forPrimaryKey: id))
-            await assertScriptAdmission(script, domains: expected)
-            XCTAssertEqual(script.allowedDomainIDs.count, expected.count)
-            XCTAssertEqual(realm.objects(UserScriptAllowedDomain.self).filter("isDeleted == false").count, expected.count)
-            let generations = Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
-                .map { ($0.recordName, $0.generation) })
-            try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
-            XCTAssertEqual(Dictionary(uniqueKeysWithValues: realm.objects(BigSyncPendingMutation.self)
-                .map { ($0.recordName, $0.generation) }), generations)
-        }
-    }
-
-    @RealmBackgroundActor
-    func testOPMLValidImportRepairsIncompleteScriptRestrictionGraph() async throws {
-        let configuration = makeOPMLConfiguration()
-        addTeardownBlock { _ = await RealmBackgroundActor.shared.removeCachedRealm(for: configuration) }
-        let manager = LibraryDataManager(observesChanges: false)
-        let library = try await LibraryConfiguration.getConsolidatedOrCreate(realmConfiguration: configuration)
-        let realm = try XCTUnwrap(library.realm)
-        let script = UserScript()
-        let domain = UserScriptAllowedDomain()
-        domain.domain = "example.com"
-        domain.isDeleted = true
-        script.allowedDomainIDs.append(objectsIn: [domain.id, UUID()])
-        try realm.write {
-            realm.add([script, domain])
-            library.userScriptIDs.append(script.id)
-        }
-        await assertScriptAdmission(script, domains: nil)
-        let fileURL = try writeScriptOPML(id: script.id, title: "Original", domains: "example.com")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
-        XCTAssertFalse(domain.isDeleted)
-        XCTAssertEqual(Array(script.allowedDomainIDs), [domain.id])
-        await assertScriptAdmission(script, domains: ["example.com"])
-        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self,
-                                    forPrimaryKey: "UserScript.\(script.id)"))
-        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self,
-                                    forPrimaryKey: "UserScriptAllowedDomain.\(domain.id)"))
-        // With all attributes and surviving domain values unchanged, a missing
-        // relationship still requires repair rather than taking the no-op path.
-        try realm.write { script.allowedDomainIDs.append(UUID()) }
-        await assertScriptAdmission(script, domains: nil)
-        try await manager.importOPML(fileURL: fileURL, realmConfiguration: configuration)
-        XCTAssertEqual(Array(script.allowedDomainIDs), [domain.id])
-        await assertScriptAdmission(script, domains: ["example.com"])
-    }
-
-    @RealmBackgroundActor
     private func assertScriptAdmission(
         _ script: UserScript, domains: Set<String>?, file: StaticString = #filePath, line: UInt = #line
     ) async {
         let frozen = script.freeze()
         let actual = await MainActor.run { frozen.getWebViewUserScript()?.allowedDomains }
         XCTAssertEqual(actual, domains, file: file, line: line)
-    }
-
-    private func writeScriptOPML(id: UUID, title: String, domains: String?) throws -> URL {
-        let domainAttribute = domains.map { " allowedDomains=\"\($0)\"" } ?? ""
-        let xml = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <opml version="2.0"><head/><body>
-          <outline text="\(title)" uuid="\(id.uuidString)" script="original" injectAtStart="true" mainFrameOnly="true" previewURL="about:blank"\(domainAttribute)/>
-        </body></opml>
-        """
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("script-domains-\(UUID().uuidString).opml")
-        try xml.write(to: fileURL, atomically: true, encoding: .utf8)
-        return fileURL
     }
 
 
@@ -1403,12 +1247,16 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
 
         try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
         let destinationRealm = try await RealmBackgroundActor.shared.cachedRealm(for: destinationConfig)
-        let imported = try XCTUnwrap(destinationRealm.object(ofType: UserScript.self, forPrimaryKey: script.id))
-        XCTAssertEqual(imported.script, scriptBody)
-        XCTAssertEqual(Set(imported.getAllowedDomains()?.map(\.domain) ?? []), [
-            "a,b.example.com",
-            "c%20d.example.com",
+        // v4 exports authored scripts for portability but never installs executable OPML.
+        let parsed = try OPML(Data(contentsOf: roundTripURL))
+        let entry = try XCTUnwrap(parsed.entries.first {
+            $0.attributeBoolValue("isUserScriptList") == true
+        }?.children?.first)
+        XCTAssertEqual(LibraryDataManager.decodedScriptBody(from: entry), scriptBody)
+        XCTAssertEqual(try LibraryDataManager.decodedScriptDomains(from: entry), [
+            "a,b.example.com", "c%20d.example.com",
         ])
+        XCTAssertTrue(destinationRealm.objects(UserScript.self).isEmpty)
 
         let generationsAfterFirstImport = standardOPMLGenerations(in: destinationRealm)
         try await manager.importOPML(fileURL: roundTripURL, realmConfiguration: destinationConfig)
@@ -1430,8 +1278,10 @@ final class LibraryRegressionTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: legacyURL) }
 
         try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)
-        let legacyImported = try XCTUnwrap(destinationRealm.object(ofType: UserScript.self, forPrimaryKey: legacyID))
-        XCTAssertEqual(legacyImported.script, legacyScript)
+        let legacy = try OPML(Data(contentsOf: legacyURL))
+        let legacyEntry = try XCTUnwrap(legacy.entries.first?.children?.first)
+        XCTAssertEqual(LibraryDataManager.decodedScriptBody(from: legacyEntry), legacyScript)
+        XCTAssertTrue(destinationRealm.objects(UserScript.self).isEmpty)
 
         let generationsAfterLegacy = standardOPMLGenerations(in: destinationRealm)
         try await manager.importOPML(fileURL: legacyURL, realmConfiguration: destinationConfig)

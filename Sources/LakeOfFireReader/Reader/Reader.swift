@@ -216,9 +216,11 @@ func applyAdaptiveReaderWidth(
                 let changed = false;
                 if (style && style.getPropertyValue('--mnb-reader-max-width-override') !== value) {
                     style.setProperty('--mnb-reader-max-width-override', value);
-                    delete document.body.dataset.mnbMessageHandlerSettingsApplicationSignature
-                    delete document.body.dataset.mnbMessageHandlerSettingsSignature
-                    delete document.body.dataset.mnbReaderFontSizeSignature
+                    if (document.body.dataset) {
+                        delete document.body.dataset.mnbMessageHandlerSettingsApplicationSignature
+                        delete document.body.dataset.mnbMessageHandlerSettingsSignature
+                        delete document.body.dataset.mnbReaderFontSizeSignature
+                    }
                     delete globalThis.__manabiReaderFontSizeSyncSignature
                     changed = true;
                 }
@@ -335,9 +337,11 @@ func applyReaderFontSize(
                     if (!body) { return false; }
                     if (body.style.fontSize === fontSize) { return false; }
                     body.style.fontSize = fontSize;
-                    delete body.dataset.mnbMessageHandlerSettingsApplicationSignature
-                    delete body.dataset.mnbMessageHandlerSettingsSignature
-                    delete body.dataset.mnbReaderFontSizeSignature
+                    if (body.dataset) {
+                        delete body.dataset.mnbMessageHandlerSettingsApplicationSignature
+                        delete body.dataset.mnbMessageHandlerSettingsSignature
+                        delete body.dataset.mnbReaderFontSizeSignature
+                    }
                     if (doc.defaultView) {
                         delete doc.defaultView.__manabiReaderFontSizeSyncSignature
                     }
@@ -361,6 +365,9 @@ func applyReaderFontSize(
                         } catch (_) {}
                         for (const doc of docs) {
                             if (applyFontSize(doc)) { appliedCount += 1; }
+                        }
+                        if (appliedCount > 0) {
+                            delete globalThis.__manabiReaderFontSizeSyncSignature;
                         }
                         return { reason, appliedCount, fontSize };
                     };
@@ -445,7 +452,7 @@ public enum ReaderThemeJavaScript {
                     body.style?.setProperty?.('color-scheme', __colorScheme);
                     changed = true;
                 }
-                if (changed) {
+                if (changed && body.dataset) {
                     delete body.dataset.mnbMessageHandlerSettingsApplicationSignature
                     delete body.dataset.mnbMessageHandlerSettingsSignature
                 }

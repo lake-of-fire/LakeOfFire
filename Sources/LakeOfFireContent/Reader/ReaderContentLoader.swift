@@ -985,7 +985,7 @@ public struct ReaderContentLoader {
             storage: MutationStorage(account: account), account: nil, permitsCommit: permitsCommit,
             publicationFence: publicationFence,
             shouldVisit: shouldVisit, matchesSnapshot: matchesSnapshot,
-            allowsTombstone: shouldVisit == nil && matchesSnapshot == nil && account == nil && permitsCommit == nil && publicationFence == nil,
+            allowsTombstone: publicationFence == nil,
             validateAuthority: {}, mutate: mutate)
         if let error = result.error { throw error }
     }
@@ -1087,6 +1087,10 @@ public struct ReaderContentLoader {
             }
         }
         do {
+            try validateLifetime()
+#if DEBUG
+            await loadAllDiscoveryGateForTesting?()
+#endif
             try validateLifetime()
             // Freeze each physical row as soon as it matches, before any further
             // suspension. A same-primary-key successor never inherits this work.

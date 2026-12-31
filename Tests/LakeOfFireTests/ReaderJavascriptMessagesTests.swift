@@ -80,31 +80,41 @@ final class ReaderJavascriptMessagesTests: XCTestCase {
         }
     }
 
-    func testFractionalCompletionRejectsNonfiniteCompletionAndIgnoresUnsafeIntegers() {
-        XCTAssertNil(
-            FractionalCompletionMessage(body: [
-                "fractionalCompletion": Double.nan,
+    func testFractionalCompletionRejectsNonfiniteOrNonnumericCompletion() {
+        for invalidCompletion: Any in [Double.nan, Double.infinity, NSNumber(value: true), "0.5"] {
+            XCTAssertNil(FractionalCompletionMessage(body: [
+                "fractionalCompletion": invalidCompletion,
                 "cfi": "epubcfi(/6/2)",
                 "reason": "scroll",
-            ])
-        )
+            ]))
+        }
+    }
 
-        let message = FractionalCompletionMessage(body: [
+    func testFractionalCompletionRejectsMalformedOptionalMeasurements() {
+        let base: [String: Any] = [
             "fractionalCompletion": 0.5,
             "cfi": "epubcfi(/6/2)",
             "reason": "scroll",
-            "sectionIndex": Double.infinity,
-            "currentPageNumber": -Double.infinity,
-            "totalPages": Double.greatestFiniteMagnitude,
-            "visibleSegmentCount": 3.9,
-            "observedSegmentCount": "7",
-        ])
-        XCTAssertNotNil(message)
-        XCTAssertNil(message?.sectionIndex)
-        XCTAssertNil(message?.currentPageNumber)
-        XCTAssertNil(message?.totalPages)
-        XCTAssertEqual(message?.visibleSegmentCount, 3)
-        XCTAssertEqual(message?.observedSegmentCount, 7)
+        ]
+        let integerFields = [
+            "sectionIndex", "currentPageNumber", "totalPages", "visibleSegmentCount", "observedSegmentCount",
+        ]
+        let invalidCounts: [Any] = [
+            Double.nan, Double.infinity, -Double.infinity, Double.greatestFiniteMagnitude,
+            9_007_199_254_740_992.0, -1, 3.9, "7", NSNumber(value: false),
+        ]
+        for field in integerFields {
+            for count in invalidCounts {
+                var body = base
+                body[field] = count
+                XCTAssertNil(FractionalCompletionMessage(body: body), "\(field) = \(count)")
+            }
+        }
+        for invalidVisibleText: Any in [NSNumber(value: 0), NSNumber(value: 1), "false"] {
+            var body = base
+            body["hasVisibleJapaneseText"] = invalidVisibleText
+            XCTAssertNil(FractionalCompletionMessage(body: body))
+        }
     }
 
     func testFractionalCompletionBoundsDurablePositionInputs() throws {

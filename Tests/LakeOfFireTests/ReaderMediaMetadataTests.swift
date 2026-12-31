@@ -146,7 +146,7 @@ final class ReaderMediaMetadataTests: XCTestCase {
             content.voiceAudioURL = playable
             try await model.onNavigationCommitted(content: content, newState: state, startsNewDocument: false)
             XCTAssertEqual(model.currentContentLoadID, loadID)
-            XCTAssertTrue(model.isMediaPlayerPresented)
+            XCTAssertEqual(model.isMediaPlayerPresented, committedAudioURL == nil)
             XCTAssertEqual(model.audioURLs, [playable])
 
             content.voiceAudioURL = unsupported

@@ -264,7 +264,8 @@ final class FeedRefreshIntegrityTests: XCTestCase {
 
             await realm.asyncRefresh()
             XCTAssertNil(feed.lastRefreshedEntriesAt)
-            XCTAssertEqual(cached.title, "Title B")
+            XCTAssertEqual(cached.html, "Body B")
+            XCTAssertEqual(cached.title, "Title A")
             XCTAssertEqual(bookmark.title, "Title A")
             XCTAssertEqual(history.author, "Author A")
 
@@ -274,6 +275,7 @@ final class FeedRefreshIntegrityTests: XCTestCase {
             await realm.asyncRefresh()
 
             XCTAssertNotNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(cached.title, "Title B")
             XCTAssertEqual(bookmark.title, "Title B")
             XCTAssertEqual(bookmark.author, "Author B")
             XCTAssertEqual(bookmark.imageUrl, imageB)
@@ -359,12 +361,14 @@ final class FeedRefreshIntegrityTests: XCTestCase {
 
             await realm.asyncRefresh()
             XCTAssertNil(feed.lastRefreshedEntriesAt)
-            XCTAssertEqual(cached.title, "Title B")
+            XCTAssertEqual(cached.html, "Body B")
+            XCTAssertEqual(cached.title, "Title A")
 
             try await feed.freeze().fetch(realmConfiguration: config)
             await realm.asyncRefresh()
 
             XCTAssertNotNil(feed.lastRefreshedEntriesAt)
+            XCTAssertEqual(cached.title, "Title B")
             XCTAssertEqual(unmodifiedBookmark.title, "Title B")
             XCTAssertEqual(unmodifiedBookmark.author, "Author B")
             XCTAssertEqual(unmodifiedBookmark.imageUrl, imageB)

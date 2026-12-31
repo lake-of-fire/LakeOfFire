@@ -415,7 +415,8 @@ final class FeedDirectoryTests: XCTestCase {
         let realm = try await makeOPMLRoundTripRealm()
         let manager = LibraryDataManager(observesChanges: false)
 
-        let categoryID = UUID()
+        let managedCategoryID = UUID()
+        let userCategoryID = UUID()
         let userDirectoryID = UUID()
         let managedDirectoryID = UUID()
         let deletedDirectoryID = UUID()
@@ -425,38 +426,43 @@ final class FeedDirectoryTests: XCTestCase {
         let managedURL = URL(string: "https://example.com/managed.opml")!
         let newManagedURL = URL(string: "https://example.com/managed-v2.opml")!
 
-        let category = FeedCategory()
-        category.id = categoryID
-        category.title = "News"
+        let managedCategory = FeedCategory()
+        managedCategory.id = managedCategoryID
+        managedCategory.title = "Managed News"
+        managedCategory.opmlURL = newManagedURL
+
+        let userCategory = FeedCategory()
+        userCategory.id = userCategoryID
+        userCategory.title = "News"
 
         let userDirectory = FeedDirectory()
         userDirectory.id = userDirectoryID
-        userDirectory.categoryID = categoryID
+        userDirectory.categoryID = managedCategoryID
         userDirectory.title = "User Folder"
         userDirectory.opmlURL = nil
 
         let managedDirectory = FeedDirectory()
         managedDirectory.id = managedDirectoryID
-        managedDirectory.categoryID = categoryID
+        managedDirectory.categoryID = userCategoryID
         managedDirectory.title = "Managed Folder"
         managedDirectory.opmlURL = managedURL
 
         let deletedDirectory = FeedDirectory()
         deletedDirectory.id = deletedDirectoryID
-        deletedDirectory.categoryID = categoryID
+        deletedDirectory.categoryID = managedCategoryID
         deletedDirectory.title = "Old Deleted"
         deletedDirectory.opmlURL = managedURL
         deletedDirectory.isDeleted = true
 
         try realm.write {
-            realm.add([category, userDirectory, managedDirectory, deletedDirectory])
+            realm.add([managedCategory, userCategory, userDirectory, managedDirectory, deletedDirectory])
         }
 
         // Managed OPML import must not overwrite a user-owned directory or flatten its children,
         // but must revive a deleted directory and adopt newManagedURL.
         let managedOPMLFile = try writeOPMLRoundTripXML("""
         <opml version="2.0"><head/><body>
-          <outline text="News" uuid="\(categoryID.uuidString)">
+          <outline text="Managed News" uuid="\(managedCategoryID.uuidString)">
             <outline text="Hijacked User Folder" uuid="\(userDirectoryID.uuidString)">
               <outline text="Flattened Managed Feed" uuid="\(rejectedManagedChildFeedID.uuidString)" type="rss" xmlUrl="https://example.com/flattened-managed.xml" />
               <outline text="Flattened Managed Subfolder" uuid="\(rejectedManagedChildDirectoryID.uuidString)" />
@@ -473,7 +479,7 @@ final class FeedDirectoryTests: XCTestCase {
         XCTAssertNil(userDirectory.opmlURL)
         XCTAssertNil(realm.object(ofType: Feed.self, forPrimaryKey: rejectedManagedChildFeedID))
         XCTAssertNil(realm.object(ofType: FeedDirectory.self, forPrimaryKey: rejectedManagedChildDirectoryID))
-        XCTAssertEqual(category.getFeeds()?.map(\.id), [])
+        XCTAssertEqual(managedCategory.getFeeds()?.map(\.id), [])
         XCTAssertFalse(deletedDirectory.isDeleted)
         XCTAssertEqual(deletedDirectory.title, "Revived Folder")
         XCTAssertEqual(deletedDirectory.opmlURL, newManagedURL)
@@ -494,7 +500,7 @@ final class FeedDirectoryTests: XCTestCase {
         // User OPML import (download == nil) must not overwrite a managed directory, clear its opmlURL, or flatten its children.
         let userOPMLFile = try writeOPMLRoundTripXML("""
         <opml version="2.0"><head/><body>
-          <outline text="News" uuid="\(categoryID.uuidString)">
+          <outline text="News" uuid="\(userCategoryID.uuidString)">
             <outline text="User Attempt Overwrite" uuid="\(managedDirectoryID.uuidString)">
               <outline text="Flattened User Feed" uuid="\(rejectedUserChildFeedID.uuidString)" type="rss" xmlUrl="https://example.com/flattened-user.xml" />
             </outline>
@@ -507,7 +513,7 @@ final class FeedDirectoryTests: XCTestCase {
         XCTAssertEqual(managedDirectory.title, "Managed Folder")
         XCTAssertEqual(managedDirectory.opmlURL, managedURL)
         XCTAssertNil(realm.object(ofType: Feed.self, forPrimaryKey: rejectedUserChildFeedID))
-        XCTAssertEqual(category.getFeeds()?.map(\.id), [])
+        XCTAssertEqual(userCategory.getFeeds()?.map(\.id), [])
     }
 
     @RealmBackgroundActor

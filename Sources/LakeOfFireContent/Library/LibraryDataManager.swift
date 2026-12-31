@@ -1538,7 +1538,13 @@ public class LibraryDataManager: NSObject {
 //            let opmlTitle = opmlEntry.title ?? opmlEntry.text
             if category == nil, !(opmlEntry.attributes?.contains(where: { $0.name == "isUserScriptList" }) ?? false) {
                 if let uuid, let existingCategory = realm.object(ofType: FeedCategory.self, forPrimaryKey: uuid) {
-                    if existingCategory.opmlURL == download?.url || existingCategory.isDeleted {
+                    let migratesManagedCatalog = existingCategory.opmlURL.map { existingURL in
+                        download.map {
+                            LibraryConfiguration.opmlURLs.contains($0.url)
+                                && !LibraryConfiguration.opmlURLs.contains(existingURL)
+                        } ?? false
+                    } ?? false
+                    if existingCategory.opmlURL == download?.url || existingCategory.isDeleted || migratesManagedCatalog {
                         category = existingCategory
                         previousCategoryCatalogURL = existingCategory.opmlURL
                         let hasChanges = Self.hasChanges(opml: opml, opmlEntry: opmlEntry, category: existingCategory, downloadURL: download?.url)

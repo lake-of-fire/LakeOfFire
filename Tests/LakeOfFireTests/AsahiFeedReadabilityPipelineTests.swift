@@ -1349,7 +1349,8 @@ final class AsahiFeedReadabilityPipelineTests: XCTestCase {
                 throw RefreshFixtureError.registrationTimedOut
             }
             await realm.asyncRefresh()
-            XCTAssertEqual(cached.title, "B", "The real entry transaction must have committed before suspension")
+            XCTAssertEqual(cached.html, "B body", "The real entry transaction must have committed before suspension")
+            XCTAssertEqual(cached.title, "A", "Deferred mirror metadata must retain the baseline title until Phase 2")
             XCTAssertNil(feed.lastFetchedETag)
             XCTAssertNil(feed.lastFetchedModifiedAt)
             XCTAssertNil(feed.lastRefreshedEntriesAt)
@@ -1397,7 +1398,8 @@ final class AsahiFeedReadabilityPipelineTests: XCTestCase {
                 XCTAssertNil(feed.lastFetchedRSSURL)
                 XCTAssertNil(feed.lastRefreshedEntriesAt)
                 if interruption == .readerStoreFailure {
-                    XCTAssertEqual(cached.title, "B")
+                    XCTAssertEqual(cached.html, "B body")
+                    XCTAssertEqual(cached.title, "A")
                     XCTAssertEqual(bookmark.title, "A", "The failed attempt must leave a real stale bookmark")
                     XCTAssertEqual(history.title, "A", "The failed attempt must leave real stale history")
                 }
@@ -1416,8 +1418,8 @@ final class AsahiFeedReadabilityPipelineTests: XCTestCase {
             XCTAssertEqual(history.title, recoveredTitle)
             XCTAssertEqual(history.html, "\(recoveredTitle) body")
             if interruption == .readerStoreFailure {
-                XCTAssertEqual(cached.modifiedAt, committedEntryModifiedAt, "Mirror replay must not rewrite unchanged entries")
                 XCTAssertEqual(cached.createdAt, committedEntryCreatedAt)
+                XCTAssertNil(cached.explicitlyModifiedAt)
             }
             XCTAssertEqual(feed.lastFetchedETag, "\"\(recoveredTitle)\"")
             XCTAssertEqual(feed.lastFetchedModifiedAt, Date(timeIntervalSince1970:

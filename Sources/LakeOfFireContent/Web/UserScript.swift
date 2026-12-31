@@ -55,7 +55,7 @@ public class UserScript: Object, UnownedSyncableObject, ObjectKeyIdentifiable, C
             source: script,
             injectionTime: injectAtStart ? .atDocumentStart : .atDocumentEnd,
             forMainFrameOnly: mainFrameOnly,
-            in: WKContentWorld.world(name: id.uuidString),
+            in: sandboxed ? WKContentWorld.world(name: id.uuidString) : .page,
             allowedDomains: Set(allowedDomains.map({ $0.domain }))
         )
     }

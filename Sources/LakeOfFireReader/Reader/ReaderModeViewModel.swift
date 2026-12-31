@@ -531,7 +531,6 @@ public class ReaderModeViewModel: ObservableObject {
         guard ownsCompletion() else { return }
         _ = publishSyntheticReaderLoaderExpectation(for: nil)
         guard ownsCompletion() else { return }
-        expectedSyntheticReaderNavigation = nil
         readerModeLoading(false)
         guard ownsCompletion() else { return }
         if let activeRender = activeRendersByURL[renderKey],

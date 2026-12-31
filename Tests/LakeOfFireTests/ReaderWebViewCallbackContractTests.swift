@@ -162,6 +162,7 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
     let ready: XCTestExpectation
     let receive: @Sendable (WebViewMessage) async -> Void
     let nativeIsReady: @MainActor () -> Bool
+    let currentBindingToken: @MainActor () -> WebViewScriptCaller.JavaScriptBindingToken?
     private var reportedPending = false
     private var reportedReady = false
     private var messageTasks: [Task<Void, Never>] = []
@@ -172,7 +173,8 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
         pending: XCTestExpectation,
         ready: XCTestExpectation,
         receive: @escaping @Sendable (WebViewMessage) async -> Void,
-        nativeIsReady: @escaping @MainActor () -> Bool
+        nativeIsReady: @escaping @MainActor () -> Bool,
+        currentBindingToken: @escaping @MainActor () -> WebViewScriptCaller.JavaScriptBindingToken? = { nil }
     ) {
         self.html = html
         self.loaded = loaded
@@ -180,6 +182,7 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
         self.ready = ready
         self.receive = receive
         self.nativeIsReady = nativeIsReady
+        self.currentBindingToken = currentBindingToken
     }
 
     var stylesheetCSS = "html { font-family: serif; }"
@@ -245,10 +248,11 @@ private final class ReaderGeneratedReadinessFixture: NSObject, WKURLSchemeHandle
             onFontLoadPending?()
             return
         }
-        let receipt = WebViewMessage(
-            frameInfo: message.frameInfo, uuid: UUID(), name: message.name, body: body
-        )
         messageTasks.append(Task { @MainActor in
+            let receipt = WebViewMessage(
+                frameInfo: message.frameInfo, uuid: UUID(), name: message.name, body: body,
+                javaScriptBindingToken: currentBindingToken()
+            )
             await receive(receipt)
             if body["hasRenderReadyMarker"] as? Bool == true,
                body["fontPending"] as? Bool == true,
@@ -1432,7 +1436,8 @@ final class ReaderWebViewCallbackContractTests: XCTestCase {
         let nativeFixture = ReaderGeneratedReadinessFixture(
             html: html, loaded: loaded, pending: pending, ready: ready,
             receive: receive,
-            nativeIsReady: { fixture.handler.readerViewModel.state.hasReaderRenderReady }
+            nativeIsReady: { fixture.handler.readerViewModel.state.hasReaderRenderReady },
+            currentBindingToken: { fixture.handler.scriptCaller.currentJavaScriptBindingToken }
         )
         let controller = WKUserContentController()
         controller.add(nativeFixture, name: "readerDocState")
