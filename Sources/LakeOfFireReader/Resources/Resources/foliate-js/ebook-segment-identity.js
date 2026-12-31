@@ -119,7 +119,9 @@ export const expandCompactEbookSegmentResolution = (
     // Match the native/Reader decoder before applying typed precedence: neither
     // wire representation may conceal a malformed identity in the other.
     if (legacyEntryID != null
-        && (!Number.isSafeInteger(legacyEntryID) || legacyEntryID <= 0)) {
+        && (!Number.isSafeInteger(legacyEntryID)
+            || legacyEntryID <= 0
+            || !jmdictEntryIDs.includes(legacyEntryID))) {
         return null
     }
     if (selected != null
