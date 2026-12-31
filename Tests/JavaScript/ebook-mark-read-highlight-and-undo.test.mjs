@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { NativeSlidePaintGate } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-slide-paint.js'
 import { PageMarkAdvance } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-page-mark-advance.js'
+import { bookScopeKey } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/book-reading-state.js'
 import { statusHydrationRadius } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-visible-status-hydration.js'
 import {
     refreshCommittedVisibleMarkReadState,
@@ -77,6 +78,7 @@ function createReaderHarness() {
     const context = vm.createContext({
         NativeSlidePaintGate,
         PageMarkAdvance,
+        bookScopeKey,
         statusHydrationRadius,
         refreshCommittedVisibleMarkReadState,
         pageCommandHasFullPublication,

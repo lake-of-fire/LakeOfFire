@@ -7067,6 +7067,7 @@ class Reader {
     nativeLookupHitTargetRefreshGeneration = 0;
     pendingNativeLookupHitTargetRefresh = null;
     nativeLookupPublishedFrameKey = null;
+    nativeLookupPublishedBookReadingScopeKey = null;
     pendingBookContentHideNavigationDueToScroll = null;
     annotations = new Map()
     annotationsByValue = new Map()
@@ -7999,6 +8000,7 @@ class Reader {
             }
         }
         if (shouldResetNativeLookupTargets) {
+            this.nativeLookupPublishedBookReadingScopeKey = null;
             window.webkit?.messageHandlers?.nativeLookupHitTargetsUpdated?.postMessage?.({
                 targets: [],
                 reason: 'visible-page-segment-snapshot.invalidated',
@@ -8282,6 +8284,7 @@ class Reader {
         // Keep only the original, expiring receipt. Withdraw all command
         // authority until a fresh projection validates its exact scope below.
         this.#bookReadPublicationReconciling = details?.publicationReconciling === true;
+        this.nativeLookupPublishedBookReadingScopeKey = null;
         this.#pendingCommittedUnmarkProjection = null;
         const offer = this.#recentPageMarkUndoOffer;
         if (offer && !offer.retainOnInvalidation(details)) {
@@ -8340,7 +8343,10 @@ class Reader {
         if (this.#bookPositionRefreshNeeded && state.scope) {
             this.#refreshBookPositionObservation();
         }
-        this.refreshNativeLookupHitTargets?.('chapter-pass-publication');
+        const nextScopeKey = state.scope ? bookScopeKey(state.scope) : null;
+        if (passChanged || this.nativeLookupPublishedBookReadingScopeKey !== nextScopeKey) {
+            this.refreshNativeLookupHitTargets?.('chapter-pass-publication');
+        }
         if (owner && current()) {
             const publication = { revision: state.revision, owner };
             this.#successfulBookReadPublication = publication;
@@ -10362,6 +10368,7 @@ class Reader {
         });
         if (!transition.frameKey) return null;
         if (transition.shouldResetPreviousTargets) {
+            this.nativeLookupPublishedBookReadingScopeKey = null;
             // Deliberately omit nativeLookupFrameKey. Swift treats this as a
             // destructive sequence barrier, so a delayed old-frame publication
             // cannot repopulate targets after the displayed-frame handoff.
@@ -10379,7 +10386,10 @@ class Reader {
             });
         }
         this.nativeLookupPublishedFrameKey = transition.frameKey;
-        return postNativeLookupHitTargetsForVisibleSegments(doc, result, reason);
+        const publishedScopeKey = bookScopeKey(this.bookReadingRuntime?.captureScope(doc) ?? null);
+        const postedCount = postNativeLookupHitTargetsForVisibleSegments(doc, result, reason);
+        this.nativeLookupPublishedBookReadingScopeKey = postedCount > 0 ? publishedScopeKey : null;
+        return postedCount;
     }
     #hydrateVisiblePageTracking(doc, result, reason, hydrateStatuses, options = {}) {
         if (!hydrateStatuses || !result?.visibleSegments?.length) return;
@@ -12661,6 +12671,7 @@ class Reader {
         this.#nativePackageSource = null
         this.#lastPublishedCurrentContentPageKey = null;
         this.nativeLookupPublishedFrameKey = null;
+        this.nativeLookupPublishedBookReadingScopeKey = null;
         if (this.initialPaginatorSettleHandle) {
             cancelAnimationFrame(this.initialPaginatorSettleHandle);
             this.initialPaginatorSettleHandle = null;

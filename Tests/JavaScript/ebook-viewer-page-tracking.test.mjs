@@ -4006,3 +4006,32 @@ test('deferred mark-read refresh publishes synchronously before loading-cleared 
     assert.notEqual(overlayClearIndex, -1, 'expected overlay(isLoading: false) to publish on loading clear')
     assert.ok(markReadIndex < overlayClearIndex, 'markRead must publish before loading overlay clears')
 })
+
+test('applyNativeBookReadProjection refreshes lookup targets only on pass change or unpublished scope', () => {
+    const f = fixture()
+    const book = bookRuntimeFixture(f)
+    const refreshReasons = []
+    f.reader.refreshNativeLookupHitTargets = reason => refreshReasons.push(reason)
+    const scope = book.runtime.state.snapshotScope
+    const state = book.runtime.state.state
+
+    f.reader.nativeLookupPublishedBookReadingScopeKey = bookScopeKey(scope)
+    f.reader.testNativeBookReadProjection(state, { passChanged: false })
+    assert.deepEqual(refreshReasons, [])
+
+    f.reader.testNativeBookReadProjection(state, { passChanged: true })
+    assert.deepEqual(refreshReasons, ['chapter-pass-publication'])
+
+    refreshReasons.length = 0
+    f.reader.nativeLookupPublishedBookReadingScopeKey = null
+    f.reader.testNativeBookReadProjection(state, { passChanged: false })
+    assert.deepEqual(refreshReasons, ['chapter-pass-publication'])
+
+    refreshReasons.length = 0
+    f.reader.nativeLookupPublishedBookReadingScopeKey = bookScopeKey({
+        ...scope,
+        chapterEpochID: 'chapter-epoch-0',
+    })
+    f.reader.testNativeBookReadProjection(state, { passChanged: false })
+    assert.deepEqual(refreshReasons, ['chapter-pass-publication'])
+})
