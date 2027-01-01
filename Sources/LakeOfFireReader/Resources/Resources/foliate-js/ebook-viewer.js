@@ -6694,7 +6694,7 @@ class Reader {
         this.#cancelScheduledJumps();
         this.#publishConfirmedPageTurnProgress?.cancel?.();
         this.#deferredPageProgress = null;
-        this.#postUpdateReadingProgressMessage?.cancel?.();
+        this.#debouncedReadingProgress?.cancel?.();
         this.#bookPositionRefreshNeeded = false;
         this.#confirmedTurnAwaitingChapter = null;
         clearTimeout(this.loadingVisualTimer);
@@ -15518,7 +15518,17 @@ class Reader {
     }
 
     #deferredPageProgress = null;
-    #postUpdateReadingProgressMessage = debounce(message => {
+    // Closing immediately after a page turn must not cancel its bookmark.
+    #postUpdateReadingProgressMessage = message => {
+        if (message.reason === 'scroll') {
+            this.#debouncedReadingProgress(message);
+            return;
+        }
+        this.#debouncedReadingProgress.cancel();
+        this.#deliverReadingProgress(message);
+    }
+    #debouncedReadingProgress = debounce(message => this.#deliverReadingProgress(message), 400)
+    #deliverReadingProgress = message => {
         // A neighbor snapshot can straddle the save timer. Read visibility
         // only on the restored page, using the original event and owner.
         const renderer = this.view?.renderer;
@@ -15528,7 +15538,7 @@ class Reader {
         }
         this.#deferredPageProgress = null;
         this.#dispatchUpdateReadingProgressMessage(message);
-    }, 400)
+    }
     #dispatchUpdateReadingProgressMessage = ({
         forwardPageTurn = false,
         fraction,
