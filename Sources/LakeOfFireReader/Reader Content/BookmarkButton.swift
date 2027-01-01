@@ -341,6 +341,24 @@ struct BookmarkActionPresentation {
     }
 }
 
+public struct ReaderBookmarkFeedback {
+    public let identity: ReaderBookmarkIdentity
+    public let url: URL
+    public let saved: Bool
+    public let restore: @MainActor () async throws -> Void
+}
+
+private struct ReaderBookmarkFeedbackKey: EnvironmentKey {
+    static let defaultValue: @MainActor (ReaderBookmarkFeedback) -> Void = { _ in }
+}
+
+public extension EnvironmentValues {
+    var readerBookmarkFeedback: @MainActor (ReaderBookmarkFeedback) -> Void {
+        get { self[ReaderBookmarkFeedbackKey.self] }
+        set { self[ReaderBookmarkFeedbackKey.self] = newValue }
+    }
+}
+
 public struct BookmarkButton<C: ReaderContentProtocol>: View {
     var width: CGFloat? = nil
     var height: CGFloat? = nil
@@ -351,6 +369,7 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
     @Environment(\.isEnabled) private var isEnabled
     @State private var actionPresentation = BookmarkActionPresentation()
     @ObservedObject private var bookmarkStatusCache = BookmarkStatusCache.shared
+    @Environment(\.readerBookmarkFeedback) private var feedback
     
     private var showBookmarkExists: Bool {
         return isEnabled && bookmarkStatusCache.isBookmarked(readerContent)
@@ -383,9 +402,15 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
                 do {
                     // Realm observation owns the label, including when a later
                     // toggle changes the status during the history follow-up.
-                    _ = try await readerContent.toggleBookmark(
-                        realmConfiguration: ReaderContentLoader.bookmarkRealmConfiguration
-                    )
+                    let identity = ReaderBookmarkIdentity(readerContent)
+                    let url = readerContent.url
+                    let mutation = try await readerContent.toggleReaderBookmark()
+                    guard try await mutation.isCurrent() else { return }
+                    feedback(ReaderBookmarkFeedback(identity: identity, url: url, saved: mutation.saved) {
+                        try await mutation.undoRemoval()
+                    })
+                } catch is CancellationError {
+                    return
                 } catch {
                     guard !Task.isCancelled else { return }
                     actionPresentation.recordFailure(

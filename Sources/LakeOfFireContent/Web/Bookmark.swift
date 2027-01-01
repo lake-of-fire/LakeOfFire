@@ -377,20 +377,20 @@ public extension Bookmark {
         return primary ?? legacy
     }
 
-    internal static func removeMatchingContent(url: URL, html: String?, in realm: Realm) throws -> Bool {
+    internal static func removeMatchingContent(url: URL, html: String?, in realm: Realm) throws -> Bookmark? {
         precondition(realm.isInWriteTransaction)
         let key = makePrimaryKey(url: url, html: html)
         let primary = try primaryContent(forKey: key, url: url, html: html, in: realm)
         let legacy = try legacyContent(forKey: key, url: url, html: html, in: realm, hasValidatedPrimary: primary != nil)
         let live = [primary, legacy].compactMap { $0 }.filter { !$0.isDeleted }
-        guard !live.isEmpty else { return false }
+        guard let preferred = live.first else { return nil }
 
         let timestamp = Date()
         for bookmark in live {
             bookmark.isDeleted = true
             try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
         }
-        return true
+        return preferred
     }
 
     private static func primaryContent(forKey key: String?, url: URL?, html: String?, in realm: Realm) throws -> Self? {

@@ -595,12 +595,65 @@ public extension ReaderContentProtocol {
 //    }
 }
 
+/// The exact committed change, independent of any slower history update.
+/// Only the removed revision may be restored, preserving saved metadata.
+public struct ReaderBookmarkMutation: Sendable {
+    public let saved: Bool
+    fileprivate let key: String
+    fileprivate let modifiedAt: Date
+    fileprivate let generation: UInt64
+    fileprivate let admission: RealmStorageAdmission
+    fileprivate let url: URL
+    fileprivate let html: String?
+
+    @RealmBackgroundActor
+    private func matchingBookmark(in realm: Realm) throws -> Bookmark? {
+        guard generation == ReaderContentLoader.bookmarkRealmConfigurationGeneration,
+              admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realm.configuration) }),
+              let bookmark = realm.object(ofType: Bookmark.self, forPrimaryKey: key),
+              bookmark.modifiedAt == modifiedAt, bookmark.isDeleted == !saved,
+              let current = try Bookmark.existingContent(
+                forKey: Bookmark.makePrimaryKey(url: url, html: html), url: url, html: html, in: realm
+              ), current.isDeleted == !saved else { return nil }
+        return bookmark
+    }
+
+    @RealmBackgroundActor
+    public func isCurrent() async throws -> Bool {
+        guard generation == ReaderContentLoader.bookmarkRealmConfigurationGeneration else { return false }
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(
+            for: ReaderContentLoader.bookmarkRealmConfiguration, storageAdmission: admission
+        )
+        await realm.asyncRefresh()
+        return try matchingBookmark(in: realm) != nil
+    }
+
+    @RealmBackgroundActor
+    public func undoRemoval() async throws {
+        guard !saved, generation == ReaderContentLoader.bookmarkRealmConfigurationGeneration else { return }
+        let realm = try await RealmBackgroundActor.shared.cachedRealm(
+            for: ReaderContentLoader.bookmarkRealmConfiguration, storageAdmission: admission
+        )
+        try await realm.asyncWritePreservingOwnership {
+            try Task.checkCancellation()
+            guard let bookmark = try matchingBookmark(in: realm) else { return }
+            bookmark.isDeleted = false
+            try bookmark.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+    }
+}
+
 public extension ReaderContentProtocol {
     /// Returns whether the result is having a bookmark or not.
     @MainActor
     func toggleBookmark(realmConfiguration: Realm.Configuration) async throws -> Bool {
         guard !isInvalidated else { throw CancellationError() }
-        return try await writeBookmark(realmConfiguration: realmConfiguration, toggling: true)
+        return try await writeBookmark(realmConfiguration: realmConfiguration, toggling: true).saved
+    }
+
+    @MainActor
+    func toggleReaderBookmark() async throws -> ReaderBookmarkMutation {
+        try await writeBookmark(realmConfiguration: ReaderContentLoader.bookmarkRealmConfiguration, toggling: true)
     }
 
     @MainActor
@@ -610,7 +663,8 @@ public extension ReaderContentProtocol {
     }
 
     @MainActor
-    private func writeBookmark(realmConfiguration: Realm.Configuration, toggling: Bool) async throws -> Bool {
+    private func writeBookmark(realmConfiguration: Realm.Configuration, toggling: Bool) async throws -> ReaderBookmarkMutation {
+        let generation = ReaderContentLoader.bookmarkRealmConfigurationGeneration
         guard !isInvalidated else { throw CancellationError() }
         try Task.checkCancellation()
         let historyRealmConfiguration = ReaderContentLoader.historyRealmConfiguration
@@ -664,7 +718,12 @@ public extension ReaderContentProtocol {
             } else {
                 sourceRealm = nil
             }
-            let saved = try await realm.asyncWritePreservingOwnership { () throws -> Bool in
+            let mutation = try await realm.asyncWritePreservingOwnership { () throws -> ReaderBookmarkMutation in
+                func receipt(_ bookmark: Bookmark) -> ReaderBookmarkMutation {
+                    ReaderBookmarkMutation(saved: !bookmark.isDeleted, key: bookmark.compoundKey,
+                        modifiedAt: bookmark.modifiedAt, generation: generation, admission: admission,
+                        url: url, html: html)
+                }
                 try Task.checkCancellation()
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
@@ -682,8 +741,8 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                if toggling, try Bookmark.removeMatchingContent(url: url, html: html, in: realm) {
-                    return false
+                if toggling, let removed = try Bookmark.removeMatchingContent(url: url, html: html, in: realm) {
+                    return receipt(removed)
                 }
                 let bookmarkImageURL: URL?
                 if let sourceContent, let feed = sourceContent as? FeedEntry {
@@ -691,7 +750,7 @@ public extension ReaderContentProtocol {
                 } else {
                     bookmarkImageURL = imageURL
                 }
-                _ = try Bookmark.add(
+                let added = try Bookmark.add(
                     url: url,
                     title: title,
                     imageUrl: bookmarkImageURL,
@@ -735,9 +794,9 @@ public extension ReaderContentProtocol {
                         }
                     }
                 )
-                return true
+                return receipt(added)
             }
-            guard saved else { return false }
+            guard mutation.saved else { return mutation }
 
             let historyRealm = try await RealmBackgroundActor.shared.cachedRealm(for: historyRealmConfiguration, storageAdmission: historyAdmission)
             if let historyRecord = HistoryRecord.openedRecords(matching: url, in: historyRealm)
@@ -763,7 +822,7 @@ public extension ReaderContentProtocol {
                     try current.refreshChangeMetadataThrowing(explicitlyModified: true)
                 }
             }
-            return true
+            return mutation
         }()
     }
     
@@ -797,7 +856,7 @@ public extension ReaderContentProtocol {
                 guard admission.matchesCurrentStorageIdentity({ RealmBackgroundActor.shared.realmCacheKey(for: realmConfiguration) }) else {
                     throw RealmBackgroundActorError.realmFileChangedDuringOpen
                 }
-                return try Bookmark.removeMatchingContent(url: url, html: html, in: realm)
+                return try Bookmark.removeMatchingContent(url: url, html: html, in: realm) != nil
             }
         }()
     }
