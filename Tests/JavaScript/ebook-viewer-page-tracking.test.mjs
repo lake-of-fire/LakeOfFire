@@ -96,7 +96,7 @@ test('shipping EPUB status signature tracks visibility preferences', () => {
     assert.equal(signature(doc, result), baseline, 'restoring familiar visibility should restore the signature')
 })
 
-function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false } = {}) {
+function fixture({ realCoordinator = false, onControl, deferFractionNavigation = false, onProgressTimer } = {}) {
     const packets = [], requests = [], controls = [], attributes = new Map(), timers = new Map(), moves = [], fractionSchedulers = []
     const userInputMarks = []
     const lifecycle = new EventTarget()
@@ -132,7 +132,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         PageActionReceipt,
         captureVisibleMarkReadNavigation,
         debounce: (callback, delay) => {
-            if (deferFractionNavigation && (delay === 250 || delay === 400)) {
+            if ((deferFractionNavigation && (delay === 250 || delay === 400)) || (onProgressTimer && delay === 400)) {
                 const scheduled = (...args) => { scheduled.pending = args }
                 scheduled.pending = null
                 scheduled.cancel = () => { scheduled.pending = null }
@@ -142,6 +142,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
                     if (args) callback(...args)
                 }
                 if (delay === 250) fractionSchedulers.push(scheduled)
+                else if (onProgressTimer) onProgressTimer(scheduled)
                 return scheduled
             }
             const scheduled = (...args) => callback(...args)
@@ -2708,6 +2709,34 @@ test('guardedVisibleRendererGoTo forwards same-page targets during navigationInF
     assert.equal(calls.length, 2)
     assert.equal(await renderer.goTo({ index: 0 }), true)
     assert.equal(calls.length, 3)
+})
+
+test('a page turn posts before immediate close and retires an older scroll save', () => {
+    let timer
+    const f = fixture({ onProgressTimer: scheduled => { timer = scheduled } })
+    const posts = []
+    f.context.parent = f.context
+    f.context.document.location = { href: 'ebook://fixture/book.epub' }
+    f.context.visibleRangeForNavigationHUDDocument = () => f.visibleRange
+    f.context.getVisibleJapaneseTextStateForRenderer = () => ({
+        hasVisibleJapaneseText: true, visibleSegmentCount: 1, observedSegmentCount: 1,
+    })
+    f.context.carryReaderArticleProducerOwner = payload => payload
+    f.context.safeRound = value => value
+    f.context.webkit.messageHandlers.updateReadingProgress = { postMessage: payload => posts.push(payload) }
+    f.reader.hasLoadedLastPosition = true
+    const move = (reason, fraction) => {
+        f.reader.view.lastLocation = { index: 0, fraction }
+        f.reader.testPostUpdateReadingProgress({ fraction, cfi: 'epubcfi(/6/4!)', reason, sectionIndex: 0 })
+    }
+    move('scroll', 0.4)
+    assert.equal(posts.length, 0)
+    assert.ok(timer.pending)
+    move('page', 0.6)
+    assert.equal(timer.pending, null)
+    f.reader.close('immediate-book-switch')
+    timer.flush()
+    assert.deepEqual(posts.map(post => post.fractionalCompletion), [0.6])
 })
 
 test('scheduleGoToFraction in reflowable mode supersedes navigationInFlight and exits visible endcap', async () => {
