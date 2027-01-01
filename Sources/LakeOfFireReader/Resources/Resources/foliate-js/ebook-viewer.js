@@ -6445,6 +6445,24 @@ class Reader {
     bookReadingRuntime = null;
     #bookPositionRefreshNeeded = false;
     #confirmedTurnAwaitingChapter = null;
+    #koSyncOrigin = null;
+    async navigateKOSync(location) {
+        const runtime = this.bookReadingRuntime;
+        const scope = runtime?.state.snapshotScope;
+        const origin = scope && location?.commitID ? {
+            scope, runtime, renderer: this.view.renderer,
+            lifecycleGeneration: this.#lifecycleGeneration,
+            accountPresentation: runtime.state.accountPresentation,
+            relocationID: 'kosync-' + location.commitID,
+            producerOwner: this.#captureProducerEvidence(),
+        } : null;
+        this.#koSyncOrigin = origin;
+        try {
+            return await navigateKOSyncLocation(() => globalThis.reader?.view, location);
+        } finally {
+            if (this.#koSyncOrigin === origin) this.#koSyncOrigin = null;
+        }
+    }
     #recentPageMarkUndoOffer = null;
     #retiredPageUndoSequence = 0;
     get isClosed() {
@@ -6761,7 +6779,7 @@ class Reader {
         this.#cancelScheduledJumps();
         this.#publishConfirmedPageTurnProgress?.cancel?.();
         this.#deferredPageProgress = null;
-        this.#postUpdateReadingProgressMessage?.cancel?.();
+        this.#debouncedReadingProgress?.cancel?.();
         this.#bookPositionRefreshNeeded = false;
         this.#confirmedTurnAwaitingChapter = null;
         clearTimeout(this.loadingVisualTimer);
@@ -15489,6 +15507,8 @@ class Reader {
         const doc = content?.doc ?? content?.document ?? null;
         if (!this.#isRendererLifecycleCurrent(pending.lifecycleGeneration, pending.renderer)
             || globalThis.reader !== this || doc !== pending.document
+            || (pending.origin.relocationID && (runtime !== pending.origin.runtime
+                || this.view?.lastLocation?.relocationID !== pending.origin.relocationID))
             || runtime?.state.locationRevision !== pending.locationRevision
             || runtime?.state.accountPresentation !== pending.origin.accountPresentation
             || !readerArticleProducerOwnerIsCurrent(pending.producerOwner)
@@ -15508,9 +15528,13 @@ class Reader {
                 && scope.chapterEpochID !== origin.chapterEpochID)) return;
         // The continuation owns only the exact selection and original authority.
         // Read current location now; never grant or replay a withheld payload.
-        this.#publishConfirmedPageTurnProgress({
-            bookEvent, producerOwner: pending.producerOwner,
-        });
+        if (pending.origin.relocationID) {
+            this.#dispatchConfirmedPageTurnProgress({
+                bookEvent, producerOwner: pending.producerOwner, confirmedJump: true,
+            });
+        } else {
+            this.#publishConfirmedPageTurnProgress({ bookEvent, producerOwner: pending.producerOwner });
+        }
     }
     #postConfirmedPageTurnProgress = (
         producerOwner = this.#captureProducerEvidence(), turnOrigin = null
@@ -15544,7 +15568,7 @@ class Reader {
     #publishConfirmedPageTurnProgress = debounce(message => {
         this.#dispatchConfirmedPageTurnProgress(message);
     }, 0)
-    #dispatchConfirmedPageTurnProgress = ({ bookEvent, producerOwner, observationOnly = false }) => {
+    #dispatchConfirmedPageTurnProgress = ({ bookEvent, producerOwner, observationOnly = false, confirmedJump = false }) => {
         if (this.bookReadingRuntime && !this.bookReadingRuntime.isEventCurrent(bookEvent)) {
             globalThis.__manabiRestoreDebugLog?.('ebook.confirmedProgress.rejected', {
                 reason: 'book-event', hasBookScope: !!bookEvent?.scope,
@@ -15577,8 +15601,9 @@ class Reader {
             restoreInProgress: globalThis.__manabiRestoreInProgress === true,
             requiresUserInput: !observationOnly
                 && globalThis.__manabiRequireUserInputBeforePositionSave === true,
-            location: observationOnly && location
-                ? { ...location, reason: 'current-location-observation' } : location,
+            location: location && (observationOnly || confirmedJump)
+                ? { ...location, reason: observationOnly ? 'current-location-observation' : 'navigation' }
+                : location,
             currentDocumentURL,
             currentSectionIndex,
             sectionBaseCFI,
@@ -15632,7 +15657,18 @@ class Reader {
     }
 
     #deferredPageProgress = null;
-    #postUpdateReadingProgressMessage = debounce(message => {
+    // Discrete turns and sync jumps can be followed by immediate dismissal.
+    // Preserve the scroll debounce, but retire its older message on a turn.
+    #postUpdateReadingProgressMessage = message => {
+        if (message.reason === 'scroll' && !message.relocationID?.startsWith?.('kosync-')) {
+            this.#debouncedReadingProgress(message);
+            return;
+        }
+        this.#debouncedReadingProgress.cancel();
+        this.#deliverReadingProgress(message);
+    }
+    #debouncedReadingProgress = debounce(message => this.#deliverReadingProgress(message), 400)
+    #deliverReadingProgress = message => {
         // A neighbor snapshot can straddle the save timer. Read visibility
         // only on the restored page, using the original event and owner.
         const renderer = this.view?.renderer;
@@ -15642,7 +15678,7 @@ class Reader {
         }
         this.#deferredPageProgress = null;
         this.#dispatchUpdateReadingProgressMessage(message);
-    }, 400)
+    }
     #dispatchUpdateReadingProgressMessage = ({
         forwardPageTurn = false,
         fraction,
@@ -15765,6 +15801,9 @@ class Reader {
             // Carry the originating relocation through the debounce. A new user turn
             // may already be visible when native persistence finishes.
             koSyncRelocation: typeof relocationID === 'string' && relocationID.startsWith('kosync-'),
+            koSyncCommitID: typeof relocationID === 'string' && relocationID.startsWith('kosync-')
+                ? relocationID.slice('kosync-'.length) : null,
+            bookResetRelocation: typeof relocationID === 'string' && relocationID.startsWith('book-reset-'),
             forwardPageTurn,
             bookReadingScope: bookEvent?.scope ?? null,
             pageURL: currentDocumentURL,
@@ -15934,12 +15973,19 @@ class Reader {
         if (koSyncRelocation) markRestorePositionSaveUserInput('kosync-pull');
         this.#syncSidebarChapter();
         this.#confirmedTurnAwaitingChapter = null;
-        const producerOwner = this.#captureProducerEvidence();
+        const origin = koSyncRelocation && this.#koSyncOrigin?.relocationID === detail.relocationID
+            ? this.#koSyncOrigin : null;
+        const producerOwner = origin ? origin.producerOwner : this.#captureProducerEvidence();
         this.bookReadingRuntime?.updateLocation(true);
         const eventContent = getPrimaryRendererContent(this.view?.renderer);
         const bookEvent = this.bookReadingRuntime?.captureEvent(eventContent?.doc ?? eventContent?.document) ?? null;
         if (this.bookReadingRuntime && !bookEvent && !this.bookEndcap?.visible) {
             this.#bookPositionRefreshNeeded = true;
+            // A cross-chapter pull can arrive before native publishes the new scope.
+            // Keep the initiating authority and destination through that admission.
+            if (origin && origin.runtime === this.bookReadingRuntime) {
+                this.#postConfirmedPageTurnProgress(producerOwner, origin);
+            }
         }
         globalThis.__manabiRestoreDebugLog?.('ebook.relocate.progressAdmission', {
             reason: detail?.reason ?? null,
@@ -18240,7 +18286,7 @@ window.manabiNavigateKOSyncLocation = async (location) => {
     const view = globalThis.reader?.view;
     if (!view || !view.book) return { ok: false, mode: 'unavailable' };
     try {
-        return await navigateKOSyncLocation(() => globalThis.reader?.view, location);
+        return await globalThis.reader.navigateKOSync(location);
     } catch (error) {
         console.error(error);
         return { ok: false, mode: 'error' };

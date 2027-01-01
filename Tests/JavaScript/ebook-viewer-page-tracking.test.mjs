@@ -1,3 +1,4 @@
+import { confirmedPageTurnProgressDecision } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/confirmed-page-turn-progress.js'
 import { createReaderProgressScrubController } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/reader-progress-scrub.js'
 import * as restoreCoordination from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-restore-coordination.js'
 import { committedNativeEbookSection } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/ebook-native-source-request.js'
@@ -131,7 +132,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
         PageActionReceipt,
         captureVisibleMarkReadNavigation,
         debounce: (callback, delay) => {
-            if (deferFractionNavigation && delay === 250) {
+            if (deferFractionNavigation && (delay === 250 || delay === 400)) {
                 const scheduled = (...args) => { scheduled.pending = args }
                 scheduled.pending = null
                 scheduled.cancel = () => { scheduled.pending = null }
@@ -140,7 +141,7 @@ function fixture({ realCoordinator = false, onControl, deferFractionNavigation =
                     scheduled.pending = null
                     if (args) callback(...args)
                 }
-                fractionSchedulers.push(scheduled)
+                if (delay === 250) fractionSchedulers.push(scheduled)
                 return scheduled
             }
             const scheduled = (...args) => callback(...args)
@@ -2737,8 +2738,8 @@ test('scheduleGoToFraction in reflowable mode supersedes navigationInFlight and 
     assert.equal(hud.scrubSession?.active, true)
 })
 
-test('progress identifies the originating KOReader jump separately from the next page', () => {
-    const f = fixture()
+test('discrete jumps and turns post before close with separate reset and KOReader receipts', () => {
+    const f = fixture({ deferFractionNavigation: true })
     const posts = []
     f.context.parent = f.context
     f.context.document.location = { href: 'ebook://fixture/book.epub' }
@@ -2751,12 +2752,15 @@ test('progress identifies the originating KOReader jump separately from the next
     f.context.webkit.messageHandlers.updateReadingProgress = { postMessage: payload => posts.push(payload) }
     f.reader.hasLoadedLastPosition = true
     f.reader.view.lastLocation = { fraction: 0.6, index: 0 }
-    for (const relocationID of ['kosync-7', undefined, 'page-9']) {
-        f.reader.testDispatchUpdateReadingProgress({
+    for (const relocationID of ['kosync-7', 'book-reset-ab', undefined, 'page-9']) {
+        f.reader.testPostUpdateReadingProgress({
             fraction: 0.6, cfi: 'epubcfi(/6/4!)', reason: 'navigation', sectionIndex: 0, relocationID,
         })
     }
-    assert.deepEqual(posts.map(post => post.koSyncRelocation), [true, false, false])
+    f.reader.close('immediate-book-switch')
+    assert.deepEqual(posts.map(post => post.koSyncRelocation), [true, false, false, false])
+    assert.deepEqual(posts.map(post => post.bookResetRelocation), [false, true, false, false])
+    assert.deepEqual(posts.map(post => post.koSyncCommitID), ['7', null, null, null])
 })
 
 test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument and re-arms observationOnly refresh', () => {
@@ -2823,7 +2827,35 @@ test('snapshotPeekActive blocks reading-progress before #visibleRangeForDocument
     assert.equal(progressPosts[0].ebookLocationObservationOnly, true)
 })
 
-async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrupt, configure } = {}) {
+test('a KOReader jump waits for the exact chapter admission and cannot follow another turn', async () => {
+    for (const superseded of [false, true]) {
+        const posts = []
+        const f = await nativeRelocatePaint({ reason: 'anchor', jumpID: 'abc', configure(f) {
+            // The projection's paint pass is independent of chapter admission.
+            f.context.applyBookReadingProjection = () => {}
+            bookRuntimeFixture(f)
+            f.reader.hasLoadedLastPosition = true
+            f.context.parent = f.context
+            f.context.document.location = { href: 'ebook://fixture/book.epub' }
+            f.context.visibleRangeForNavigationHUDDocument = () => f.visibleRange
+            f.context.getVisibleJapaneseTextStateForRenderer = () => ({
+                hasVisibleJapaneseText: true, visibleSegmentCount: 1, observedSegmentCount: 1,
+            })
+            f.context.carryReaderArticleProducerOwner = payload => payload
+            f.context.confirmedPageTurnProgressDecision = confirmedPageTurnProgressDecision
+            f.context.isForwardEbookPageTurn = () => false
+            f.context.webkit.messageHandlers.updateReadingProgress = { postMessage: payload => posts.push(payload) }
+        } })
+        assert.equal(posts.length, 0)
+        if (superseded) f.reader.view.lastLocation = { ...f.reader.view.lastLocation, relocationID: 'page-2' }
+        assert.equal(f.book.publish(2), true)
+        const durable = posts.filter(post => !post.ebookLocationObservationOnly)
+        assert.deepEqual(durable.map(post => post.koSyncCommitID), superseded ? [] : ['abc'])
+        f.book.runtime.close()
+    }
+})
+
+async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrupt, configure, jumpID } = {}) {
     const f = fixture()
     const suppression = []
     Object.assign(f.context, {
@@ -2853,7 +2885,17 @@ async function nativeRelocatePaint({ reason = 'page', mutatedCount = 1, interrup
         f.reader.testAdvanceRelocation()
     }
     configure?.(f)
-    await f.reader.testOnRelocate({ reason, index: 0, fraction: 0.5, location: { current: 2, total: 6 } })
+    const detail = { reason, index: 0, fraction: 0.5, location: { current: 2, total: 6 } }
+    if (jumpID) {
+        f.context.navigateKOSyncLocation = async () => {
+            f.doc.location.href += '?destination'
+            detail.relocationID = 'kosync-' + jumpID
+            detail.cfi = 'epubcfi(/6/4!)'
+            f.reader.view.lastLocation = detail
+            await f.reader.testOnRelocate(detail)
+        }
+        await f.reader.navigateKOSync({ commitID: jumpID })
+    } else await f.reader.testOnRelocate(detail)
     await f.reader.waitForPendingNativeSlideRelocatePaint()
     return { ...f, suppression }
 }

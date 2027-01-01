@@ -510,7 +510,7 @@ test('portable relocation UUID keeps completed position receipt fenced', async()
             const target={accountPresentation:'0:1',action:'startBookOver',articleProgressID:'book',articleEpochID:'E1',
                 locationRevision:f.runtime.state.locationRevision};
             assert.deepEqual(await f.runtime.navigate(target,{onCompleted:check=>{receipt=check;}}),{status:'completed'});
-            assert.match(relocationID,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            assert.match(relocationID,/^book-reset-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
             assert.equal(receipt(),true);
             f.view.lastLocation={relocationID};
             assert.equal(receipt(),false,'Equal UUID cannot adopt a replaced location');
