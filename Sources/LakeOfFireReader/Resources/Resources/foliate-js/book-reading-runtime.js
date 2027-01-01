@@ -333,7 +333,9 @@ export const installBookReadingRuntime = ({ reader, view, document, window,
             if (!mayDispatch()) return { status: 'superseded' }
             if (typeof goTo !== 'function' || !state.admitsNavigation(target)) return { status: 'failed' }
             if (!mayDispatch()) return { status: 'superseded' }
-            const relocationID = onCompleted ? cryptographicUUID() : null
+            const relocationID = onCompleted
+                ? (target.action === 'startBookOver' ? `book-reset-${cryptographicUUID()}` : cryptographicUUID())
+                : null
             if (!mayDispatch()) return { status: 'superseded' }
             const result = await Reflect.apply(goTo, renderer, [
                 { index, anchor: 0, bookAction: true }, { relocationID },

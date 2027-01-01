@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { SectionProgress } from '../../Sources/LakeOfFireReader/Resources/Resources/foliate-js/progress.js'
 import assert from 'node:assert/strict'
 import {
     authoredCodePointOffsetForPoint,
@@ -197,21 +198,18 @@ test('maps OPF spine index independently of filtered foliate-js sections', () =>
     assert.equal(resolveOPFSpineIndex(view, view.book.sections[1]), null)
 })
 
-test('a missing OPF slot goes directly to fractional navigation', async () => {
+test('a missing OPF slot cannot silently select another chapter', async () => {
     const view = makeView(null)
     view.book = {
         resources: { cfis: ['epubcfi(/6/2)', 'epubcfi(/6/4)', 'epubcfi(/6/6)'] },
         sections: [{ cfi: 'epubcfi(/6/2)' }, { cfi: 'epubcfi(/6/6)' }],
     }
     view.renderer.goTo = () => assert.fail('An omitted spine item has no rendered chapter')
-    view.goToFraction = async (fraction, { requireNavigationReceipt, relocationID }) => {
-        assert.equal(fraction, 0.25)
-        assert.equal(requireNavigationReceipt, true)
-        view.lastLocation = { index: 0, relocationID }
-        return true
-    }
+    view.goToFraction = () => assert.fail('A missing slot has no safe percentage destination')
+    view.book.sections[0].size = 100
+    view.resolveNavigation = () => ({ index: 0, anchor: 0.25 })
     const location = { spineIndex: 1, authoredCodePointOffset: 4, fallbackFraction: 0.25 }
-    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'fraction' })
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: false, mode: 'unresolved' })
 })
 
 test('an authored jump confirms the rendered range with its own relocation', async () => {
@@ -274,6 +272,8 @@ test('fixed layout confirms the selected page without claiming an authored range
 
 test('a fractional navigation without a relocation cannot complete a pull', async () => {
     const view = makeView(null)
+    view.book.sections[0].size = 100
+    view.resolveNavigation = () => ({ index: 0, anchor: 0.5 })
     view.goToFraction = async () => true
 
     const result = await navigateKOSyncLocation(() => view, { fallbackFraction: 0.25 })
@@ -535,4 +535,46 @@ test('handles reader-sentinel, empty mnb-kern, CDATA, rtc, mnb-gen ruby, and non
     assert.equal(endRange.endContainer, tTrail)
     assert.equal(endRange.endOffset, 2)
     assert.equal(rangeForAuthoredCodePointOffset(doc, 10), null)
+})
+
+test('fraction fallback checks section sizes, direction and known chapter before moving', async () => {
+    for (const [sizes, spine, fraction, direction, expected] of [
+        [[100, 100, 100], 2, 0.2, 1, 'unresolved'],
+        [[100, 100, 100], 1, 2 / 3, 1, 'unresolved'],
+        [[0, 0, 0], null, 0.85, 1, 'unresolved'],
+        [[100, 0, 100], 1, 0.5, 1, 'unresolved'],
+        [[100, 100, 100], 1, 0.35, 1, 'direction'],
+        [[100, 100, 100], 2, 0.8, 1, 'fraction'],
+        [[100, 100, 100], null, 0.2, -1, 'fraction'],
+    ]) {
+        const view = makeView(null)
+        view.renderer.displayedIndex = 1
+        view.lastLocation = { index: 1, fraction: 0.4, fractionInSection: 0.1 }
+        view.book.sections = sizes.map(size => ({ size }))
+        const progress = new SectionProgress(view.book.sections, 1500, 1600)
+        view.resolveNavigation = ({ fraction }) => {
+            const [index, anchor] = progress.getSection(fraction)
+            return { index, anchor }
+        }
+        view.renderer.goTo = async ({ anchor }, { signal }) => {
+            anchor(null)
+            assert.ok(signal.aborted)
+            return { ignored: true, reason: 'rendererNavigationAborted' }
+        }
+        const calls = []
+        view.goToFraction = async (f, { relocationID }) => {
+            calls.push(f)
+            const [index] = progress.getSection(f)
+            view.lastLocation = { index, relocationID }
+            view.renderer.displayedIndex = index
+            return true
+        }
+        const result = await navigateKOSyncLocation(() => view, {
+            spineIndex: spine, authoredCodePointOffset: 12, fallbackFraction: fraction,
+            fallbackDirection: direction, commitID: 'fixture',
+        })
+        assert.deepEqual(result, { ok: expected === 'fraction', mode: expected })
+        assert.deepEqual(calls, result.ok ? [fraction] : [])
+        if (result.ok) assert.equal(view.lastLocation.relocationID, 'kosync-fixture')
+    }
 })

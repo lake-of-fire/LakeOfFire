@@ -384,6 +384,9 @@ export const navigateKOSyncLocation = async (getView, {
     authoredCodePointOffset = null,
     fallbackFraction = null,
     expectedLocationID = null,
+    requiredSpineIndex = spineIndex,
+    commitID = null,
+    fallbackDirection = null,
 } = {}) => {
     const view = getView()
     const renderer = view?.renderer
@@ -398,7 +401,7 @@ export const navigateKOSyncLocation = async (getView, {
     const attempt = async (mode, navigate, { index, signal } = {}) => {
         if (!isCurrent() || view.lastLocation !== originalLocation
             || rendererNavigationInFlight(renderer)) return { ok: false, mode: 'superseded' }
-        const relocationID = `kosync-${++nextKOSyncRelocationID}`
+        const relocationID = `kosync-${commitID ?? ++nextKOSyncRelocationID}`
         const result = await navigate({ requireNavigationReceipt: true, relocationID, signal })
         const location = view.lastLocation
         if (!isCurrent() || rendererNavigationInFlight(renderer)) return { ok: false, mode: 'superseded' }
@@ -434,7 +437,7 @@ export const navigateKOSyncLocation = async (getView, {
         }, options), { index: sectionIndex, signal: controller.signal })
         if (result.ok || result.mode === 'superseded') return result
     }
-    if (sectionIndex >= 0 && (!hasAuthoredTarget || fraction === null)) {
+    if (sectionIndex >= 0 && !hasAuthoredTarget) {
         const result = await attempt('section', options => renderer.goTo({
             index: sectionIndex,
             anchor: 0,
@@ -443,7 +446,25 @@ export const navigateKOSyncLocation = async (getView, {
     }
 
     if (fraction !== null) {
-        return await attempt('fraction', options => view.goToFraction(fraction, options))
+        // Fractional completion measures through the visible page. Its inverse
+        // can be the first page of the next chapter, or the neutral [0, 0]
+        // for a book with no sizes. Validate before any physical navigation.
+        const destination = view.resolveNavigation?.({ fraction })
+        const index = destination?.index
+        const section = book.sections?.[index]
+        const size = Number(section?.size)
+        if (!Number.isInteger(index) || !Number.isFinite(size) || size <= 0 || section.linear === 'no'
+            || (requiredSpineIndex !== null && resolveOPFSpineIndex(view, section) !== requiredSpineIndex)) {
+            return { ok: false, mode: 'unresolved' }
+        }
+        const direction = index !== originalLocation?.index
+            ? Math.sign(index - originalLocation?.index)
+            : Math.sign(destination.anchor - originalLocation?.fractionInSection)
+        if (fallbackDirection && (direction !== fallbackDirection
+            || Math.sign(fraction - originalLocation?.fraction) !== fallbackDirection)) {
+            return { ok: false, mode: 'direction' }
+        }
+        return await attempt('fraction', options => view.goToFraction(fraction, options), { index })
     }
     return { ok: false, mode: 'unresolved' }
 }

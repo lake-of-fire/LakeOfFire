@@ -1425,27 +1425,22 @@ test('paginator confirms an index-only jump from the endcap after a failed chapt
     assert.equal(events.length, 2)
 })
 
-test('KOReader falls back to book progress when the authored anchor is unavailable', async t => {
+test('KOReader keeps the endcap when a missing authored anchor would fall into another chapter', async t => {
     const { paginator, endcap, events } = await paginatorEndcapFixture(t, async () => 'beginning-document')
     const view = {
-        book: { sections: paginator.sections },
+        book: { sections: paginator.sections.map(section => ({ ...section, size: 100 })) },
         renderer: paginator,
         lastLocation: { index: 2 },
-        goToFraction(fraction, options) {
-            assert.equal(fraction, 0.5)
-            assert.equal(paginator.displayedIndex, 2)
-            assert.equal(endcap.visible, true)
-            assert.deepEqual(events, [])
-            return paginator.goTo({ index: 1, anchor: 0 }, options)
-        },
+        resolveNavigation: () => ({ index: 1, anchor: 0 }),
+        goToFraction: () => assert.fail('another chapter must not replace the endcap'),
     }
     paginator.addEventListener('relocate', ({ detail }) => { view.lastLocation = detail })
 
     const location = { spineIndex: 0, authoredCodePointOffset: 4, fallbackFraction: 0.5 }
-    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: true, mode: 'fraction' })
-    assert.equal(paginator.displayedIndex, 1)
-    assert.ok(view.lastLocation.relocationID)
-    assert.deepEqual(events, [['leave', 1], ['relocate', 1, view.lastLocation.relocationID, false]])
+    assert.deepEqual(await navigateKOSyncLocation(() => view, location), { ok: false, mode: 'unresolved' })
+    assert.equal(paginator.displayedIndex, 2)
+    assert.equal(endcap.visible, true)
+    assert.deepEqual(events, [])
 })
 
 test('paginator keeps the endcap on failed Book Action navigation and leaves on committed retry', async t => {
