@@ -303,6 +303,24 @@ public final class BookmarkStatusCache: ObservableObject {
     }
 }
 
+public struct ReaderBookmarkFeedback {
+    public let identity: ReaderBookmarkIdentity
+    public let url: URL
+    public let saved: Bool
+    public let restore: @MainActor () async throws -> Void
+}
+
+private struct ReaderBookmarkFeedbackKey: EnvironmentKey {
+    static let defaultValue: @MainActor (ReaderBookmarkFeedback) -> Void = { _ in }
+}
+
+public extension EnvironmentValues {
+    var readerBookmarkFeedback: @MainActor (ReaderBookmarkFeedback) -> Void {
+        get { self[ReaderBookmarkFeedbackKey.self] }
+        set { self[ReaderBookmarkFeedbackKey.self] = newValue }
+    }
+}
+
 public struct BookmarkButton<C: ReaderContentProtocol>: View {
     var width: CGFloat? = nil
     var height: CGFloat? = nil
@@ -313,6 +331,7 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
     @Environment(\.isEnabled) private var isEnabled
     
     @ObservedObject private var bookmarkStatusCache = BookmarkStatusCache.shared
+    @Environment(\.readerBookmarkFeedback) private var feedback
     @State private var bookmarkError: String?
     
     private var showBookmarkExists: Bool {
@@ -327,7 +346,13 @@ public struct BookmarkButton<C: ReaderContentProtocol>: View {
                 // already have changed it while follow-up history work awaited.
                 // Realm observation publishes the current canonical status.
                 do {
-                    _ = try await readerContent.toggleBookmark(realmConfiguration: ReaderContentLoader.bookmarkRealmConfiguration)
+                    let identity = ReaderBookmarkIdentity(readerContent)
+                    let url = readerContent.url
+                    let mutation = try await readerContent.toggleReaderBookmark()
+                    guard try await mutation.isCurrent() else { return }
+                    feedback(ReaderBookmarkFeedback(identity: identity, url: url, saved: mutation.saved) {
+                        try await mutation.undoRemoval()
+                    })
                 } catch is CancellationError {
                     return
                 } catch {
