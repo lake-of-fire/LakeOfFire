@@ -1,5 +1,7 @@
 import XCTest
 import Foundation
+import RealmSwift
+import RealmSwiftGaps
 import SwiftUIDownloads
 import SwiftUIWebView
 import UniformTypeIdentifiers
@@ -1281,6 +1283,39 @@ private final class BookCatalogLoadingProtocol: URLProtocol {
         stopped = nil
         lock.unlock()
         expectation?.fulfill()
+    }
+}
+
+extension BookOpenSelectionOwnershipTests {
+    @RealmBackgroundActor
+    func testClearUnsavedWebHistoryRecordsPreservesSnippetsAndBookmarks() async throws {
+        var configuration = Realm.Configuration(inMemoryIdentifier: "clear-web-history-" + UUID().uuidString)
+        configuration.objectTypes = [Bookmark.self, HistoryRecord.self]
+        configureLakeOfFireMutationTrackingForTesting(&configuration)
+        let realm = try await Realm(configuration: configuration, actor: RealmBackgroundActor.shared)
+        let snippetURL = URL(string: "internal://local/snippet?key=KEEP")!
+        let bookmarkedURL = URL(string: "https://example.com/saved")!
+        let unsavedURL = URL(string: "https://example.com/unsaved")!
+
+        let snippet = HistoryRecord()
+        snippet.url = snippetURL
+        snippet.updateCompoundKey()
+        let bookmarked = HistoryRecord()
+        bookmarked.url = bookmarkedURL
+        bookmarked.updateCompoundKey()
+        let unsaved = HistoryRecord()
+        unsaved.url = unsavedURL
+        unsaved.updateCompoundKey()
+        let bookmark = Bookmark()
+        bookmark.url = bookmarkedURL
+        bookmark.updateCompoundKey()
+
+        try realm.write { realm.add([snippet, bookmarked, unsaved, bookmark]) }
+        try await DataSettingsForm.clearUnsavedWebHistoryRecords(in: realm)
+
+        XCTAssertFalse(snippet.isDeleted)
+        XCTAssertFalse(bookmarked.isDeleted)
+        XCTAssertTrue(unsaved.isDeleted)
     }
 }
 
