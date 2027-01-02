@@ -107,6 +107,26 @@ public struct DataSettingsForm: View {
     @State private var isPresentingUnsavedReadingHistoryDeletionAlert: Bool = false
     
     @AppStorage("developerToolsEnabled") private var developerToolsEnabled = false
+
+    @RealmBackgroundActor
+    static func clearUnsavedWebHistoryRecords(in realm: Realm, at timestamp: Date = Date()) async throws {
+        try await realm.asyncWritePreservingOwnership {
+            let bookmarkedIdentityURLs = Set(
+                realm.objects(Bookmark.self).where { !$0.isDeleted }.flatMap {
+                    HistoryRecord.historyIdentityURLStrings(
+                        for: HistoryRecord.canonicalHistoryURL(for: $0.url)
+                    )
+                }
+            )
+            for record in realm.objects(HistoryRecord.self).where({ !$0.isDeleted }) {
+                let canonical = HistoryRecord.canonicalHistoryURL(for: record.url)
+                guard !canonical.isSnippetURL else { continue }
+                guard !HistoryRecord.historyIdentityURLStrings(for: canonical).contains(where: bookmarkedIdentityURLs.contains) else { continue }
+                record.isDeleted = true
+                try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
+            }
+        }
+    }
     
     public var body: some View {
         Form {
@@ -132,16 +152,8 @@ public struct DataSettingsForm: View {
                 .confirmationDialog("Clear Unsaved Web History?", isPresented: $isPresentingUnsavedReadingHistoryDeletionAlert) {
                     Button("Clear Unsaved Web History", role: .destructive) {
                         Task { @RealmBackgroundActor in
-                             let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.historyRealmConfiguration)
-//                            await realm.asyncRefresh()
-                            try await realm.asyncWritePreservingOwnership {
-                                let timestamp = Date()
-                                for record in realm.objects(HistoryRecord.self).where({ !$0.isDeleted }) {
-                                    record.isDeleted = true
-                                    try record.refreshChangeMetadataThrowing(explicitlyModified: true, at: timestamp)
-                                }
-                            }
-//                            realm.refresh() // ?
+                            let realm = try await RealmBackgroundActor.shared.cachedRealm(for: ReaderContentLoader.historyRealmConfiguration)
+                            try await Self.clearUnsavedWebHistoryRecords(in: realm)
                         }
                     }
                     Button("Cancel", role: .cancel) { }
