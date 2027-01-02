@@ -749,6 +749,7 @@ struct LibraryCategoriesView: View {
         libraryWriteTask("Failed to create library category") {
             let categoryID = try await viewModel.createCategory()
             let realm = try await RealmWriteExecutionProtection.open(configuration: viewModel.realmConfiguration)
+            await realm.asyncRefresh()
             guard let category = realm.object(ofType: FeedCategory.self, forPrimaryKey: categoryID) else { return }
             categoryIDNeedsScrollTo = category.id.uuidString
             try await Task.sleep(nanoseconds: 100_000_000)

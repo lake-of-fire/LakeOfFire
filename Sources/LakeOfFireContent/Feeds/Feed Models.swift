@@ -628,6 +628,28 @@ public extension Feed {
         }
     }
 
+    public static func setShowsUnseenBadge(
+        _ showsUnseenBadge: Bool,
+        forCanonicalFeedURLKey canonicalFeedURLKey: String,
+        fallbackFeedID: UUID? = nil,
+        in realm: Realm,
+        now: Date = Date()
+    ) throws {
+        let matchingFeeds = realm.objects(Feed.self)
+            .where { !$0.isDeleted }
+            .filter {
+                $0.canonicalFollowingFeedURLKey == canonicalFeedURLKey
+                    || (fallbackFeedID != nil && $0.id == fallbackFeedID)
+            }
+        for feed in matchingFeeds where feed.showsUnseenBadge != showsUnseenBadge {
+            feed.showsUnseenBadge = showsUnseenBadge
+            try feed.refreshChangeMetadataThrowing(
+                explicitlyModified: true,
+                at: now
+            )
+        }
+    }
+
     public func effectiveSeenDate(for entry: FeedEntry, latestHistoryLastVisitedAt: Date?) -> Date? {
         let baseline = [lastViewedAt, lastSeenFeedEntriesAt].compactMap { $0 }.max()
         guard let baseline else { return latestHistoryLastVisitedAt }

@@ -1857,14 +1857,12 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             sectionWithSpacing(
                 Section {
                     if showEmptyState {
-                        if #available(iOS 16, *) {
-                            emptyStateView()
-                                .padding(.top, 8)
-                                .frame(maxHeight: .infinity, alignment: .top)
-                                .readerContentListRowStyle()
-                                .listRowBackground(Color.clear)
-                                .stackListStyle(.grouped)
-                        }
+                        emptyStateView()
+                            .padding(.top, 8)
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .readerContentListRowStyle()
+                            .listRowBackground(Color.clear)
+                            .stackListStyle(.grouped)
                     } else {
                         listItems
                             .readerContentListRowStyle(
@@ -1881,17 +1879,15 @@ public struct ReaderContentList<C: ReaderContentProtocol, SupplementarySections:
             )
         } else {
             if showEmptyState {
-                if #available(iOS 16, *) {
-                    sectionWithSpacing(
-                        Section {
-                            emptyStateView()
-                                .frame(maxHeight: .infinity, alignment: .top)
-                                .listRowInsets(.init(top: 20, leading: 0, bottom: 0, trailing: 0))
-                                .listRowBackground(Color.clear)
-                                .stackListStyle(.grouped)
-                        }
-                    )
-                }
+                sectionWithSpacing(
+                    Section {
+                        emptyStateView()
+                            .frame(maxHeight: .infinity, alignment: .top)
+                            .listRowInsets(.init(top: 20, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                            .stackListStyle(.grouped)
+                    }
+                )
             } else if separateRowsIntoSections {
                 ForEach(groupedSections) { section in
                     groupedRows(section: section)

@@ -358,13 +358,44 @@ public struct FeedView: View {
     var isHorizontal = false
     var showsToolbar = true
     var initialScrollEntryID: String?
-    @State private var showsReaderContentNewBadges = true
     @State private var hasAppliedInitialScrollEntryID = false
     @StateObject private var seenCoordinator = FeedGroupSeenCoordinator()
     @Environment(\.contentSelection) private var contentSelection
 #if os(iOS)
     @Environment(\.editMode) private var editMode
 #endif
+
+    private var showsNewBadges: Bool {
+        !feed.isInvalidated && feed.showsUnseenBadge
+    }
+
+    private var showNewBadgeBinding: Binding<Bool> {
+        Binding(
+            get: { showsNewBadges },
+            set: { newValue in
+                let feed = feed
+                Task { @MainActor in
+                    try? await Self.setShowsNewBadge(newValue, for: feed)
+                }
+            }
+        )
+    }
+
+    @MainActor
+    fileprivate static func setShowsNewBadge(_ showsNewBadge: Bool, for feed: Feed) async throws {
+        guard !feed.isInvalidated, !feed.isDeleted else { return }
+        let canonicalFeedURLKey = feed.canonicalFollowingFeedURLKey
+        let feedID = feed.id
+        let configuration = feed.realm?.configuration ?? ReaderContentLoader.feedEntryRealmConfiguration
+        try await Realm.asyncWrite(configuration: configuration) { realm in
+            try Feed.setShowsUnseenBadge(
+                showsNewBadge,
+                forCanonicalFeedURLKey: canonicalFeedURLKey,
+                fallbackFeedID: feedID,
+                in: realm
+            )
+        }
+    }
 
     private var entries: [FeedEntry] {
         viewModel.entries ?? []
@@ -426,7 +457,7 @@ public struct FeedView: View {
     @ViewBuilder
     private func feedContent(entries: [FeedEntry], request: FeedGroupSeenRequest?) -> some View {
         let entryIDs = entries.map(\.compoundKey)
-        let eligibleIDs = showsReaderContentNewBadges && feed.showsUnseenBadge
+        let eligibleIDs = showsNewBadges
             ? feedGroupNewBadgeIDs(entries: entries, through: groupSeenCutoff(for: request)) : []
         let collections = viewModel.collections ?? []
         let activeScrollTargetID = hasAppliedInitialScrollEntryID ? nil : initialScrollEntryID
@@ -449,7 +480,7 @@ public struct FeedView: View {
                     includeSource: false,
                     entrySelection: contentSelection,
                     useDefaultRowInsets: true,
-                    showsNewBadges: showsReaderContentNewBadges,
+                    showsNewBadges: showsNewBadges,
                     separateRowsIntoSections: true,
                     allowEditing: allowsVideoMakerSelection,
                     onContentAppear: { content in
@@ -595,7 +626,7 @@ public struct FeedView: View {
                                 seenCoordinator.submit(seenRequest, intent: .allEntries)
                             }
                         }
-                        Toggle(isOn: $showsReaderContentNewBadges) {
+                        Toggle(isOn: showNewBadgeBinding) {
                             Text("Show New Badge")
                         }
                     } label: {
@@ -756,8 +787,23 @@ private struct FeedEntryCollectionView: View {
     @ObservedObject var viewModel: FeedViewModel
     @ObservedObject var seenCoordinator: FeedGroupSeenCoordinator
     @Environment(\.contentSelection) private var contentSelection
-    @State private var showsReaderContentNewBadges = true
     @State private var showsInlineNavigationTitle = false
+
+    private var showsNewBadges: Bool {
+        !feed.isInvalidated && feed.showsUnseenBadge
+    }
+
+    private var showNewBadgeBinding: Binding<Bool> {
+        Binding(
+            get: { showsNewBadges },
+            set: { newValue in
+                let feed = feed
+                Task { @MainActor in
+                    try? await FeedView.setShowsNewBadge(newValue, for: feed)
+                }
+            }
+        )
+    }
 
     private let titleVisibilityCoordinateSpaceName = "FeedEntryCollectionTitleVisibility"
 
@@ -769,7 +815,7 @@ private struct FeedEntryCollectionView: View {
         let request = FeedGroupSeenRequest.capture(feed: feed)
         let cutoff = feedGroupSeenCutoff(feed: feed, request: request, viewModel: viewModel,
                                          receipts: seenCoordinator.receipts)
-        let eligibleIDs = showsReaderContentNewBadges && feed.showsUnseenBadge
+        let eligibleIDs = showsNewBadges
             ? feedGroupNewBadgeIDs(entries: entries, through: cutoff) : []
         ReaderContentList(
             contents: entries,
@@ -777,7 +823,7 @@ private struct FeedEntryCollectionView: View {
             includeSource: false,
             entrySelection: contentSelection,
             useDefaultRowInsets: true,
-            showsNewBadges: showsReaderContentNewBadges,
+            showsNewBadges: showsNewBadges,
             separateRowsIntoSections: true,
             rendersHeaderViewInSectionHeader: true,
             supplementarySections: {
@@ -810,7 +856,7 @@ private struct FeedEntryCollectionView: View {
         .toolbar {
             ToolbarItem(placement: toolbarTrailingPlacement) {
                 Menu {
-                    Toggle(isOn: $showsReaderContentNewBadges) {
+                    Toggle(isOn: showNewBadgeBinding) {
                         Text("Show New Badge")
                     }
                 } label: {

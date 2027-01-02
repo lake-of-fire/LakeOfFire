@@ -59,9 +59,11 @@ class LibraryCategoryViewModel: ObservableObject {
     @Published var categoryTitle = ""
     @Published var categoryBackgroundImageURL = ""
     @Published var isEditing = false
+    @Published private(set) var feedsRevision: UInt64 = 0
     
     var cancellables = Set<AnyCancellable>()
     @RealmBackgroundActor private var objectNotificationToken: NotificationToken?
+    @RealmBackgroundActor private var feedsNotificationToken: NotificationToken?
     private var isRefreshing = false
     private var pendingFieldCommands: [Int: LibraryCategoryFieldCommand] = [:]
     private let writeOrdering: LibraryEditorWriteOrdering
@@ -130,6 +132,20 @@ class LibraryCategoryViewModel: ObservableObject {
                         print("An error occurred: \(error)")
                     }
                 }
+            feedsNotificationToken = realm.objects(Feed.self)
+                .where { $0.categoryID == categoryID }
+                .observe { [weak self] change in
+                    switch change {
+                    case .initial:
+                        break
+                    case .update:
+                        Task { @MainActor [weak self] in
+                            self?.refreshFeeds()
+                        }
+                    case .error(let error):
+                        print("An error occurred observing category feeds: \(error)")
+                    }
+                }
         }
         
         observe($categoryTitle, field: 0)
@@ -175,9 +191,16 @@ class LibraryCategoryViewModel: ObservableObject {
                 catch { print("LibraryCategoryEditor retirement write failed: \(error)") }
             }
         }
-        Task { @RealmBackgroundActor [weak objectNotificationToken] in
+        Task { @RealmBackgroundActor [weak objectNotificationToken, weak feedsNotificationToken] in
             objectNotificationToken?.invalidate()
+            feedsNotificationToken?.invalidate()
         }
+    }
+
+    @MainActor
+    func refreshFeeds() {
+        if !category.isFrozen { category.realm?.refresh() }
+        feedsRevision &+= 1
     }
     
     @MainActor
@@ -256,7 +279,9 @@ class LibraryCategoryViewModel: ObservableObject {
         }.value
         guard let feedID else { return nil }
         let realm = try await RealmWriteExecutionProtection.open(configuration: realmConfiguration)
+        await realm.asyncRefresh()
         selectedFeed = realm.object(ofType: Feed.self, forPrimaryKey: feedID)
+        refreshFeeds()
         return feedID
     }
     
@@ -370,6 +395,7 @@ struct LibraryCategoryView: View {
     }
     
     var body: some View {
+        let _ = libraryCategoryViewModel.feedsRevision
         let visibleFeeds = self.visibleFeeds
         let displayedFeedIDs = visibleFeeds.map(\.id)
         ScrollViewReader { scrollProxy in
