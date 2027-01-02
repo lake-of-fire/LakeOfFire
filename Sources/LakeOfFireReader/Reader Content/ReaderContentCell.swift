@@ -1171,6 +1171,13 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
         }
     }
 
+    private static var notesBadgeSymbolName: String {
+        if #available(iOS 26, macOS 26, *) {
+            return "text.pad.header"
+        }
+        return "note.text"
+    }
+
     @ViewBuilder
     private var topStatusRow: some View {
         HStack(spacing: 8) {
@@ -1187,7 +1194,7 @@ private struct ReaderContentCellBody<C: ReaderContentProtocol & ObjectKeyIdentif
             }
 
             if !usesCompactControlSize, annotationStatus.noteCount > 0 {
-                Image(systemName: "text.pad.header")
+                Image(systemName: Self.notesBadgeSymbolName)
                     .imageScale(.small)
             }
 

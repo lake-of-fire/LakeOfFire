@@ -189,9 +189,40 @@ public struct FeedView: View {
     var isHorizontal = false
     var showsToolbar = true
     var initialScrollEntryID: String?
-    @State private var showsReaderContentNewBadges = true
     @State private var hasAppliedInitialScrollEntryID = false
     @Environment(\.contentSelection) private var contentSelection
+
+    private var showsNewBadges: Bool {
+        !feed.isInvalidated && feed.showsUnseenBadge
+    }
+
+    private var showNewBadgeBinding: Binding<Bool> {
+        Binding(
+            get: { showsNewBadges },
+            set: { newValue in
+                let feed = feed
+                Task { @MainActor in
+                    try? await Self.setShowsNewBadge(newValue, for: feed)
+                }
+            }
+        )
+    }
+
+    @MainActor
+    fileprivate static func setShowsNewBadge(_ showsNewBadge: Bool, for feed: Feed) async throws {
+        guard !feed.isInvalidated, !feed.isDeleted else { return }
+        let canonicalFeedURLKey = feed.canonicalFollowingFeedURLKey
+        let feedID = feed.id
+        let configuration = feed.realm?.configuration ?? ReaderContentLoader.feedEntryRealmConfiguration
+        try await Realm.asyncWrite(configuration: configuration) { realm in
+            try Feed.setShowsUnseenBadge(
+                showsNewBadge,
+                forCanonicalFeedURLKey: canonicalFeedURLKey,
+                fallbackFeedID: feedID,
+                in: realm
+            )
+        }
+    }
 
     private var entries: [FeedEntry] {
         viewModel.entries ?? []
@@ -231,7 +262,7 @@ public struct FeedView: View {
                     includeSource: false,
                     entrySelection: contentSelection,
                     useDefaultRowInsets: true,
-                    showsNewBadges: showsReaderContentNewBadges,
+                    showsNewBadges: showsNewBadges,
                     separateRowsIntoSections: true,
                     onContentAppear: { content in
                         consumeInitialScrollEntryIDIfNeeded(content)
@@ -244,6 +275,7 @@ public struct FeedView: View {
                                     NavigationLink {
                                         FeedEntryCollectionView(
                                             collection: collection,
+                                            feed: feed,
                                             viewModel: viewModel
                                         )
                                     } label: {
@@ -332,7 +364,7 @@ public struct FeedView: View {
                                 }
                             }
                         }
-                        Toggle(isOn: $showsReaderContentNewBadges) {
+                        Toggle(isOn: showNewBadgeBinding) {
                             Text("Show New Badge")
                         }
                     } label: {
@@ -510,10 +542,26 @@ private struct FeedEntryCollectionTitleVisibilityPreferenceKey: PreferenceKey {
 
 private struct FeedEntryCollectionView: View {
     @ObservedRealmObject var collection: FeedEntryCollection
+    @ObservedRealmObject var feed: Feed
     @ObservedObject var viewModel: FeedViewModel
     @Environment(\.contentSelection) private var contentSelection
-    @State private var showsReaderContentNewBadges = true
     @State private var showsInlineNavigationTitle = false
+
+    private var showsNewBadges: Bool {
+        !feed.isInvalidated && feed.showsUnseenBadge
+    }
+
+    private var showNewBadgeBinding: Binding<Bool> {
+        Binding(
+            get: { showsNewBadges },
+            set: { newValue in
+                let feed = feed
+                Task { @MainActor in
+                    try? await FeedView.setShowsNewBadge(newValue, for: feed)
+                }
+            }
+        )
+    }
 
     private let titleVisibilityCoordinateSpaceName = "FeedEntryCollectionTitleVisibility"
 
@@ -528,7 +576,7 @@ private struct FeedEntryCollectionView: View {
             includeSource: false,
             entrySelection: contentSelection,
             useDefaultRowInsets: true,
-            showsNewBadges: showsReaderContentNewBadges,
+            showsNewBadges: showsNewBadges,
             separateRowsIntoSections: true,
             rendersHeaderViewInSectionHeader: true,
             supplementarySections: {
@@ -560,7 +608,7 @@ private struct FeedEntryCollectionView: View {
         .toolbar {
             ToolbarItem(placement: toolbarTrailingPlacement) {
                 Menu {
-                    Toggle(isOn: $showsReaderContentNewBadges) {
+                    Toggle(isOn: showNewBadgeBinding) {
                         Text("Show New Badge")
                     }
                 } label: {

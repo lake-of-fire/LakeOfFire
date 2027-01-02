@@ -158,4 +158,84 @@ final class LibraryCategoryInvalidationTests: XCTestCase {
         realm.refresh()
         XCTAssertEqual(generations(realm), restored)
     }
+
+    func testCreateFeedSelectsNewFeedImmediatelyAndObservesCategoryFeedChanges() async throws {
+        let config = configuration()
+        let realm = try await Realm(configuration: config, actor: MainActor.shared)
+        let category = FeedCategory()
+        let library = LibraryConfiguration()
+        library.categoryIDs.append(category.id)
+        try realm.write { realm.add(category); realm.add(library) }
+        var selectedFeed: Feed?
+        let model = LibraryCategoryViewModel(
+            category: category,
+            libraryConfiguration: library,
+            selectedFeed: Binding(get: { selectedFeed }, set: { selectedFeed = $0 })
+        )
+        let initialRevision = model.feedsRevision
+        let createdFeedID = try await model.createFeed()
+        let unwrappedFeedID = try XCTUnwrap(createdFeedID)
+        XCTAssertEqual(selectedFeed?.id, unwrappedFeedID)
+        XCTAssertGreaterThan(model.feedsRevision, initialRevision)
+
+        let revisionBeforeExternalInsert = model.feedsRevision
+        let extraFeed = Feed()
+        extraFeed.categoryID = category.id
+        try await realm.asyncWrite {
+            realm.add(extraFeed)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while model.feedsRevision == revisionBeforeExternalInsert && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertGreaterThan(model.feedsRevision, revisionBeforeExternalInsert)
+    }
+
+    func testSetShowsUnseenBadgeForCanonicalFeedGroupUpdatesMetadataAndGuardsNoOps() throws {
+        let config = configuration()
+        let realm = try Realm(configuration: config)
+        let feedA = Feed()
+        feedA.rssUrl = URL(string: "https://Example.com/feed.xml")!
+        feedA.showsUnseenBadge = true
+        let feedB = Feed()
+        feedB.rssUrl = URL(string: "https://example.com/feed.xml")!
+        feedB.showsUnseenBadge = true
+        let otherFeed = Feed()
+        otherFeed.rssUrl = URL(string: "https://other.example.com/rss.xml")!
+        otherFeed.showsUnseenBadge = true
+
+        try realm.write {
+            realm.add([feedA, feedB, otherFeed])
+        }
+
+        let firstWriteDate = Date(timeIntervalSince1970: 1_700_000_100)
+        try realm.write {
+            try Feed.setShowsUnseenBadge(
+                false,
+                forCanonicalFeedURLKey: feedA.canonicalFollowingFeedURLKey,
+                fallbackFeedID: feedA.id,
+                in: realm,
+                now: firstWriteDate
+            )
+        }
+        XCTAssertFalse(feedA.showsUnseenBadge)
+        XCTAssertFalse(feedB.showsUnseenBadge)
+        XCTAssertTrue(otherFeed.showsUnseenBadge)
+        XCTAssertEqual(feedA.explicitlyModifiedAt, firstWriteDate)
+        XCTAssertEqual(feedB.explicitlyModifiedAt, firstWriteDate)
+        XCTAssertNil(otherFeed.explicitlyModifiedAt)
+
+        let noOpDate = Date(timeIntervalSince1970: 1_700_000_200)
+        try realm.write {
+            try Feed.setShowsUnseenBadge(
+                false,
+                forCanonicalFeedURLKey: feedA.canonicalFollowingFeedURLKey,
+                fallbackFeedID: feedA.id,
+                in: realm,
+                now: noOpDate
+            )
+        }
+        XCTAssertEqual(feedA.explicitlyModifiedAt, firstWriteDate)
+        XCTAssertEqual(feedB.explicitlyModifiedAt, firstWriteDate)
+    }
 }
